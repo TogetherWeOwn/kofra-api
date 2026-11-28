@@ -8,7 +8,7 @@ The account already has a deletion in progress or awaiting confirmation.
 
 ## What to do
 
-Read GET /v1/account to see the deletion and its dates; cancel it with POST /v1/account/deletion/cancel if it was a mistake.
+A request still waiting for confirmation can be cancelled with POST /v1/account/deletion/cancel.
 
 ## Example
 
@@ -25,7 +25,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "status": 409,
   "code": "deletion_already_requested",
   "detail": "A deletion of this account was requested at 2026-11-19T10:00:00Z.",
-  "hint": "Read GET /v1/account to see the deletion and its dates; cancel it with POST /v1/account/deletion/cancel if it was a mistake.",
+  "hint": "A request still waiting for confirmation can be cancelled with POST /v1/account/deletion/cancel.",
   "docs_url": "https://kofra.app/docs/errors/deletion_already_requested.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false

@@ -149,9 +149,10 @@ def sync_detailed(
     until a signed-in Owner confirms it in the console: the answer carries
     the `confirm_url` to open. Until it is confirmed, nothing changes.
 
-    After confirmation every bucket, object and key stops being reachable,
-    and the data is cryptographically erased at `erase_at`. Until then the
-    deletion can be cancelled with `POST /v1/account/deletion/cancel`.
+    While waiting for confirmation, the request can be cancelled with
+    `POST /v1/account/deletion/cancel`. After confirmation every bucket,
+    object and key stops being reachable, and the data is cryptographically
+    erased at `erase_at`.
 
     Scopes: `account:delete`.
 
@@ -193,9 +194,10 @@ def sync(
     until a signed-in Owner confirms it in the console: the answer carries
     the `confirm_url` to open. Until it is confirmed, nothing changes.
 
-    After confirmation every bucket, object and key stops being reachable,
-    and the data is cryptographically erased at `erase_at`. Until then the
-    deletion can be cancelled with `POST /v1/account/deletion/cancel`.
+    While waiting for confirmation, the request can be cancelled with
+    `POST /v1/account/deletion/cancel`. After confirmation every bucket,
+    object and key stops being reachable, and the data is cryptographically
+    erased at `erase_at`.
 
     Scopes: `account:delete`.
 
@@ -232,9 +234,10 @@ async def asyncio_detailed(
     until a signed-in Owner confirms it in the console: the answer carries
     the `confirm_url` to open. Until it is confirmed, nothing changes.
 
-    After confirmation every bucket, object and key stops being reachable,
-    and the data is cryptographically erased at `erase_at`. Until then the
-    deletion can be cancelled with `POST /v1/account/deletion/cancel`.
+    While waiting for confirmation, the request can be cancelled with
+    `POST /v1/account/deletion/cancel`. After confirmation every bucket,
+    object and key stops being reachable, and the data is cryptographically
+    erased at `erase_at`.
 
     Scopes: `account:delete`.
 
@@ -276,9 +279,10 @@ async def asyncio(
     until a signed-in Owner confirms it in the console: the answer carries
     the `confirm_url` to open. Until it is confirmed, nothing changes.
 
-    After confirmation every bucket, object and key stops being reachable,
-    and the data is cryptographically erased at `erase_at`. Until then the
-    deletion can be cancelled with `POST /v1/account/deletion/cancel`.
+    While waiting for confirmation, the request can be cancelled with
+    `POST /v1/account/deletion/cancel`. After confirmation every bucket,
+    object and key stops being reachable, and the data is cryptographically
+    erased at `erase_at`.
 
     Scopes: `account:delete`.
 

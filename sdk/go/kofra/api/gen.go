@@ -1330,9 +1330,10 @@ type ClientInterface interface {
 	// until a signed-in Owner confirms it in the console: the answer carries
 	// the `confirm_url` to open. Until it is confirmed, nothing changes.
 	//
-	// After confirmation every bucket, object and key stops being reachable,
-	// and the data is cryptographically erased at `erase_at`. Until then the
-	// deletion can be cancelled with `POST /v1/account/deletion/cancel`.
+	// While waiting for confirmation, the request can be cancelled with
+	// `POST /v1/account/deletion/cancel`. After confirmation every bucket,
+	// object and key stops being reachable, and the data is cryptographically
+	// erased at `erase_at`.
 	//
 	// Scopes: `account:delete`.
 	//
@@ -1350,9 +1351,8 @@ type ClientInterface interface {
 
 	// AccountCancelDeletion Cancel a deletion
 	//
-	// Cancels a deletion that is waiting for confirmation or scheduled, as
-	// long as `erase_at` has not passed. The account, its buckets and its keys
-	// work again at once.
+	// Cancels a deletion request that is still waiting for confirmation.
+	// A scheduled deletion cannot be cancelled through this operation.
 	//
 	// Scopes: `account:delete`.
 	//
@@ -1685,9 +1685,10 @@ type ClientInterface interface {
 // until a signed-in Owner confirms it in the console: the answer carries
 // the `confirm_url` to open. Until it is confirmed, nothing changes.
 //
-// After confirmation every bucket, object and key stops being reachable,
-// and the data is cryptographically erased at `erase_at`. Until then the
-// deletion can be cancelled with `POST /v1/account/deletion/cancel`.
+// While waiting for confirmation, the request can be cancelled with
+// `POST /v1/account/deletion/cancel`. After confirmation every bucket,
+// object and key stops being reachable, and the data is cryptographically
+// erased at `erase_at`.
 //
 // Scopes: `account:delete`.
 //
@@ -1725,9 +1726,8 @@ func (c *Client) AccountGet(ctx context.Context, reqEditors ...RequestEditorFn) 
 
 // AccountCancelDeletion Cancel a deletion
 //
-// Cancels a deletion that is waiting for confirmation or scheduled, as
-// long as `erase_at` has not passed. The account, its buckets and its keys
-// work again at once.
+// Cancels a deletion request that is still waiting for confirmation.
+// A scheduled deletion cannot be cancelled through this operation.
 //
 // Scopes: `account:delete`.
 //
@@ -3671,9 +3671,10 @@ type ClientWithResponsesInterface interface {
 	// until a signed-in Owner confirms it in the console: the answer carries
 	// the `confirm_url` to open. Until it is confirmed, nothing changes.
 	//
-	// After confirmation every bucket, object and key stops being reachable,
-	// and the data is cryptographically erased at `erase_at`. Until then the
-	// deletion can be cancelled with `POST /v1/account/deletion/cancel`.
+	// While waiting for confirmation, the request can be cancelled with
+	// `POST /v1/account/deletion/cancel`. After confirmation every bucket,
+	// object and key stops being reachable, and the data is cryptographically
+	// erased at `erase_at`.
 	//
 	// Scopes: `account:delete`.
 	//
@@ -3695,9 +3696,8 @@ type ClientWithResponsesInterface interface {
 
 	// AccountCancelDeletionWithResponse Cancel a deletion
 	//
-	// Cancels a deletion that is waiting for confirmation or scheduled, as
-	// long as `erase_at` has not passed. The account, its buckets and its keys
-	// work again at once.
+	// Cancels a deletion request that is still waiting for confirmation.
+	// A scheduled deletion cannot be cancelled through this operation.
 	//
 	// Scopes: `account:delete`.
 	//
@@ -7872,9 +7872,10 @@ func (r UsageDaysResponse) ContentType() string {
 // until a signed-in Owner confirms it in the console: the answer carries
 // the `confirm_url` to open. Until it is confirmed, nothing changes.
 //
-// After confirmation every bucket, object and key stops being reachable,
-// and the data is cryptographically erased at `erase_at`. Until then the
-// deletion can be cancelled with `POST /v1/account/deletion/cancel`.
+// While waiting for confirmation, the request can be cancelled with
+// `POST /v1/account/deletion/cancel`. After confirmation every bucket,
+// object and key stops being reachable, and the data is cryptographically
+// erased at `erase_at`.
 //
 // Scopes: `account:delete`.
 //
@@ -7908,9 +7909,8 @@ func (c *ClientWithResponses) AccountGetWithResponse(ctx context.Context, reqEdi
 
 // AccountCancelDeletionWithResponse Cancel a deletion
 //
-// Cancels a deletion that is waiting for confirmation or scheduled, as
-// long as `erase_at` has not passed. The account, its buckets and its keys
-// work again at once.
+// Cancels a deletion request that is still waiting for confirmation.
+// A scheduled deletion cannot be cancelled through this operation.
 //
 // Scopes: `account:delete`.
 //

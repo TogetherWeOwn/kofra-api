@@ -23,9 +23,10 @@ export interface paths {
          *     until a signed-in Owner confirms it in the console: the answer carries
          *     the `confirm_url` to open. Until it is confirmed, nothing changes.
          *
-         *     After confirmation every bucket, object and key stops being reachable,
-         *     and the data is cryptographically erased at `erase_at`. Until then the
-         *     deletion can be cancelled with `POST /v1/account/deletion/cancel`.
+         *     While waiting for confirmation, the request can be cancelled with
+         *     `POST /v1/account/deletion/cancel`. After confirmation every bucket,
+         *     object and key stops being reachable, and the data is cryptographically
+         *     erased at `erase_at`.
          *
          *     Scopes: `account:delete`.
          */
@@ -46,9 +47,8 @@ export interface paths {
         put?: never;
         /**
          * Cancel a deletion
-         * @description Cancels a deletion that is waiting for confirmation or scheduled, as
-         *     long as `erase_at` has not passed. The account, its buckets and its keys
-         *     work again at once.
+         * @description Cancels a deletion request that is still waiting for confirmation.
+         *     A scheduled deletion cannot be cancelled through this operation.
          *
          *     Scopes: `account:delete`.
          */
@@ -1293,7 +1293,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `deletion_final`, `deletion_not_requested`, `idempotency_key_in_use` */
+            /** @description `deletion_final`, `deletion_not_cancellable`, `deletion_not_requested`, `idempotency_key_in_use` */
             409: {
                 headers: {
                     "Kofra-Request-Id": components["headers"]["KofraRequestId"];

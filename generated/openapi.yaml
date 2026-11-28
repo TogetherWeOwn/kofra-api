@@ -334,9 +334,10 @@ paths:
         until a signed-in Owner confirms it in the console: the answer carries
         the `confirm_url` to open. Until it is confirmed, nothing changes.
 
-        After confirmation every bucket, object and key stops being reachable,
-        and the data is cryptographically erased at `erase_at`. Until then the
-        deletion can be cancelled with `POST /v1/account/deletion/cancel`.
+        While waiting for confirmation, the request can be cancelled with
+        `POST /v1/account/deletion/cancel`. After confirmation every bucket,
+        object and key stops being reachable, and the data is cryptographically
+        erased at `erase_at`.
 
         Scopes: `account:delete`.
       x-kofra-scopes:
@@ -520,7 +521,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -584,7 +585,7 @@ paths:
                     status: 409
                     code: deletion_already_requested
                     detail: A deletion of this account was requested at 2026-11-19T10:00:00Z.
-                    hint: Read GET /v1/account to see the deletion and its dates; cancel it with POST /v1/account/deletion/cancel if it was a mistake.
+                    hint: A request still waiting for confirmation can be cancelled with POST /v1/account/deletion/cancel.
                     docs_url: https://kofra.app/docs/errors/deletion_already_requested.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -721,15 +722,15 @@ paths:
         - Account
       summary: Cancel a deletion
       description: |-
-        Cancels a deletion that is waiting for confirmation or scheduled, as
-        long as `erase_at` has not passed. The account, its buckets and its keys
-        work again at once.
+        Cancels a deletion request that is still waiting for confirmation.
+        A scheduled deletion cannot be cancelled through this operation.
 
         Scopes: `account:delete`.
       x-kofra-scopes:
         - account:delete
       x-kofra-errors:
         - deletion_final
+        - deletion_not_cancellable
         - deletion_not_requested
         - idempotency_key_in_use
         - idempotency_key_reused
@@ -911,7 +912,7 @@ paths:
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
         "409":
-          description: "`deletion_final`, `deletion_not_requested`, `idempotency_key_in_use`"
+          description: "`deletion_final`, `deletion_not_cancellable`, `deletion_not_requested`, `idempotency_key_in_use`"
           headers:
             Kofra-Request-Id:
               $ref: "#/components/headers/KofraRequestId"
@@ -936,6 +937,18 @@ paths:
                     detail: The deletion became final at 2026-12-19T10:00:00Z.
                     hint: No action can restore this data; contact support with the `request_id` if you believe this is wrong.
                     docs_url: https://kofra.app/docs/errors/deletion_final.md
+                    request_id: req_01jd3examplerequestid0000
+                    retryable: false
+                deletion_not_cancellable:
+                  summary: Deletion cannot be cancelled here
+                  value:
+                    type: https://kofra.app/docs/errors/deletion_not_cancellable
+                    title: Deletion cannot be cancelled here
+                    status: 409
+                    code: deletion_not_cancellable
+                    detail: This deletion is already scheduled.
+                    hint: Contact support with the `request_id` if you believe the deletion is wrong.
+                    docs_url: https://kofra.app/docs/errors/deletion_not_cancellable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
                 deletion_not_requested:
@@ -1239,7 +1252,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -1577,7 +1590,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -1589,7 +1602,7 @@ paths:
                     status: 403
                     code: bucket_not_allowed
                     detail: The token is limited to other buckets than "photos".
-                    hint: Use a token whose `buckets` list includes this bucket, or a token without a bucket limit.
+                    hint: Use a token whose `buckets` list includes this bucket, or a token without a bucket limit; if the token has no bucket limit, ask an Owner for access to the bucket.
                     docs_url: https://kofra.app/docs/errors/bucket_not_allowed.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -1993,7 +2006,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -2005,7 +2018,7 @@ paths:
                     status: 403
                     code: bucket_not_allowed
                     detail: The token is limited to other buckets than "photos".
-                    hint: Use a token whose `buckets` list includes this bucket, or a token without a bucket limit.
+                    hint: Use a token whose `buckets` list includes this bucket, or a token without a bucket limit; if the token has no bucket limit, ask an Owner for access to the bucket.
                     docs_url: https://kofra.app/docs/errors/bucket_not_allowed.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -2336,7 +2349,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -2348,7 +2361,7 @@ paths:
                     status: 403
                     code: bucket_not_allowed
                     detail: The token is limited to other buckets than "photos".
-                    hint: Use a token whose `buckets` list includes this bucket, or a token without a bucket limit.
+                    hint: Use a token whose `buckets` list includes this bucket, or a token without a bucket limit; if the token has no bucket limit, ask an Owner for access to the bucket.
                     docs_url: https://kofra.app/docs/errors/bucket_not_allowed.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -2772,7 +2785,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -2784,7 +2797,7 @@ paths:
                     status: 403
                     code: bucket_not_allowed
                     detail: The token is limited to other buckets than "photos".
-                    hint: Use a token whose `buckets` list includes this bucket, or a token without a bucket limit.
+                    hint: Use a token whose `buckets` list includes this bucket, or a token without a bucket limit; if the token has no bucket limit, ask an Owner for access to the bucket.
                     docs_url: https://kofra.app/docs/errors/bucket_not_allowed.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -3098,7 +3111,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -3447,7 +3460,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -3459,7 +3472,7 @@ paths:
                     status: 403
                     code: bucket_not_allowed
                     detail: The token is limited to other buckets than "photos".
-                    hint: Use a token whose `buckets` list includes this bucket, or a token without a bucket limit.
+                    hint: Use a token whose `buckets` list includes this bucket, or a token without a bucket limit; if the token has no bucket limit, ask an Owner for access to the bucket.
                     docs_url: https://kofra.app/docs/errors/bucket_not_allowed.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -3929,7 +3942,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -3941,7 +3954,7 @@ paths:
                     status: 403
                     code: bucket_not_allowed
                     detail: The token is limited to other buckets than "photos".
-                    hint: Use a token whose `buckets` list includes this bucket, or a token without a bucket limit.
+                    hint: Use a token whose `buckets` list includes this bucket, or a token without a bucket limit; if the token has no bucket limit, ask an Owner for access to the bucket.
                     docs_url: https://kofra.app/docs/errors/bucket_not_allowed.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -4414,7 +4427,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -4763,7 +4776,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -5079,7 +5092,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -5381,7 +5394,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -5705,7 +5718,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -6031,7 +6044,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -6375,7 +6388,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -6387,7 +6400,7 @@ paths:
                     status: 403
                     code: bucket_not_allowed
                     detail: The token is limited to other buckets than "photos".
-                    hint: Use a token whose `buckets` list includes this bucket, or a token without a bucket limit.
+                    hint: Use a token whose `buckets` list includes this bucket, or a token without a bucket limit; if the token has no bucket limit, ask an Owner for access to the bucket.
                     docs_url: https://kofra.app/docs/errors/bucket_not_allowed.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -6802,7 +6815,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -7207,7 +7220,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -7521,7 +7534,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -7533,7 +7546,7 @@ paths:
                     status: 403
                     code: bucket_not_allowed
                     detail: The token is limited to other buckets than "photos".
-                    hint: Use a token whose `buckets` list includes this bucket, or a token without a bucket limit.
+                    hint: Use a token whose `buckets` list includes this bucket, or a token without a bucket limit; if the token has no bucket limit, ask an Owner for access to the bucket.
                     docs_url: https://kofra.app/docs/errors/bucket_not_allowed.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
