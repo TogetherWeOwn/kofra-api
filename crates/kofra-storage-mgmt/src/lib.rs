@@ -15,9 +15,10 @@
 //!   (`GET …/buckets?name=`), so a bucket deleted and made again in
 //!   between is a new bucket that the call never reaches; a name the
 //!   tenant has no bucket of is `bucket_not_found`.
-//! - **Who acts.** Every write, `objects` and `presign` send the member's
-//!   user ID as `Kofra-Acting-Owner-Ref`; the plane resolves it to the
-//!   member's principal.
+//! - **Who acts.** Every storage write, `objects` and `presign` send the
+//!   member's user ID as `Kofra-Acting-Owner-Ref`. In the initial rollout,
+//!   the plane validates its format and records it for audit. The plane
+//!   authorizes at tenant scope without resolving a member principal.
 //! - **`Idempotency-Key`.** Every write sends one: the confirmation
 //!   record's ID when the request has one, else the client's key, else a
 //!   new random key for this request, kept across the adapter's own
