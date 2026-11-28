@@ -343,7 +343,7 @@ fn a_direct_cancel_refuses_a_customer_deletion_held_by_storage() {
     let h = setup();
     let owner = h.owner();
     let storage = &h.api.ports.storage;
-    block_on(storage.delete_tenant(keyed(ACT, "cfm_1"))).unwrap();
+    block_on(storage.delete_tenant(recorded("cfm_1"))).unwrap();
     let before = block_on(storage.tenant("t_a")).unwrap();
     let token = h.call("POST", "/v1/account/deletion/cancel", &owner, None);
     let console = h.console_call("POST", "/v1/account/deletion/cancel", "usr_owner", None);
@@ -374,16 +374,16 @@ fn a_stale_undo_retry_never_cancels_a_newer_deletion() {
         h.send(request)
     };
     let storage = &h.api.ports.storage;
-    block_on(storage.delete_tenant(keyed(ACT, "del-1"))).unwrap();
+    block_on(storage.delete_tenant(recorded("del-1"))).unwrap();
     // The first attempt already undid D1 at storage, but no API completion
     // record survived. Simulate that state without enabling the deferred route.
     let first_seq = block_on(storage.tenant("t_a"))
         .unwrap()
         .deletion_seq
         .unwrap();
-    block_on(storage.restore_tenant(keyed(ACT, "undo-del-1"), first_seq)).unwrap();
+    block_on(storage.restore_tenant(recorded("undo-del-1"), first_seq)).unwrap();
     h.api.ports.env.advance(1_000);
-    block_on(storage.delete_tenant(keyed(ACT, "del-2"))).unwrap();
+    block_on(storage.delete_tenant(recorded("del-2"))).unwrap();
     let newer = block_on(storage.tenant("t_a")).unwrap();
     assert_ne!(newer.deletion_seq, Some(first_seq));
 
