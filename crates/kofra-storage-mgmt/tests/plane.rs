@@ -610,10 +610,18 @@ fn a_deletion_needs_a_confirmation_record_and_its_undo_names_its_seq() {
 fn an_intervening_undo_does_not_make_an_old_deletion_confirmation_reusable() {
     let (fake, _) = plane();
     let s = with(&fake);
-    let old = acting(TENANT, OWNER, None, Some(Confirmation::Record("cfm_d1")));
-    let newer = acting(TENANT, OWNER, None, Some(Confirmation::Record("cfm_d2")));
-    let undo_old = acting(TENANT, OWNER, None, Some(Confirmation::Record("cfm_u1")));
-    let undo_newer = acting(TENANT, OWNER, None, Some(Confirmation::Record("cfm_u2")));
+    let confirmed = |id| {
+        acting(
+            TENANT,
+            OWNER,
+            None,
+            Some(kofra_api_core::confirm::testing::record(id)),
+        )
+    };
+    let old = confirmed("cfm_d1");
+    let newer = confirmed("cfm_d2");
+    let undo_old = confirmed("cfm_u1");
+    let undo_newer = confirmed("cfm_u2");
     block_on(async {
         for (delete, undo) in [(old, undo_old), (newer, undo_newer)] {
             s.delete_tenant(delete).await.unwrap();
