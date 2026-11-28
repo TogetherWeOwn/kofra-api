@@ -7,22 +7,18 @@
 //!   allowance), no `jurisdiction` and no `rate_class` (the plane serves
 //!   neither yet). A retry finds the same tenant (the plane creates or
 //!   adopts by `external_ref`).
-//! - `create_principal`: `POST /v1/tenants/{t}/principals` with the
-//!   member's user ID as `owner_ref`, the grants of the member's role, no
-//!   acting header (no member acts yet at sign-up) and the key
-//!   `<workspace id>/<owner_ref>`. A retry finds the same principal.
-//! - Both take the confirmed token: sign-up and its retries are confirmed
-//!   by the person signing up. Without it held, nothing is sent and the
-//!   call answers `Retry` (with a page: the deployment is incomplete).
+//! - Workspace provisioning ends after the returned tenant ID is recorded.
+//!   The initial rollout does not register member principals.
+//! - Tenant creation and its retries use the confirmed token and send no
+//!   acting-owner reference. Without the confirmed token, no request is
+//!   sent and the call answers `Retry` with a page.
 //! - `external_ref_retired` (the workspace's tenant was shredded) is
 //!   `Gone`. A "not now" is a silent `Retry`: the codes `cap_reached`,
 //!   `service_unavailable`, `tenant_restoring`, `key_moved` and
 //!   `idempotency_key_in_use`, a `429` or `503` without a code, and a plane
-//!   that did not answer. A principal create that races another for the
-//!   same member is one (`503` with `Retry-After`), and its retry finds the
-//!   principal. Every other answer is `Retry` with a page, `internal_error`,
-//!   every code that means a fault of this service and a local transport
-//!   fault included, so that none retries in silence.
+//!   that did not answer. Every other answer is `Retry` with a page,
+//!   including `internal_error`, other faults of this service, and local
+//!   transport faults.
 
 use kofra_account::{
     model::Role,
