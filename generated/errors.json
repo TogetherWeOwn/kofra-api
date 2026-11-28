@@ -245,7 +245,7 @@
       "status": 409,
       "title": "Deletion already requested",
       "retryable": false,
-      "hint": "Read GET /v1/account to see the deletion and its dates. A request still waiting for confirmation can be cancelled with POST /v1/account/deletion/cancel.",
+      "hint": "A request still waiting for confirmation can be cancelled with POST /v1/account/deletion/cancel.",
       "meaning": "The account already has a deletion in progress or awaiting confirmation.",
       "type": "https://kofra.app/docs/errors/deletion_already_requested",
       "docs_url": "https://kofra.app/docs/errors/deletion_already_requested.md"

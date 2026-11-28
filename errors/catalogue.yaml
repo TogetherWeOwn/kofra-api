@@ -195,7 +195,7 @@ errors:
     title: Deletion already requested
     retryable: false
     meaning: The account already has a deletion in progress or awaiting confirmation.
-    hint: Read GET /v1/account to see the deletion and its dates. A request still waiting for confirmation can be cancelled with POST /v1/account/deletion/cancel.
+    hint: A request still waiting for confirmation can be cancelled with POST /v1/account/deletion/cancel.
     detail_example: 'A deletion of this account was requested at 2026-11-19T10:00:00Z.'
   - code: deletion_not_requested
     status: 409
