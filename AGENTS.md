@@ -25,11 +25,23 @@ repository layout and API conventions.
   CodeQL, and the organization's `pr-standards` check pass on the reviewed head and every review
   thread is resolved. Follow the organization's contributing guide for required review replies.
 
-| Risk tier | Changes                                                                                                        | Review before merge                                                                 |
-| --------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| T2        | Ordinary documentation                                                                                         | Self-check                                                                          |
-| T1        | Standard changes and sensitive files such as `AGENTS.md` or CI workflows                                       | One independent fresh-context cross-model review                                    |
-| T0        | Auth, billing, crypto, concurrency, migrations, secrets, grants, data durability, erasure, backups, or deploys | Two independent fresh-context cross-model reviews in parallel, one security-focused |
+Apply the path rules in the organization's [Attestation guide][attestation]. Classify a change at
+the highest risk required by its paths or behavior.
+
+| Risk tier | Changes                                             | Review before merge                                                                 |
+| --------- | --------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| T2        | Ordinary documentation that meets the path rules    | Self-check                                                                          |
+| T1        | Standard changes and sensitive guidance or CI files | One independent fresh-context cross-model review                                    |
+| T0        | Critical paths or behavior                          | Two independent fresh-context cross-model reviews in parallel, one security-focused |
+
+- T2 covers ordinary root or `docs/` Markdown and reStructuredText, and allowlisted text files,
+  outside critical directories. Changes under `.github/` are at least T1.
+- Changes to `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`, `REVIEW.md`, and `.claude/` are at least T1.
+- T0 includes auth, sessions, permissions, roles, billing, payments, crypto, concurrency,
+  migrations, SQL, secrets, grants, data durability, erasure, backups, deploys, Wrangler configs,
+  gateway, voice, and ingest.
+
+[attestation]: https://github.com/TogetherWeOwn/.github/blob/main/CONTRIBUTING.md#5-attestation-in-the-pr-template
 
 Use GPT-6.2 Sol at high effort for routine implementation and Claude Opus 5.5 for design,
 high-risk work, and review of Sol changes. Use medium effort for routine Opus reviews and high
@@ -41,11 +53,14 @@ and use only `@AGENTS.md` in `CLAUDE.md`.
 
 Treat each production change as separate release work. Verify the exact build and required reviews,
 then deploy that build to staging and pass its smoke checks. Write down and rehearse the rollback.
+Resolve any unknowns that would make recovery unsafe before applying the production change.
 Before a production data or schema change, take a fresh backup, verify the restore on an isolated
 copy, and rehearse the rollback there. For a first release to empty production, confirm it is empty
 with a read-only check, take a snapshot before any schema change, and record how to turn off the
 release. Keep restore copies private, disable outgoing activity, and remove the copy and its
-credentials the same day. Keep member data out of logs and exported files.
+credentials the same day. Keep member data out of logs and verify the copy without exporting its
+data.
+Before enabling permanent deletion of member files, prove it removes exactly the intended object.
 
 Get independent approval of the release plan and evidence. Deploy through the protected release
 workflow, monitor errors and health for at least 30 minutes, and roll back on regression. Record the
