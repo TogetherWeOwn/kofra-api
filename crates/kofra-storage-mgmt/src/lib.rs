@@ -18,9 +18,9 @@
 //! - **Who acts.** Every storage write, `objects` and `presign` send the
 //!   member's user ID as `Kofra-Acting-Owner-Ref`; the plane authorizes at
 //!   tenant scope without resolving a member principal. In M1 the plane
-//!   validates the ref and records it only for tenant creation and token
-//!   disable, where recovery records exist; kofra-api's audit log records
-//!   who acted.
+//!   validates the ref and records it only in tenant-create and token-disable
+//!   recovery records (sign-up through [`MgmtTenancy`] sends no ref);
+//!   kofra-api's audit log records who acted.
 //! - **`Idempotency-Key`.** Every write sends one: the confirmation
 //!   record's ID when the request has one, else the client's key, else a
 //!   new random key for this request, kept across the adapter's own
