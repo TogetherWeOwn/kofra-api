@@ -521,7 +521,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -585,7 +585,7 @@ paths:
                     status: 409
                     code: deletion_already_requested
                     detail: A deletion of this account was requested at 2026-11-19T10:00:00Z.
-                    hint: Read GET /v1/account to see the deletion and its dates; cancel it with POST /v1/account/deletion/cancel if it was a mistake.
+                    hint: Read GET /v1/account to see the deletion and its dates. A request still waiting for confirmation can be cancelled with POST /v1/account/deletion/cancel.
                     docs_url: https://kofra.app/docs/errors/deletion_already_requested.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -1252,7 +1252,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -1590,7 +1590,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -2006,7 +2006,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -2349,7 +2349,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -2785,7 +2785,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -3111,7 +3111,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -3460,7 +3460,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -3942,7 +3942,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -4427,7 +4427,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -4776,7 +4776,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -5092,7 +5092,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -5394,7 +5394,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -5718,7 +5718,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -6044,7 +6044,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -6388,7 +6388,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -6815,7 +6815,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -7220,7 +7220,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
@@ -7534,7 +7534,7 @@ paths:
                     status: 403
                     code: account_unavailable
                     detail: The account is being deleted.
-                    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+                    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/account_unavailable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false

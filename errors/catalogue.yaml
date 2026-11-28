@@ -97,8 +97,8 @@ errors:
     status: 403
     title: Account is not available
     retryable: false
-    meaning: The account is blocked or is being deleted. Storage operations and new API tokens are refused; reading the account, cancelling a deletion, listing and revoking API tokens and reading the audit log still work.
-    hint: Open Account in the console to see the reason; a deletion can be cancelled there or with POST /v1/account/deletion/cancel.
+    meaning: The account is blocked or is being deleted. Storage operations and new API tokens are refused; reading the account, listing and revoking API tokens and reading the audit log still work.
+    hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
     detail_example: 'The account is being deleted.'
 
   # 404
@@ -195,7 +195,7 @@ errors:
     title: Deletion already requested
     retryable: false
     meaning: The account already has a deletion in progress or awaiting confirmation.
-    hint: Read GET /v1/account to see the deletion and its dates; cancel it with POST /v1/account/deletion/cancel if it was a mistake.
+    hint: Read GET /v1/account to see the deletion and its dates. A request still waiting for confirmation can be cancelled with POST /v1/account/deletion/cancel.
     detail_example: 'A deletion of this account was requested at 2026-11-19T10:00:00Z.'
   - code: deletion_not_requested
     status: 409
