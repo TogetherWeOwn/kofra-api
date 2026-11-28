@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { scanLine } from '../../../tools/f7/check.mjs';
-import { TEST_STANDARD, TEST_CONFIRMED } from './storage-tokens.mjs';
+import { storageBindingVariables } from './tests/storage-tokens.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
@@ -55,12 +55,7 @@ before(async () => {
 	wroteConfig = true;
 	writeFileSync(
 		path.join(root, '.dev.vars'),
-		Object.entries({
-			...keys,
-			STORAGE_PLANE: 'mgmt',
-			STORAGE_MGMT_TOKEN: TEST_STANDARD,
-			STORAGE_MGMT_TOKEN_CONFIRMED: TEST_CONFIRMED
-		})
+		Object.entries({ ...keys, ...storageBindingVariables })
 			.map(([k, v]) => `${k}=${v}`)
 			.join('\n') + '\n',
 		// A new file only (`wx`): a developer's own .dev.vars is never replaced.
@@ -295,24 +290,29 @@ test('invite, sign-up, verification, workspace, API, two-step and recovery', asy
 		if (!EXTERNAL) {
 			const create = await call('POST', '/v1/buckets', { token: cs, body: { name: 'photos' } });
 			assert.equal(create.status, 201, create.json?.code);
+			const duplicate = await call('POST', '/v1/buckets', { token: cs, body: { name: 'photos' } });
+			assert.equal(duplicate.status, 409, duplicate.json?.code);
+			assert.equal(duplicate.json.code, 'bucket_already_exists');
 			const listed = await call('GET', '/v1/buckets', { token: cs });
 			assert.equal(listed.status, 200, listed.json?.code);
 			assert.deepEqual(
 				listed.json.data.map((b) => b.name),
 				['photos']
 			);
-			const key = await call('POST', '/v1/keys', {
-				token: cs,
-				body: { name: 'ci', grants: [{ bucket: 'photos', access: 'read' }] }
-			});
-			assert.equal(key.status, 201, key.json?.code);
-			assert.ok(
-				typeof key.json.secret_access_key === 'string',
-				'creation returns a fixture credential'
-			);
-			const keyPath = `/v1/keys/${key.json.id}`;
-			const revoke = await call('DELETE', keyPath, { token: cs });
-			assert.equal(revoke.status, 204, revoke.json?.code);
+			for (const access of ['read', 'read_write']) {
+				const key = await call('POST', '/v1/keys', {
+					token: cs,
+					body: { name: `ci-${access}`, grants: [{ bucket: 'photos', access }] }
+				});
+				assert.equal(key.status, 201, `${access}: ${key.json?.code}`);
+				assert.ok(
+					typeof key.json.secret_access_key === 'string',
+					'creation returns a fixture credential'
+				);
+				const keyPath = `/v1/keys/${key.json.id}`;
+				const revoke = await call('DELETE', keyPath, { token: cs });
+				assert.equal(revoke.status, 204, revoke.json?.code);
+			}
 			const keysAfterRevoke = await call('GET', '/v1/keys', { token: cs });
 			assert.equal(keysAfterRevoke.status, 200, keysAfterRevoke.json?.code);
 			assert.deepEqual(

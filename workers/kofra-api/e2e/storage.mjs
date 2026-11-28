@@ -1,11 +1,11 @@
 // Local-only service binding fake. The response shapes follow the wire examples
 // in crates/mgmt-types/src/examples.rs. No S3 traffic is handled here.
-import { TEST_STANDARD, TEST_CONFIRMED } from './storage-tokens.mjs';
+import { fixtureTokens } from './tests/storage-tokens.mjs';
 
 const tenants = new Map();
 const firstTenant = 0x1a2b3c4d5e6f7a8bn;
 const bucketId = 'b_00aa11bb22cc33dd';
-const keyId = 'VKEXAMPLE0000001';
+let nextKey = 1;
 const json = (body, status = 200) => Response.json(body, { status });
 const refusal = (status, code) => json({ code }, status);
 const missing = () => refusal(404, 'not_found');
@@ -19,7 +19,11 @@ export default {
 			return missing();
 		}
 		const opening = method === 'POST' && url.pathname === '/v1/tenants';
-		const expected = opening ? TEST_CONFIRMED : TEST_STANDARD;
+		const creatingKey =
+			method === 'POST' && /^\/v1\/tenants\/t_[0-9a-f]{16}\/keys$/.test(url.pathname);
+		const keyBody = creatingKey ? await request.json() : null;
+		const confirmed = opening || keyBody?.grants?.some((grant) => grant.access === 'rw');
+		const expected = confirmed ? fixtureTokens.confirmed : fixtureTokens.standard;
 		if (headers.get('Authorization') !== `Bearer ${expected}`) {
 			return refusal(403, 'insufficient_scope');
 		}
@@ -74,7 +78,7 @@ export default {
 
 		if (method === 'POST' && route === '/buckets') {
 			const { name } = await request.json();
-			if (tenant.bucket) return refusal(409, 'bucket_exists');
+			if (tenant.bucket) return refusal(409, 'bucket_already_exists');
 			tenant.bucket = {
 				id: bucketId,
 				name,
@@ -84,18 +88,18 @@ export default {
 			};
 			return json(tenant.bucket, 201);
 		}
-		if (method === 'POST' && route === '/keys') {
-			const body = await request.json();
+		if (creatingKey) {
+			const body = keyBody;
 			if (
 				body.kind !== 's3' ||
 				body.grants?.length !== 1 ||
 				body.grants[0].bucket_id !== tenant.bucket?.id ||
-				body.grants[0].access !== 'ro'
+				!['ro', 'rw'].includes(body.grants[0].access)
 			) {
 				return refusal(400, 'bad_request');
 			}
 			tenant.key = {
-				id: keyId,
+				id: `VKEXAMPLE${String(nextKey++).padStart(7, '0')}`,
 				kind: 's3',
 				name: body.name,
 				status: 'active',
@@ -109,8 +113,8 @@ export default {
 				201
 			);
 		}
-		if (route === `/keys/${keyId}`) {
-			if (method === 'GET') return tenant.key ? json(tenant.key) : refusal(404, 'key_not_found');
+		if (tenant.key && route === `/keys/${tenant.key.id}`) {
+			if (method === 'GET') return json(tenant.key);
 			if (method === 'DELETE') {
 				delete tenant.key;
 				return new Response(null, { status: 204 });
