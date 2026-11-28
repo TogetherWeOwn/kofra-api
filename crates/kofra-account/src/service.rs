@@ -27,8 +27,8 @@ use crate::{
     },
     password,
     ports::{
-        BreachCheck, CreatePrincipal, CreateTenant, Env, InsertUser, Mail, Mailer, Ports, Store,
-        Tenancy, TenancyError, Throttle,
+        BreachCheck, CreateTenant, Env, InsertUser, Mail, Mailer, Ports, Store, Tenancy,
+        TenancyError, Throttle,
     },
     recovery, totp,
 };
@@ -1478,10 +1478,9 @@ impl<P: Ports> Accounts<P> {
     }
 
     /// One provisioning attempt for a workspace, unless another ran in the
-    /// last [`PROVISION_RETRY_MS`]. Tenant first, then the owners'
-    /// principals, and only then is the workspace marked active, so that a
-    /// failure at any step is retried from the start (each step is
-    /// idempotent).
+    /// last [`PROVISION_RETRY_MS`]. Once storage returns a tenant ID, the
+    /// workspace becomes active. The workspace ID lets a retry find the
+    /// same tenant if the account store did not record the first answer.
     pub async fn provision(&self, workspace_id: &str) -> Result<Provisioned> {
         let store = self.ports.store();
         let now = self.now();
@@ -1509,19 +1508,6 @@ impl<P: Ports> Accounts<P> {
                 return Ok(Provisioned::Closed);
             }
         };
-        for owner in store.owners(workspace_id).await? {
-            let req = CreatePrincipal {
-                tenant_id: tenant_id.clone(),
-                // `<workspace id>/<owner_ref>`: one key per member of the
-                // workspace, the same on every retry.
-                idempotency_key: format!("{workspace_id}/{owner}"),
-                owner_ref: owner,
-                role: Role::Owner,
-            };
-            if tenancy.create_principal(&req).await.is_err() {
-                return Ok(Provisioned::Pending);
-            }
-        }
         store.set_tenant(workspace_id, &tenant_id).await?;
         Ok(Provisioned::Active)
     }

@@ -264,56 +264,51 @@ fn workspace(a: &Accounts<AccountPorts<'_>>) -> WorkspaceRecord {
 }
 
 #[test]
-fn provisioning_makes_the_tenant_and_the_owners_principal_once() {
+fn provisioning_activates_after_tenant_creation_without_a_principal_route() {
     let fake = Fake::new();
     let pages = Pages::default();
     let a = accounts(&fake, &pages);
-    // The principal create fails once: the workspace stays setting up.
-    fake.answer_next_to("/principals", coded("service_unavailable", 503));
-    assert_eq!(block_on(a.provision("ws_a")).unwrap(), Provisioned::Pending);
-    assert_eq!(workspace(&a).state, WorkspaceState::SettingUp);
-    // The retry finds the same tenant and makes the principal, once.
-    a.ports().env.advance(PROVISION_RETRY_MS + 1);
+    fake.answer_next_to("/principals", coded("not_found", 404));
+
     assert_eq!(block_on(a.provision("ws_a")).unwrap(), Provisioned::Active);
     let ws = workspace(&a);
     assert_eq!(
         (ws.state, ws.tenant_id.as_deref()),
         (WorkspaceState::Active, Some(TENANT))
     );
-    assert_eq!(fake.state.borrow().tenant_refs.len(), 1);
-    assert_eq!(fake.state.borrow().created_principals, ["usr_new_owner"]);
-    // What was sent: the workspace ID as the tenant's key, and the
-    // principal's key per member, with no acting member and no grants.
     let sent = fake.requests();
-    let principal = sent
-        .iter()
-        .rev()
-        .find(|r| r.path.ends_with("/principals"))
-        .unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].path, "/v1/tenants");
+    assert_eq!(sent[0].header("Idempotency-Key"), Some("ws_a"));
     assert_eq!(
-        principal.header("Idempotency-Key"),
-        Some("ws_a/usr_new_owner")
-    );
-    assert_eq!(principal.header("Kofra-Acting-Owner-Ref"), None);
-    let tenant = sent.iter().rev().find(|r| r.path == "/v1/tenants").unwrap();
-    assert_eq!(tenant.header("Idempotency-Key"), Some("ws_a"));
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(tenant.body.as_ref().unwrap()).unwrap(),
+        serde_json::from_slice::<serde_json::Value>(sent[0].body.as_ref().unwrap()).unwrap(),
         serde_json::json!({ "external_ref": "ws_a" })
     );
     assert!(pages.0.borrow().is_empty());
-    // Provisioning again (a lost write of the account side) finds both.
-    let before = fake.state.borrow().created_principals.len();
-    assert_eq!(
-        block_on(a.ports().tenancy.create_principal(&CreatePrincipal {
-            tenant_id: TENANT.into(),
-            owner_ref: "usr_new_owner".into(),
-            role: Role::Owner,
-            idempotency_key: "ws_a/usr_new_owner".into(),
-        })),
-        Ok(())
-    );
-    assert_eq!(fake.state.borrow().created_principals.len(), before);
+}
+
+#[test]
+fn provisioning_retries_tenant_creation_with_the_same_reference() {
+    let fake = Fake::new();
+    let pages = Pages::default();
+    let a = accounts(&fake, &pages);
+    fake.answer_next_to("/v1/tenants", coded("service_unavailable", 503));
+    assert_eq!(block_on(a.provision("ws_a")).unwrap(), Provisioned::Pending);
+    assert_eq!(workspace(&a).state, WorkspaceState::SettingUp);
+    assert_eq!(workspace(&a).tenant_id, None);
+
+    a.ports().env.advance(PROVISION_RETRY_MS + 1);
+    assert_eq!(block_on(a.provision("ws_a")).unwrap(), Provisioned::Active);
+    assert_eq!(workspace(&a).tenant_id.as_deref(), Some(TENANT));
+    assert_eq!(fake.state.borrow().tenant_refs.len(), 1);
+    let sent = fake.requests();
+    assert_eq!(sent.len(), 2);
+    for request in &sent {
+        assert_eq!(request.path, "/v1/tenants");
+        assert_eq!(request.header("Idempotency-Key"), Some("ws_a"));
+    }
+    assert_eq!(sent[0].body, sent[1].body);
+    assert!(pages.0.borrow().is_empty());
 }
 
 #[test]
