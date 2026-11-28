@@ -424,7 +424,7 @@
           "Account"
         ],
         "summary": "Request deletion of the account",
-        "description": "Starts a deletion of the whole workspace. The deletion is not scheduled\nuntil a signed-in Owner confirms it in the console: the answer carries\nthe `confirm_url` to open. Until it is confirmed, nothing changes.\n\nAfter confirmation every bucket, object and key stops being reachable,\nand the data is cryptographically erased at `erase_at`. Until then the\ndeletion can be cancelled with `POST /v1/account/deletion/cancel`.\n\nScopes: `account:delete`.",
+        "description": "Starts a deletion of the whole workspace. The deletion is not scheduled\nuntil a signed-in Owner confirms it in the console: the answer carries\nthe `confirm_url` to open. Until it is confirmed, nothing changes.\n\nWhile waiting for confirmation, the request can be cancelled with\n`POST /v1/account/deletion/cancel`. After confirmation every bucket,\nobject and key stops being reachable, and the data is cryptographically\nerased at `erase_at`.\n\nScopes: `account:delete`.",
         "x-kofra-scopes": [
           "account:delete"
         ],
@@ -957,7 +957,7 @@
           "Account"
         ],
         "summary": "Cancel a deletion",
-        "description": "Cancels a deletion that is waiting for confirmation or scheduled, as\nlong as `erase_at` has not passed. The account, its buckets and its keys\nwork again at once.\n\nScopes: `account:delete`.",
+        "description": "Cancels a deletion request that is still waiting for confirmation.\nA scheduled deletion cannot be cancelled through this operation.\n\nScopes: `account:delete`.",
         "x-kofra-scopes": [
           "account:delete"
         ],
@@ -1248,8 +1248,8 @@
                       "title": "Deletion cannot be cancelled here",
                       "status": 409,
                       "code": "deletion_not_cancellable",
-                      "detail": "This deletion was not requested by a member of the account.",
-                      "hint": "Contact support with the `request_id` to resolve what started the deletion.",
+                      "detail": "This deletion is already scheduled.",
+                      "hint": "Contact support with the `request_id` if you believe the deletion is wrong.",
                       "docs_url": "https://kofra.app/docs/errors/deletion_not_cancellable.md",
                       "request_id": "req_01jd3examplerequestid0000",
                       "retryable": false

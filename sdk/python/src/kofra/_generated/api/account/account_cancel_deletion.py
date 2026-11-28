@@ -128,9 +128,8 @@ def sync_detailed(
 ) -> Response[Account | Problem]:
     """ Cancel a deletion
 
-     Cancels a deletion that is waiting for confirmation or scheduled, as
-    long as `erase_at` has not passed. The account, its buckets and its keys
-    work again at once.
+     Cancels a deletion request that is still waiting for confirmation.
+    A scheduled deletion cannot be cancelled through this operation.
 
     Scopes: `account:delete`.
 
@@ -165,9 +164,8 @@ def sync(
 ) -> Account | Problem | None:
     """ Cancel a deletion
 
-     Cancels a deletion that is waiting for confirmation or scheduled, as
-    long as `erase_at` has not passed. The account, its buckets and its keys
-    work again at once.
+     Cancels a deletion request that is still waiting for confirmation.
+    A scheduled deletion cannot be cancelled through this operation.
 
     Scopes: `account:delete`.
 
@@ -197,9 +195,8 @@ async def asyncio_detailed(
 ) -> Response[Account | Problem]:
     """ Cancel a deletion
 
-     Cancels a deletion that is waiting for confirmation or scheduled, as
-    long as `erase_at` has not passed. The account, its buckets and its keys
-    work again at once.
+     Cancels a deletion request that is still waiting for confirmation.
+    A scheduled deletion cannot be cancelled through this operation.
 
     Scopes: `account:delete`.
 
@@ -234,9 +231,8 @@ async def asyncio(
 ) -> Account | Problem | None:
     """ Cancel a deletion
 
-     Cancels a deletion that is waiting for confirmation or scheduled, as
-    long as `erase_at` has not passed. The account, its buckets and its keys
-    work again at once.
+     Cancels a deletion request that is still waiting for confirmation.
+    A scheduled deletion cannot be cancelled through this operation.
 
     Scopes: `account:delete`.
 

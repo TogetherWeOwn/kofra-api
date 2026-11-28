@@ -334,9 +334,10 @@ paths:
         until a signed-in Owner confirms it in the console: the answer carries
         the `confirm_url` to open. Until it is confirmed, nothing changes.
 
-        After confirmation every bucket, object and key stops being reachable,
-        and the data is cryptographically erased at `erase_at`. Until then the
-        deletion can be cancelled with `POST /v1/account/deletion/cancel`.
+        While waiting for confirmation, the request can be cancelled with
+        `POST /v1/account/deletion/cancel`. After confirmation every bucket,
+        object and key stops being reachable, and the data is cryptographically
+        erased at `erase_at`.
 
         Scopes: `account:delete`.
       x-kofra-scopes:
@@ -721,9 +722,8 @@ paths:
         - Account
       summary: Cancel a deletion
       description: |-
-        Cancels a deletion that is waiting for confirmation or scheduled, as
-        long as `erase_at` has not passed. The account, its buckets and its keys
-        work again at once.
+        Cancels a deletion request that is still waiting for confirmation.
+        A scheduled deletion cannot be cancelled through this operation.
 
         Scopes: `account:delete`.
       x-kofra-scopes:
@@ -946,8 +946,8 @@ paths:
                     title: Deletion cannot be cancelled here
                     status: 409
                     code: deletion_not_cancellable
-                    detail: This deletion was not requested by a member of the account.
-                    hint: Contact support with the `request_id` to resolve what started the deletion.
+                    detail: This deletion is already scheduled.
+                    hint: Contact support with the `request_id` if you believe the deletion is wrong.
                     docs_url: https://kofra.app/docs/errors/deletion_not_cancellable.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false

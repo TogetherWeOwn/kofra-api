@@ -302,15 +302,63 @@ fn a_deletion_the_customer_did_not_start_cannot_be_cancelled() {
 }
 
 #[test]
-fn the_console_undo_of_a_scheduled_deletion_names_its_sequence_number() {
+fn a_direct_cancel_refuses_a_customer_deletion_held_by_storage() {
     let h = setup();
     let owner = h.owner();
-    // Storage schedules the deletion after the console's confirmation.
-    block_on(h.api.ports.storage.delete_tenant(keyed(ACT, "cfm_1"))).unwrap();
+    let storage = &h.api.ports.storage;
+    block_on(storage.delete_tenant(keyed(ACT, "cfm_1"))).unwrap();
+    let before = block_on(storage.tenant("t_a")).unwrap();
     let r = h.call("POST", "/v1/account/deletion/cancel", &owner, None);
-    assert_eq!(r.status, 200);
-    assert!(r.json_body()["deletion"].is_null());
-    assert_eq!(r.json_body()["state"], "active");
+    assert_eq!(
+        (r.status, code(&r).as_str()),
+        (409, "deletion_not_cancellable")
+    );
+    let after = block_on(storage.tenant("t_a")).unwrap();
+    assert_eq!(after.state, before.state);
+    assert_eq!(after.deletion_seq, before.deletion_seq);
+    assert_eq!(
+        after.deletion.unwrap().erase_at,
+        before.deletion.unwrap().erase_at
+    );
+}
+
+#[test]
+fn a_stale_undo_retry_never_cancels_a_newer_deletion() {
+    let h = setup();
+    let owner = h.owner();
+    let cancel = || {
+        let mut request = h.req("POST", "/v1/account/deletion/cancel", Some(&owner));
+        request
+            .headers
+            .push(("Idempotency-Key".into(), "undo-del-1".into()));
+        h.send(request)
+    };
+    let storage = &h.api.ports.storage;
+    block_on(storage.delete_tenant(keyed(ACT, "del-1"))).unwrap();
+    // The first attempt already undid D1 at storage, but no API completion
+    // record survived. Simulate that state without enabling the deferred route.
+    let first_seq = block_on(storage.tenant("t_a"))
+        .unwrap()
+        .deletion_seq
+        .unwrap();
+    block_on(storage.restore_tenant(keyed(ACT, "undo-del-1"), first_seq)).unwrap();
+    h.api.ports.env.advance(1_000);
+    block_on(storage.delete_tenant(keyed(ACT, "del-2"))).unwrap();
+    let newer = block_on(storage.tenant("t_a")).unwrap();
+    assert_ne!(newer.deletion_seq, Some(first_seq));
+
+    let r = cancel();
+    let tenant = block_on(storage.tenant("t_a")).unwrap();
+    assert_eq!(tenant.deletion_seq, newer.deletion_seq);
+    assert_eq!(tenant.state, t::AccountState::Deleting);
+    assert_eq!(
+        tenant.deletion.unwrap().erase_at,
+        newer.deletion.unwrap().erase_at
+    );
+    assert_eq!(
+        (r.status, code(&r).as_str()),
+        (409, "deletion_not_cancellable")
+    );
 }
 
 #[test]
