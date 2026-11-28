@@ -43,16 +43,16 @@ other expired row is deleted (`kofra_store::purge`).
 
 ## Storage
 
-The storage management plane is a stub until its entry point exists
-(`src/storage.rs`):
+The storage stub is the default. It answers reads from an empty tenant
+and refuses writes with `503 service_unavailable` and `Retry-After`.
+With the stub selected, local and staging workspace provisioning returns
+placeholder IDs; production provisioning leaves workspaces `setting_up`.
 
-- tenant creation answers deterministic tenant IDs on staging and local
-  copies only; in production it answers "try again", so workspaces stay
-  setting up until the real adapter provisions them;
-- reads answer an empty, active tenant;
-- writes answer `503 service_unavailable` with `Retry-After`.
-
-`StoragePlane` is the one place the real adapter goes.
+`STORAGE_PLANE=mgmt` opts into the storage management binding. This version
+can serve storage routes through that binding, but does not provision
+workspaces through it. New workspaces stay `setting_up` even when the
+binding is healthy, until management tenancy and its token wiring are
+available.
 
 ## Working on it
 
