@@ -50,7 +50,7 @@ use worker::{Context, Env, Request, Response, Result, ScheduleContext, Scheduled
 
 use crate::{
     breach::Breach,
-    config::{BadSetting, Deployment, Settings, StorageSetting},
+    config::{BadSetting, Settings, StorageSetting},
     d1::D1Db,
     env::WorkerEnv,
     mail::WorkerMailer,
@@ -184,12 +184,12 @@ fn api(db: &Rc<D1Db>, s: &Settings, storage: StoragePlane) -> Api<ApiPorts> {
 /// setting up) and pages.
 fn tenancy_plane(s: &Settings, env: &Env) -> TenancyPlane {
     match &s.storage {
-        StorageSetting::Stub => TenancyPlane::stub(s.deployment != Deployment::Production),
+        StorageSetting::Stub => TenancyPlane::Off,
         StorageSetting::Mgmt { tokens } => match env.service("STORAGE_MGMT") {
             Ok(binding) => TenancyPlane::mgmt(binding, tokens.clone()),
             Err(_) => {
                 worker::console_error!("page: tenancy no STORAGE_MGMT binding");
-                TenancyPlane::stub(false)
+                TenancyPlane::Off
             }
         },
     }

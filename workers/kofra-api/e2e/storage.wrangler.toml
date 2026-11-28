@@ -1,0 +1,5 @@
+# LOCAL TESTS ONLY: the fake management plane for e2e/run.mjs.
+name = "kofra-api-e2e-storage"
+main = "storage.mjs"
+compatibility_date = "2026-11-19"
+workers_dev = false

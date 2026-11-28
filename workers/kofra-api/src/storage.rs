@@ -1,6 +1,6 @@
 //! The storage side of the API: the management plane's `Storage` (buckets,
-//! keys, usage, objects) and the account service's `Tenancy` (tenant and
-//! principal creation at sign-up).
+//! keys, usage, objects) and the account service's `Tenancy` (tenant
+//! creation for a workspace).
 //!
 //! Everything that reaches storage goes through [`StoragePlane`]. The
 //! `STORAGE_PLANE` setting picks it: `stub` (the default) or `mgmt`, the
@@ -10,9 +10,7 @@
 //! bound to; no checked-in configuration sets `mgmt`.
 //!
 //! The stub:
-//! - tenant creation answers the tenancy design's shapes deterministically
-//!   (`t_` + 16 hex digits of SHA-256 of the workspace ID), so a retry gets
-//!   the same tenant, as the real `m/tref/` record will give;
+//! - tenant creation waits for the management plane; it never invents a tenant;
 //! - reads answer an empty, active tenant with the free allowance: no
 //!   buckets, no keys, zero usage, no events;
 //! - every write answers `service_unavailable` with `Retry-After`, so a
@@ -29,19 +27,11 @@ use kofra_storage_mgmt::{
     Method, MgmtStorage, MgmtTenancy, Pager, Request as MgmtRequest, Response as MgmtResponse,
     Tokens, Transport, TransportError,
 };
-use sha2::{Digest, Sha256};
 
 use crate::env::WorkerEnv;
 
 /// How long a refused write asks the client to wait, in seconds.
 pub const RETRY_AFTER_SECS: u32 = 3600;
-
-/// The stub tenant ID for a workspace.
-pub fn stub_tenant_id(external_ref: &str) -> String {
-    let h = Sha256::digest(external_ref.as_bytes());
-    let hex: String = h.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    format!("t_{hex}")
-}
 
 /// The storage plane of one request: the stub (the default), or the
 /// management plane when the `STORAGE_PLANE` setting says `mgmt`.
@@ -443,38 +433,23 @@ impl Storage for StubStorage {
     }
 }
 
-/// Tenant and principal creation: the management plane when the
-/// `STORAGE_PLANE` setting says `mgmt`, else the stub of the tenancy
-/// design §6.4 shapes (see the module docs).
-///
-/// The stub answers only where its tenants can be thrown away (staging,
-/// local). Elsewhere it answers `Retry`: a workspace stays setting up, and
-/// the cron provisions it for real once the plane is switched on, instead
-/// of it pointing for good at a tenant that was never created.
-pub struct TenancyPlane {
-    /// Whether stub tenants may be handed out.
-    pub stub: bool,
-    /// The management plane, which takes precedence when set.
-    pub mgmt: Option<MgmtTenancy<ServiceTransport, LogPager>>,
+/// Workspace provisioning waits unless the management plane is available.
+pub enum TenancyPlane {
+    /// Management is disabled or the binding is unavailable.
+    Off,
+    /// Tenant creation over the management service binding.
+    Mgmt(MgmtTenancy<ServiceTransport, LogPager>),
 }
 
 impl TenancyPlane {
-    /// The stub, handing out tenants only when `stub` is set.
-    pub fn stub(stub: bool) -> Self {
-        Self { stub, mgmt: None }
-    }
-
-    /// The management plane over `binding`; sign-up takes the confirmed
-    /// token.
+    /// The management plane over `binding`; workspace creation uses the
+    /// confirmed token.
     pub fn mgmt(binding: worker::Fetcher, tokens: Tokens) -> Self {
-        Self {
-            stub: false,
-            mgmt: Some(MgmtTenancy::new(
-                ServiceTransport { binding },
-                tokens,
-                LogPager,
-            )),
-        }
+        Self::Mgmt(MgmtTenancy::new(
+            ServiceTransport { binding },
+            tokens,
+            LogPager,
+        ))
     }
 }
 
@@ -490,23 +465,15 @@ impl Pager for LogPager {
 
 impl Tenancy for TenancyPlane {
     async fn create_tenant(&self, req: &CreateTenant) -> Result<String, TenancyError> {
-        if let Some(m) = &self.mgmt {
-            return m.create_tenant(req).await;
+        match self {
+            Self::Off => Err(TenancyError::Retry),
+            Self::Mgmt(mgmt) => mgmt.create_tenant(req).await,
         }
-        if !self.stub {
-            return Err(TenancyError::Retry);
-        }
-        Ok(stub_tenant_id(&req.external_ref))
     }
 
-    async fn create_principal(&self, req: &CreatePrincipal) -> Result<(), TenancyError> {
-        if let Some(m) = &self.mgmt {
-            return m.create_principal(req).await;
-        }
-        if !self.stub {
-            return Err(TenancyError::Retry);
-        }
-        Ok(())
+    async fn create_principal(&self, _: &CreatePrincipal) -> Result<(), TenancyError> {
+        // Not served in the initial release. Provisioning does not call this.
+        Err(TenancyError::Retry)
     }
 }
 
@@ -518,26 +485,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stub_tenants_match_the_account_service_stub() {
-        let id = stub_tenant_id("ws_0123456789abcdefghijklmnop");
-        assert_eq!(
-            id,
-            kofra_account::memory::StubTenancy::tenant_id_for("ws_0123456789abcdefghijklmnop")
-        );
+    fn disabled_management_leaves_provisioning_pending() {
         let req = CreateTenant {
             external_ref: "ws_x".into(),
             idempotency_key: "ws_x".into(),
             plan: "free".into(),
             jurisdiction: "us".into(),
         };
-        // A retry answers the same tenant.
-        let stub = TenancyPlane::stub(true);
-        assert_eq!(
-            block_on(stub.create_tenant(&req)),
-            block_on(stub.create_tenant(&req))
-        );
-        // Where stub tenants may not be handed out, nothing is created.
-        let off = TenancyPlane::stub(false);
+        let off = TenancyPlane::Off;
         assert_eq!(block_on(off.create_tenant(&req)), Err(TenancyError::Retry));
     }
 

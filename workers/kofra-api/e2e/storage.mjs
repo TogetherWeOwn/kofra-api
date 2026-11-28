@@ -1,0 +1,121 @@
+// Local-only service binding fake. The response shapes follow the wire examples
+// in crates/mgmt-types/src/examples.rs. No S3 traffic is handled here.
+import { TEST_STANDARD, TEST_CONFIRMED } from './storage-tokens.mjs';
+
+const tenants = new Map();
+const firstTenant = 0x1a2b3c4d5e6f7a8bn;
+const bucketId = 'b_00aa11bb22cc33dd';
+const keyId = 'VKEXAMPLE0000001';
+const json = (body, status = 200) => Response.json(body, { status });
+const refusal = (status, code) => json({ code }, status);
+const missing = () => refusal(404, 'not_found');
+const page = (items) => json({ items, next: null });
+
+export default {
+	async fetch(request) {
+		const url = new URL(request.url);
+		const { method, headers } = request;
+		if (method === 'POST' && /^\/v1\/tenants\/t_[0-9a-f]{16}\/principals$/.test(url.pathname)) {
+			return missing();
+		}
+		const opening = method === 'POST' && url.pathname === '/v1/tenants';
+		const expected = opening ? TEST_CONFIRMED : TEST_STANDARD;
+		if (headers.get('Authorization') !== `Bearer ${expected}`) {
+			return refusal(403, 'insufficient_scope');
+		}
+		if (opening) {
+			const body = await request.json();
+			if (
+				Object.keys(body).join() !== 'external_ref' ||
+				!/^ws_[a-z0-9]+$/.test(body.external_ref) ||
+				headers.get('Idempotency-Key') !== body.external_ref ||
+				headers.has('Kofra-Acting-Owner-Ref')
+			)
+				return refusal(400, 'bad_request');
+			const existing = [...tenants.values()].find((t) => t.ref === body.external_ref);
+			if (existing) return json(existing.wire);
+			const id = `t_${(firstTenant + BigInt(tenants.size)).toString(16)}`;
+			const wire = {
+				id,
+				state: 'active',
+				access: 'full',
+				created_at_ms: 1763800000000,
+				limits: {
+					storage_bytes: 10737418240,
+					upload_24h_bytes: null,
+					download_allowance_bytes: null,
+					active_keys: 20
+				},
+				suspension: null,
+				deletion: null
+			};
+			tenants.set(id, { ref: body.external_ref, wire });
+			return json(wire, 201);
+		}
+
+		const match = /^\/v1\/tenants\/(t_[0-9a-f]{16})(\/.*)?$/.exec(url.pathname);
+		if (!match) return missing();
+		const tenant = tenants.get(match[1]);
+		if (!tenant) return refusal(404, 'tenant_not_found');
+		const route = match[2] ?? '';
+		if (method === 'GET' && !route) return json(tenant.wire);
+		if (method === 'GET' && route === '/buckets') {
+			const names = url.searchParams.getAll('name');
+			const b = tenant.bucket;
+			return page(b && (!names.length || names.includes(b.name)) ? [b] : []);
+		}
+		if (method === 'GET' && route === '/keys') return page(tenant.key ? [tenant.key] : []);
+		if (
+			method !== 'GET' &&
+			(!/^usr_[a-z0-9]+$/.test(headers.get('Kofra-Acting-Owner-Ref') ?? '') ||
+				!headers.has('Idempotency-Key'))
+		)
+			return refusal(400, 'bad_request');
+
+		if (method === 'POST' && route === '/buckets') {
+			const { name } = await request.json();
+			if (tenant.bucket) return refusal(409, 'bucket_exists');
+			tenant.bucket = {
+				id: bucketId,
+				name,
+				created_at_ms: 1763800200000,
+				stored_bytes: 0,
+				object_count: 0
+			};
+			return json(tenant.bucket, 201);
+		}
+		if (method === 'POST' && route === '/keys') {
+			const body = await request.json();
+			if (
+				body.kind !== 's3' ||
+				body.grants?.length !== 1 ||
+				body.grants[0].bucket_id !== tenant.bucket?.id ||
+				body.grants[0].access !== 'ro'
+			) {
+				return refusal(400, 'bad_request');
+			}
+			tenant.key = {
+				id: keyId,
+				kind: 's3',
+				name: body.name,
+				status: 'active',
+				grants: [{ ...body.grants[0], bucket_name: tenant.bucket.name }],
+				created_at_ms: 1763800300000,
+				last_used_at_ms: null,
+				seq: 12
+			};
+			return json(
+				{ ...tenant.key, secret_access_key: 'example-secret-not-real-xxxxxxxxxxxxxxxx' },
+				201
+			);
+		}
+		if (route === `/keys/${keyId}`) {
+			if (method === 'GET') return tenant.key ? json(tenant.key) : refusal(404, 'key_not_found');
+			if (method === 'DELETE') {
+				delete tenant.key;
+				return new Response(null, { status: 204 });
+			}
+		}
+		return missing();
+	}
+};
