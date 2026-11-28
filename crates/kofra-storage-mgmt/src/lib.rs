@@ -16,9 +16,11 @@
 //!   between is a new bucket that the call never reaches; a name the
 //!   tenant has no bucket of is `bucket_not_found`.
 //! - **Who acts.** Every storage write, `objects` and `presign` send the
-//!   member's user ID as `Kofra-Acting-Owner-Ref`. In the initial rollout,
-//!   the plane validates its format and records it for audit. The plane
-//!   authorizes at tenant scope without resolving a member principal.
+//!   member's user ID as `Kofra-Acting-Owner-Ref`; the plane authorizes at
+//!   tenant scope without resolving a member principal. In M1 the plane
+//!   validates the ref and records it only for tenant creation and token
+//!   disable, where recovery records exist; kofra-api's audit log records
+//!   who acted.
 //! - **`Idempotency-Key`.** Every write sends one: the confirmation
 //!   record's ID when the request has one, else the client's key, else a
 //!   new random key for this request, kept across the adapter's own
