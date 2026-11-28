@@ -495,9 +495,11 @@ fn input_storage_would_refuse_is_refused_as_the_clients_mistake() {
         "POST",
         "/v1/objects/presign",
         &owner,
-        Some(json!({ "bucket": "photos", "key": "é".repeat(600) })),
+        Some(json!({ "bucket": "photos", "key": "é".repeat(600), "method": "GET" })),
     );
     assert_eq!((r.status, code(&r).as_str()), (400, "validation_failed"));
+    assert_eq!(r.json_body()["errors"][0]["pointer"], "/key");
+    assert_eq!(r.json_body()["errors"][0]["code"], "invalid_value");
     let r = h.call(
         "POST",
         "/v1/keys",

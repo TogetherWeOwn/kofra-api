@@ -18,7 +18,7 @@
 //! ([`Fake::change_key_before_patch`]).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use kofra_storage_mgmt::{Method, Request, Response, TokenClass, Transport, TransportError};
 use mgmt_types::{
@@ -56,7 +56,8 @@ pub struct State {
     pub tenant_seq: u64,
     pub deletion: Option<w::Deletion>,
     deletion_key: Option<[u8; 32]>,
-    last_undone: Option<(u64, [u8; 32])>,
+    last_undone: Option<u64>,
+    undone_keys: BTreeSet<[u8; 32]>,
     pub buckets: Vec<w::Bucket>,
     pub keys: Vec<w::Key>,
     principals: BTreeMap<String, Principal>,
@@ -638,7 +639,7 @@ impl Fake {
                 err(Code::DeletionAlreadyRequested)
             };
         }
-        if s.last_undone.is_some_and(|(_, k)| k == key) {
+        if s.undone_keys.contains(&key) {
             return err(Code::DeletionReplayed);
         }
         s.tenant_seq += 1;
@@ -668,14 +669,15 @@ impl Fake {
                 if d.actor != w::DeletionActor::Customer {
                     return err(Code::ActorNotPermitted);
                 }
-                s.last_undone = Some((d.seq, s.deletion_key.take().unwrap_or_default()));
+                s.last_undone = Some(d.seq);
+                if let Some(key) = s.deletion_key.take() {
+                    s.undone_keys.insert(key);
+                }
                 s.deletion = None;
                 s.tenant_seq += 1;
                 answer(200, &tenant(s))
             }
-            None if s.last_undone.is_some_and(|(seq, _)| seq == r.deletion_seq) => {
-                answer(200, &tenant(s))
-            }
+            None if s.last_undone == Some(r.deletion_seq) => answer(200, &tenant(s)),
             _ => err(Code::DeletionNotRequested),
         }
     }

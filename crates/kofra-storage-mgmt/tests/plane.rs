@@ -466,6 +466,14 @@ fn a_revoke_is_always_sent_and_a_repeat_is_ok() {
     let a = acting(TENANT, OWNER, Some("r"), None);
     block_on(s.revoke_key(a, &id)).unwrap();
     block_on(s.revoke_key(a, &id)).unwrap();
+    let sent = writes(&fake);
+    let revoke_path = format!("/v1/tenants/{TENANT}/keys/{id}");
+    assert_eq!(
+        sent.iter()
+            .filter(|r| r.method == kofra_storage_mgmt::Method::Delete && r.path == revoke_path)
+            .count(),
+        2
+    );
     // A revoked key is gone for reads and changes.
     assert_eq!(
         block_on(s.key(TENANT, &id)).unwrap_err(),
@@ -587,6 +595,28 @@ fn a_deletion_needs_a_confirmation_record_and_its_undo_names_its_seq() {
         block_on(s.restore_tenant(undo, seq)).unwrap_err(),
         StorageError::DeletionNotRequested
     );
+}
+
+#[test]
+fn an_intervening_undo_does_not_make_an_old_deletion_confirmation_reusable() {
+    let (fake, _) = plane();
+    let s = with(&fake);
+    let old = acting(TENANT, OWNER, None, Some(Confirmation::Record("cfm_d1")));
+    let newer = acting(TENANT, OWNER, None, Some(Confirmation::Record("cfm_d2")));
+    let undo_old = acting(TENANT, OWNER, None, Some(Confirmation::Record("cfm_u1")));
+    let undo_newer = acting(TENANT, OWNER, None, Some(Confirmation::Record("cfm_u2")));
+    block_on(async {
+        for (delete, undo) in [(old, undo_old), (newer, undo_newer)] {
+            s.delete_tenant(delete).await.unwrap();
+            let seq = s.tenant(TENANT).await.unwrap().deletion_seq.unwrap();
+            s.restore_tenant(undo, seq).await.unwrap();
+        }
+        assert_eq!(
+            s.delete_tenant(old).await.err(),
+            Some(StorageError::IdempotencyKeyReused)
+        );
+        assert!(s.tenant(TENANT).await.unwrap().deletion.is_none());
+    });
 }
 
 #[test]
