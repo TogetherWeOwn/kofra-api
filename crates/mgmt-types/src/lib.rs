@@ -31,8 +31,8 @@
 //! bucket_name}` (`null` for a bucket that is gone) and events
 //! (`data.bucket_id`, `data.bucket`).
 //!
-//! **Who acts.** [`headers::ACTING_OWNER_REF`] names the member; the root
-//! unit resolves it to a principal. The plane takes grants, never a role:
+//! **Who acts.** [`headers::ACTING_OWNER_REF`] names the member; the plane
+//! resolves it to a principal. The plane takes grants, never a role:
 //! the caller maps a role to a grant list. A grant asked for with the
 //! header must be held by the acting principal (`403 grant_not_held`).
 //!
@@ -43,9 +43,10 @@
 //! **Lists.** `?after=&limit=` (`limit` 1 to 1,000, default 100) and
 //! `{items, next}`; see [`query`] and [`position`].
 //!
-//! **Rollout.** The caller keeps its stub for every call until the plane
-//! serves all of them on the deployment it binds to, and then switches
-//! reads and writes together. There is no per-call mix.
+//! **Rollout.** The caller keeps its stub until the deployment it binds
+//! to serves every call not marked `not_served` in [`paths`], then
+//! switches those reads and writes together. The caller does not send
+//! `not_served` requests in the initial release.
 
 pub mod codes;
 pub mod examples;
