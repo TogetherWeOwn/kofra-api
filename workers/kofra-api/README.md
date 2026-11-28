@@ -43,16 +43,16 @@ other expired row is deleted (`kofra_store::purge`).
 
 ## Storage
 
-The storage stub is the default. It answers reads from an empty tenant
-and refuses writes with `503 service_unavailable` and `Retry-After`.
-With the stub selected, local and staging workspace provisioning returns
-placeholder IDs; production provisioning leaves workspaces `setting_up`.
+The management plane is off by default. New workspaces stay `setting_up`
+until the plane provisions them; the Worker does not issue placeholder tenant
+IDs. With management off, the storage stub answers reads for existing tenant
+IDs and refuses writes with `503 service_unavailable` and `Retry-After`.
 
-`STORAGE_PLANE=mgmt` opts into the storage management binding. This version
-can serve storage routes through that binding, but does not provision
-workspaces through it. New workspaces stay `setting_up` even when the
-binding is healthy, until management tenancy and its token wiring are
-available.
+A deployment with `STORAGE_PLANE=mgmt` needs the `STORAGE_MGMT` service
+binding and distinct standard and confirmed service credentials. Workspace
+creation sends the workspace ID to `POST /v1/tenants`; a retry uses the same
+ID and activates the workspace when the tenant ID is recorded. The initial
+rollout does not register member principals.
 
 ## Working on it
 

@@ -9,9 +9,8 @@
 //!   adopts by `external_ref`).
 //! - Workspace provisioning ends after the returned tenant ID is recorded.
 //!   The initial rollout does not register member principals.
-//! - Tenant creation and its retries use the confirmed token and send no
-//!   acting-owner reference. Without the confirmed token, no request is
-//!   sent and the call answers `Retry` with a page.
+//! - Tenant creation and its retries use the confirmed token
+//!   ([`Tokens::signup_pass`]) and send no acting-owner reference.
 //! - `external_ref_retired` (the workspace's tenant was shredded) is
 //!   `Gone`. A "not now" is a silent `Retry`: the codes `cap_reached`,
 //!   `service_unavailable`, `tenant_restoring`, `key_moved` and
@@ -33,7 +32,7 @@ use mgmt_types::{
 
 use crate::{
     codes::{Refusal, tenancy_refusal},
-    tokens::{TokenClass, Tokens},
+    tokens::Tokens,
     transport::{Method, Request, Transport, TransportError},
 };
 
@@ -98,10 +97,7 @@ impl<T: Transport, P: Pager> MgmtTenancy<T, P> {
         key: &str,
         body: Vec<u8>,
     ) -> Result<X, TenancyError> {
-        let Some(token) = self.tokens.get(TokenClass::Confirmed) else {
-            self.pager.page(call, "confirmed_token_missing");
-            return Err(TenancyError::Retry);
-        };
+        let token = self.tokens.token(self.tokens.signup_pass());
         let req = Request {
             method: Method::Post,
             path,
