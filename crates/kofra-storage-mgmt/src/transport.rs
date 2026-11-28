@@ -46,6 +46,21 @@ pub struct Request {
 }
 
 impl Request {
+    /// Whether the method and path are reserved but not served yet.
+    pub fn is_deferred(&self) -> bool {
+        let path = self.path.split('?').next().unwrap_or_default();
+        mgmt_types::paths::NOT_SERVED
+            .iter()
+            .any(|(method, template)| {
+                *method == self.method.as_str()
+                    && template.split_once("{t}").is_some_and(|(prefix, suffix)| {
+                        path.strip_prefix(prefix)
+                            .and_then(|tail| tail.strip_suffix(suffix))
+                            .is_some_and(mgmt_types::ids::valid_tenant_id)
+                    })
+            })
+    }
+
     /// The value of header `name`.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -109,5 +124,44 @@ pub trait Transport {
 impl<T: Transport> Transport for &T {
     async fn send(&self, request: &Request) -> Result<Response, TransportError> {
         (*self).send(request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mgmt_types::examples::EXAMPLES;
+
+    #[test]
+    fn rollout_checks_method_and_path_but_not_the_query() {
+        let deferred = [
+            "Tenancy::create_principal",
+            "tenant_reach",
+            "delete_tenant",
+            "restore_tenant",
+            "usage_days",
+            "events",
+        ];
+        for e in EXAMPLES {
+            let method = match e.method {
+                "DELETE" => Method::Delete,
+                "GET" => Method::Get,
+                "PATCH" => Method::Patch,
+                "POST" => Method::Post,
+                _ => panic!("unexpected fixture method"),
+            };
+            let request = Request {
+                method,
+                path: e.path.into(),
+                headers: vec![],
+                body: None,
+            };
+            assert_eq!(
+                request.is_deferred(),
+                deferred.contains(&e.call),
+                "{}",
+                e.call
+            );
+        }
     }
 }

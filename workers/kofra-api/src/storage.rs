@@ -96,6 +96,15 @@ pub struct ServiceTransport {
 
 impl Transport for ServiceTransport {
     async fn send(&self, req: &MgmtRequest) -> Result<MgmtResponse, TransportError> {
+        // The initial release does not serve these routes. Keep them off
+        // the binding and report unavailability through the normal mapping.
+        if req.is_deferred() {
+            return Ok(MgmtResponse {
+                status: 503,
+                retry_after: Some(RETRY_AFTER_SECS.to_string()),
+                body: Vec::new(),
+            });
+        }
         let headers = worker::Headers::new();
         for (name, value) in &req.headers {
             headers
