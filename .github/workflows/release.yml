@@ -75,9 +75,14 @@ jobs:
         if: inputs.target == 'staging'
         with:
           repository: TogetherWeOwn/kofra-web
-          ref: ${{ steps.source.outputs.console_commit }}
+          ref: refs/heads/main
           path: console-source
           persist-credentials: false
+      - name: Verify the console checkout
+        if: inputs.target == 'staging'
+        env:
+          CONSOLE_COMMIT: ${{ steps.source.outputs.console_commit }}
+        run: test "$(git -C console-source rev-parse HEAD)" = "$CONSOLE_COMMIT"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         if: inputs.target == 'staging'
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
