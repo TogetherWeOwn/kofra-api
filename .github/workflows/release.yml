@@ -1,0 +1,168 @@
+name: Release console and API
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Deployment environment
+        type: choice
+        options: [staging, production]
+        required: true
+      console_commit:
+        description: Green console main commit to build for staging
+        type: string
+      staging_run:
+        description: Successful staging run to promote to production
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: console-api-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    outputs:
+      artifact_run: ${{ steps.source.outputs.artifact_run }}
+    steps:
+      - name: Verify the release source
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ inputs.target }}
+          STAGING_RUN: ${{ inputs.staging_run }}
+          CONSOLE_COMMIT: ${{ inputs.console_commit }}
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" == production ]]; then
+            [[ "$STAGING_RUN" =~ ^[1-9][0-9]*$ && -z "$CONSOLE_COMMIT" ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGING_RUN" |
+              jq -e --arg sha "$GITHUB_SHA" '
+                .event == "workflow_dispatch" and .head_branch == "main" and
+                .head_sha == $sha and .path == ".github/workflows/release.yml" and
+                .conclusion == "success"
+              ' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGING_RUN/jobs" |
+              jq -e 'any(.jobs[]; .name == "Deploy staging" and .conclusion == "success")' >/dev/null
+            printf 'artifact_run=%s\n' "$STAGING_RUN" >> "$GITHUB_OUTPUT"
+          else
+            [[ "$CONSOLE_COMMIT" =~ ^[a-f0-9]{40}$ && -z "$STAGING_RUN" ]]
+            for source in "$GITHUB_REPOSITORY:$GITHUB_SHA" "TogetherWeOwn/kofra-web:$CONSOLE_COMMIT"; do
+              repo=${source%:*}
+              sha=${source#*:}
+              for workflow in ci gitleaks; do
+                gh api "repos/$repo/actions/workflows/$workflow.yml/runs?branch=main&event=push&head_sha=$sha&status=success" |
+                  jq -e --arg sha "$sha" 'any(.workflow_runs[]; .head_sha == $sha and .conclusion == "success")' >/dev/null
+              done
+              gh api "repos/$repo/actions/runs?branch=main&event=dynamic&head_sha=$sha&status=success" |
+                jq -e --arg sha "$sha" '
+                  any(.workflow_runs[]; .name == "CodeQL" and .head_sha == $sha and .conclusion == "success")
+                ' >/dev/null
+            done
+            printf 'artifact_run=%s\n' "$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.target == 'staging'
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.target == 'staging'
+        with:
+          repository: TogetherWeOwn/kofra-web
+          ref: ${{ inputs.console_commit }}
+          path: console-source
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: inputs.target == 'staging'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: inputs.target == 'staging'
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Build the two Workers
+        if: inputs.target == 'staging'
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          cargo install --locked worker-build@0.8.7 wasm-bindgen-cli@0.2.130
+          pnpm install --frozen-lockfile
+          workers/kofra-api/build.sh
+          pnpm --dir console-source install --frozen-lockfile
+          pnpm --dir console-source --filter @kofra/console run build
+          mkdir -p release-bundle/api release-bundle/console
+          cp -a workers/kofra-api/entry.mjs workers/kofra-api/build release-bundle/api/
+          cp -a console-source/apps/console/.svelte-kit/cloudflare/. release-bundle/console/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.target == 'staging'
+        with:
+          name: console-api-bundle
+          path: release-bundle/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    name: Deploy ${{ inputs.target }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ inputs.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: console-api-bundle
+          path: release-bundle
+          run-id: ${{ needs.prepare.outputs.artifact_run }}
+          github-token: ${{ github.token }}
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - run: pnpm install --frozen-lockfile
+      - name: Apply the database schema and deploy
+        env:
+          TARGET: ${{ inputs.target }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          API_WORKER: ${{ vars.API_WORKER }}
+          CONSOLE_WORKER: ${{ vars.CONSOLE_WORKER }}
+          CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
+          D1_DATABASE_NAME: ${{ vars.D1_DATABASE_NAME }}
+          D1_DATABASE_ID: ${{ vars.D1_DATABASE_ID }}
+          S3_ENDPOINT: ${{ vars.S3_ENDPOINT }}
+          STORAGE_SERVICE: ${{ vars.STORAGE_SERVICE }}
+          STORAGE_ENTRYPOINT: ${{ vars.STORAGE_ENTRYPOINT }}
+          MAIL_FROM: ${{ vars.MAIL_FROM }}
+          MAIL_ALLOW: ${{ secrets.MAIL_ALLOW }}
+          ACCOUNT_SECRET_KEY: ${{ secrets.ACCOUNT_SECRET_KEY }}
+          ASSERTION_KEY: ${{ secrets.ASSERTION_KEY }}
+          CURSOR_KEY: ${{ secrets.CURSOR_KEY }}
+          STORAGE_MGMT_TOKEN: ${{ secrets.STORAGE_MGMT_TOKEN }}
+          STORAGE_MGMT_TOKEN_CONFIRMED: ${{ secrets.STORAGE_MGMT_TOKEN_CONFIRMED }}
+        run: node tools/release/deploy.mjs
+      - name: Check the staging console is behind Access
+        if: inputs.target == 'staging'
+        env:
+          CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
+        run: |
+          node --input-type=module - <<'JS'
+          const response = await fetch(process.env.CONSOLE_ORIGIN, {
+            redirect: 'manual',
+            signal: AbortSignal.timeout(15000)
+          });
+          const location = response.headers.get('location');
+          if (response.status !== 302 || !location) process.exit(1);
+          const login = new URL(location);
+          if (login.protocol !== 'https:' || !login.hostname.endsWith('.cloudflareaccess.com')) process.exit(1);
+          console.log('The staging console redirects unsigned requests to Access.');
+          JS
