@@ -109,6 +109,7 @@ func (e AuditEntryOutcome) Valid() bool {
 const (
 	DeletionReasonCustomer   DeletionReason = "customer"
 	DeletionReasonNonPayment DeletionReason = "non_payment"
+	DeletionReasonOther      DeletionReason = "other"
 )
 
 // Valid indicates whether the value is a known member of the DeletionReason enum.
@@ -117,6 +118,8 @@ func (e DeletionReason) Valid() bool {
 	case DeletionReasonCustomer:
 		return true
 	case DeletionReasonNonPayment:
+		return true
+	case DeletionReasonOther:
 		return true
 	default:
 		return false
@@ -711,8 +714,13 @@ type Deletion struct {
 	ConfirmUrl *string `json:"confirm_url"`
 
 	// EraseAt When the data is cryptographically erased. `null` until confirmed.
-	EraseAt *Timestamp     `json:"erase_at"`
-	Reason  DeletionReason `json:"reason"`
+	EraseAt *Timestamp `json:"erase_at"`
+
+	// Reason Who started the deletion: `customer` (a member of the account),
+	// `non_payment`, or `other` (Kofra, for example under the terms of
+	// service). Only a `customer` deletion can be cancelled through the
+	// API or the console.
+	Reason DeletionReason `json:"reason"`
 
 	// RequestedAt RFC 3339 timestamp in UTC.
 	RequestedAt Timestamp `json:"requested_at"`
@@ -723,7 +731,10 @@ type Deletion struct {
 	Status DeletionStatus `json:"status"`
 }
 
-// DeletionReason defines model for Deletion.Reason.
+// DeletionReason Who started the deletion: `customer` (a member of the account),
+// `non_payment`, or `other` (Kofra, for example under the terms of
+// service). Only a `customer` deletion can be cancelled through the
+// API or the console.
 type DeletionReason string
 
 // DeletionStatus `pending_confirmation`: an Owner must confirm at `confirm_url`
@@ -1330,9 +1341,10 @@ type ClientInterface interface {
 	// until a signed-in Owner confirms it in the console: the answer carries
 	// the `confirm_url` to open. Until it is confirmed, nothing changes.
 	//
-	// After confirmation every bucket, object and key stops being reachable,
-	// and the data is cryptographically erased at `erase_at`. Until then the
-	// deletion can be cancelled with `POST /v1/account/deletion/cancel`.
+	// While waiting for confirmation, the request can be cancelled with
+	// `POST /v1/account/deletion/cancel`. After confirmation every bucket,
+	// object and key stops being reachable, and the data is cryptographically
+	// erased at `erase_at`.
 	//
 	// Scopes: `account:delete`.
 	//
@@ -1350,9 +1362,8 @@ type ClientInterface interface {
 
 	// AccountCancelDeletion Cancel a deletion
 	//
-	// Cancels a deletion that is waiting for confirmation or scheduled, as
-	// long as `erase_at` has not passed. The account, its buckets and its keys
-	// work again at once.
+	// Cancels a deletion request that is still waiting for confirmation.
+	// A scheduled deletion cannot be cancelled through this operation.
 	//
 	// Scopes: `account:delete`.
 	//
@@ -1407,7 +1418,9 @@ type ClientInterface interface {
 	//
 	// Deletes an empty bucket and every access key grant on it. A bucket that
 	// still holds objects is refused with `bucket_not_empty`; delete the
-	// objects through the S3 endpoint first. Deletion is final.
+	// objects through the S3 endpoint first. Deletion is final, so it is
+	// done in the console: a request with an API token is refused with
+	// `confirmation_required`. A dry run needs no confirmation.
 	//
 	// Scopes: `buckets:delete`.
 	//
@@ -1479,6 +1492,10 @@ type ClientInterface interface {
 	// token limited to some client addresses cannot create keys
 	// (`ip_not_allowed`): access keys have no address limit yet.
 	//
+	// A key with any `read_write` grant is created in the console: a request
+	// with an API token is refused with `confirmation_required`. A key whose
+	// grants are all `read` needs no confirmation.
+	//
 	// Through the MCP tool `keys_create`, the secret is not in the tool
 	// result: the result links to a console page that shows it once.
 	//
@@ -1504,6 +1521,10 @@ type ClientInterface interface {
 	// bucket outside the token's bucket list with `bucket_not_allowed`. A
 	// token limited to some client addresses cannot create keys
 	// (`ip_not_allowed`): access keys have no address limit yet.
+	//
+	// A key with any `read_write` grant is created in the console: a request
+	// with an API token is refused with `confirmation_required`. A key whose
+	// grants are all `read` needs no confirmation.
 	//
 	// Through the MCP tool `keys_create`, the secret is not in the tool
 	// result: the result links to a console page that shows it once.
@@ -1531,6 +1552,9 @@ type ClientInterface interface {
 	// Renames a key, or adds or widens its grants. A grant is never narrowed
 	// (`read_write` to `read`) or removed: create a new key with the narrower
 	// access and revoke this one. Grants not listed are left as they are.
+	// A request that lists grants is made in the console: with an API token
+	// it is refused with `confirmation_required`. A rename needs no
+	// confirmation.
 	//
 	// Scopes: `keys:write`.
 	//
@@ -1544,6 +1568,9 @@ type ClientInterface interface {
 	// Renames a key, or adds or widens its grants. A grant is never narrowed
 	// (`read_write` to `read`) or removed: create a new key with the narrower
 	// access and revoke this one. Grants not listed are left as they are.
+	// A request that lists grants is made in the console: with an API token
+	// it is refused with `confirmation_required`. A rename needs no
+	// confirmation.
 	//
 	// Scopes: `keys:write`.
 	//
@@ -1685,9 +1712,10 @@ type ClientInterface interface {
 // until a signed-in Owner confirms it in the console: the answer carries
 // the `confirm_url` to open. Until it is confirmed, nothing changes.
 //
-// After confirmation every bucket, object and key stops being reachable,
-// and the data is cryptographically erased at `erase_at`. Until then the
-// deletion can be cancelled with `POST /v1/account/deletion/cancel`.
+// While waiting for confirmation, the request can be cancelled with
+// `POST /v1/account/deletion/cancel`. After confirmation every bucket,
+// object and key stops being reachable, and the data is cryptographically
+// erased at `erase_at`.
 //
 // Scopes: `account:delete`.
 //
@@ -1725,9 +1753,8 @@ func (c *Client) AccountGet(ctx context.Context, reqEditors ...RequestEditorFn) 
 
 // AccountCancelDeletion Cancel a deletion
 //
-// Cancels a deletion that is waiting for confirmation or scheduled, as
-// long as `erase_at` has not passed. The account, its buckets and its keys
-// work again at once.
+// Cancels a deletion request that is still waiting for confirmation.
+// A scheduled deletion cannot be cancelled through this operation.
 //
 // Scopes: `account:delete`.
 //
@@ -1832,7 +1859,9 @@ func (c *Client) BucketsCreate(ctx context.Context, params *BucketsCreateParams,
 //
 // Deletes an empty bucket and every access key grant on it. A bucket that
 // still holds objects is refused with `bucket_not_empty`; delete the
-// objects through the S3 endpoint first. Deletion is final.
+// objects through the S3 endpoint first. Deletion is final, so it is
+// done in the console: a request with an API token is refused with
+// `confirmation_required`. A dry run needs no confirmation.
 //
 // Scopes: `buckets:delete`.
 //
@@ -1954,6 +1983,10 @@ func (c *Client) KeysList(ctx context.Context, params *KeysListParams, reqEditor
 // token limited to some client addresses cannot create keys
 // (`ip_not_allowed`): access keys have no address limit yet.
 //
+// A key with any `read_write` grant is created in the console: a request
+// with an API token is refused with `confirmation_required`. A key whose
+// grants are all `read` needs no confirmation.
+//
 // Through the MCP tool `keys_create`, the secret is not in the tool
 // result: the result links to a console page that shows it once.
 //
@@ -1989,6 +2022,10 @@ func (c *Client) KeysCreateWithBody(ctx context.Context, params *KeysCreateParam
 // bucket outside the token's bucket list with `bucket_not_allowed`. A
 // token limited to some client addresses cannot create keys
 // (`ip_not_allowed`): access keys have no address limit yet.
+//
+// A key with any `read_write` grant is created in the console: a request
+// with an API token is refused with `confirmation_required`. A key whose
+// grants are all `read` needs no confirmation.
 //
 // Through the MCP tool `keys_create`, the secret is not in the tool
 // result: the result links to a console page that shows it once.
@@ -2036,6 +2073,9 @@ func (c *Client) KeysRevoke(ctx context.Context, keyId KeyIdPath, params *KeysRe
 // Renames a key, or adds or widens its grants. A grant is never narrowed
 // (`read_write` to `read`) or removed: create a new key with the narrower
 // access and revoke this one. Grants not listed are left as they are.
+// A request that lists grants is made in the console: with an API token
+// it is refused with `confirmation_required`. A rename needs no
+// confirmation.
 //
 // Scopes: `keys:write`.
 //
@@ -2059,6 +2099,9 @@ func (c *Client) KeysUpdateWithBody(ctx context.Context, keyId KeyIdPath, params
 // Renames a key, or adds or widens its grants. A grant is never narrowed
 // (`read_write` to `read`) or removed: create a new key with the narrower
 // access and revoke this one. Grants not listed are left as they are.
+// A request that lists grants is made in the console: with an API token
+// it is refused with `confirmation_required`. A rename needs no
+// confirmation.
 //
 // Scopes: `keys:write`.
 //
@@ -3671,9 +3714,10 @@ type ClientWithResponsesInterface interface {
 	// until a signed-in Owner confirms it in the console: the answer carries
 	// the `confirm_url` to open. Until it is confirmed, nothing changes.
 	//
-	// After confirmation every bucket, object and key stops being reachable,
-	// and the data is cryptographically erased at `erase_at`. Until then the
-	// deletion can be cancelled with `POST /v1/account/deletion/cancel`.
+	// While waiting for confirmation, the request can be cancelled with
+	// `POST /v1/account/deletion/cancel`. After confirmation every bucket,
+	// object and key stops being reachable, and the data is cryptographically
+	// erased at `erase_at`.
 	//
 	// Scopes: `account:delete`.
 	//
@@ -3695,9 +3739,8 @@ type ClientWithResponsesInterface interface {
 
 	// AccountCancelDeletionWithResponse Cancel a deletion
 	//
-	// Cancels a deletion that is waiting for confirmation or scheduled, as
-	// long as `erase_at` has not passed. The account, its buckets and its keys
-	// work again at once.
+	// Cancels a deletion request that is still waiting for confirmation.
+	// A scheduled deletion cannot be cancelled through this operation.
 	//
 	// Scopes: `account:delete`.
 	//
@@ -3758,7 +3801,9 @@ type ClientWithResponsesInterface interface {
 	//
 	// Deletes an empty bucket and every access key grant on it. A bucket that
 	// still holds objects is refused with `bucket_not_empty`; delete the
-	// objects through the S3 endpoint first. Deletion is final.
+	// objects through the S3 endpoint first. Deletion is final, so it is
+	// done in the console: a request with an API token is refused with
+	// `confirmation_required`. A dry run needs no confirmation.
 	//
 	// Scopes: `buckets:delete`.
 	//
@@ -3840,6 +3885,10 @@ type ClientWithResponsesInterface interface {
 	// token limited to some client addresses cannot create keys
 	// (`ip_not_allowed`): access keys have no address limit yet.
 	//
+	// A key with any `read_write` grant is created in the console: a request
+	// with an API token is refused with `confirmation_required`. A key whose
+	// grants are all `read` needs no confirmation.
+	//
 	// Through the MCP tool `keys_create`, the secret is not in the tool
 	// result: the result links to a console page that shows it once.
 	//
@@ -3865,6 +3914,10 @@ type ClientWithResponsesInterface interface {
 	// bucket outside the token's bucket list with `bucket_not_allowed`. A
 	// token limited to some client addresses cannot create keys
 	// (`ip_not_allowed`): access keys have no address limit yet.
+	//
+	// A key with any `read_write` grant is created in the console: a request
+	// with an API token is refused with `confirmation_required`. A key whose
+	// grants are all `read` needs no confirmation.
 	//
 	// Through the MCP tool `keys_create`, the secret is not in the tool
 	// result: the result links to a console page that shows it once.
@@ -3894,6 +3947,9 @@ type ClientWithResponsesInterface interface {
 	// Renames a key, or adds or widens its grants. A grant is never narrowed
 	// (`read_write` to `read`) or removed: create a new key with the narrower
 	// access and revoke this one. Grants not listed are left as they are.
+	// A request that lists grants is made in the console: with an API token
+	// it is refused with `confirmation_required`. A rename needs no
+	// confirmation.
 	//
 	// Scopes: `keys:write`.
 	//
@@ -3907,6 +3963,9 @@ type ClientWithResponsesInterface interface {
 	// Renames a key, or adds or widens its grants. A grant is never narrowed
 	// (`read_write` to `read`) or removed: create a new key with the narrower
 	// access and revoke this one. Grants not listed are left as they are.
+	// A request that lists grants is made in the console: with an API token
+	// it is refused with `confirmation_required`. A rename needs no
+	// confirmation.
 	//
 	// Scopes: `keys:write`.
 	//
@@ -7872,9 +7931,10 @@ func (r UsageDaysResponse) ContentType() string {
 // until a signed-in Owner confirms it in the console: the answer carries
 // the `confirm_url` to open. Until it is confirmed, nothing changes.
 //
-// After confirmation every bucket, object and key stops being reachable,
-// and the data is cryptographically erased at `erase_at`. Until then the
-// deletion can be cancelled with `POST /v1/account/deletion/cancel`.
+// While waiting for confirmation, the request can be cancelled with
+// `POST /v1/account/deletion/cancel`. After confirmation every bucket,
+// object and key stops being reachable, and the data is cryptographically
+// erased at `erase_at`.
 //
 // Scopes: `account:delete`.
 //
@@ -7908,9 +7968,8 @@ func (c *ClientWithResponses) AccountGetWithResponse(ctx context.Context, reqEdi
 
 // AccountCancelDeletionWithResponse Cancel a deletion
 //
-// Cancels a deletion that is waiting for confirmation or scheduled, as
-// long as `erase_at` has not passed. The account, its buckets and its keys
-// work again at once.
+// Cancels a deletion request that is still waiting for confirmation.
+// A scheduled deletion cannot be cancelled through this operation.
 //
 // Scopes: `account:delete`.
 //
@@ -8001,7 +8060,9 @@ func (c *ClientWithResponses) BucketsCreateWithResponse(ctx context.Context, par
 //
 // Deletes an empty bucket and every access key grant on it. A bucket that
 // still holds objects is refused with `bucket_not_empty`; delete the
-// objects through the S3 endpoint first. Deletion is final.
+// objects through the S3 endpoint first. Deletion is final, so it is
+// done in the console: a request with an API token is refused with
+// `confirmation_required`. A dry run needs no confirmation.
 //
 // Scopes: `buckets:delete`.
 //
@@ -8113,6 +8174,10 @@ func (c *ClientWithResponses) KeysListWithResponse(ctx context.Context, params *
 // token limited to some client addresses cannot create keys
 // (`ip_not_allowed`): access keys have no address limit yet.
 //
+// A key with any `read_write` grant is created in the console: a request
+// with an API token is refused with `confirmation_required`. A key whose
+// grants are all `read` needs no confirmation.
+//
 // Through the MCP tool `keys_create`, the secret is not in the tool
 // result: the result links to a console page that shows it once.
 //
@@ -8144,6 +8209,10 @@ func (c *ClientWithResponses) KeysCreateWithBodyWithResponse(ctx context.Context
 // bucket outside the token's bucket list with `bucket_not_allowed`. A
 // token limited to some client addresses cannot create keys
 // (`ip_not_allowed`): access keys have no address limit yet.
+//
+// A key with any `read_write` grant is created in the console: a request
+// with an API token is refused with `confirmation_required`. A key whose
+// grants are all `read` needs no confirmation.
 //
 // Through the MCP tool `keys_create`, the secret is not in the tool
 // result: the result links to a console page that shows it once.
@@ -8185,6 +8254,9 @@ func (c *ClientWithResponses) KeysRevokeWithResponse(ctx context.Context, keyId 
 // Renames a key, or adds or widens its grants. A grant is never narrowed
 // (`read_write` to `read`) or removed: create a new key with the narrower
 // access and revoke this one. Grants not listed are left as they are.
+// A request that lists grants is made in the console: with an API token
+// it is refused with `confirmation_required`. A rename needs no
+// confirmation.
 //
 // Scopes: `keys:write`.
 //
@@ -8204,6 +8276,9 @@ func (c *ClientWithResponses) KeysUpdateWithBodyWithResponse(ctx context.Context
 // Renames a key, or adds or widens its grants. A grant is never narrowed
 // (`read_write` to `read`) or removed: create a new key with the narrower
 // access and revoke this one. Grants not listed are left as they are.
+// A request that lists grants is made in the console: with an API token
+// it is refused with `confirmation_required`. A rename needs no
+// confirmation.
 //
 // Scopes: `keys:write`.
 //

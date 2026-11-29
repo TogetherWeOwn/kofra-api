@@ -4,6 +4,7 @@
 //! (fail closed); the error names the setting, never its value.
 
 use kofra_account::SignupMode;
+use kofra_storage_mgmt::{BadToken, Tokens};
 
 /// Where this copy runs. Production refuses the test-only mail modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +75,32 @@ impl MailSettings {
     }
 }
 
+/// Which storage plane serves the API's storage port.
+#[derive(Clone)]
+pub enum StorageSetting {
+    /// The stub: reads answer an empty tenant, writes wait (the default).
+    Stub,
+    /// The storage management plane over the `STORAGE_MGMT` service
+    /// binding, with its two service tokens.
+    Mgmt {
+        /// `STORAGE_MGMT_TOKEN` (standard) and
+        /// `STORAGE_MGMT_TOKEN_CONFIRMED` (confirmed). This is the only
+        /// place the confirmed token is read; from here it goes straight
+        /// into [`Tokens`], which hands it out only behind the confirmation
+        /// checks.
+        tokens: Tokens,
+    },
+}
+
+impl std::fmt::Debug for StorageSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Stub => "Stub",
+            Self::Mgmt { .. } => "Mgmt",
+        })
+    }
+}
+
 /// Everything the Worker needs from its settings.
 #[derive(Clone)]
 pub struct Settings {
@@ -96,6 +123,8 @@ pub struct Settings {
     pub mail: MailSettings,
     /// Run the breached-password check (off only in local tests).
     pub breach_check: bool,
+    /// The storage plane.
+    pub storage: StorageSetting,
 }
 
 impl std::fmt::Debug for Settings {
@@ -105,6 +134,7 @@ impl std::fmt::Debug for Settings {
             .field("console_origin", &self.console_origin)
             .field("signup", &self.signup)
             .field("mail", &self.mail.mode)
+            .field("storage", &self.storage)
             .finish_non_exhaustive()
     }
 }
@@ -260,6 +290,25 @@ impl Settings {
             Some("off") if local => false,
             _ => return Err(BadSetting("BREACH_CHECK")),
         };
+        // The stub stays the plane until the setting says otherwise.
+        let storage = match get("STORAGE_PLANE").as_deref() {
+            None | Some("stub") => StorageSetting::Stub,
+            Some("mgmt") => {
+                const STANDARD: &str = "STORAGE_MGMT_TOKEN";
+                const CONFIRMED: &str = "STORAGE_MGMT_TOKEN_CONFIRMED";
+                let standard = get(STANDARD)
+                    .filter(|t| kofra_storage_mgmt::tokens::well_formed(t))
+                    .ok_or(BadSetting(STANDARD))?;
+                let confirmed = get(CONFIRMED).ok_or(BadSetting(CONFIRMED))?;
+                // `Tokens` checks both and that they differ.
+                let tokens = Tokens::new(standard, confirmed).map_err(|e| match e {
+                    BadToken::Standard => BadSetting(STANDARD),
+                    BadToken::Confirmed => BadSetting(CONFIRMED),
+                })?;
+                StorageSetting::Mgmt { tokens }
+            }
+            _ => return Err(BadSetting("STORAGE_PLANE")),
+        };
         let account_secret = key(&get, "ACCOUNT_SECRET_KEY")?;
         let console_key = key(&get, "ASSERTION_KEY")?;
         let cursor_key = key(&get, "CURSOR_KEY")?;
@@ -287,6 +336,7 @@ impl Settings {
                 reply_to,
             },
             breach_check,
+            storage,
         })
     }
 
@@ -363,6 +413,55 @@ mod tests {
         assert_eq!(s.api().console_key, Some([0x22; 32]));
         // Debug never shows a key.
         assert!(!format!("{s:?}").contains("11111111"));
+    }
+
+    #[test]
+    fn the_storage_plane_is_the_stub_unless_set_to_mgmt_with_both_tokens() {
+        assert!(matches!(
+            parse(&base()).unwrap().storage,
+            StorageSetting::Stub
+        ));
+        let mut m = base();
+        m.insert("STORAGE_PLANE", "stub".to_owned());
+        assert!(matches!(parse(&m).unwrap().storage, StorageSetting::Stub));
+        m.insert("STORAGE_PLANE", "mgmt".to_owned());
+        assert_eq!(parse(&m).err(), Some(BadSetting("STORAGE_MGMT_TOKEN")));
+        for bad in ["short", "has a space in it ok", "tab\tseparated-token-x"] {
+            m.insert("STORAGE_MGMT_TOKEN", bad.to_owned());
+            assert_eq!(
+                parse(&m).err(),
+                Some(BadSetting("STORAGE_MGMT_TOKEN")),
+                "{bad}"
+            );
+        }
+        let token = "storage-token-for-tests-0123456789";
+        m.insert("STORAGE_MGMT_TOKEN", token.to_owned());
+        // The confirmed token is required too, well formed, and its own.
+        assert_eq!(
+            parse(&m).err(),
+            Some(BadSetting("STORAGE_MGMT_TOKEN_CONFIRMED"))
+        );
+        for bad in ["short", "has a space in it ok", token] {
+            m.insert("STORAGE_MGMT_TOKEN_CONFIRMED", bad.to_owned());
+            assert_eq!(
+                parse(&m).err(),
+                Some(BadSetting("STORAGE_MGMT_TOKEN_CONFIRMED")),
+                "{bad}"
+            );
+        }
+        let confirmed = "confirmed-token-for-tests-9876543210";
+        m.insert("STORAGE_MGMT_TOKEN_CONFIRMED", confirmed.to_owned());
+        let s = parse(&m).unwrap();
+        assert!(matches!(s.storage, StorageSetting::Mgmt { .. }));
+        // Debug never shows a token.
+        let shown = format!("{s:?}");
+        assert!(
+            !shown.contains(token) && !shown.contains(confirmed),
+            "{shown}"
+        );
+        assert!(shown.contains("Mgmt"));
+        m.insert("STORAGE_PLANE", "real".to_owned());
+        assert_eq!(parse(&m).err(), Some(BadSetting("STORAGE_PLANE")));
     }
 
     #[test]

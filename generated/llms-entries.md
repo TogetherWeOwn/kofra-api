@@ -20,6 +20,7 @@
 - [insufficient_scope](https://kofra.app/docs/errors/insufficient_scope.md): Token lacks a required scope
 - [ip_not_allowed](https://kofra.app/docs/errors/ip_not_allowed.md): Request address is not allowed for this token
 - [bucket_not_allowed](https://kofra.app/docs/errors/bucket_not_allowed.md): Token is limited to other buckets
+- [confirmation_required](https://kofra.app/docs/errors/confirmation_required.md): A person must confirm this in the console
 - [role_forbidden](https://kofra.app/docs/errors/role_forbidden.md): Your role does not allow this
 - [account_read_only](https://kofra.app/docs/errors/account_read_only.md): Account is read-only
 - [account_unavailable](https://kofra.app/docs/errors/account_unavailable.md): Account is not available
@@ -33,11 +34,14 @@
 - [bucket_already_exists](https://kofra.app/docs/errors/bucket_already_exists.md): Bucket already exists
 - [bucket_not_empty](https://kofra.app/docs/errors/bucket_not_empty.md): Bucket is not empty
 - [key_limit_reached](https://kofra.app/docs/errors/key_limit_reached.md): Too many active access keys
+- [bucket_limit_reached](https://kofra.app/docs/errors/bucket_limit_reached.md): Too many buckets
+- [upload_limit_reached](https://kofra.app/docs/errors/upload_limit_reached.md): Too many uploads in progress
 - [grant_narrowing_refused](https://kofra.app/docs/errors/grant_narrowing_refused.md): Access can only be widened
 - [grant_limit_reached](https://kofra.app/docs/errors/grant_limit_reached.md): Too many grants on one key
 - [deletion_already_requested](https://kofra.app/docs/errors/deletion_already_requested.md): Deletion already requested
 - [deletion_not_requested](https://kofra.app/docs/errors/deletion_not_requested.md): No deletion to cancel
 - [deletion_final](https://kofra.app/docs/errors/deletion_final.md): Deletion can no longer be cancelled
+- [deletion_not_cancellable](https://kofra.app/docs/errors/deletion_not_cancellable.md): Deletion cannot be cancelled here
 - [feed_reset](https://kofra.app/docs/errors/feed_reset.md): Event feed was reset
 - [idempotency_key_in_use](https://kofra.app/docs/errors/idempotency_key_in_use.md): Same request is still running
 - [idempotency_key_reused](https://kofra.app/docs/errors/idempotency_key_reused.md): Idempotency key used with another request
