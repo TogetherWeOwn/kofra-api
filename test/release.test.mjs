@@ -8,6 +8,24 @@ import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('../tools/release/deploy.mjs', import.meta.url));
 
+test('private deployment settings use masked GitHub secret values', () => {
+	const workflow = readFileSync(
+		new URL('../.github/workflows/release.yml', import.meta.url),
+		'utf8'
+	);
+	for (const setting of [
+		'API_WORKER',
+		'CONSOLE_WORKER',
+		'D1_DATABASE_NAME',
+		'D1_DATABASE_ID',
+		'STORAGE_SERVICE',
+		'STORAGE_ENTRYPOINT',
+		'MAIL_FROM'
+	]) {
+		assert.ok(workflow.includes(setting + ': ${{ secrets.' + setting + ' }}'), setting);
+	}
+});
+
 function release(t, target, schema) {
 	const dir = mkdtempSync(join(tmpdir(), 'kofra-release-'));
 	t.after(() => rmSync(dir, { recursive: true }));

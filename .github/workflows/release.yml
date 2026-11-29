@@ -139,15 +139,16 @@ jobs:
           TARGET: ${{ inputs.target }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          API_WORKER: ${{ vars.API_WORKER }}
-          CONSOLE_WORKER: ${{ vars.CONSOLE_WORKER }}
+          # GitHub logs step env values unless they come from secrets.
+          API_WORKER: ${{ secrets.API_WORKER }}
+          CONSOLE_WORKER: ${{ secrets.CONSOLE_WORKER }}
           CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
-          D1_DATABASE_NAME: ${{ vars.D1_DATABASE_NAME }}
-          D1_DATABASE_ID: ${{ vars.D1_DATABASE_ID }}
+          D1_DATABASE_NAME: ${{ secrets.D1_DATABASE_NAME }}
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
           S3_ENDPOINT: ${{ vars.S3_ENDPOINT }}
-          STORAGE_SERVICE: ${{ vars.STORAGE_SERVICE }}
-          STORAGE_ENTRYPOINT: ${{ vars.STORAGE_ENTRYPOINT }}
-          MAIL_FROM: ${{ vars.MAIL_FROM }}
+          STORAGE_SERVICE: ${{ secrets.STORAGE_SERVICE }}
+          STORAGE_ENTRYPOINT: ${{ secrets.STORAGE_ENTRYPOINT }}
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
           MAIL_ALLOW: ${{ secrets.MAIL_ALLOW }}
           ACCOUNT_SECRET_KEY: ${{ secrets.ACCOUNT_SECRET_KEY }}
           ASSERTION_KEY: ${{ secrets.ASSERTION_KEY }}
