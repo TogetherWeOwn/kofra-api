@@ -8,7 +8,8 @@
 //! 1. The confirmed token's secret name, or anything ending in
 //!    `_CONFIRMED`, appears in code only where the Worker reads its
 //!    settings (`workers/kofra-api/src/config.rs`), which puts it straight
-//!    into `Tokens`.
+//!    into `Tokens`. Release tooling and its fixture may name the secret
+//!    to install it without using it to authenticate requests.
 //! 2. Only `tokens.rs` names the confirmed class or makes a pass, and the
 //!    sign-up pass is asked for exactly once, by the tenancy port.
 //! 3. Only `ports.rs` and `confirm.rs` name what a confirmation is, only
@@ -141,14 +142,23 @@ fn hits(files: &[(String, String)], allowed: &[&str], patterns: &[&str]) -> Vec<
 fn the_confirmed_tokens_secret_is_read_only_by_the_settings() {
     let name = secret_name();
     let files = repository();
-    let found: Vec<&str> = files
+    let mut found: Vec<&str> = files
         .iter()
         .filter(|(p, text)| {
             !p.contains("/tests/") && (text.contains(&name) || text.contains("_CONFIRMED"))
         })
         .map(|(p, _)| p.as_str())
         .collect();
-    assert_eq!(found, ["workers/kofra-api/src/config.rs"]);
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        [
+            ".github/workflows/release.yml",
+            "test/release.test.mjs",
+            "tools/release/deploy.mjs",
+            "workers/kofra-api/src/config.rs",
+        ]
+    );
 }
 
 /// The Worker reads its variables and secrets in one place, which hands

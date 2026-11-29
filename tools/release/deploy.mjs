@@ -1,0 +1,232 @@
+import { spawnSync } from 'node:child_process';
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+class ReleaseError extends Error {}
+
+const { TARGET: target } = process.env;
+const production = target === 'production';
+
+function setting(name, pattern) {
+	const value = process.env[name] ?? '';
+	if (!pattern.test(value)) throw new ReleaseError(`Invalid setting ${name}`);
+	return value;
+}
+
+const workerName = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const hexKey = /^[a-f0-9]{64}$/;
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const origin = /^https:\/\/[a-z0-9.-]+$/;
+const mailAddress = /^[^\s<>,@]+@[^\s<>,@]+$/;
+
+async function main() {
+	if (!production && target !== 'staging') throw new ReleaseError('Invalid deployment environment');
+
+	const apiName = setting('API_WORKER', workerName);
+	const consoleName = setting('CONSOLE_WORKER', workerName);
+	if (apiName === consoleName) throw new ReleaseError('The two Workers need different names');
+	const account = setting('CLOUDFLARE_ACCOUNT_ID', /^[a-f0-9]{32}$/);
+	const token = setting('CLOUDFLARE_API_TOKEN', /^[\x21-\x7e]+$/);
+	const dbName = setting('D1_DATABASE_NAME', workerName);
+	const dbId = setting('D1_DATABASE_ID', uuid);
+	const consoleOrigin = setting('CONSOLE_ORIGIN', origin);
+	const endpoint = setting('S3_ENDPOINT', origin);
+	const from = setting('MAIL_FROM', mailAddress);
+	const allow = (process.env.MAIL_ALLOW ?? '').split(',');
+	if (!allow.every((email) => mailAddress.test(email)))
+		throw new ReleaseError('Invalid setting MAIL_ALLOW');
+
+	const apiSecrets = {
+		ACCOUNT_SECRET_KEY: setting('ACCOUNT_SECRET_KEY', hexKey),
+		ASSERTION_KEY: setting('ASSERTION_KEY', hexKey),
+		CURSOR_KEY: setting('CURSOR_KEY', hexKey),
+		MAIL_ALLOW: allow.join(',')
+	};
+	if (
+		new Set([apiSecrets.ACCOUNT_SECRET_KEY, apiSecrets.ASSERTION_KEY, apiSecrets.CURSOR_KEY])
+			.size !== 3
+	)
+		throw new ReleaseError('The API keys must be distinct');
+
+	const storage = process.env.STORAGE_SERVICE;
+	const services = [];
+	if (production || storage) {
+		const service = setting('STORAGE_SERVICE', workerName);
+		const entrypoint = setting('STORAGE_ENTRYPOINT', /^[A-Z][A-Za-z0-9]*$/);
+		const standard = setting('STORAGE_MGMT_TOKEN', hexKey);
+		const confirmed = setting('STORAGE_MGMT_TOKEN_CONFIRMED', hexKey);
+		if (standard === confirmed) throw new ReleaseError('The storage tokens must be distinct');
+		services.push({ binding: 'STORAGE_MGMT', service, entrypoint });
+		Object.assign(apiSecrets, {
+			STORAGE_MGMT_TOKEN: standard,
+			STORAGE_MGMT_TOKEN_CONFIRMED: confirmed
+		});
+	}
+
+	const migrations = resolve('migrations');
+	const apiConfig = resolve('release-bundle/api/wrangler.release.json');
+	const consoleConfig = resolve('release-bundle/console/worker/wrangler.release.json');
+	const options = {
+		workers_dev: false,
+		preview_urls: false,
+		observability: { enabled: false }
+	};
+	writeConfig(apiConfig, {
+		...options,
+		name: apiName,
+		main: 'entry.mjs',
+		compatibility_date: '2026-11-19',
+		d1_databases: [
+			{ binding: 'DB', database_name: dbName, database_id: dbId, migrations_dir: migrations }
+		],
+		services,
+		send_email: [{ name: 'EMAIL', allowed_sender_addresses: [from] }],
+		triggers: { crons: ['* * * * *'] },
+		vars: {
+			KOFRA_ENV: target,
+			CONSOLE_ORIGIN: consoleOrigin,
+			S3_ENDPOINT: endpoint,
+			SIGNUP_MODE: 'invite',
+			BREACH_CHECK: 'on',
+			MAIL_MODE: 'send',
+			MAIL_OTHERS: production ? 'log' : 'outbox',
+			MAIL_FROM: from,
+			STORAGE_PLANE: services.length ? 'mgmt' : 'stub'
+		}
+	});
+	const console = JSON.parse(
+		readFileSync(resolve('release-bundle/console/worker/wrangler.json'), 'utf8')
+	);
+	for (const key of [
+		'configPath',
+		'userConfigPath',
+		'topLevelName',
+		'definedEnvironments',
+		'route',
+		'routes'
+	])
+		delete console[key];
+	writeConfig(consoleConfig, {
+		...console,
+		...options,
+		name: consoleName,
+		services: ['ACCOUNT', 'API'].map((binding) => ({
+			binding,
+			service: apiName,
+			entrypoint: 'Console'
+		})),
+		vars: { CONSOLE_DATA: 'live', BILLING: 'off', STRIPE_PRICE_ID: '', STRIPE_PORTAL_CUSTOMER: '' }
+	});
+
+	const wrangler = resolve('workers/kofra-api/node_modules/.bin/wrangler');
+	const childEnv = {
+		PATH: process.env.PATH,
+		HOME: process.env.HOME,
+		CI: '1',
+		CLOUDFLARE_ACCOUNT_ID: account,
+		CLOUDFLARE_API_TOKEN: token,
+		WRANGLER_SEND_METRICS: 'false',
+		WRANGLER_LOG_SANITIZE: 'true'
+	};
+	function run(label, config, args, input) {
+		// Wrangler may print environment-specific binding values even on success.
+		// The public workflow records only the result of each named operation.
+		const result = spawnSync(wrangler, [...args, '--config', config], {
+			env: childEnv,
+			input,
+			encoding: 'utf8',
+			maxBuffer: 4 * 1024 * 1024,
+			timeout: 180_000
+		});
+		if (result.status !== 0)
+			throw new ReleaseError(`${label} failed (exit ${result.status ?? 'unavailable'})`);
+		consoleLog(label);
+		return result.stdout;
+	}
+
+	async function query(sql) {
+		const response = await fetch(
+			`https://api.cloudflare.com/client/v4/accounts/${account}/d1/database/${dbId}/query`,
+			{
+				method: 'POST',
+				headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+				body: JSON.stringify({ sql }),
+				signal: AbortSignal.timeout(20_000)
+			}
+		);
+		const body = await response.json();
+		if (!response.ok || !body.success || !body.result?.[0]?.success)
+			throw new ReleaseError('D1 read-only schema check failed');
+		return body.result[0].results;
+	}
+
+	const migrationFiles = readdirSync(migrations).filter((file) => /^\d{4}_.+\.sql$/.test(file));
+	if (migrationFiles.length === 0) throw new ReleaseError('No migration files found');
+	const schema = production
+		? await query(
+				"SELECT name FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' LIMIT 1"
+			)
+		: [];
+	if (production && schema.length > 0) {
+		const applied = new Set((await query('SELECT name FROM d1_migrations')).map((row) => row.name));
+		if (migrationFiles.some((file) => !applied.has(file)))
+			throw new ReleaseError(
+				'Existing production D1 requires a separate reviewed migration release'
+			);
+	} else {
+		if (production) {
+			const snapshot = run('Request D1 Time Travel snapshot', apiConfig, [
+				'd1',
+				'time-travel',
+				'info',
+				'DB',
+				'--json'
+			]);
+			if (!JSON.parse(snapshot).bookmark)
+				throw new ReleaseError('D1 Time Travel bookmark is missing');
+		}
+		run('Apply D1 migrations', apiConfig, ['d1', 'migrations', 'apply', 'DB', '--remote']);
+		const applied = new Set((await query('SELECT name FROM d1_migrations')).map((row) => row.name));
+		if (migrationFiles.some((file) => !applied.has(file)))
+			throw new ReleaseError('D1 migrations are incomplete');
+		consoleLog('Verify D1 migrations');
+	}
+
+	const deploy = (label, config) =>
+		run(label, config, [
+			'deploy',
+			'--x-provision=false',
+			'--message',
+			`release ${process.env.GITHUB_RUN_ID}`
+		]);
+	deploy('Deploy API', apiConfig);
+	for (const [name, value] of Object.entries(apiSecrets))
+		run(`Set API secret ${name}`, apiConfig, ['secret', 'put', name], value);
+	deploy('Deploy console', consoleConfig);
+	run(
+		'Set console assertion key',
+		consoleConfig,
+		['secret', 'put', 'ASSERTION_KEY'],
+		apiSecrets.ASSERTION_KEY
+	);
+}
+
+function consoleLog(label) {
+	console.log(`${label}: success`);
+}
+
+function writeConfig(file, config) {
+	writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
+}
+
+try {
+	await main();
+} catch (error) {
+	// Only our own messages are safe for the public workflow.
+	console.error(
+		error instanceof ReleaseError
+			? error.message
+			: 'Release failed during configuration or a provider request'
+	);
+	process.exitCode = 1;
+}
