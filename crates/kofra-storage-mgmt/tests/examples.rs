@@ -364,7 +364,7 @@ fn objects() {
     })
     .unwrap();
     assert_eq!(p.prefixes, ["2026/11/"]);
-    assert_eq!(p.next.as_deref(), Some("p2026/11/"));
+    assert_eq!(p.next.as_deref(), Some("k2026/a.jpg"));
     assert_eq!(p.objects[0].key.as_str(), "2026/a.jpg");
 }
 
