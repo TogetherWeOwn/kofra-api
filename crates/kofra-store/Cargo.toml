@@ -20,7 +20,7 @@ rusqlite = { version = "0.42", features = ["bundled"] }
 base64 = "0.23"
 ciborium = "0.2"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 
 [lints]
 workspace = true

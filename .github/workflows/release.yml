@@ -16,8 +16,8 @@ on:
         type: string
 
 permissions:
-  contents: read
-  actions: read
+  contents: read # Check out the two source trees.
+  actions: read # Verify required runs and download the staging artifact.
 
 concurrency:
   group: console-api-release
@@ -25,6 +25,7 @@ concurrency:
 
 jobs:
   prepare:
+    name: Prepare release artifact
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 35
