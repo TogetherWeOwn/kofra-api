@@ -62,7 +62,8 @@ jobs:
               done
               gh api "repos/$repo/actions/runs?branch=main&event=dynamic&head_sha=$sha&status=success" |
                 jq -e --arg sha "$sha" '
-                  any(.workflow_runs[]; .name == "CodeQL" and .head_sha == $sha and .conclusion == "success")
+                  any(.workflow_runs[]; .path == "dynamic/github-code-scanning/codeql" and
+                      .head_sha == $sha and .conclusion == "success")
                 ' >/dev/null
             done
             printf 'artifact_run=%s\n' "$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
