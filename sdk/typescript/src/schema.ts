@@ -23,9 +23,10 @@ export interface paths {
          *     until a signed-in Owner confirms it in the console: the answer carries
          *     the `confirm_url` to open. Until it is confirmed, nothing changes.
          *
-         *     After confirmation every bucket, object and key stops being reachable,
-         *     and the data is cryptographically erased at `erase_at`. Until then the
-         *     deletion can be cancelled with `POST /v1/account/deletion/cancel`.
+         *     While waiting for confirmation, the request can be cancelled with
+         *     `POST /v1/account/deletion/cancel`. After confirmation every bucket,
+         *     object and key stops being reachable, and the data is cryptographically
+         *     erased at `erase_at`.
          *
          *     Scopes: `account:delete`.
          */
@@ -46,9 +47,8 @@ export interface paths {
         put?: never;
         /**
          * Cancel a deletion
-         * @description Cancels a deletion that is waiting for confirmation or scheduled, as
-         *     long as `erase_at` has not passed. The account, its buckets and its keys
-         *     work again at once.
+         * @description Cancels a deletion request that is still waiting for confirmation.
+         *     A scheduled deletion cannot be cancelled through this operation.
          *
          *     Scopes: `account:delete`.
          */
@@ -113,7 +113,9 @@ export interface paths {
          * Delete a bucket
          * @description Deletes an empty bucket and every access key grant on it. A bucket that
          *     still holds objects is refused with `bucket_not_empty`; delete the
-         *     objects through the S3 endpoint first. Deletion is final.
+         *     objects through the S3 endpoint first. Deletion is final, so it is
+         *     done in the console: a request with an API token is refused with
+         *     `confirmation_required`. A dry run needs no confirmation.
          *
          *     Scopes: `buckets:delete`.
          */
@@ -187,6 +189,10 @@ export interface paths {
          *     token limited to some client addresses cannot create keys
          *     (`ip_not_allowed`): access keys have no address limit yet.
          *
+         *     A key with any `read_write` grant is created in the console: a request
+         *     with an API token is refused with `confirmation_required`. A key whose
+         *     grants are all `read` needs no confirmation.
+         *
          *     Through the MCP tool `keys_create`, the secret is not in the tool
          *     result: the result links to a console page that shows it once.
          *
@@ -231,6 +237,9 @@ export interface paths {
          * @description Renames a key, or adds or widens its grants. A grant is never narrowed
          *     (`read_write` to `read`) or removed: create a new key with the narrower
          *     access and revoke this one. Grants not listed are left as they are.
+         *     A request that lists grants is made in the console: with an API token
+         *     it is refused with `confirmation_required`. A rename needs no
+         *     confirmation.
          *
          *     Scopes: `keys:write`.
          */
@@ -541,8 +550,14 @@ export interface components {
              * @enum {string}
              */
             status: "pending_confirmation" | "scheduled";
-            /** @enum {string} */
-            reason: "customer" | "non_payment";
+            /**
+             * @description Who started the deletion: `customer` (a member of the account),
+             *     `non_payment`, or `other` (Kofra, for example under the terms of
+             *     service). Only a `customer` deletion can be cancelled through the
+             *     API or the console.
+             * @enum {string}
+             */
+            reason: "customer" | "non_payment" | "other";
             requested_at: components["schemas"]["Timestamp"];
             /**
              * Format: uri
@@ -1293,7 +1308,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `deletion_final`, `deletion_not_requested`, `idempotency_key_in_use` */
+            /** @description `deletion_final`, `deletion_not_cancellable`, `deletion_not_requested`, `idempotency_key_in_use` */
             409: {
                 headers: {
                     "Kofra-Request-Id": components["headers"]["KofraRequestId"];
@@ -1530,7 +1545,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `bucket_already_exists`, `idempotency_key_in_use` */
+            /** @description `bucket_already_exists`, `bucket_limit_reached`, `idempotency_key_in_use` */
             409: {
                 headers: {
                     "Kofra-Request-Id": components["headers"]["KofraRequestId"];
@@ -1806,7 +1821,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `account_unavailable`, `bucket_not_allowed`, `insufficient_scope`, `ip_not_allowed`, `role_forbidden` */
+            /** @description `account_unavailable`, `bucket_not_allowed`, `confirmation_required`, `insufficient_scope`, `ip_not_allowed`, `role_forbidden` */
             403: {
                 headers: {
                     "Kofra-Request-Id": components["headers"]["KofraRequestId"];
@@ -2187,7 +2202,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `account_read_only`, `account_unavailable`, `bucket_not_allowed`, `insufficient_scope`, `ip_not_allowed`, `role_forbidden` */
+            /** @description `account_read_only`, `account_unavailable`, `bucket_not_allowed`, `confirmation_required`, `insufficient_scope`, `ip_not_allowed`, `role_forbidden` */
             403: {
                 headers: {
                     "Kofra-Request-Id": components["headers"]["KofraRequestId"];
@@ -2522,7 +2537,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `account_read_only`, `account_unavailable`, `bucket_not_allowed`, `insufficient_scope`, `ip_not_allowed`, `role_forbidden` */
+            /** @description `account_read_only`, `account_unavailable`, `bucket_not_allowed`, `confirmation_required`, `insufficient_scope`, `ip_not_allowed`, `role_forbidden` */
             403: {
                 headers: {
                     "Kofra-Request-Id": components["headers"]["KofraRequestId"];

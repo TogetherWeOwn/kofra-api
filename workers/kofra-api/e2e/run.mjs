@@ -10,10 +10,12 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { createHmac, randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { scanLine } from '../../../tools/f7/check.mjs';
+import { storageBindingVariables } from './tests/storage-tokens.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
@@ -29,6 +31,7 @@ const RUN = randomBytes(4).toString('hex');
 const PW = `e2e ${randomBytes(12).toString('base64url')} password`;
 const at = (local) => `${local}+${RUN}${'@'}example.com`;
 const wrangler = path.join(root, 'node_modules', '.bin', 'wrangler');
+const apiConfig = path.join(root, `.e2e-${RUN}.toml`);
 
 const keys = {
 	ACCOUNT_SECRET_KEY: randomBytes(32).toString('hex'),
@@ -38,13 +41,21 @@ const keys = {
 let state;
 let server;
 let wroteVars = false;
+let wroteConfig = false;
 
 before(async () => {
 	if (EXTERNAL) return;
 	state = mkdtempSync(path.join(tmpdir(), 'kofra-api-e2e-'));
 	writeFileSync(
+		apiConfig,
+		readFileSync(path.join(root, 'wrangler.toml'), 'utf8') +
+			'\n[[services]]\nbinding = "STORAGE_MGMT"\nservice = "kofra-api-e2e-storage"\n',
+		{ flag: 'wx' }
+	);
+	wroteConfig = true;
+	writeFileSync(
 		path.join(root, '.dev.vars'),
-		Object.entries(keys)
+		Object.entries({ ...keys, ...storageBindingVariables })
 			.map(([k, v]) => `${k}=${v}`)
 			.join('\n') + '\n',
 		// A new file only (`wx`): a developer's own .dev.vars is never replaced.
@@ -63,7 +74,9 @@ before(async () => {
 			'-c',
 			'e2e/caller.wrangler.toml',
 			'-c',
-			'wrangler.toml',
+			apiConfig,
+			'-c',
+			'e2e/storage.wrangler.toml',
 			'--ip',
 			'127.0.0.1',
 			'--port',
@@ -98,10 +111,21 @@ after(async () => {
 		if (state) rmSync(state, { recursive: true, force: true });
 		// Only the file this run wrote: never one that was there before.
 		if (wroteVars) rmSync(path.join(root, '.dev.vars'), { force: true });
+		if (wroteConfig) rmSync(apiConfig, { force: true });
 	}
 	// A run that cannot remove what it made fails, so nothing is left unnoticed.
 	assert.equal(cleaned?.status, 204, 'the run removes the rows it made');
 });
+
+async function neutralText(response) {
+	const text = await response.text();
+	assert.equal(
+		text.split('\n').some((line) => scanLine(line).length > 0),
+		false,
+		'response text is neutral'
+	);
+	return text;
+}
 
 async function call(method, p, { session, body, token } = {}) {
 	const headers = { 'Kofra-Client-IP': '203.0.113.9', 'Kofra-User-Agent': 'e2e' };
@@ -113,7 +137,7 @@ async function call(method, p, { session, body, token } = {}) {
 		headers,
 		body: body === undefined ? undefined : JSON.stringify(body)
 	});
-	const text = await r.text();
+	const text = await neutralText(r);
 	let json = null;
 	try {
 		json = JSON.parse(text);
@@ -229,7 +253,7 @@ test('invite, sign-up, verification, workspace, API, two-step and recovery', asy
 		assert.equal(spent.status, 400);
 	});
 
-	await t.test('sign-in and workspace creation on the stub tenant', async () => {
+	await t.test('sign-in and workspace creation provision storage', async () => {
 		const bad = await call('POST', '/account/v1/login/password', {
 			body: { email, password: 'not the password' }
 		});
@@ -263,10 +287,44 @@ test('invite, sign-up, verification, workspace, API, two-step and recovery', asy
 		assert.equal(buckets.status, 200);
 		assert.deepEqual(buckets.json.data, []);
 		assert.ok(buckets.headers.get('ratelimit'));
-		// Storage writes wait for the storage plane.
-		const create = await call('POST', '/v1/buckets', { token: cs, body: { name: 'photos' } });
-		assert.equal(create.status, 503);
-		assert.equal(create.json.code, 'service_unavailable');
+		if (!EXTERNAL) {
+			const create = await call('POST', '/v1/buckets', { token: cs, body: { name: 'photos' } });
+			assert.equal(create.status, 201, create.json?.code);
+			const duplicate = await call('POST', '/v1/buckets', { token: cs, body: { name: 'photos' } });
+			assert.equal(duplicate.status, 409, duplicate.json?.code);
+			assert.equal(duplicate.json.code, 'bucket_already_exists');
+			const listed = await call('GET', '/v1/buckets', { token: cs });
+			assert.equal(listed.status, 200, listed.json?.code);
+			assert.deepEqual(
+				listed.json.data.map((b) => b.name),
+				['photos']
+			);
+			for (const access of ['read', 'read_write']) {
+				const key = await call('POST', '/v1/keys', {
+					token: cs,
+					body: { name: `ci-${access}`, grants: [{ bucket: 'photos', access }] }
+				});
+				assert.equal(key.status, 201, `${access}: ${key.json?.code}`);
+				assert.ok(
+					typeof key.json.secret_access_key === 'string',
+					'creation returns a fixture credential'
+				);
+				const keyPath = `/v1/keys/${key.json.id}`;
+				const revoke = await call('DELETE', keyPath, { token: cs });
+				assert.equal(revoke.status, 204, revoke.json?.code);
+			}
+			const keysAfterRevoke = await call('GET', '/v1/keys', { token: cs });
+			assert.equal(keysAfterRevoke.status, 200, keysAfterRevoke.json?.code);
+			assert.deepEqual(
+				keysAfterRevoke.json.data.map((k) => k.id),
+				[]
+			);
+			for (const route of ['/v1/usage/days', '/v1/events']) {
+				const deferred = await call('GET', route, { token: cs });
+				assert.equal(deferred.status, 503, deferred.json?.code);
+				assert.equal(deferred.json.code, 'service_unavailable');
+			}
+		}
 		const tok = await call('POST', '/v1/tokens', {
 			token: cs,
 			body: { name: 'ci', scopes: ['buckets:read'], expires_in_days: 30 }
@@ -303,7 +361,9 @@ test('invite, sign-up, verification, workspace, API, two-step and recovery', asy
 			headers: { Authorization: `Bearer ${cs}`, 'Content-Type': 'application/json', ...key },
 			body: JSON.stringify({ name: 'retry', scopes: ['buckets:read'] })
 		});
-		const [a, b] = [await first.json(), await second.json()];
+		const [a, b] = await Promise.all(
+			[first, second].map(async (r) => JSON.parse(await neutralText(r)))
+		);
 		assert.ok(a.id === b.id, 'the replay answers the same token');
 		assert.ok(b.token === null, 'the replay carries no secret');
 	});

@@ -18,6 +18,14 @@
 //! Logs carry the request ID, the status and error classes only: never a
 //! token, a body, an address or a secret.
 
+// The test-only confirmations must never reach a deployed Worker: they
+// would let code confirm a request no person confirmed.
+#[cfg(target_arch = "wasm32")]
+const _: () = assert!(
+    !kofra_api_core::confirm::TEST_SUPPORT,
+    "the test-support feature of kofra-api-core is on in a Worker build"
+);
+
 pub mod breach;
 pub mod config;
 pub mod d1;
@@ -42,7 +50,7 @@ use worker::{Context, Env, Request, Response, Result, ScheduleContext, Scheduled
 
 use crate::{
     breach::Breach,
-    config::{BadSetting, Deployment, Settings},
+    config::{BadSetting, Settings, StorageSetting},
     d1::D1Db,
     env::WorkerEnv,
     mail::WorkerMailer,
@@ -144,19 +152,47 @@ fn database(env: &Env) -> Option<Rc<D1Db>> {
     env.d1("DB").ok().map(|db| Rc::new(D1Db::new(db)))
 }
 
-fn api(db: &Rc<D1Db>, s: &Settings) -> Api<ApiPorts> {
+/// The storage plane the settings pick. `None` when the management plane
+/// is picked but its binding is missing (the request is refused).
+fn storage_plane(s: &Settings, env: &Env) -> Option<StoragePlane> {
     use kofra_api_core::ports::Env as _;
+    match &s.storage {
+        StorageSetting::Stub => Some(StoragePlane::stub(WorkerEnv.now_ms())),
+        StorageSetting::Mgmt { tokens } => env
+            .service("STORAGE_MGMT")
+            .ok()
+            .map(|binding| StoragePlane::mgmt(binding, tokens.clone(), &s.s3_endpoint)),
+    }
+}
+
+fn api(db: &Rc<D1Db>, s: &Settings, storage: StoragePlane) -> Api<ApiPorts> {
     Api::new(
         ApiPorts {
             directory: SqlDirectory::new(Rc::clone(db)),
             idempotency: SqlIdempotency::new(Rc::clone(db)),
             audit: SqlAudit::new(Rc::clone(db)),
             rate: SqlRate::new(Rc::clone(db)),
-            storage: StoragePlane::stub(WorkerEnv.now_ms()),
+            storage,
             env: WorkerEnv,
         },
         s.api(),
     )
+}
+
+/// The tenancy plane the settings pick. With the management plane picked
+/// but its binding missing, provisioning answers `Retry` (workspaces stay
+/// setting up) and pages.
+fn tenancy_plane(s: &Settings, env: &Env) -> TenancyPlane {
+    match &s.storage {
+        StorageSetting::Stub => TenancyPlane::Off,
+        StorageSetting::Mgmt { tokens } => match env.service("STORAGE_MGMT") {
+            Ok(binding) => TenancyPlane::mgmt(binding, tokens.clone()),
+            Err(_) => {
+                worker::console_error!("page: tenancy no STORAGE_MGMT binding");
+                TenancyPlane::Off
+            }
+        },
+    }
 }
 
 fn accounts(
@@ -175,9 +211,7 @@ fn accounts(
                 ctx,
                 Rc::clone(db),
             ),
-            tenancy: TenancyPlane {
-                stub: s.deployment != Deployment::Production,
-            },
+            tenancy: tenancy_plane(s, env),
             throttle: SqlThrottle::new(Rc::clone(db), s.subkey(THROTTLE_KEY)),
             breach: Breach {
                 enabled: s.breach_check,
@@ -327,7 +361,11 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     };
     match target {
         Target::Api => {
-            let api = api(&db, &s);
+            let Some(storage) = storage_plane(&s, &env) else {
+                worker::console_error!("config: no STORAGE_MGMT binding");
+                return problem("internal_error", None);
+            };
+            let api = api(&db, &s, storage);
             let request = kofra_api_core::http::Request {
                 method: p.method,
                 path: p.path,
