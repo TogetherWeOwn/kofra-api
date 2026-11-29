@@ -108,13 +108,22 @@ impl<P: Ports> Ctx<'_, P> {
             .ok_or_else(|| Problem::new("internal_error"))
     }
 
-    /// The acting principal for a storage call.
+    /// The acting principal for a storage call, with how the request was
+    /// confirmed ([`crate::confirm::of`]).
     pub fn acting(&self) -> Result<crate::ports::Acting<'_>, Problem> {
         Ok(crate::ports::Acting {
             tenant: self.tenant_id()?,
             principal: &self.principal.user_id,
             idempotency_key: self.idempotency_key.as_deref(),
+            confirmation: crate::confirm::of(&self.principal),
         })
+    }
+
+    /// Refuses with `confirmation_required` unless this request carries the
+    /// confirmation `need` asks for. Handlers call it before their first
+    /// storage call.
+    pub fn require(&self, need: crate::confirm::Need) -> Result<(), Problem> {
+        crate::confirm::check(crate::confirm::of(&self.principal), need).map_err(Problem::from)
     }
 
     /// A new ID with `prefix`.
@@ -595,8 +604,11 @@ impl<P: Ports> Api<P> {
         }
         if let Some((key, fp, at)) = claim {
             let store = self.ports.idempotency();
-            // Only final answers are stored: a 5xx or a 429 (busy storage)
-            // releases the key, so the retry runs again.
+            // Only final answers are stored: a 5xx, a 429 (busy storage) or
+            // storage's `idempotency_key_in_use` (storage is still applying
+            // the first request) releases the key, so the retry runs again
+            // and reaches storage. Each of them is a "not now" with
+            // `Retry-After`, which the answer passes on.
             if no_store && resp.status < 300 {
                 let stored = Stored {
                     status: resp.status,
@@ -610,6 +622,10 @@ impl<P: Ports> Api<P> {
                 // record): not this request's answer, so nothing is stored
                 // and the first request's retry can still reach storage.
                 && code != Some("idempotency_key_reused")
+                && code != Some("idempotency_key_in_use")
+                // Not this request's final answer either: the same request,
+                // once a person has confirmed it, must run.
+                && code != Some("confirmation_required")
             {
                 let stored = Stored {
                     status: replay.status,

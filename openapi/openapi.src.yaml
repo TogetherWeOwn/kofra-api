@@ -127,9 +127,10 @@ paths:
         until a signed-in Owner confirms it in the console: the answer carries
         the `confirm_url` to open. Until it is confirmed, nothing changes.
 
-        After confirmation every bucket, object and key stops being reachable,
-        and the data is cryptographically erased at `erase_at`. Until then the
-        deletion can be cancelled with `POST /v1/account/deletion/cancel`.
+        While waiting for confirmation, the request can be cancelled with
+        `POST /v1/account/deletion/cancel`. After confirmation every bucket,
+        object and key stops being reachable, and the data is cryptographically
+        erased at `erase_at`.
       x-kofra-scopes: [account:delete]
       x-kofra-errors: [deletion_already_requested, role_forbidden]
       x-kofra-dry-run: true
@@ -177,11 +178,10 @@ paths:
       tags: [Account]
       summary: Cancel a deletion
       description: |
-        Cancels a deletion that is waiting for confirmation or scheduled, as
-        long as `erase_at` has not passed. The account, its buckets and its keys
-        work again at once.
+        Cancels a deletion request that is still waiting for confirmation.
+        A scheduled deletion cannot be cancelled through this operation.
       x-kofra-scopes: [account:delete]
-      x-kofra-errors: [deletion_not_requested, deletion_final, role_forbidden]
+      x-kofra-errors: [deletion_not_requested, deletion_final, deletion_not_cancellable, role_forbidden]
       x-kofra-success: 200
       responses:
         '200':
@@ -241,7 +241,7 @@ paths:
       summary: Create a bucket
       description: Creates an empty bucket. Bucket names are unique within the workspace.
       x-kofra-scopes: [buckets:write]
-      x-kofra-errors: [invalid_bucket_name, bucket_already_exists, account_read_only, role_forbidden, bucket_not_allowed]
+      x-kofra-errors: [invalid_bucket_name, bucket_already_exists, bucket_limit_reached, account_read_only, role_forbidden, bucket_not_allowed]
       x-kofra-success: 201
       requestBody:
         required: true
@@ -299,9 +299,11 @@ paths:
       description: |
         Deletes an empty bucket and every access key grant on it. A bucket that
         still holds objects is refused with `bucket_not_empty`; delete the
-        objects through the S3 endpoint first. Deletion is final.
+        objects through the S3 endpoint first. Deletion is final, so it is
+        done in the console: a request with an API token is refused with
+        `confirmation_required`. A dry run needs no confirmation.
       x-kofra-scopes: [buckets:delete]
-      x-kofra-errors: [bucket_not_found, bucket_not_empty, role_forbidden, bucket_not_allowed]
+      x-kofra-errors: [bucket_not_found, bucket_not_empty, confirmation_required, role_forbidden, bucket_not_allowed]
       x-kofra-dry-run: true
       x-kofra-success: 204
       responses:
@@ -420,10 +422,14 @@ paths:
         token limited to some client addresses cannot create keys
         (`ip_not_allowed`): access keys have no address limit yet.
 
+        A key with any `read_write` grant is created in the console: a request
+        with an API token is refused with `confirmation_required`. A key whose
+        grants are all `read` needs no confirmation.
+
         Through the MCP tool `keys_create`, the secret is not in the tool
         result: the result links to a console page that shows it once.
       x-kofra-scopes: [keys:write]
-      x-kofra-errors: [bucket_not_found, key_limit_reached, account_read_only, role_forbidden, bucket_not_allowed]
+      x-kofra-errors: [bucket_not_found, key_limit_reached, account_read_only, confirmation_required, role_forbidden, bucket_not_allowed]
       x-kofra-success: 201
       requestBody:
         required: true
@@ -467,8 +473,11 @@ paths:
         Renames a key, or adds or widens its grants. A grant is never narrowed
         (`read_write` to `read`) or removed: create a new key with the narrower
         access and revoke this one. Grants not listed are left as they are.
+        A request that lists grants is made in the console: with an API token
+        it is refused with `confirmation_required`. A rename needs no
+        confirmation.
       x-kofra-scopes: [keys:write]
-      x-kofra-errors: [key_not_found, bucket_not_found, grant_narrowing_refused, grant_limit_reached, account_read_only, role_forbidden, bucket_not_allowed]
+      x-kofra-errors: [key_not_found, bucket_not_found, grant_narrowing_refused, grant_limit_reached, account_read_only, confirmation_required, role_forbidden, bucket_not_allowed]
       x-kofra-success: 200
       requestBody:
         required: true
@@ -1048,7 +1057,12 @@ components:
             the data is erased at `erase_at` unless cancelled first.
         reason:
           type: string
-          enum: [customer, non_payment]
+          enum: [customer, non_payment, other]
+          description: |
+            Who started the deletion: `customer` (a member of the account),
+            `non_payment`, or `other` (Kofra, for example under the terms of
+            service). Only a `customer` deletion can be cancelled through the
+            API or the console.
         requested_at: { $ref: '#/components/schemas/Timestamp' }
         confirm_url:
           type: [string, 'null']
