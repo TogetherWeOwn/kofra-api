@@ -1,3 +1,5 @@
+import { validReadSamples } from './unit-costs.mjs';
+
 const ROW_LIMIT = 10_000;
 const GB_MONTH = 30e9;
 const GRAPHQL = 'https://api.cloudflare.com/client/v4/graphql';
@@ -90,6 +92,10 @@ export function parseScope(raw) {
 				scope.portfolioStorage.storedTb < 1e-12 ||
 				scope.portfolioStorage.storedTb > 1e9 ||
 				!validDay(scope.portfolioStorage.observedOn))) ||
+		(scope.downloadReadSample !== undefined &&
+			(!['production', 'staging'].includes(scope.downloadReadSample?.source) ||
+				!validDay(scope.downloadReadSample.observedOn) ||
+				!validReadSamples(scope.downloadReadSample.getSamples))) ||
 		!Number.isFinite(planetScaleUsdPerMonth) ||
 		planetScaleUsdPerMonth <= 0 ||
 		planetScaleUsdPerMonth > 100_000

@@ -331,15 +331,19 @@ test('reports marginal and list costs and allocates only covered storage', async
 	assert.ok(report.unitCosts.activityUsdPerMillionStorageFetches > 0);
 	assert.ok(Math.abs(report.workspace.r2StorageAllocationUsd - 0.21) < 1e-9);
 	assert.equal(report.workspace.requestAllocationUsd, null);
-	const { planCosts } = report;
-	assert.equal(planCosts.basis.sampledResponseGb, 8);
-	assert.equal(planCosts.basis.logicalStorageSource, 'workspace_samples');
-	assert.ok(Math.abs(planCosts.atRestUsdPerTbMonth - 101.5) < 1e-9);
-	assert.ok(planCosts.downloadAllocatedUsdPerGb > 0);
-	assert.equal(planCosts.plans.length, 6);
-	assert.equal(planCosts.plans[0].modeledMarginFraction, null);
-	assert.equal(planCosts.plans.find((plan) => plan.id === 'storage').meetsTargetInModel, false);
-	assert.equal(planCosts.plans.find((plan) => plan.id === 'founding-50').downloadGb, 150000);
+	const { storageRates, downloads } = report;
+	assert.equal(downloads.sampledResponseGb, 8);
+	assert.equal(downloads.responseSamplePoints, 160);
+	assert.deepEqual(downloads.readWorkerRate, { usdPerGb: null, confidence95: null, sampleSize: 0 });
+	assert.equal(storageRates.basis.logicalStorageSource, 'workspace_samples');
+	assert.equal(storageRates.fixedMonthlyUsd.total, 35);
+	assert.ok(Math.abs(storageRates.variableR2UsdPerTbMonth.hotCache - 1.5) < 1e-9);
+	assert.ok(Math.abs(storageRates.variableR2UsdPerTbMonth.safety - 30) < 1e-9);
+	assert.deepEqual(
+		storageRates.capacityCosts.map(({ storedTb }) => storedTb),
+		[1, 10, 50, 100]
+	);
+	assert.ok(Math.abs(storageRates.capacityCosts[1].totalUsdPerTbMonth - 35) < 1e-9);
 
 	const dayResponse = await serveCostReport(new Request(reportPath + '?day=' + second), env, now);
 	const oneDay = await dayResponse.json();
@@ -361,18 +365,47 @@ test('reports marginal and list costs and allocates only covered storage', async
 	assert.equal(incomplete.listUsd.infrastructure, null);
 	assert.equal(incomplete.unitCosts.activityUsdPerMillionStorageFetches, null);
 	assert.deepEqual(incomplete.analyticsCoverage.queues.missingDays, [second]);
-	assert.equal(incomplete.planCosts.atRestUsdPerTbMonth, null);
-	assert.equal(incomplete.planCosts.downloadAllocatedUsdPerGb, null);
+	assert.equal(incomplete.storageRates.variableR2UsdPerTbMonth.total, null);
+	assert.equal(incomplete.downloads.readWorkerRate.usdPerGb, null);
 
 	env.COST_TELEMETRY_SCOPE = JSON.stringify({
 		...scope,
 		portfolioStorage: { storedTb: 2, observedOn: second }
 	});
 	const snapshot = await (await serveCostReport(new Request(reportPath), env, now)).json();
-	assert.equal(snapshot.planCosts.basis.logicalStorageSource, 'portfolio_snapshot');
-	assert.equal(snapshot.planCosts.basis.portfolioObservedOn, second);
-	assert.equal(snapshot.planCosts.plans[0].monthlyCostUsd, null);
-	assert.ok(Math.abs(snapshot.planCosts.atRestUsdPerTbMonth - 15.225) < 1e-9);
+	assert.equal(snapshot.storageRates.basis.logicalStorageSource, 'portfolio_snapshot');
+	assert.equal(snapshot.storageRates.basis.portfolioObservedOn, second);
+	assert.ok(Math.abs(snapshot.storageRates.variableR2UsdPerTbMonth.total - 4.725) < 1e-9);
+});
+
+test('read rates require paired GET samples from the selected period', async (t) => {
+	const { env } = setup(t);
+	const getSamples = Array.from({ length: 30 }, (_, i) => [1e9, i % 2 ? 10 : 30, 1]);
+	const readRate = async (samples, observedOn = second) => {
+		env.COST_TELEMETRY_SCOPE = JSON.stringify({
+			...scope,
+			downloadReadSample: { source: 'staging', observedOn, getSamples: samples }
+		});
+		const response = await serveCostReport(new Request(reportPath + '?day=' + second), env, now);
+		assert.equal(response.status, 200);
+		return (await response.json()).downloads.readWorkerRate;
+	};
+	const result = await readRate(getSamples);
+	assert.equal(result.source, 'staging');
+	assert.equal(result.sampleSize, 30);
+	assert.ok(Math.abs(result.usdPerGb - 0.0000007) < 1e-14);
+	assert.ok(result.confidence95.lower < result.usdPerGb);
+	assert.ok(result.confidence95.upper > result.usdPerGb);
+	assert.deepEqual(await readRate(getSamples.slice(0, 2)), {
+		usdPerGb: null,
+		confidence95: null,
+		sampleSize: 2
+	});
+	assert.deepEqual(await readRate(getSamples, first), {
+		usdPerGb: null,
+		confidence95: null,
+		sampleSize: 0
+	});
 });
 
 test('the report rejects writes and ambiguous date queries before touching D1', async () => {

@@ -65,27 +65,28 @@ allocation by default. Request metrics have no workspace dimension, so tenant
 request cost is unset. Unknown R2 operations or a billed Infrequent Access
 minimum duration can leave a unit cost unset.
 
-## Plan projections
+## Unit rates
 
-The report's `planCosts` section projects monthly costs for Free, Storage, Team,
-and the 10, 25 and 50 TB Founding blocks. The scenario file records the usage and
-monthly revenue assumptions used by this report. Storage and Team use a 1 TB
-reference workspace. Paid scenarios model downloads at three times stored
-capacity. The Free scenario reports the serving cost with no margin percentage.
+The report shows fixed monthly costs for the PlanetScale plan, Workers
+subscription and configured recurring storage backend fees. Hyperdrive is
+included in the subscription. Variable R2 storage is split between hot cache
+and SAFETY, then divided by covered logical TB-months at list rates. A dated
+catalogue snapshot can supply the denominator when workspace coverage is
+incomplete. The 1, 10, 50 and 100 TB views allocate the fixed total over each
+capacity and retain the observed R2-to-logical storage ratio. Cache occupancy,
+pinned copies and database plan changes can change the actual rates. Other
+provider storage charges remain visible as separate report lines.
 
-- At-rest cost allocates the fixed PlanetScale plan, included Hyperdrive, the
-  configured recurring storage backend cost and observed hot cache storage over
-  logical TB-months. A dated catalogue snapshot may stand in for covered
-  workspace samples when its date falls within the reporting period.
-- Daily download volume comes from Analytics Engine's sampled response lengths
-  for successful top-level S3 GETs. Both the application's weight and Cloudflare's
-  sampling interval are applied. These lengths include list responses and
-  bytes promised in headers before a client disconnects.
-- The download estimate allocates the entire observed storage-plane activity
-  pool to those bytes. The pool includes write and background work because the
-  current data cannot isolate the cost of reads. Use the resulting margin as a
-  scenario estimate. Separate ingest, payment and AI costs still need evidence
-  before billing can rely on a margin target.
+Daily Analytics Engine data is sampled successful GET response length. It may
+include list responses or bytes promised before a disconnect. A download
+Worker price requires paired observations of completed object GETs from
+production or isolated staging. Each sample must contain measured body bytes,
+total GET CPU milliseconds (including read fan-out CPU) and billed GET requests.
+Exclude PUT, multipart, queue and scheduled handlers. At least 30 independent
+samples from within the report period are required. The ratio uses paired list
+cost and body-byte totals and reports an approximate 95% confidence range.
+The price covers GET Worker requests and CPU. R2 operations and any other
+read-side charges require separately attributed measurements.
 
 ## Enable through a reviewed release
 
@@ -97,18 +98,19 @@ capacity. The Free scenario reports the serving cost with no margin percentage.
    `COST_TELEMETRY_ANALYTICS_TOKEN`. Populate the private
    `COST_TELEMETRY_SCOPE` JSON with the following fields.
 
-   | Fields                                        | Value                                                                                              |
-   | --------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-   | `accountId`                                   | Cloudflare account for the metered resources                                                       |
-   | `apiWorker`, `consoleWorker`, `storageWorker` | Exact deployed script names                                                                        |
-   | `databaseId`                                  | API D1 database ID                                                                                 |
-   | `safetyBucket`, `cacheBucket`                 | Exact R2 bucket names                                                                              |
-   | `queues`, `permitGate`                        | Queue ID array including the dead-letter queue, and the Durable Object namespace ID                |
-   | `analyticsDataset`, `hyperdrive`              | Analytics Engine dataset name and array of Hyperdrive config IDs                                   |
-   | `planetScaleUsdPerMonth`                      | Monthly plan price in USD                                                                          |
-   | `storageBackendUsdPerMonth`                   | Verified recurring storage backend cost in USD, required for at-rest projections                   |
-   | `portfolioStorage`                            | Optional aggregate catalogue snapshot with `storedTb` and UTC date `observedOn`                    |
-   | `managedStorageCoversScope`                   | Optional Boolean, set only with evidence that the measured buckets cover this workspace population |
+   | Fields                                        | Value                                                                                                                                               |
+   | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | `accountId`                                   | Cloudflare account for the metered resources                                                                                                        |
+   | `apiWorker`, `consoleWorker`, `storageWorker` | Exact deployed script names                                                                                                                         |
+   | `databaseId`                                  | API D1 database ID                                                                                                                                  |
+   | `safetyBucket`, `cacheBucket`                 | Exact R2 bucket names                                                                                                                               |
+   | `queues`, `permitGate`                        | Queue ID array including the dead-letter queue, and the Durable Object namespace ID                                                                 |
+   | `analyticsDataset`, `hyperdrive`              | Analytics Engine dataset name and array of Hyperdrive config IDs                                                                                    |
+   | `planetScaleUsdPerMonth`                      | Monthly plan price in USD                                                                                                                           |
+   | `storageBackendUsdPerMonth`                   | Verified recurring storage backend cost in USD, required for at-rest projections                                                                    |
+   | `portfolioStorage`                            | Optional aggregate catalogue snapshot with `storedTb` and UTC date `observedOn`                                                                     |
+   | `downloadReadSample`                          | Optional GET evidence with `source` (`production` or `staging`), UTC `observedOn` and up to 64 `getSamples` as `[bodyBytes, cpuMs, billedRequests]` |
+   | `managedStorageCoversScope`                   | Optional Boolean, set only with evidence that the measured buckets cover this workspace population                                                  |
 
 3. Name and authorize the caller before adding its private binding. In staging,
    exercise the actual queries for all 11 GraphQL datasets and the Analytics Engine
