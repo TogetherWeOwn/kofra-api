@@ -103,13 +103,13 @@ pub(super) async fn schedule_due(db: &impl Db, policy: &Policy) -> BillingResult
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
 
     #[test]
     fn unpaid_billing_reaches_day_74_after_day_67_and_day_73_warnings() {
         let base = 100 * DAY;
-        let policy = test_policy();
+        let policy = super::super::tests::test_policy();
         let timeline = Timeline::new(&policy, Some(base), None).unwrap();
         assert_eq!(
             timeline.jobs(&policy),
@@ -126,22 +126,10 @@ pub(super) mod tests {
 
     #[test]
     fn deletion_switch_off_leaves_only_dunning_and_subscription_end() {
-        let mut policy = test_policy();
+        let mut policy = super::super::tests::test_policy();
         policy.billing_data_delete_enabled = false;
         let end = 100 * DAY;
         let timeline = Timeline::new(&policy, None, Some(end)).unwrap();
         assert_eq!(timeline.jobs(&policy), vec![("end_subscription", end)]);
-    }
-
-    pub(in crate::billing) fn test_policy() -> Policy {
-        serde_json::from_value(serde_json::json!({
-            "PRICE_STORAGE_PER_TB": 6, "PRICE_TEAM_PER_TB": 9, "PRICE_EXTRA_PER_GB": 0.01,
-            "DOWNLOAD_MULTIPLE": 3, "MINIMUM_MONTHLY": 1, "FREE_STORAGE_GB": 25, "FREE_DOWNLOAD_GB": 75,
-            "FOUNDING_BLOCK_SIZES_TB": [10, 25, 50], "FOUNDING_BLOCK_LIMIT": 50, "FOUNDING_ANNUAL_MONTHS": 10,
-            "REFUND_WINDOW_DAYS": 14, "RENEWAL_REMINDER_DAYS": 30, "ANNUAL_AUTO_RENEW": true, "DUNNING_RETRY_DAYS": 14,
-            "READ_ONLY_BEFORE_END_DAYS": 30, "DATA_RETENTION_AFTER_END_DAYS": 30,
-            "PRICE_CHANGE_NOTICE_DAYS": 30, "DELETION_WARNING_DAYS": [7, 1],
-            "TAX_INCLUSIVE_DISPLAY_REGIONS": ["EU", "UK"], "BILLING_DATA_DELETE_ENABLED": true
-        })).unwrap()
     }
 }

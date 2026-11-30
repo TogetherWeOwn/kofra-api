@@ -73,13 +73,11 @@ pub(super) fn enabled(env: &Env) -> bool {
 }
 
 fn variable(env: &Env, key: &str) -> Option<String> {
-    env.var(key).ok().map(|value| value.to_string())
+    crate::billing_variable(env, key)
 }
 
 fn secret(env: &Env, name: &str) -> BillingResult<String> {
-    env.secret(name)
-        .map(|value| value.to_string())
-        .map_err(|_| Fault::Unavailable)
+    crate::billing_secret(env, name).ok_or(Fault::Unavailable)
 }
 
 fn now() -> i64 {
@@ -421,4 +419,19 @@ pub(super) async fn scheduled(env: &Env, db: &D1Db, settings: &Settings) -> Bill
         usage::report(db, env, &storage, &policy).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    pub(super) fn test_policy() -> super::policy::Policy {
+        serde_json::from_value(serde_json::json!({
+            "PRICE_STORAGE_PER_TB": 6, "PRICE_TEAM_PER_TB": 9, "PRICE_EXTRA_PER_GB": 0.01,
+            "DOWNLOAD_MULTIPLE": 3, "MINIMUM_MONTHLY": 1, "FREE_STORAGE_GB": 25, "FREE_DOWNLOAD_GB": 75,
+            "FOUNDING_BLOCK_SIZES_TB": [10, 25, 50], "FOUNDING_BLOCK_LIMIT": 50, "FOUNDING_ANNUAL_MONTHS": 10,
+            "REFUND_WINDOW_DAYS": 14, "RENEWAL_REMINDER_DAYS": 30, "ANNUAL_AUTO_RENEW": true, "DUNNING_RETRY_DAYS": 14,
+            "READ_ONLY_BEFORE_END_DAYS": 30, "DATA_RETENTION_AFTER_END_DAYS": 30,
+            "PRICE_CHANGE_NOTICE_DAYS": 30, "DELETION_WARNING_DAYS": [7, 1],
+            "TAX_INCLUSIVE_DISPLAY_REGIONS": ["EU", "UK"], "BILLING_DATA_DELETE_ENABLED": true
+        })).unwrap()
+    }
 }

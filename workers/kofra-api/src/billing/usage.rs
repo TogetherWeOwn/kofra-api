@@ -426,7 +426,7 @@ mod tests {
             quantities(
                 &measured,
                 Plan::lookup("storage").unwrap(),
-                &super::super::lifecycle::tests::test_policy()
+                &super::super::tests::test_policy()
             )
             .unwrap(),
             (Some(166_667), 1500)
@@ -435,7 +435,7 @@ mod tests {
             quantities(
                 &measured,
                 Plan::lookup("block_25_annual").unwrap(),
-                &super::super::lifecycle::tests::test_policy()
+                &super::super::tests::test_policy()
             )
             .unwrap(),
             (None, 0)

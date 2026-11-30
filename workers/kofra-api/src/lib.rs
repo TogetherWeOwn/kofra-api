@@ -150,6 +150,41 @@ fn settings(env: &Env) -> std::result::Result<Settings, BadSetting> {
     })
 }
 
+/// The billing module can ask only for bindings in its own configuration.
+fn billing_variable(env: &Env, name: &str) -> Option<String> {
+    if matches!(
+        name,
+        "BILLING_ENABLED"
+            | "BILLING_METER_EVENTS_ENABLED"
+            | "BILLING_DATA_DELETE_ENABLED"
+            | "KOFRA_BILLING_POLICY"
+            | "KOFRA_BILLING_TERMS"
+            | "STRIPE_PORTAL_CONFIGURATION"
+    ) || name.starts_with("STRIPE_PRICE_")
+        || name.starts_with("STRIPE_METER_")
+    {
+        env.var(name).ok().map(|value| value.to_string())
+    } else {
+        None
+    }
+}
+
+fn billing_secret(env: &Env, name: &str) -> Option<String> {
+    if matches!(
+        name,
+        "STRIPE_SECRET_KEY"
+            | "STRIPE_WEBHOOK_SECRET"
+            | "SELLER_LEGAL_NAME"
+            | "SELLER_ADDRESS"
+            | "SUPPORT_EMAIL"
+            | "BACKUP_PURGE_DAYS"
+    ) {
+        env.secret(name).ok().map(|value| value.to_string())
+    } else {
+        None
+    }
+}
+
 fn database(env: &Env) -> Option<Rc<D1Db>> {
     env.d1("DB").ok().map(|db| Rc::new(D1Db::new(db)))
 }
