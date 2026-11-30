@@ -1,0 +1,51 @@
+{
+	"PRICE_EXTRA_PER_GB": 0.01,
+	"DOWNLOAD_MULTIPLE": 3,
+	"PLANS": [
+		{
+			"id": "storage",
+			"label": "Storage example",
+			"monthly_cents": 600,
+			"minimum_monthly_cents": 100,
+			"terms": [{ "months": 1 }]
+		},
+		{
+			"id": "team",
+			"label": "Team example",
+			"monthly_cents": 900,
+			"minimum_monthly_cents": 100,
+			"terms": [{ "months": 1 }]
+		},
+		{
+			"id": "capacity",
+			"label": "Capacity example",
+			"monthly_cents": 6000,
+			"capacity_tb": 10,
+			"terms": [
+				{ "months": 12, "TERM_DISCOUNT_PCT": 0 },
+				{ "months": 24, "TERM_DISCOUNT_PCT": 10 },
+				{ "months": 36, "TERM_DISCOUNT_PCT": 20 }
+			]
+		},
+		{
+			"id": "founders",
+			"label": "Founders example",
+			"monthly_cents": 6000,
+			"capacity_tb": 10,
+			"FOUNDERS_LIMIT": 50,
+			"FOUNDERS_DISCOUNT_PCT": 10,
+			"terms": [
+				{ "months": 12, "TERM_DISCOUNT_PCT": 0 },
+				{ "months": 24, "TERM_DISCOUNT_PCT": 10 },
+				{
+					"months": 36,
+					"TERM_DISCOUNT_PCT": 20,
+					"first_term": {
+						"FIRST_TERM_DISCOUNT_PCT": 25,
+						"coupon_id": "fixture_coupon"
+					}
+				}
+			]
+		}
+	]
+}

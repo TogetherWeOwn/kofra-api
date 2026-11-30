@@ -10,6 +10,14 @@ pub(super) async fn one(db: &impl Db, sql: &str, args: Vec<Value>) -> BillingRes
     Ok(run(db, sql, args).await?.rows.into_iter().next())
 }
 
+pub(super) async fn founders_active(db: &impl Db, group: &str) -> BillingResult<u64> {
+    one(db, include_str!("founders-count.sql"), vec![group.into()])
+        .await?
+        .ok_or(Fault::Unavailable)?
+        .u64("active")
+        .map_err(Into::into)
+}
+
 pub(super) async fn account(db: &impl Db, workspace: &str) -> BillingResult<Option<Row>> {
     one(
         db,
@@ -85,8 +93,8 @@ impl<'a, D: Db> Lease<'a, D> {
         let done = run(
             self.db,
             "INSERT INTO billing_usage_periods
-               (workspace_id, start_at, end_at, customer_id, subscription_id, plan, download_meter_id, storage_meter_id)
-             SELECT workspace_id, ?4, ?5, ?6, ?7, ?8, ?9, ?10 FROM billing_accounts
+               (workspace_id, start_at, end_at, customer_id, subscription_id, plan, download_meter_id, storage_meter_id, plan_snapshot)
+             SELECT workspace_id, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11 FROM billing_accounts
              WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3
              ON CONFLICT(workspace_id, start_at) DO UPDATE SET start_at = excluded.start_at
              WHERE end_at = excluded.end_at AND customer_id = excluded.customer_id
@@ -103,6 +111,7 @@ impl<'a, D: Db> Lease<'a, D> {
                 period.plan.into(),
                 period.download_meter.into(),
                 period.storage_meter.map_or(Value::Null, Value::from),
+                period.plan_snapshot.into(),
             ],
         )
         .await?;
@@ -188,6 +197,7 @@ pub(super) struct Period<'a> {
     pub customer: &'a str,
     pub subscription: &'a str,
     pub plan: &'a str,
+    pub plan_snapshot: &'a str,
     pub download_meter: &'a str,
     pub storage_meter: Option<&'a str>,
 }

@@ -138,9 +138,9 @@ async fn schedule_end(
         .iter()
         .find(|item| item.price.id == base_id)
         .ok_or(Fault::Unavailable)?;
-    let plan = Plan::lookup(&row.text("plan")?)?;
+    let plan = Plan::from_row(row)?;
     let contract = row.i64("contract_started_at")?;
-    if plan.interval == "year" && base.current_period_start != contract {
+    if plan.interval() == "year" && base.current_period_start != contract {
         return Ok(());
     }
     let end = base.current_period_end;

@@ -1,6 +1,7 @@
 {
 	"asOf": "2026-11-30",
 	"currency": "USD",
+	"SPEND_ALERT_USD": 25,
 	"sources": {
 		"workers": "https://developers.cloudflare.com/workers/platform/pricing/",
 		"d1": "https://developers.cloudflare.com/d1/platform/pricing/",

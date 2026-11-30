@@ -96,6 +96,41 @@ cost and body-byte totals and reports an approximate 95% confidence range.
 The Worker estimate covers GET requests and CPU. R2 operations and Worker
 observations describe different parts of the request path.
 
+## Pricing calculator
+
+Run the diagnostic with synthetic cost inputs and example rates:
+
+```sh
+node scripts/pricing-calc.mjs test/fixtures/pricing/example-catalog.json test/fixtures/pricing/example-costs.json
+```
+
+Supply the catalog and cost inputs as JSON files using the same fields as the billing release. Set
+`COMPARISON_PRICES_CHECKED_ON` and `COMPARISON_LIST_PRICES` for the dated competitor
+column. The list is input text, so a private scenario can add market benchmarks. The example catalog is
+for diagnostics. The release requires an approved catalog supplied separately.
+
+The margin model assigns the full `COST_FIXED_MONTHLY_USD` to a quote. It adds monthly
+variable cost and the full included-download allowance at the configured unit cost.
+It includes one ingest per modeled TB in the prepaid first term and each PAYG month.
+PAYG validation checks the point where the monthly minimum meets metered pricing, and
+the marginal unit rate. Prepaid validation checks both the first payment and renewal
+for each priced term. The release refuses missing costs, quotes that miss
+`MARGIN_FLOOR_PCT` and an overage rate that misses the same floor.
+
+Supply measured costs from a private input file. The example fixture omits ingest and
+download costs to demonstrate how the calculator shows known subtotals and leaves
+incomplete margins unmeasured.
+
+## Owner spend alert
+
+The daily refresh can email the owner when the month-to-date cost estimate exceeds collected
+revenue by more than `SPEND_ALERT_USD`, which defaults to $25. Configure
+`SPEND_ALERT_OWNER_EMAIL` and supply a reconciled USD revenue snapshot through
+`SPEND_COLLECTED_REVENUE_MTD`. The snapshot includes `month`, the exclusive UTC date `until` and
+integer `collectedCents`. The check uses the same date range as the cost report. Incomplete cost
+or revenue data skips the alert. This check runs from the telemetry schedule and does not change
+sign-up, storage or billing admission.
+
 ## Enable through a reviewed release
 
 1. The telemetry migration stays in `migrations/pending/cost-telemetry/` so

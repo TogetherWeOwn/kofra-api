@@ -6,6 +6,8 @@ CREATE TABLE billing_accounts (
   subscription_id TEXT UNIQUE,
   status TEXT NOT NULL DEFAULT 'none',
   plan TEXT,
+  plan_snapshot TEXT CHECK (plan_snapshot IS NULL OR json_valid(plan_snapshot)),
+  founder_group TEXT,
   base_price_id TEXT,
   overage_price_id TEXT,
   first_term_coupon_id TEXT,
@@ -26,10 +28,13 @@ CREATE TABLE billing_accounts (
   lease_until INTEGER NOT NULL DEFAULT 0,
   CHECK ((attempt_id IS NULL) = (attempt_started_at IS NULL)),
   CHECK ((plan IS NULL) = (base_price_id IS NULL)),
+  CHECK ((plan IS NULL) = (plan_snapshot IS NULL)),
+  CHECK ((founding_state = 0) = (founder_group IS NULL)),
+  CHECK (founding_state <> 2 OR subscription_id IS NOT NULL),
   CHECK ((plan IS NULL) = (overage_price_id IS NULL))
 ) STRICT;
 
-CREATE INDEX billing_founding_reservations ON billing_accounts (founding_state) WHERE founding_state > 0;
+CREATE INDEX billing_founding_reservations ON billing_accounts (founder_group, founding_state, status) WHERE founding_state > 0;
 CREATE INDEX billing_accounts_lifecycle ON billing_accounts (next_lifecycle_at, workspace_id)
   WHERE next_lifecycle_at IS NOT NULL;
 
@@ -91,6 +96,7 @@ CREATE TABLE billing_usage_periods (
   customer_id TEXT NOT NULL,
   subscription_id TEXT NOT NULL,
   plan TEXT NOT NULL,
+  plan_snapshot TEXT NOT NULL CHECK (json_valid(plan_snapshot)),
   next_check_at INTEGER NOT NULL DEFAULT 0,
   download_meter_id TEXT NOT NULL,
   storage_meter_id TEXT,
