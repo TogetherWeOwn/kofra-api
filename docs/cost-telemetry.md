@@ -106,7 +106,8 @@ node scripts/pricing-calc.mjs test/fixtures/pricing/example-catalog.json test/fi
 
 The calculator also accepts an approved catalog JSON and a cost JSON, or reads the same
 environment settings as the billing release when no files are supplied. Set
-`COMPARISON_PRICES_CHECKED_ON` for the dated competitor list prices. The example catalog is
+`COMPARISON_PRICES_CHECKED_ON` and `COMPARISON_LIST_PRICES` for the dated competitor
+column. The list is input text, so a private scenario can add market benchmarks. The example catalog is
 for diagnostics. The release requires an approved catalog supplied separately.
 
 The margin model assigns the full `COST_FIXED_MONTHLY_USD` to a quote. It adds monthly

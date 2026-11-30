@@ -12,8 +12,9 @@ const checkedOn = costSource.COMPARISON_PRICES_CHECKED_ON;
 if (typeof checkedOn !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(checkedOn))
 	throw new Error('Set COMPARISON_PRICES_CHECKED_ON to YYYY-MM-DD.');
 
-const competitors =
-	'iDrive e2 $6 PAYG / ~$4.96 yearly, B2 $6.95, Storj $7, Hetzner ~$7.50, Wasabi $7.99, R2 $15, S3 ~$23';
+const competitors = costSource.COMPARISON_LIST_PRICES;
+if (typeof competitors !== 'string' || !competitors.trim() || /[|\r\n]/.test(competitors))
+	throw new Error('Set COMPARISON_LIST_PRICES to a single line of benchmark prices.');
 const dollars = (value) => `$${value.toFixed(2)}`;
 console.log(`Margin floor: ${costs.MARGIN_FLOOR_PCT}%`);
 if (costs.COST_FIXED_MONTHLY_USD !== null)

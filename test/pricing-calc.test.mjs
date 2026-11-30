@@ -95,7 +95,7 @@ test('calculator reports current lower bounds and missing costs at all four capa
 	assert.match(output, /download cost unmeasured/);
 	assert.match(output, /ingest cost unmeasured/);
 	assert.match(output, /list prices as of 2026-11-30/);
-	assert.match(output, /iDrive e2 \$6 PAYG \/ ~\$4\.96 yearly/);
+	assert.match(output, /B2 \$6\.95/);
 	for (const size of [1, 10, 50, 100])
 		assert.ok(output.includes(`| storage | ${size} | 1 | PAYG |`));
 	assert.ok(

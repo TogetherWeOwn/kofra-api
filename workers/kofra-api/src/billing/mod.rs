@@ -324,11 +324,12 @@ async fn state(
         if price(env, &plan.setting).is_err() {
             continue;
         }
-        let spots = if let Some((group, limit)) = plan.founder_group().zip(plan.founders_cap) {
-            let active = match active_founders.entry(group.to_owned()) {
+        let spots = if let Some((founders_id, limit)) = plan.founder_group().zip(plan.founders_cap)
+        {
+            let active = match active_founders.entry(founders_id.to_owned()) {
                 std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    *entry.insert(db::founders_active(db, group).await?)
+                    *entry.insert(db::founders_active(db, founders_id).await?)
                 }
             };
             Some(u64::from(limit).saturating_sub(active))
