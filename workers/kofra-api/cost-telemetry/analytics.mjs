@@ -148,6 +148,11 @@ function r2Operations({ dimensions: { actionType, storageClass }, sum }) {
 	else if (CLASS_B.has(actionType)) usage[prefix + 'ClassB'] = requests;
 	else usage.r2UnclassifiedRequests = requests;
 	if (infrequent) usage.r2InfrequentRetrievalGb = amount(sum.responseBytes) / 1e9;
+	if (actionType === 'GetObject') {
+		usage[prefix + 'GetRequests'] = requests;
+		if (sum.responseBytes == null) usage.r2GetVolumeMissing = requests;
+		else usage[prefix + 'GetResponseBytes'] = amount(sum.responseBytes);
+	}
 	return usage;
 }
 
@@ -267,6 +272,7 @@ export function normalize(response, dataset, scope) {
 	if (!Array.isArray(rows) || rows.length >= ROW_LIMIT) throw new Error('analytics coverage');
 
 	const result = { account: {}, resources: {}, maxSampleInterval: null, rowCount: rows.length };
+	if (dataset === datasets.r2Operations) result.getObjectVolumesIncluded = true;
 	for (const row of rows) {
 		const dimensions = row.dimensions;
 		const valid = dataset.dimension

@@ -3,6 +3,44 @@ import prices from './prices.json' with { type: 'json' };
 const capacitiesTb = [1, 10, 50, 100];
 const MIN_READ_SAMPLES = 30;
 
+const rateUsd = (key) => prices.rates[key].usd / prices.rates[key].per;
+
+export function r2ReadRates(usage, covered) {
+	const egressUsdPerGb = prices.r2InternetEgressUsdPerGb;
+	const assumedBytesPerGet = 16 * 1024 * 1024;
+	const classBRequestsPerGb = 1e9 / assumedBytesPerGet;
+	const modeled = {
+		basis: 'modeled',
+		storageClass: 'Standard',
+		assumedBytesPerGet,
+		classBRequestsPerGb,
+		egressUsdPerGb,
+		usdPerGb: classBRequestsPerGb * rateUsd('r2StandardClassB') + egressUsdPerGb,
+		confidence95: null
+	};
+	const standardRequests = usage.r2StandardGetRequests ?? 0;
+	const infrequentRequests = usage.r2InfrequentGetRequests ?? 0;
+	const standardGb = (usage.r2StandardGetResponseBytes ?? 0) / 1e9;
+	const infrequentGb = (usage.r2InfrequentGetResponseBytes ?? 0) / 1e9;
+	const responseGb = standardGb + infrequentGb;
+	const measured =
+		covered && !usage.r2GetVolumeMissing && responseGb > 0
+			? {
+					basis: 'measured_usage_at_list_rates',
+					getObjectRequests: standardRequests + infrequentRequests,
+					responseGb,
+					usdPerGb:
+						(standardRequests * rateUsd('r2StandardClassB') +
+							infrequentRequests * rateUsd('r2InfrequentClassB') +
+							infrequentGb * rateUsd('r2InfrequentRetrievalGb')) /
+							responseGb +
+						egressUsdPerGb,
+					confidence95: null
+				}
+			: null;
+	return { modeled, measured };
+}
+
 export function storageUnitRates(logicalTbMonths, variableUsd, storageBackend, planetScale) {
 	const workersSubscription = prices.workersBaseUsdPerMonth;
 	const fixed =

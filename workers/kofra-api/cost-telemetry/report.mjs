@@ -1,5 +1,5 @@
 import { addUsage, datasets } from './analytics.mjs';
-import { readWorkerRate, storageUnitRates } from './unit-costs.mjs';
+import { r2ReadRates, readWorkerRate, storageUnitRates } from './unit-costs.mjs';
 import prices from './prices.json' with { type: 'json' };
 
 const DAY_MS = 86_400_000;
@@ -197,6 +197,14 @@ export function buildReport({
 	const readSample = scope.downloadReadSample;
 	const readDayInPeriod =
 		readSample && readSample.observedOn >= bounds[0] && readSample.observedOn < bounds[1];
+	const r2ReadUsage = {};
+	addUsage(r2ReadUsage, totals.cache ?? {});
+	addUsage(r2ReadUsage, totals.safety ?? {});
+	const r2ReadCoverage =
+		ready('r2Operations') &&
+		parsedRows
+			.filter(({ dataset }) => dataset === 'r2Operations')
+			.every(({ usage }) => usage.getObjectVolumesIncluded === true);
 	const infrastructureListUsd =
 		storageUsd === null || activityUsd === null
 			? null
@@ -251,6 +259,7 @@ export function buildReport({
 		downloads: {
 			sampledResponseGb: downloadedGb,
 			responseSamplePoints: downloadSamplePoints,
+			r2ReadRates: r2ReadRates(r2ReadUsage, r2ReadCoverage),
 			readWorkerRate: readWorkerRate(readDayInPeriod ? readSample : null)
 		},
 		workspaceCoverage: {

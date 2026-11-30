@@ -150,7 +150,11 @@ test('normalizes recorded analytics by role and refuses truncated or partial env
 	assert.equal(measured.d1.account.d1RowsRead, 20000);
 	assert.deepEqual(measured.r2Operations.resources, {
 		safety: { r2StandardClassA: 2000 },
-		cache: { r2StandardClassB: 3000 }
+		cache: {
+			r2StandardClassB: 3000,
+			r2StandardGetRequests: 3000,
+			r2StandardGetResponseBytes: 10000000000
+		}
 	});
 	assert.equal(measured.r2Storage.resources.safety.r2StandardGbMonth, 20);
 	assert.equal(measured.queues.resources.storage.queueOperations, 1500);
@@ -334,6 +338,18 @@ test('reports marginal and list costs and allocates only covered storage', async
 	const { storageRates, downloads } = report;
 	assert.equal(downloads.sampledResponseGb, 8);
 	assert.equal(downloads.responseSamplePoints, 160);
+	assert.deepEqual(downloads.r2ReadRates.modeled, {
+		basis: 'modeled',
+		storageClass: 'Standard',
+		assumedBytesPerGet: 16777216,
+		classBRequestsPerGb: 1e9 / 16777216,
+		egressUsdPerGb: 0,
+		usdPerGb: (1e9 / 16777216) * 0.00000036,
+		confidence95: null
+	});
+	assert.equal(downloads.r2ReadRates.measured.getObjectRequests, 6000);
+	assert.equal(downloads.r2ReadRates.measured.responseGb, 20);
+	assert.ok(Math.abs(downloads.r2ReadRates.measured.usdPerGb - 0.000108) < 1e-12);
 	assert.deepEqual(downloads.readWorkerRate, { usdPerGb: null, confidence95: null, sampleSize: 0 });
 	assert.equal(storageRates.basis.logicalStorageSource, 'workspace_samples');
 	assert.equal(storageRates.fixedMonthlyUsd.total, 35);
@@ -356,6 +372,15 @@ test('reports marginal and list costs and allocates only covered storage', async
 	sql.prepare("DELETE FROM cost_analytics_days WHERE dataset IN ('analytics', 'hyperdrive')").run();
 	const withoutUnbilled = await (await serveCostReport(new Request(reportPath), env, now)).json();
 	assert.equal(withoutUnbilled.listUsd.activity, report.listUsd.activity);
+	sql
+		.prepare(
+			`UPDATE cost_analytics_days SET usage = json_remove(usage, '$.getObjectVolumesIncluded')
+		WHERE dataset = 'r2Operations' AND day = ?`
+		)
+		.run(first);
+	const legacy = await (await serveCostReport(new Request(reportPath), env, now)).json();
+	assert.equal(legacy.downloads.r2ReadRates.measured, null);
+	assert.equal(legacy.listUsd.activity, report.listUsd.activity);
 	sql.prepare('DELETE FROM cost_workspace_coverage WHERE day = ?').run(second);
 	sql.prepare("DELETE FROM cost_analytics_days WHERE day = ? AND dataset = 'queues'").run(second);
 	const incomplete = await (

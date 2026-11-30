@@ -77,6 +77,14 @@ capacity and retain the observed R2-to-logical storage ratio. Cache occupancy,
 pinned copies and database plan changes can change the actual rates. Other
 provider storage charges remain visible as separate report lines.
 
+The modeled Standard R2 read rate is about $0.00002146 per decimal GB at one
+Class B `GetObject` per 16 MiB of payload and zero internet egress cost. Smaller
+responses raise the operation cost per GB. The confidence range is unmeasured.
+Once covered R2 analytics have positive `GetObject` response bytes, the same
+collector reports the list-rate cost per GB returned by R2 from observed
+operation and response totals. It includes Infrequent Access retrieval charges
+where applicable. Provider reads may include internal traffic.
+
 Daily Analytics Engine data is sampled successful GET response length. It may
 include list responses or bytes promised before a disconnect. A download
 Worker price requires paired observations of completed object GETs from
@@ -85,8 +93,8 @@ total GET CPU milliseconds (including read fan-out CPU) and billed GET requests.
 Exclude PUT, multipart, queue and scheduled handlers. At least 30 independent
 samples from within the report period are required. The ratio uses paired list
 cost and body-byte totals and reports an approximate 95% confidence range.
-The price covers GET Worker requests and CPU. R2 operations and any other
-read-side charges require separately attributed measurements.
+The Worker estimate covers GET requests and CPU. R2 operations and Worker
+observations describe different parts of the request path.
 
 ## Enable through a reviewed release
 
