@@ -15,7 +15,7 @@ pub(super) struct UnitCosts {
 }
 
 impl UnitCosts {
-    pub fn permits(&self, products: &[Product], download_multiple: u64) -> bool {
+    pub fn permits(&self, products: &[Product], download_multiple: u64, overage_usd: f64) -> bool {
         (50.0..100.0).contains(&self.margin_floor_pct)
             && [
                 self.cost_fixed_monthly_usd,
@@ -25,6 +25,8 @@ impl UnitCosts {
             ]
             .into_iter()
             .all(|value| (0.0..=1_000_000_000.0).contains(&value))
+            && self.cost_download_per_gb_usd * 100.0
+                <= overage_usd * (100.0 - self.margin_floor_pct)
             && products
                 .iter()
                 .all(|product| product.meets_margin(self, download_multiple))
@@ -43,29 +45,50 @@ impl UnitCosts {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn rejects_below_floor_first_term_founders_and_payg_quotes() {
-        let mut policy = super::super::tests::test_policy();
-        policy.costs.cost_fixed_monthly_usd = 0.20;
+    fn rejects_underpriced_fixed_block_overage_even_when_the_block_meets_margin() {
+        let policy = super::super::tests::test_policy();
+        let vault = &policy.plans[1..];
         assert!(
             policy
                 .costs
-                .permits(&policy.plans, policy.download_multiple)
+                .permits(vault, policy.download_multiple, policy.price_extra_per_gb)
         );
+        let underpriced = policy.costs.cost_download_per_gb_usd * 1.5;
+        assert!(
+            !policy
+                .costs
+                .permits(vault, policy.download_multiple, underpriced)
+        );
+    }
+
+    #[test]
+    fn rejects_below_floor_first_term_founders_and_payg_quotes() {
+        let mut policy = super::super::tests::test_policy();
+        policy.costs.cost_fixed_monthly_usd = 0.20;
+        assert!(policy.costs.permits(
+            &policy.plans,
+            policy.download_multiple,
+            policy.price_extra_per_gb
+        ));
         // $3.00/month applies to all 36 months. It exceeds half of the first
         // Founders payment, but the same cost fits half of the renewal price.
         policy.costs.cost_fixed_monthly_usd = 3.00;
         let vault = &policy.plans[1..];
-        assert!(!policy.costs.permits(vault, policy.download_multiple));
         assert!(
             !policy
                 .costs
-                .permits(&policy.plans[..1], policy.download_multiple)
+                .permits(vault, policy.download_multiple, policy.price_extra_per_gb)
         );
+        assert!(!policy.costs.permits(
+            &policy.plans[..1],
+            policy.download_multiple,
+            policy.price_extra_per_gb
+        ));
         policy.costs.margin_floor_pct = 49.0;
-        assert!(
-            !policy
-                .costs
-                .permits(&policy.plans, policy.download_multiple)
-        );
+        assert!(!policy.costs.permits(
+            &policy.plans,
+            policy.download_multiple,
+            policy.price_extra_per_gb
+        ));
     }
 }

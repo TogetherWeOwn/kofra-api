@@ -54,10 +54,11 @@ impl Policy {
         {
             return Err(Fault::BadConfig("KOFRA_BILLING_POLICY"));
         }
-        if !policy
-            .costs
-            .permits(&policy.plans, policy.download_multiple)
-        {
+        if !policy.costs.permits(
+            &policy.plans,
+            policy.download_multiple,
+            policy.price_extra_per_gb,
+        ) {
             return Err(Fault::BadConfig("MARGIN_FLOOR_PCT or unit costs"));
         }
         match variable(env, "BILLING_DATA_DELETE_ENABLED").as_deref() {
