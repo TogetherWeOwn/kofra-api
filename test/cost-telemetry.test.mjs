@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { datasets, normalize, parseScope } from '../workers/kofra-api/cost-telemetry/analytics.mjs';
+import {
+	datasets,
+	measure,
+	normalize,
+	parseScope
+} from '../workers/kofra-api/cost-telemetry/analytics.mjs';
 import { collect, serveCostReport } from '../workers/kofra-api/cost-telemetry/runtime.mjs';
 
 const fixtures = JSON.parse(
@@ -12,6 +17,7 @@ const tag = (digit) => digit.repeat(32);
 const scope = {
 	accountId: tag('a'),
 	apiWorker: 'fixture-api',
+	consoleWorker: 'fixture-console',
 	storageWorker: 'fixture-storage',
 	databaseId: '11111111-1111-1111-1111-111111111111',
 	safetyBucket: 'fixture-safety',
@@ -36,6 +42,7 @@ function setup(t) {
 		.sort()) {
 		sql.exec(readFileSync(`migrations/${file}`, 'utf8'));
 	}
+	sql.exec(readFileSync('migrations/pending/cost-telemetry/0007_cost_telemetry.sql', 'utf8'));
 	const db = {
 		prepare: (statement) => ({
 			bind: (...params) => {
@@ -70,20 +77,20 @@ function setup(t) {
 	};
 }
 
-function cloudflare(env, unavailable = () => false) {
+function cloudflare(env, outcome = () => null) {
 	return async (url, options) => {
 		assert.equal(url, 'https://api.cloudflare.com/client/v4/graphql');
-		assert.equal(options.redirect, 'error');
+		assert.equal(options.redirect, 'manual');
 		assert.equal(options.headers.Authorization, 'Bearer ' + env.COST_TELEMETRY_ANALYTICS_TOKEN);
 		const { query, variables } = JSON.parse(options.body);
 		assert.equal(variables.account, scope.accountId);
 		const key = Object.keys(datasets).find((name) => query.includes(datasets[name].name + '('));
 		assert.ok(key, query);
-		return Response.json(
-			unavailable(key, variables.day)
-				? { ...fixtures[key], errors: [{ message: 'provider error' }] }
-				: fixtures[key]
-		);
+		const result = outcome(key, variables.day);
+		if (result === 'empty')
+			return Response.json({ data: { viewer: { accounts: [{ usage: [] }] } } });
+		if (result) return Response.json({ ...fixtures[key], errors: [{ message: 'provider error' }] });
+		return Response.json(fixtures[key]);
 	};
 }
 
@@ -123,6 +130,8 @@ test('normalizes recorded analytics by role and refuses truncated or partial env
 		fetchInvocations: 17
 	});
 	assert.equal(measured.workers.maxSampleInterval, 10);
+	assert.equal(measured.workers.resources.console.workerRequests, 30);
+	assert.equal(measured.workers.resources.console.workerCpuMs, 200);
 	assert.equal(measured.d1.resources.api.d1RowsRead, 12000);
 	assert.equal(measured.d1.account.d1RowsRead, 20000);
 	assert.deepEqual(measured.r2Operations.resources, {
@@ -149,8 +158,23 @@ test('normalizes recorded analytics by role and refuses truncated or partial env
 	);
 });
 
+test('refuses a provider redirect without resending the token', async () => {
+	let calls = 0;
+	await assert.rejects(
+		measure(datasets.workers, scope, 'fixture', second, (_url, options) => {
+			calls++;
+			assert.equal(options.redirect, 'manual');
+			return Response.redirect('https://redirect.example.com');
+		}),
+		/analytics HTTP/
+	);
+	assert.equal(calls, 1);
+});
+
 test('retries missing days without duplicating totals or erasing previous snapshots', async (t) => {
 	const { sql, env } = setup(t);
+	let clock = now;
+	t.mock.method(Date, 'now', () => clock);
 	t.mock.method(console, 'error', () => {});
 	await collect(
 		now,
@@ -165,10 +189,16 @@ test('retries missing days without duplicating totals or erasing previous snapsh
 		.get(second);
 	await collect(now + 3_600_000, env, cloudflare(env));
 	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 33);
+	clock += 10;
 	await collect(
 		now,
 		env,
 		cloudflare(env, (key) => key === 'workers')
+	);
+	await collect(
+		now,
+		env,
+		cloudflare(env, (key) => (key === 'workers' ? 'empty' : null))
 	);
 	assert.deepEqual(
 		sql
@@ -179,6 +209,59 @@ test('retries missing days without duplicating totals or erasing previous snapsh
 		original
 	);
 	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 33);
+});
+
+test('workspace sample batches converge on duplicate cursors and an empty population', async (t) => {
+	const { sql, env } = setup(t);
+	const sampleSql = (file) =>
+		readFileSync(
+			new URL(`../workers/kofra-api/src/cost_samples/${file}.sql`, import.meta.url),
+			'utf8'
+		);
+	const insert = env.DB.prepare(sampleSql('insert'));
+	const advance = env.DB.prepare(sampleSql('advance'));
+	const applyPage = (day, cursor, last, createdAt, samples, finished) => {
+		const sizes = Object.values(samples);
+		return env.DB.batch([
+			insert.bind(day, now, JSON.stringify(samples), cursor),
+			advance.bind(
+				day,
+				last,
+				createdAt,
+				sizes.length,
+				sizes.length,
+				sizes.reduce((sum, bytes) => sum + bytes, 0),
+				finished,
+				cursor
+			)
+		]);
+	};
+	sql.exec(`INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES
+		('ws_fixture', 't_fixture', 'active', 15), ('ws_other', 't_other', 'active', 15)`);
+
+	await applyPage(first, '', 'ws_fixture', 15, { ws_fixture: 12 }, 0);
+	await applyPage(first, '', 'ws_fixture', 15, { ws_fixture: 120 }, 0);
+	await applyPage(first, 'ws_fixture', 'ws_other', 15, { ws_other: 18 }, 1);
+	await applyPage(first, 'ws_fixture', 'ws_other', 15, { ws_other: 180 }, 1);
+	await applyPage(second, '', '', 0, {}, 1);
+	await applyPage(second, '', '', 0, {}, 1);
+
+	const coverage = sql
+		.prepare(
+			'SELECT expected, observed, stored_bytes, complete FROM cost_workspace_coverage ORDER BY day'
+		)
+		.all();
+	assert.deepEqual(coverage.map(Object.values), [
+		[2, 2, 30, 1],
+		[0, 0, 0, 1]
+	]);
+	assert.deepEqual(
+		sql
+			.prepare('SELECT stored_bytes FROM cost_workspace_days ORDER BY workspace_id')
+			.all()
+			.map(Object.values),
+		[[12], [18]]
+	);
 });
 
 test('reports marginal and list costs and allocates only covered storage', async (t) => {

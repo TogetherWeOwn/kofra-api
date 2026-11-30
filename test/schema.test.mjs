@@ -60,10 +60,7 @@ test('the migrations apply in order on an empty database', () => {
 		'api_members',
 		'api_rate_limits',
 		'api_tokens',
-		'api_workspaces',
-		'cost_analytics_days',
-		'cost_workspace_coverage',
-		'cost_workspace_days'
+		'api_workspaces'
 	]);
 });
 

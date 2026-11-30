@@ -41,6 +41,7 @@ export function parseScope(raw) {
 	const {
 		accountId,
 		apiWorker,
+		consoleWorker,
 		storageWorker,
 		databaseId,
 		safetyBucket,
@@ -62,10 +63,10 @@ export function parseScope(raw) {
 		!fits(accountId, id) ||
 		!fits(databaseId, uuid) ||
 		!fits(permitGate, id) ||
-		![apiWorker, storageWorker, safetyBucket, cacheBucket, analyticsDataset].every((value) =>
-			fits(value, name)
+		![apiWorker, consoleWorker, storageWorker, safetyBucket, cacheBucket, analyticsDataset].every(
+			(value) => fits(value, name)
 		) ||
-		apiWorker === storageWorker ||
+		new Set([apiWorker, consoleWorker, storageWorker]).size !== 3 ||
 		safetyBucket === cacheBucket ||
 		!distinctIds(queues, 64) ||
 		!distinctIds(hyperdrive, 2) ||
@@ -81,8 +82,11 @@ export function parseScope(raw) {
 
 const api = (matches) => (matches ? 'api' : null);
 const storage = (matches) => (matches ? 'storage' : null);
-const workerRole = (d, s) =>
-	d.scriptName === s.apiWorker ? 'api' : storage(d.scriptName === s.storageWorker);
+function workerRole({ scriptName }, scope) {
+	if (scriptName === scope.apiWorker) return 'api';
+	if (scriptName === scope.consoleWorker) return 'console';
+	return storage(scriptName === scope.storageWorker);
+}
 const bucketRole = (d, s) =>
 	d.bucketName === s.safetyBucket ? 'safety' : d.bucketName === s.cacheBucket ? 'cache' : null;
 const databaseRole = (d, s) => api(d.databaseId === s.databaseId);
@@ -238,11 +242,17 @@ export function normalize(response, dataset, scope) {
 	const rows = accounts[0]?.usage;
 	if (!Array.isArray(rows) || rows.length >= ROW_LIMIT) throw new Error('analytics coverage');
 
-	const result = { account: {}, resources: {}, maxSampleInterval: null };
+	const result = { account: {}, resources: {}, maxSampleInterval: null, rowCount: rows.length };
 	for (const row of rows) {
 		const dimensions = row.dimensions;
-		const group = dataset.dimension.split(' ').map((field) => dimensions[field]);
-		if (!group.every((value) => typeof value === 'string')) throw new Error('analytics dimension');
+		const valid = dataset.dimension
+			.split(' ')
+			.every(
+				(field) =>
+					typeof dimensions[field] === 'string' ||
+					(field === 'storageClass' && dimensions[field] === null)
+			);
+		if (!valid) throw new Error('analytics dimension');
 		const role = dataset.role(dimensions, scope);
 		const usage = dataset.usage(row);
 		// The API Worker is reached through service bindings. Standard
@@ -278,7 +288,7 @@ export async function measure(dataset, scope, token, day, fetcher = fetch) {
 		method: 'POST',
 		headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
 		body: JSON.stringify({ query, variables: { account: scope.accountId, day } }),
-		redirect: 'error',
+		redirect: 'manual',
 		signal: AbortSignal.timeout(15_000)
 	});
 	if (!response.ok) throw new Error('analytics HTTP');

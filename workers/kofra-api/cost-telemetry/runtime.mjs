@@ -2,10 +2,12 @@ import { datasets, measure, parseScope } from './analytics.mjs';
 import { buildReport } from './report.mjs';
 
 const DAY_MS = 86_400_000;
-const UPSERT = `INSERT INTO cost_analytics_days (day, dataset, observed_at, usage)
-	VALUES (?1, ?2, ?3, ?4)
-	ON CONFLICT(day, dataset) DO UPDATE SET observed_at = excluded.observed_at, usage = excluded.usage
-	WHERE excluded.observed_at > cost_analytics_days.observed_at`;
+const UPSERT = `INSERT INTO cost_analytics_days (day, dataset, observed_at, row_count, usage)
+	VALUES (?1, ?2, ?3, ?4, ?5)
+	ON CONFLICT(day, dataset) DO UPDATE SET
+		observed_at = excluded.observed_at, row_count = excluded.row_count, usage = excluded.usage
+	WHERE excluded.observed_at > cost_analytics_days.observed_at
+	  AND (excluded.row_count > 0 OR cost_analytics_days.row_count = 0)`;
 
 export const utcDay = (ms) => new Date(ms).toISOString().slice(0, 10);
 export const enabled = (env) => env.COST_TELEMETRY_ENABLED === 'true';
@@ -25,7 +27,10 @@ async function collectDay(db, scope, token, day, refresh, fetcher) {
 			pending.slice(start, start + 3).map(async ([key, dataset]) => {
 				try {
 					const usage = await measure(dataset, scope, token, day, fetcher);
-					await db.prepare(UPSERT).bind(day, key, observedAt, JSON.stringify(usage)).run();
+					await db
+						.prepare(UPSERT)
+						.bind(day, key, observedAt, usage.rowCount, JSON.stringify(usage))
+						.run();
 				} catch {
 					console.error('cost telemetry: dataset unavailable', key);
 				}

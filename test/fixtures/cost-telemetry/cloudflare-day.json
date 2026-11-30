@@ -69,6 +69,19 @@
 								"avg": {
 									"sampleInterval": 100
 								}
+							},
+							{
+								"dimensions": {
+									"scriptName": "fixture-console",
+									"eventType": "fetch"
+								},
+								"sum": {
+									"requests": 30,
+									"cpuTimeUs": 200000
+								},
+								"avg": {
+									"sampleInterval": 1
+								}
 							}
 						]
 					}
@@ -167,7 +180,7 @@
 								"dimensions": {
 									"bucketName": "fixture-cache",
 									"actionType": "DeleteObject",
-									"storageClass": ""
+									"storageClass": null
 								},
 								"sum": {
 									"requests": 3000,

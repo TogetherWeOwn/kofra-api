@@ -7,7 +7,7 @@ named service entry point, `CostTelemetry`, with no route or deployed caller.
 
 ## Inputs
 
-- Worker requests and CPU by script and event type. The report identifies cron
+- API, console and storage Worker requests and CPU by script and event type. The report identifies cron
   invocations and their CPU separately. The API's service-binding fetches
   contribute CPU. The request estimate counts storage Worker fetch invocations,
   which include internal traffic that analytics cannot split out.
@@ -20,7 +20,7 @@ named service entry point, `CostTelemetry`, with no route or deployed caller.
 
 The collector retries missing results for the last three UTC days and refreshes
 the previous two each morning. Each successful dataset replaces its own daily
-snapshot. A failed refresh preserves the earlier result. A new install can
+snapshot. A failed refresh or empty replacement preserves earlier observations. A new install can
 build daily coverage from the most recent three days. The report distinguishes
 unobserved days and measured zeros, and reports available sampling intervals.
 The collector stores resource roles and quantities. It keeps provider names,
@@ -65,26 +65,29 @@ minimum duration can leave a unit cost unset.
 
 ## Enable through a reviewed release
 
-1. Apply the D1 migration through the protected schema release and rehearse
-   rollback before enabling collection.
+1. The telemetry migration stays in `migrations/pending/cost-telemetry/` so
+   flag-off releases can continue without it. Plan a separate reviewed schema
+   release with a backup, isolated restore and rollback rehearsal. Verify the
+   migration on the target database before enabling collection.
 2. Supply a dedicated account-scoped Analytics Read token as
    `COST_TELEMETRY_ANALYTICS_TOKEN`. Populate the private
    `COST_TELEMETRY_SCOPE` JSON with the following fields.
 
-   | Fields                           | Value                                                                                              |
-   | -------------------------------- | -------------------------------------------------------------------------------------------------- |
-   | `accountId`                      | Cloudflare account for the metered resources                                                       |
-   | `apiWorker`, `storageWorker`     | Exact deployed script names                                                                        |
-   | `databaseId`                     | API D1 database ID                                                                                 |
-   | `safetyBucket`, `cacheBucket`    | Exact R2 bucket names                                                                              |
-   | `queues`, `permitGate`           | Queue ID array including the dead-letter queue, and the Durable Object namespace ID                |
-   | `analyticsDataset`, `hyperdrive` | Analytics Engine dataset name and array of Hyperdrive config IDs                                   |
-   | `planetScaleUsdPerMonth`         | Monthly plan price in USD                                                                          |
-   | `managedStorageCoversScope`      | Optional Boolean, set only with evidence that the measured buckets cover this workspace population |
+   | Fields                                        | Value                                                                                              |
+   | --------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+   | `accountId`                                   | Cloudflare account for the metered resources                                                       |
+   | `apiWorker`, `consoleWorker`, `storageWorker` | Exact deployed script names                                                                        |
+   | `databaseId`                                  | API D1 database ID                                                                                 |
+   | `safetyBucket`, `cacheBucket`                 | Exact R2 bucket names                                                                              |
+   | `queues`, `permitGate`                        | Queue ID array including the dead-letter queue, and the Durable Object namespace ID                |
+   | `analyticsDataset`, `hyperdrive`              | Analytics Engine dataset name and array of Hyperdrive config IDs                                   |
+   | `planetScaleUsdPerMonth`                      | Monthly plan price in USD                                                                          |
+   | `managedStorageCoversScope`                   | Optional Boolean, set only with evidence that the measured buckets cover this workspace population |
 
-3. Add the private binding only to the authorized caller. Validate reachability,
-   per-source coverage, the plan price and the Analytics Read token in staging, then
-   run and reconcile the first collection against the provider totals after an
-   authorized production enable.
+3. Name and authorize the caller before adding its private binding. In staging,
+   exercise the actual collector query for all 11 datasets with the configured
+   Analytics Read token. Verify report reachability, coverage and the plan price.
+   Reconcile the first collection against the provider totals after an authorized
+   production enable.
 4. Disable the flag to stop reads and collection. Retain the D1 snapshots for
    the rollback period. Verify that the caller receives 404 with the flag off.

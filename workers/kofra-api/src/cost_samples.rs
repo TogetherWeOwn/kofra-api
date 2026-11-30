@@ -15,25 +15,8 @@ const PAGE_SIZE: usize = 8;
 
 // The data and its cursor advance in one transaction. Both statements compare
 // the cursor, so two cron invocations that fetched the same page only count it once.
-const INSERT_SAMPLES: &str =
-    "INSERT INTO cost_workspace_days (day, workspace_id, observed_at, stored_bytes)
-    SELECT ?1, samples.key, ?2, samples.value FROM json_each(?3) AS samples
-    WHERE COALESCE((SELECT last_workspace FROM cost_workspace_coverage WHERE day = ?1), '') = ?4
-      AND NOT EXISTS (SELECT 1 FROM cost_workspace_coverage WHERE day = ?1 AND finished = 1)";
-const ADVANCE: &str = "INSERT INTO cost_workspace_coverage
-    (day, last_workspace, last_created_at, expected, observed, stored_bytes, finished, complete)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7 AND ?4 = ?5)
-    ON CONFLICT(day) DO UPDATE SET
-        last_workspace = excluded.last_workspace,
-        last_created_at = excluded.last_created_at,
-        expected = cost_workspace_coverage.expected + excluded.expected,
-        observed = cost_workspace_coverage.observed + excluded.observed,
-        stored_bytes = cost_workspace_coverage.stored_bytes + excluded.stored_bytes,
-        finished = excluded.finished,
-        complete = excluded.finished
-            AND cost_workspace_coverage.expected + excluded.expected
-                = cost_workspace_coverage.observed + excluded.observed
-    WHERE cost_workspace_coverage.last_workspace = ?8 AND cost_workspace_coverage.finished = 0";
+const INSERT_SAMPLES: &str = include_str!("cost_samples/insert.sql");
+const ADVANCE: &str = include_str!("cost_samples/advance.sql");
 
 pub fn sample_cutoff(scheduled: u64, now: u64) -> Option<u64> {
     let midnight = scheduled - scheduled % DAY_MS;

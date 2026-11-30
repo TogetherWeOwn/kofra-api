@@ -4,6 +4,7 @@ CREATE TABLE cost_analytics_days (
   day          TEXT NOT NULL,
   dataset      TEXT NOT NULL,
   observed_at  INTEGER NOT NULL,
+  row_count    INTEGER NOT NULL CHECK (row_count >= 0),
   usage        TEXT NOT NULL CHECK (json_valid(usage) AND json_type(usage) = 'object'),
   PRIMARY KEY (day, dataset)
 ) STRICT, WITHOUT ROWID;
