@@ -98,10 +98,10 @@ observations describe different parts of the request path.
 
 ## Pricing calculator
 
-Run the diagnostic with the current measured-cost fixture and example rates:
+Run the diagnostic with synthetic cost inputs and example rates:
 
 ```sh
-node scripts/pricing-calc.mjs test/fixtures/pricing/example-catalog.json test/fixtures/pricing/current-costs.json
+node scripts/pricing-calc.mjs test/fixtures/pricing/example-catalog.json test/fixtures/pricing/example-costs.json
 ```
 
 Supply the catalog and cost inputs as JSON files using the same fields as the billing release. Set
@@ -117,9 +117,9 @@ the marginal unit rate. Prepaid validation checks both the first payment and ren
 for each priced term. The release refuses missing costs, quotes that miss
 `MARGIN_FLOOR_PCT` and an overage rate that misses the same floor.
 
-The current fixture includes fixed costs of $44.41 per month and variable storage costs
-of $1.1283 per TB-month. Ingest and downloads have pending measurements. The calculator
-shows known subtotals and leaves incomplete margins unmeasured.
+Supply measured costs from a private input file. The example fixture omits ingest and
+download costs to demonstrate how the calculator shows known subtotals and leaves
+incomplete margins unmeasured.
 
 ## Owner spend alert
 

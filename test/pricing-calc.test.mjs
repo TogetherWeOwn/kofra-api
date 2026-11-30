@@ -6,7 +6,7 @@ import { approvedCatalog, billingConfig } from '../tools/release/billing.mjs';
 import { costPolicy, marginRows, validateMargins } from '../tools/release/pricing.mjs';
 
 const catalogFile = 'test/fixtures/pricing/example-catalog.json';
-const costsFile = 'test/fixtures/pricing/current-costs.json';
+const costsFile = 'test/fixtures/pricing/example-costs.json';
 const rawCatalog = readFileSync(catalogFile, 'utf8');
 const catalog = approvedCatalog(rawCatalog);
 const costs = {
@@ -64,7 +64,7 @@ test('billing release refuses to start with unmeasured or below-floor inputs', (
 		/Missing COST_INGEST/
 	);
 	assert.throws(
-		() => billingConfig('staging', { ...env, COST_FIXED_MONTHLY_USD: '44.41' }),
+		() => billingConfig('staging', { ...env, COST_FIXED_MONTHLY_USD: '20.00' }),
 		/Billing margin cannot be met/
 	);
 });
@@ -82,7 +82,7 @@ test('allows large capacities and rejects decreasing discounts on longer terms',
 	);
 });
 
-test('calculator reports current lower bounds and missing costs at all four capacities', () => {
+test('calculator reports known cost lower bounds and missing costs at all four capacities', () => {
 	const output = execFileSync(
 		process.execPath,
 		['scripts/pricing-calc.mjs', catalogFile, costsFile],
@@ -90,8 +90,8 @@ test('calculator reports current lower bounds and missing costs at all four capa
 			encoding: 'utf8'
 		}
 	);
-	assert.match(output, /Fixed cost: \$44\.41\/month/);
-	assert.match(output, /Variable cost: \$1\.1283\/TB-month/);
+	assert.match(output, /Fixed cost: \$20\/month/);
+	assert.match(output, /Variable cost: \$1\.25\/TB-month/);
 	assert.match(output, /download cost unmeasured/);
 	assert.match(output, /ingest cost unmeasured/);
 	assert.match(output, /list prices as of 2026-11-30/);
@@ -100,7 +100,7 @@ test('calculator reports current lower bounds and missing costs at all four capa
 		assert.ok(output.includes(`| storage | ${size} | 1 | PAYG |`));
 	assert.ok(
 		output.includes(
-			'| storage | 1 | 1 | PAYG | $6.00 | known $45.54 | unmeasured | below on known costs |'
+			'| storage | 1 | 1 | PAYG | $6.00 | known $21.25 | unmeasured | below on known costs |'
 		)
 	);
 });
