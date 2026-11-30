@@ -310,16 +310,31 @@ test('invite, sign-up, verification, workspace, API, two-step and recovery', asy
 		assert.ok(typeof me.csrf === 'string' && me.csrf.length > 0, 'a CSRF token');
 	});
 
+	await t.test('a newly provisioned workspace serves the signed-in overview reads', async () => {
+		const ws = me.workspaces[0].id;
+		const cs = assertion(ws, me.user.id, me.session.id);
+		const [account, usage, buckets, keys] = await Promise.all(
+			['account', 'usage', 'buckets?limit=200', 'keys?limit=200'].map((route) =>
+				call('GET', `/v1/${route}`, { token: cs })
+			)
+		);
+		assert.equal(account.status, 200, `account: ${account.json?.code}`);
+		assert.equal(account.json.id, ws);
+		assert.equal(account.json.state, 'active');
+		assert.equal(usage.status, 200, `usage: ${usage.json?.code}`);
+		assert.equal(usage.json.stored_bytes, 0);
+		assert.equal(usage.json.object_count, 0);
+		assert.deepEqual(usage.json.open_uploads, { count: 0, limit: 0 });
+		assert.equal(buckets.status, 200, `buckets: ${buckets.json?.code}`);
+		assert.deepEqual(buckets.json.data, []);
+		assert.ok(buckets.headers.get('ratelimit'));
+		assert.equal(keys.status, 200, `keys: ${keys.json?.code}`);
+		assert.deepEqual(keys.json.data, []);
+	});
+
 	await t.test('the API answers console assertions and the tokens they make', async () => {
 		const ws = me.workspaces[0].id;
 		const cs = assertion(ws, me.user.id, me.session.id);
-		const account = await call('GET', '/v1/account', { token: cs });
-		assert.equal(account.status, 200, account.json?.code);
-		assert.equal(account.json.state, 'active');
-		const buckets = await call('GET', '/v1/buckets', { token: cs });
-		assert.equal(buckets.status, 200);
-		assert.deepEqual(buckets.json.data, []);
-		assert.ok(buckets.headers.get('ratelimit'));
 		if (!EXTERNAL) {
 			const create = await call('POST', '/v1/buckets', { token: cs, body: { name: 'photos' } });
 			assert.equal(create.status, 201, create.json?.code);

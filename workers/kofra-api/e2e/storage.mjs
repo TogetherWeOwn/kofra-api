@@ -70,6 +70,18 @@ export default {
 		}
 		if (method === 'GET' && route === '/keys') return page(tenant.key ? [tenant.key] : []);
 		if (method === 'GET' && route === '/usage') {
+			// A newly provisioned tenant has no measured usage or allowances yet.
+			if (!tenant.bucket) {
+				return json({
+					as_of_ms: 1763856000000,
+					stored_bytes: 0,
+					object_count: 0,
+					storage_limit_bytes: null,
+					upload_24h: null,
+					downloads: null,
+					open_uploads: null
+				});
+			}
 			return json({
 				as_of_ms: 1763856000000,
 				stored_bytes: 4096,
