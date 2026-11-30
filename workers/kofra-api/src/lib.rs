@@ -75,6 +75,7 @@ pub struct ApiPorts {
     idempotency: SqlIdempotency<Rc<D1Db>>,
     audit: SqlAudit<Rc<D1Db>>,
     rate: SqlRate<Rc<D1Db>>,
+    billing: Option<(Rc<D1Db>, Env)>,
     storage: StoragePlane,
     env: WorkerEnv,
 }
@@ -100,6 +101,12 @@ impl kofra_api_core::ports::Ports for ApiPorts {
     }
     fn storage(&self) -> &Self::Storage {
         &self.storage
+    }
+    async fn check_storage_write(&self, workspace: &str) -> std::result::Result<(), Problem> {
+        match &self.billing {
+            Some((db, env)) => billing::check_storage_write(env, &**db, workspace).await,
+            None => Ok(()),
+        }
     }
     fn env(&self) -> &Self::Env {
         &self.env
@@ -202,13 +209,14 @@ fn storage_plane(s: &Settings, env: &Env) -> Option<StoragePlane> {
     }
 }
 
-fn api(db: &Rc<D1Db>, s: &Settings, storage: StoragePlane) -> Api<ApiPorts> {
+fn api(db: &Rc<D1Db>, s: &Settings, storage: StoragePlane, env: &Env) -> Api<ApiPorts> {
     Api::new(
         ApiPorts {
             directory: SqlDirectory::new(Rc::clone(db)),
             idempotency: SqlIdempotency::new(Rc::clone(db)),
             audit: SqlAudit::new(Rc::clone(db)),
             rate: SqlRate::new(Rc::clone(db)),
+            billing: billing::enabled(env).then(|| (Rc::clone(db), env.clone())),
             storage,
             env: WorkerEnv,
         },
@@ -402,7 +410,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 worker::console_error!("config: no STORAGE_MGMT binding");
                 return problem("internal_error", None);
             };
-            let api = api(&db, &s, storage);
+            let api = api(&db, &s, storage, &env);
             let request = kofra_api_core::http::Request {
                 method: p.method,
                 path: p.path,

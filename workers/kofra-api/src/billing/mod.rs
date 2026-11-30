@@ -1,6 +1,9 @@
 //! The billing interface is private to the console binding. Only webhooks use
 //! Stripe's signature in place of the existing owner assertion.
+use catalog::Plan;
+
 mod actions;
+mod catalog;
 mod db;
 mod funding;
 mod lifecycle;
@@ -69,6 +72,26 @@ pub(super) fn routed(path: &str) -> bool {
     )
 }
 
+pub(super) async fn check_storage_write(
+    env: &Env,
+    db: &impl Db,
+    workspace: &str,
+) -> std::result::Result<(), kofra_api_core::problem::Problem> {
+    use kofra_api_core::problem::Problem;
+    let allowed = async {
+        let policy = policy::Policy::read(env)?;
+        let account = db::account(db, workspace).await?;
+        funding::write_allowed(account.as_ref(), &policy, now())
+    }
+    .await;
+    match allowed {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Problem::new("account_read_only")
+            .detail("A verified payment is required before issuing an upload key.")),
+        Err(_) => Err(Problem::new("service_unavailable").retry_after(5)),
+    }
+}
+
 pub(super) fn enabled(env: &Env) -> bool {
     variable(env, "BILLING_ENABLED").as_deref() == Some("true")
 }
@@ -94,77 +117,6 @@ fn nonce() -> String {
         let _ = write!(value, "{byte:02x}");
     }
     value
-}
-
-#[derive(Clone)]
-struct Plan {
-    id: String,
-    label: String,
-    setting: String,
-    interval: &'static str,
-    interval_count: u8,
-    capacity_tb: Option<u64>,
-}
-
-impl Plan {
-    fn lookup(id: &str) -> BillingResult<Self> {
-        if let Some((label, setting)) = match id {
-            "storage" => Some(("Storage", "STRIPE_PRICE_STORAGE_METERED")),
-            "team" => Some(("Team", "STRIPE_PRICE_TEAM_METERED")),
-            _ => None,
-        } {
-            return Ok(Self {
-                id: id.into(),
-                label: label.into(),
-                setting: setting.into(),
-                interval: "month",
-                interval_count: 1,
-                capacity_tb: None,
-            });
-        }
-        let (capacity, term) = id
-            .strip_prefix("block_")
-            .and_then(|value| value.split_once('_'))
-            .ok_or(Fault::Invalid)?;
-        let tb = capacity
-            .parse::<u64>()
-            .ok()
-            .filter(|tb| (1..=10_000).contains(tb) && tb.to_string() == capacity)
-            .ok_or(Fault::Invalid)?;
-        let years = match term {
-            "1y" => 1,
-            "2y" => 2,
-            "3y" => 3,
-            _ => return Err(Fault::Invalid),
-        };
-        Ok(Self {
-            id: id.into(),
-            label: format!("{tb} TB Founding Storage Block · {years}-year term"),
-            setting: format!("STRIPE_PRICE_BLOCK_{tb}_{years}Y"),
-            interval: "year",
-            interval_count: years,
-            capacity_tb: Some(tb),
-        })
-    }
-
-    fn offer<'a>(&self, policy: &'a policy::Policy) -> Option<&'a policy::Offer> {
-        let tb = self.capacity_tb?;
-        policy
-            .founding_offers
-            .iter()
-            .find(|offer| offer.capacity_tb == tb && offer.term_years == self.interval_count)
-    }
-
-    fn amount(&self, policy: &policy::Policy) -> BillingResult<f64> {
-        match self.capacity_tb {
-            None if self.id == "team" => Ok(policy.price_team_per_tb),
-            None => Ok(policy.price_storage_per_tb),
-            Some(_) => self
-                .offer(policy)
-                .map(|offer| offer.amount_usd)
-                .ok_or(Fault::Invalid),
-        }
-    }
 }
 
 fn price(env: &Env, setting: &str) -> BillingResult<String> {
@@ -251,6 +203,7 @@ pub(super) async fn handle(
         idempotency: kofra_store::api::SqlIdempotency::new(Rc::clone(db)),
         audit: kofra_store::api::SqlAudit::new(Rc::clone(db)),
         rate: kofra_store::api::SqlRate::new(Rc::clone(db)),
+        billing: None,
         storage,
         env: WorkerEnv,
     };
@@ -364,31 +317,26 @@ async fn state(
     let ready = usage::checkout_ready(storage, tenant, current.as_ref()).await;
     let configured =
         stripe_config(env).is_ok() && price(env, "STRIPE_PRICE_DOWNLOAD_OVERAGE").is_ok();
-    let mut founding = policy.founding_offers.iter().collect::<Vec<_>>();
-    founding.sort_by_key(|offer| {
-        (
-            offer.term_years != policy.founding_default_years,
-            offer.term_years,
-            offer.capacity_tb,
-        )
-    });
-    let options: Vec<_> =
-        founding
-            .into_iter()
-            .map(|offer| format!("block_{}_{}y", offer.capacity_tb, offer.term_years))
-            .chain(["storage".to_owned(), "team".to_owned()])
-            .filter_map(|id| Plan::lookup(&id).ok())
-            .filter(|plan| price(env, &plan.setting).is_ok())
-            .filter_map(|plan| {
-                plan.amount(policy).ok().map(|amount| json!({
-            "id": plan.id, "label": plan.label, "amount": amount, "interval": plan.interval,
-            "interval_count": plan.interval_count, "capacity_tb": plan.capacity_tb,
-            "first_term_amount": plan.offer(policy).and_then(|offer| offer.first_term.as_ref()).map(|first| first.amount_usd),
-            "downloads_tb": plan.capacity_tb.map(|tb| tb * policy.download_multiple),
-        }))
+    let options: Vec<_> = Plan::choices(policy)
+        .into_iter()
+        .filter(|plan| price(env, &plan.setting).is_ok())
+        .map(|plan| {
+            let interval = plan.interval();
+            let count = plan.interval_count();
+            json!({
+                "id": plan.id, "label": plan.label, "amount": plan.cents as f64 / 100.0,
+                "interval": interval, "interval_count": count, "capacity_tb": plan.capacity_tb,
+                "minimum_monthly": plan.minimum_monthly_cents.map(|cents| cents as f64 / 100.0),
+                "first_term_amount": plan.first_term.map(|first| first.cents as f64 / 100.0),
+                "downloads_tb": plan.capacity_tb.map(|tb| tb * policy.download_multiple),
             })
-            .collect();
-    let active_plan = plan.as_deref().and_then(|id| Plan::lookup(id).ok());
+        })
+        .collect();
+    let active_plan = account
+        .as_ref()
+        .filter(|_| plan.is_some())
+        .map(Plan::from_row)
+        .transpose()?;
     let capacity_status =
         funding::capacity_status(account.as_ref(), active_plan.as_ref(), policy, now())?;
     let measured = usage::display(db, storage, workspace, tenant).await?;
@@ -405,7 +353,7 @@ async fn state(
         "terms": terms,
         "actions": actions,
         "pricing": {
-            "minimum_monthly": policy.minimum_monthly, "download_multiple": policy.download_multiple,
+            "download_multiple": policy.download_multiple,
             "extra_per_gb": policy.price_extra_per_gb, "annual_auto_renew": policy.annual_auto_renew,
             "refund_window_days": policy.refund_window_days, "tax_inclusive_regions": policy.tax_inclusive_display_regions,
         },
@@ -442,9 +390,12 @@ pub(super) async fn scheduled(env: &Env, db: &D1Db, settings: &Settings) -> Bill
 mod tests {
     pub(super) fn test_policy() -> super::policy::Policy {
         serde_json::from_value(serde_json::json!({
-            "PRICE_STORAGE_PER_TB": 6, "PRICE_TEAM_PER_TB": 9, "PRICE_EXTRA_PER_GB": 0.01,
-            "DOWNLOAD_MULTIPLE": 3, "MINIMUM_MONTHLY": 1, "FOUNDING_DEFAULT_YEARS": 1, "FOUNDING_BLOCK_LIMIT": 50,
-            "FOUNDING_OFFERS": [{"capacity_tb":25,"term_years":1,"amount_usd":1200}],
+            "PRICE_EXTRA_PER_GB": 0.01, "DOWNLOAD_MULTIPLE": 3, "FOUNDING_DEFAULT_YEARS": 1,
+            "PLANS": [
+                {"id":"storage","label":"Metered test plan","monthly_cents":600,"minimum_monthly_cents":100,"terms":[{"months":1}]},
+                {"id":"vault","label":"Test vault","monthly_cents":1000,"capacity_tb":25,"founders_cap":50,
+                 "terms":[{"months":12},{"months":36,"discount_bps":2000,"first_term":{"discount_bps":2500,"coupon_id":"test_coupon"}}]}
+            ],
             "REFUND_WINDOW_DAYS": 14, "RENEWAL_REMINDER_DAYS": 30, "ANNUAL_AUTO_RENEW": true, "DUNNING_RETRY_DAYS": 14,
             "READ_ONLY_BEFORE_END_DAYS": 30, "DATA_RETENTION_AFTER_END_DAYS": 30,
             "PRICE_CHANGE_NOTICE_DAYS": 30, "DELETION_WARNING_DAYS": [7, 1],

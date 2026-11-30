@@ -109,6 +109,17 @@ pub(super) async fn create<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
     }
     // A key that can write needs a person's confirmation.
     ctx.require(confirm::create_key(body.grants.as_slice()))?;
+    if body
+        .grants
+        .as_slice()
+        .iter()
+        .any(|grant| grant.access == t::GrantInputAccess::ReadWrite)
+    {
+        ctx.api
+            .ports
+            .check_storage_write(&ctx.principal.workspace.id)
+            .await?;
+    }
     let created = ctx
         .api
         .ports
@@ -151,6 +162,17 @@ pub(super) async fn update<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
         for g in grants.as_slice() {
             ctx.principal.check_bucket(g.bucket.as_str())?;
         }
+    }
+    if body.grants().is_some_and(|grants| {
+        grants
+            .as_slice()
+            .iter()
+            .any(|grant| grant.access == t::GrantInputAccess::ReadWrite)
+    }) {
+        ctx.api
+            .ports
+            .check_storage_write(&ctx.principal.workspace.id)
+            .await?;
     }
     let k = storage
         .update_key(

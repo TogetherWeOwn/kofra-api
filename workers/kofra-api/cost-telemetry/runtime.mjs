@@ -1,5 +1,6 @@
 import { datasets, measure, measureDownloads, parseScope } from './analytics.mjs';
 import { buildReport } from './report.mjs';
+import { emailSpendAlert } from './spend-alert.mjs';
 
 const DAY_MS = 86_400_000;
 const UPSERT = `INSERT INTO cost_analytics_days (day, dataset, observed_at, row_count, usage)
@@ -75,6 +76,18 @@ export async function collect(scheduledTime, env, fetcher = fetch) {
 				).bind(cutoff),
 				env.DB.prepare('DELETE FROM cost_workspace_coverage WHERE day < ?1').bind(cutoff)
 			]);
+			if (env.SPEND_ALERT_OWNER_EMAIL) {
+				try {
+					const report = await serveCostReport(
+						new Request('https://cost.internal/internal/cost/v1/report'),
+						env,
+						scheduledTime
+					);
+					if (report.ok) await emailSpendAlert(env, await report.json());
+				} catch {
+					console.error('cost telemetry: spend alert unavailable');
+				}
+			}
 		}
 	} catch {
 		console.error('cost telemetry: collection unavailable');

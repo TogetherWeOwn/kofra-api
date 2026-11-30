@@ -147,6 +147,27 @@ pub(super) fn capacity_status(
     })
 }
 
+pub(super) fn write_allowed(
+    account: Option<&Row>,
+    policy: &Policy,
+    clock: i64,
+) -> BillingResult<bool> {
+    let Some(account) = account else {
+        return Ok(false);
+    };
+    if account.opt_text("plan_snapshot")?.is_none()
+        || account.opt_text("subscription_id")?.is_none()
+    {
+        return Ok(false);
+    }
+    Ok(capacity_status(
+        Some(account),
+        Some(&Plan::from_row(account)?),
+        policy,
+        clock,
+    )? == "paid")
+}
+
 fn within_retry(status: &str, failed: Option<i64>, days: i64, clock: i64) -> bool {
     status == "past_due"
         && failed.is_some_and(|failed| failed <= clock && clock - failed < days * 86_400)
@@ -206,9 +227,27 @@ mod tests {
     }
 
     #[test]
-    fn metered_capacity_waits_for_a_collected_first_payment() {
-        let plan = Plan::lookup("storage").unwrap();
+    fn refuses_upload_keys_until_the_subscription_has_a_verified_payment() {
         let policy = super::super::tests::test_policy();
+        let plan = Plan::find(&policy, "storage-1m").unwrap();
+        let account = |paid| {
+            Row(vec![
+                ("status".into(), "active".into()),
+                ("plan_snapshot".into(), plan.snapshot().unwrap().into()),
+                ("subscription_id".into(), "sub_fixture".into()),
+                ("payment_failed_at".into(), kofra_store::Value::Null),
+                ("payment_verified".into(), kofra_store::Value::Int(paid)),
+            ])
+        };
+        assert!(!write_allowed(None, &policy, 10).unwrap());
+        assert!(!write_allowed(Some(&account(0)), &policy, 10).unwrap());
+        assert!(write_allowed(Some(&account(1)), &policy, 10).unwrap());
+    }
+
+    #[test]
+    fn metered_capacity_waits_for_a_collected_first_payment() {
+        let policy = super::super::tests::test_policy();
+        let plan = Plan::find(&policy, "storage-1m").unwrap();
         let account = |paid: i64| {
             Row(vec![
                 ("status".into(), "active".into()),

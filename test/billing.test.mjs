@@ -104,50 +104,78 @@ test('pending billing schema applies after the release schema and isolates billi
 	assert.equal(db.prepare('SELECT count(*) AS n FROM billing_webhook_events').get().n, 1);
 });
 
-test('founding capacity admits at most the configured number of holds or sold blocks', () => {
+test('the 51st Founders purchase waits until an active subscription ends', () => {
 	const db = database();
-	db.exec(`
-		UPDATE billing_accounts SET lease_token = 'lease' WHERE workspace_id = 'ws_one';
-		UPDATE billing_accounts SET lease_until = 300 WHERE workspace_id = 'ws_one';
-		INSERT INTO billing_accounts (workspace_id, lease_token, lease_until)
-		VALUES ('ws_two', 'lease', 300);
-	`);
-	const reserve = db.prepare(
+	const ids = Array.from({ length: 51 }, (_, i) => `ws_founder${i}`);
+	const hold = db.prepare(
 		readFileSync('workers/kofra-api/src/billing/reserve-checkout.sql', 'utf8')
 	);
-	const hold = (id, attempt) =>
-		reserve.run(
+	const workspaces = db.prepare(
+		"INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES (?, ?, 'active', 1)"
+	);
+	const accounts = db.prepare(
+		"INSERT INTO billing_accounts (workspace_id, lease_token, lease_until) VALUES (?, 'lease', 300)"
+	);
+	const reserve = (id) =>
+		hold.run(
 			id,
 			'lease',
 			200,
-			'block_10_1y',
+			'vault-36m',
 			'price_base',
 			'price_overage',
-			attempt,
+			id,
 			200,
 			1,
-			1,
-			null
+			50,
+			null,
+			'vault',
+			'{"id":"vault-36m"}'
 		).changes;
-	assert.equal(hold('ws_one', 'attempt_one'), 1);
-	assert.equal(hold('ws_two', 'attempt_two'), 0);
-	db.exec("UPDATE billing_accounts SET founding_state = 2 WHERE workspace_id = 'ws_one'");
-	assert.equal(hold('ws_two', 'attempt_two'), 0);
+	for (const id of ids) {
+		workspaces.run(id, id);
+		accounts.run(id);
+	}
+	for (const id of ids.slice(0, 50)) assert.equal(reserve(id), 1);
+	db.exec(
+		"UPDATE billing_accounts SET founding_state = 2, status = 'active', subscription_id = 'sub_' || workspace_id WHERE founder_group = 'vault'"
+	);
+	assert.equal(reserve(ids[50]), 0);
+	db.prepare("UPDATE billing_accounts SET status = 'canceled' WHERE workspace_id = ?").run(ids[0]);
+	assert.equal(reserve(ids[50]), 1);
 });
 
-test('requires the approved catalog and accepts distinct one, two and three-year fixed offers', () => {
+test('requires an approved catalog and accepts custom metered and fixed-term products', () => {
 	assert.throws(() => approvedCatalog(undefined), /Invalid setting KOFRA_BILLING_CATALOG/);
 	const catalog = {
-		PRICE_STORAGE_PER_TB: 12,
-		PRICE_TEAM_PER_TB: 16,
 		PRICE_EXTRA_PER_GB: 0.02,
-		MINIMUM_MONTHLY: 2,
 		DOWNLOAD_MULTIPLE: 2,
-		FOUNDING_OFFERS: [1, 2, 3].map((term_years) => ({
-			capacity_tb: 20,
-			term_years,
-			amount_usd: term_years * 850
-		}))
+		PLANS: [
+			{
+				id: 'archive',
+				label: 'Archive',
+				monthly_cents: 1200,
+				minimum_monthly_cents: 200,
+				terms: [{ months: 1 }]
+			},
+			{
+				id: 'vault',
+				label: 'Vault',
+				monthly_cents: 1000,
+				capacity_tb: 20,
+				founders_cap: 50,
+				terms: [
+					{ months: 1 },
+					{ months: 12 },
+					{ months: 24 },
+					{
+						months: 36,
+						discount_bps: 2000,
+						first_term: { discount_bps: 2500, coupon_id: 'coupon_fixture' }
+					}
+				]
+			}
+		]
 	};
 	assert.deepEqual(approvedCatalog(JSON.stringify(catalog)), catalog);
 	assert.throws(
@@ -155,9 +183,9 @@ test('requires the approved catalog and accepts distinct one, two and three-year
 			approvedCatalog(
 				JSON.stringify({
 					...catalog,
-					FOUNDING_OFFERS: [catalog.FOUNDING_OFFERS[0], catalog.FOUNDING_OFFERS[0]]
+					PLANS: [catalog.PLANS[0], catalog.PLANS[0]]
 				})
 			),
-		/Duplicate Founding offer/
+		/Duplicate plan/
 	);
 });

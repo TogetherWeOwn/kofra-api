@@ -5,7 +5,8 @@ use serde::Deserialize;
 use serde_json::json;
 use worker::Env;
 
-use super::policy::{FirstTerm, Policy, Terms};
+use super::catalog::FirstTerm;
+use super::policy::{Policy, Terms};
 use super::{
     BillingResult, Fault, Plan, db, nonce, now, price, stripe, stripe_config, usage, variable,
 };
@@ -152,7 +153,12 @@ async fn verify_first_term(
     if !stripe::object_id(&first.coupon_id, "") {
         return Err(Fault::Unavailable);
     }
-    let coupon: Coupon = stripe.get(&format!("/coupons/{}", first.coupon_id)).await?;
+    let coupon: Coupon = stripe
+        .get(&format!(
+            "/coupons/{}?expand%5B%5D=applies_to",
+            first.coupon_id
+        ))
+        .await?;
     let discount = match (coupon.percent_off, coupon.amount_off) {
         (Some(percent), None) if (0.0..100.0).contains(&percent) && percent != 0.0 => {
             (full_cents * percent / 100.0).round()
@@ -166,7 +172,7 @@ async fn verify_first_term(
         || !coupon
             .applies_to
             .is_some_and(|scope| scope.products.as_slice() == [product])
-        || (full_cents - discount - first.amount_usd * 100.0).abs() > 1e-9
+        || (full_cents - discount - first.cents as f64).abs() > 1e-9
     {
         return Err(Fault::Unavailable);
     }
@@ -177,14 +183,6 @@ pub(super) fn meter_id(env: &Env, setting: &str) -> BillingResult<String> {
     variable(env, setting)
         .filter(|id| stripe::object_id(id, "mtr_"))
         .ok_or(Fault::Unavailable)
-}
-
-pub(super) fn storage_meter_setting(plan: &Plan) -> &'static str {
-    if plan.id == "team" {
-        "STRIPE_METER_TEAM"
-    } else {
-        "STRIPE_METER_STORAGE"
-    }
 }
 
 #[derive(Deserialize)]
@@ -210,8 +208,7 @@ impl Selection {
         if !self.auto_renew_consent
             || self.terms_revision != disclosures.terms.revision
             || !matches!(self.tax_region.as_str(), "EU" | "UK" | "other")
-            || (plan.interval == "year" && !disclosures.policy.annual_auto_renew)
-            || plan.amount(disclosures.policy).is_err()
+            || (plan.interval() == "year" && !disclosures.policy.annual_auto_renew)
         {
             return Err(Fault::Invalid);
         }
@@ -234,7 +231,7 @@ pub(super) async fn checkout(
         return Err(Fault::Invalid);
     }
     let selection: Selection = serde_json::from_slice(body).map_err(|_| Fault::Invalid)?;
-    let plan = Plan::lookup(&selection.plan)?;
+    let plan = Plan::find(disclosures.policy, &selection.plan)?;
     selection.check(&disclosures, &plan)?;
     if storage
         .tenant(tenant)
@@ -351,10 +348,10 @@ async fn checkout_locked(
         let base_meter = if plan.capacity_tb.is_some() {
             None
         } else {
-            Some(meter_id(env, storage_meter_setting(&plan))?)
+            Some(meter_id(env, &plan.meter_setting())?)
         };
         let download_meter = meter_id(env, "STRIPE_METER_DOWNLOAD")?;
-        let cents = plan.amount(policy)? * 100.0
+        let cents = plan.cents as f64
             / if base_meter.is_some() {
                 1_000_000.0
             } else {
@@ -363,8 +360,8 @@ async fn checkout_locked(
         let product = verify_price(
             stripe,
             &base,
-            plan.interval,
-            plan.interval_count,
+            plan.interval(),
+            plan.interval_count(),
             base_meter.as_deref(),
             cents,
             inclusive,
@@ -380,9 +377,7 @@ async fn checkout_locked(
             inclusive,
         )
         .await?;
-        let first = plan
-            .offer(policy)
-            .and_then(|offer| offer.first_term.as_ref());
+        let first = plan.first_term.as_ref();
         if let Some(first) = first {
             verify_first_term(stripe, first, &product, cents).await?;
         }
@@ -394,9 +389,12 @@ async fn checkout_locked(
                 overage.into(),
                 attempt.into(),
                 now().into(),
-                i64::from(plan.capacity_tb.is_some()).into(),
-                disclosures.policy.founding_block_limit.into(),
+                i64::from(plan.founders_cap.is_some()).into(),
+                plan.founders_cap
+                    .map_or(Value::Null, |cap| i64::from(cap).into()),
                 first.map_or(Value::Null, |discount| (&discount.coupon_id).into()),
+                plan.founder_group().map_or(Value::Null, Value::from),
+                plan.snapshot()?.into(),
             ])
             .await?;
         if !reserved {
@@ -615,7 +613,7 @@ async fn create_checkout(
     if let Some(coupon) = &coupon {
         fields.push(("discounts[0][coupon]", coupon));
     }
-    if plan.interval == "month" {
+    if plan.interval() == "month" {
         fields.push(("line_items[1][price]", &overage));
     }
     stripe
@@ -694,7 +692,7 @@ pub(super) async fn portal(
 
 pub(super) fn reset_checkout() -> (&'static str, Vec<Value>) {
     (
-        "plan = NULL, base_price_id = NULL, overage_price_id = NULL, first_term_coupon_id = NULL,
+        "plan = NULL, plan_snapshot = NULL, founder_group = NULL, base_price_id = NULL, overage_price_id = NULL, first_term_coupon_id = NULL,
       attempt_id = NULL, attempt_started_at = NULL, checkout_id = NULL, status = 'none',
       founding_state = CASE WHEN founding_state = 1 THEN 0 ELSE founding_state END",
         vec![],

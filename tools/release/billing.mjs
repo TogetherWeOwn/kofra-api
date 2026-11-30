@@ -1,18 +1,6 @@
 import { copyFileSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 
-const regularPrices = [
-	'STRIPE_PRICE_STORAGE_METERED',
-	'STRIPE_PRICE_TEAM_METERED',
-	'STRIPE_PRICE_DOWNLOAD_OVERAGE'
-];
-const objectSettings = [
-	['STRIPE_METER_STORAGE', 'mtr_'],
-	['STRIPE_METER_TEAM', 'mtr_'],
-	['STRIPE_METER_DOWNLOAD', 'mtr_'],
-	['STRIPE_PORTAL_CONFIGURATION', 'bpc_']
-];
-
 export const migrationName = /^\d{4}_.+\.sql$/;
 
 function parseSetting(value, name) {
@@ -25,57 +13,79 @@ function parseSetting(value, name) {
 
 export function approvedCatalog(value) {
 	const catalog = parseSetting(value, 'KOFRA_BILLING_CATALOG');
-	const priceKeys = [
-		'PRICE_STORAGE_PER_TB',
-		'PRICE_TEAM_PER_TB',
-		'PRICE_EXTRA_PER_GB',
-		'MINIMUM_MONTHLY'
-	];
-	const allowed = new Set([...priceKeys, 'DOWNLOAD_MULTIPLE', 'FOUNDING_OFFERS']);
-	const dollars = (amount) => typeof amount === 'number' && amount > 0 && amount <= 1_000_000;
+	const int = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
+	const allowed = (object, keys) =>
+		object !== null &&
+		typeof object === 'object' &&
+		!Array.isArray(object) &&
+		Object.keys(object).every((key) => keys.includes(key));
 	if (
-		!catalog ||
-		typeof catalog !== 'object' ||
-		Array.isArray(catalog) ||
-		Object.keys(catalog).some((key) => !allowed.has(key)) ||
-		priceKeys.some((key) => !dollars(catalog[key])) ||
-		!Number.isSafeInteger(catalog.DOWNLOAD_MULTIPLE) ||
-		catalog.DOWNLOAD_MULTIPLE < 1 ||
-		catalog.DOWNLOAD_MULTIPLE > 100 ||
-		!Array.isArray(catalog.FOUNDING_OFFERS) ||
-		catalog.FOUNDING_OFFERS.length > 100
+		!allowed(catalog, ['PLANS', 'PRICE_EXTRA_PER_GB', 'DOWNLOAD_MULTIPLE']) ||
+		typeof catalog.PRICE_EXTRA_PER_GB !== 'number' ||
+		!(catalog.PRICE_EXTRA_PER_GB > 0 && catalog.PRICE_EXTRA_PER_GB <= 1_000_000) ||
+		!int(catalog.DOWNLOAD_MULTIPLE, 1, 100) ||
+		!Array.isArray(catalog.PLANS) ||
+		!catalog.PLANS.length
 	)
 		throw new Error('Invalid setting KOFRA_BILLING_CATALOG');
-	const seen = new Set();
-	for (const offer of catalog.FOUNDING_OFFERS) {
+	const ids = new Set();
+	for (const plan of catalog.PLANS) {
+		const fields = [
+			'id',
+			'label',
+			'monthly_cents',
+			'capacity_tb',
+			'minimum_monthly_cents',
+			'founders_cap',
+			'terms'
+		];
 		if (
-			!offer ||
-			typeof offer !== 'object' ||
-			Object.keys(offer).some(
-				(key) => !['capacity_tb', 'term_years', 'amount_usd', 'first_term'].includes(key)
-			) ||
-			!Number.isSafeInteger(offer.capacity_tb) ||
-			offer.capacity_tb < 1 ||
-			offer.capacity_tb > 10_000 ||
-			![1, 2, 3].includes(offer.term_years) ||
-			!dollars(offer.amount_usd)
+			!allowed(plan, fields) ||
+			typeof plan.id !== 'string' ||
+			!/^[a-z0-9_]{1,24}$/.test(plan.id) ||
+			typeof plan.label !== 'string' ||
+			!plan.label.trim() ||
+			Buffer.byteLength(plan.label) > 100 ||
+			!int(plan.monthly_cents, 1, 100_000_000) ||
+			!Array.isArray(plan.terms) ||
+			!plan.terms.length
 		)
-			throw new Error('Invalid Founding offer in KOFRA_BILLING_CATALOG');
-		const first = offer.first_term;
+			throw new Error('Invalid plan in KOFRA_BILLING_CATALOG');
+		if (ids.has(plan.id)) throw new Error('Duplicate plan in KOFRA_BILLING_CATALOG');
+		ids.add(plan.id);
+		const metered = plan.capacity_tb === undefined;
 		if (
-			first !== undefined &&
-			(!first ||
-				typeof first !== 'object' ||
-				Object.keys(first).length !== 2 ||
-				!dollars(first.amount_usd) ||
-				first.amount_usd >= offer.amount_usd ||
-				typeof first.coupon_id !== 'string' ||
-				!/^[A-Za-z0-9_]{1,100}$/.test(first.coupon_id))
+			metered
+				? !int(plan.minimum_monthly_cents, 1, 100_000_000) ||
+					plan.founders_cap !== undefined ||
+					plan.terms.length !== 1
+				: !int(plan.capacity_tb, 1, 10_000) ||
+					plan.minimum_monthly_cents !== undefined ||
+					(plan.founders_cap !== undefined && !int(plan.founders_cap, 1, 10_000))
 		)
-			throw new Error('Invalid first-term discount in KOFRA_BILLING_CATALOG');
-		const key = `${offer.capacity_tb}/${offer.term_years}`;
-		if (seen.has(key)) throw new Error('Duplicate Founding offer in KOFRA_BILLING_CATALOG');
-		seen.add(key);
+			throw new Error('Invalid plan type in KOFRA_BILLING_CATALOG');
+		const terms = new Set();
+		for (const term of plan.terms) {
+			if (
+				!allowed(term, ['months', 'discount_bps', 'first_term']) ||
+				![1, 12, 24, 36].includes(term.months) ||
+				!int(term.discount_bps ?? 0, 0, 9999) ||
+				(metered &&
+					(term.months !== 1 || (term.discount_bps ?? 0) !== 0 || term.first_term !== undefined)) ||
+				terms.has(term.months)
+			)
+				throw new Error('Invalid or duplicate plan term in KOFRA_BILLING_CATALOG');
+			terms.add(term.months);
+			const first = term.first_term;
+			if (
+				first !== undefined &&
+				(!allowed(first, ['discount_bps', 'coupon_id']) ||
+					!int(first.discount_bps, 1, 9999) ||
+					typeof first.coupon_id !== 'string' ||
+					!/^[A-Za-z0-9_]{1,100}$/.test(first.coupon_id))
+			)
+				throw new Error('Invalid first-term discount in KOFRA_BILLING_CATALOG');
+		}
 	}
 	return catalog;
 }
@@ -85,8 +95,24 @@ function approvedPolicy(env, configDir) {
 	const overrides = parseSetting(env.KOFRA_BILLING_OVERRIDES || '{}', 'KOFRA_BILLING_OVERRIDES');
 	if (overrides === null || typeof overrides !== 'object' || Array.isArray(overrides))
 		throw new Error('Invalid billing policy overrides.');
+	const termsBound = new Set([
+		'REFUND_WINDOW_DAYS',
+		'DUNNING_RETRY_DAYS',
+		'READ_ONLY_BEFORE_END_DAYS',
+		'DATA_RETENTION_AFTER_END_DAYS',
+		'DELETION_WARNING_DAYS',
+		'PRICE_CHANGE_NOTICE_DAYS',
+		'ANNUAL_AUTO_RENEW',
+		'RENEWAL_REMINDER_DAYS',
+		'RENEWAL_FULL_REFUND_DAYS',
+		'RENEWAL_REFUND_MODE',
+		'FIRST_PAYMENT_REFUND_LIMIT',
+		'SERVICE_END_NOTICE_DAYS'
+	]);
 	for (const [key, value] of Object.entries(overrides)) {
 		const expected = defaults[key];
+		if (termsBound.has(key) && JSON.stringify(value) !== JSON.stringify(expected))
+			throw new Error(`Approved terms fix ${key}.`);
 		const valid = Array.isArray(expected)
 			? Array.isArray(value) &&
 				value.length > 0 &&
@@ -176,6 +202,8 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 		...approvedCatalog(env.KOFRA_BILLING_CATALOG)
 	};
 	api.KOFRA_BILLING_POLICY = JSON.stringify(policy);
+	if (Buffer.byteLength(api.KOFRA_BILLING_POLICY) >= 5120)
+		throw new Error('Billing policy exceeds the Worker variable limit.');
 	api.BILLING_DATA_DELETE_ENABLED = String(policy.BILLING_DATA_DELETE_ENABLED);
 	api.KOFRA_BILLING_TERMS = JSON.stringify(
 		JSON.parse(readFileSync(resolve(configDir, 'terms.json'), 'utf8'))
@@ -183,10 +211,15 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 	if (Buffer.byteLength(api.KOFRA_BILLING_TERMS) >= 5120)
 		throw new Error('Billing terms exceed the Worker variable limit.');
 
-	const blockPrices = policy.FOUNDING_OFFERS.map(
-		({ capacity_tb, term_years }) => `STRIPE_PRICE_BLOCK_${capacity_tb}_${term_years}Y`
+	const prices = [
+		'STRIPE_PRICE_DOWNLOAD_OVERAGE',
+		...policy.PLANS.flatMap((plan) =>
+			plan.terms.map((term) => `STRIPE_PRICE_${plan.id.toUpperCase()}_${term.months}M`)
+		)
+	];
+	const meters = policy.PLANS.filter((plan) => plan.capacity_tb === undefined).map(
+		(plan) => `STRIPE_METER_PLAN_${plan.id.toUpperCase()}`
 	);
-	const prices = [...blockPrices, ...regularPrices];
 	const additionalPriceIds = parseSetting(env.STRIPE_PRICE_IDS || '{}', 'STRIPE_PRICE_IDS');
 	if (
 		additionalPriceIds === null ||
@@ -197,13 +230,14 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 	const taxInclusive = prices.map((name) => `${name}_TAX_INCLUSIVE`);
 	if (
 		Object.keys(additionalPriceIds).some(
-			(key) => !prices.includes(key) && !taxInclusive.includes(key)
+			(key) => !prices.includes(key) && !taxInclusive.includes(key) && !meters.includes(key)
 		)
 	)
 		throw new Error('Invalid key in STRIPE_PRICE_IDS');
 	const settings = [
 		...[...prices, ...taxInclusive].map((name) => [name, 'price_']),
-		...objectSettings
+		...[...meters, 'STRIPE_METER_DOWNLOAD'].map((name) => [name, 'mtr_']),
+		['STRIPE_PORTAL_CONFIGURATION', 'bpc_']
 	];
 
 	for (const [name, prefix] of settings) {

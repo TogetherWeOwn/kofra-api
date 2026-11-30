@@ -96,6 +96,16 @@ cost and body-byte totals and reports an approximate 95% confidence range.
 The Worker estimate covers GET requests and CPU. R2 operations and Worker
 observations describe different parts of the request path.
 
+## Owner spend alert
+
+The daily refresh can email the owner when the month-to-date cost estimate exceeds collected
+revenue by more than `SPEND_ALERT_USD`, which defaults to $25. Configure
+`SPEND_ALERT_OWNER_EMAIL` and supply a reconciled USD revenue snapshot through
+`SPEND_COLLECTED_REVENUE_MTD`. The snapshot includes `month`, the exclusive UTC date `until` and
+integer `collectedCents`. The check uses the same date range as the cost report. Incomplete cost
+or revenue data skips the alert. This check runs from the telemetry schedule and does not change
+sign-up, storage or billing admission.
+
 ## Enable through a reviewed release
 
 1. The telemetry migration stays in `migrations/pending/cost-telemetry/` so

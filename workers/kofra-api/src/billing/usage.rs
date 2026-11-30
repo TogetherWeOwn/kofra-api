@@ -185,18 +185,11 @@ fn quantities(
         });
     let overage = (measured.downloads * measured.days).saturating_sub(allowance);
     let overage_mb = rounded(overage, measured.days * MB)?;
-    let rate = if plan.id == "team" {
-        policy.price_team_per_tb
-    } else {
-        policy.price_storage_per_tb
-    };
-    let floor = (policy.minimum_monthly * 1_000_000.0 / rate).ceil() as u64;
-    Ok((
-        plan.capacity_tb
-            .is_none()
-            .then_some(measured.storage_mb.max(floor)),
-        overage_mb,
-    ))
+    let storage_mb = plan.minimum_monthly_cents.map(|minimum| {
+        let floor = (minimum * 1_000_000).div_ceil(plan.cents);
+        measured.storage_mb.max(floor)
+    });
+    Ok((storage_mb, overage_mb))
 }
 
 pub(super) async fn sample(db: &impl Db, storage: &StoragePlane) -> BillingResult<()> {
@@ -340,7 +333,7 @@ async fn enqueue(
     let Some(measured) = measure(db, &workspace, start, end, traffic).await? else {
         return Ok(());
     };
-    let plan = Plan::lookup(&row.text("plan")?)?;
+    let plan = Plan::from_row(row)?;
     let (storage_mb, download_mb) = quantities(&measured, plan, policy)?;
     let mut events = vec![(
         "download",
@@ -428,7 +421,7 @@ mod tests {
         assert_eq!(
             quantities(
                 &measured,
-                Plan::lookup("storage").unwrap(),
+                Plan::find(&super::super::tests::test_policy(), "storage-1m").unwrap(),
                 &super::super::tests::test_policy()
             )
             .unwrap(),
@@ -437,7 +430,7 @@ mod tests {
         assert_eq!(
             quantities(
                 &measured,
-                Plan::lookup("block_25_1y").unwrap(),
+                Plan::find(&super::super::tests::test_policy(), "vault-12m").unwrap(),
                 &super::super::tests::test_policy()
             )
             .unwrap(),

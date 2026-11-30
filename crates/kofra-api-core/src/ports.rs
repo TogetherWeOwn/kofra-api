@@ -691,6 +691,11 @@ pub trait Ports {
     fn rate(&self) -> &Self::Rate;
     /// The storage management plane.
     fn storage(&self) -> &Self::Storage;
+    /// Gate issuing a new storage write capability. Existing storage credentials
+    /// are checked at the storage data plane.
+    async fn check_storage_write(&self, _workspace: &str) -> Result<(), crate::problem::Problem> {
+        Ok(())
+    }
     /// Clock and randomness.
     fn env(&self) -> &Self::Env;
 }

@@ -210,7 +210,7 @@ async fn reconcile(
             sub
         }
     };
-    let plan = Plan::lookup(&row.text("plan")?)?;
+    let plan = Plan::from_row(&row)?;
     let overage = row.text("overage_price_id")?;
     let sub = get_subscription(stripe, &subscription_id, customer).await?;
     if sub.status != "active" {
@@ -255,7 +255,7 @@ async fn reconcile(
     };
     let base_price = row.text("base_price_id")?;
     let paid_until = licensed_payment(&sub, &row, &plan, &base_price)?;
-    let attach = checked.is_none() && plan.interval == "year" && paid_until > now();
+    let attach = checked.is_none() && plan.interval() == "year" && paid_until > now();
     if attach {
         let _: Value = stripe
             .post(
@@ -352,7 +352,7 @@ async fn reconcile(
             )
             .await?;
     }
-    if plan.interval == "year" && !sub.cancel_at_period_end {
+    if plan.interval() == "year" && !sub.cancel_at_period_end {
         let remind = base.current_period_end - policy.renewal_reminder_days * 86_400;
         if remind > item.current_period_start
             && let Some(cents) = base.price.unit_amount
@@ -416,6 +416,7 @@ async fn record_period(
             customer,
             subscription,
             plan: &plan.id,
+            plan_snapshot: &plan.snapshot()?,
             download_meter: item.price.meter().ok_or(Fault::Unavailable)?,
             storage_meter,
         })
@@ -589,7 +590,7 @@ fn verify_items<'a>(
         }
         return Ok(Some((metered, storage_meter)));
     }
-    if sub.items.data.len() == 1 && plan.interval == "year" {
+    if sub.items.data.len() == 1 && plan.interval() == "year" {
         return Ok(None);
     }
     Err(Fault::Unavailable)
