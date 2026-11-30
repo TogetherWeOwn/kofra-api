@@ -26,7 +26,8 @@ unobserved days and measured zeros, and reports available sampling intervals.
 The collector stores resource roles and quantities. It keeps provider names,
 resource IDs, tokens and raw responses out of D1.
 
-The price table records public USD rates and source URLs. The report uses decimal
+The [price table](../workers/kofra-api/cost-telemetry/prices.json) records public USD
+rates and source URLs. The report uses decimal
 GB, a 30-day conversion for daily storage snapshots and calendar months for
 allowances. It calculates two estimates from observed usage.
 

@@ -1,5 +1,5 @@
 import { addUsage, datasets } from './analytics.mjs';
-import { prices } from './prices.mjs';
+import prices from './prices.json' with { type: 'json' };
 
 const DAY_MS = 86_400_000;
 const GB_MONTH = 30e9;
