@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { billingConfig, billingMigrations, migrationName } from './billing.mjs';
 
 class ReleaseError extends Error {}
 
@@ -36,7 +37,14 @@ async function main() {
 	if (!allow.every((email) => mailAddress.test(email)))
 		throw new ReleaseError('Invalid setting MAIL_ALLOW');
 
+	let billing;
+	try {
+		billing = billingConfig(target, process.env);
+	} catch (error) {
+		throw new ReleaseError(error.message);
+	}
 	const apiSecrets = {
+		...billing.secrets,
 		ACCOUNT_SECRET_KEY: setting('ACCOUNT_SECRET_KEY', hexKey),
 		ASSERTION_KEY: setting('ASSERTION_KEY', hexKey),
 		CURSOR_KEY: setting('CURSOR_KEY', hexKey),
@@ -63,7 +71,7 @@ async function main() {
 		});
 	}
 
-	const migrations = resolve('migrations');
+	const migrations = billingMigrations(resolve('migrations'), billing.enabled);
 	const apiConfig = resolve('release-bundle/api/wrangler.release.json');
 	const consoleConfig = resolve('release-bundle/console/worker/wrangler.release.json');
 	const options = {
@@ -91,7 +99,8 @@ async function main() {
 			MAIL_MODE: 'send',
 			MAIL_OTHERS: production ? 'log' : 'outbox',
 			MAIL_FROM: from,
-			STORAGE_PLANE: services.length ? 'mgmt' : 'stub'
+			STORAGE_PLANE: services.length ? 'mgmt' : 'stub',
+			...billing.api
 		}
 	});
 	const console = JSON.parse(
@@ -115,7 +124,13 @@ async function main() {
 			service: apiName,
 			entrypoint: 'Console'
 		})),
-		vars: { CONSOLE_DATA: 'live', BILLING: 'off', STRIPE_PRICE_ID: '', STRIPE_PORTAL_CUSTOMER: '' }
+		vars: {
+			CONSOLE_DATA: 'live',
+			BILLING: 'off',
+			STRIPE_PRICE_ID: '',
+			STRIPE_PORTAL_CUSTOMER: '',
+			...billing.console
+		}
 	});
 
 	const wrangler = resolve('workers/kofra-api/node_modules/.bin/wrangler');
@@ -160,7 +175,7 @@ async function main() {
 		return body.result[0].results;
 	}
 
-	const migrationFiles = readdirSync(migrations).filter((file) => /^\d{4}_.+\.sql$/.test(file));
+	const migrationFiles = readdirSync(migrations).filter((file) => migrationName.test(file));
 	if (migrationFiles.length === 0) throw new ReleaseError('No migration files found');
 	const schema = production
 		? await query(

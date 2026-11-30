@@ -208,6 +208,23 @@ test(
 	}
 );
 
+test('billing flag off leaves both entry points dark with the base schema', async () => {
+	for (const prefix of ['', '/public']) {
+		for (const [method, endpoint] of [
+			['GET', 'state'],
+			['POST', 'checkout'],
+			['POST', 'portal'],
+			['POST', 'cancel'],
+			['POST', 'withdraw'],
+			['POST', 'webhook']
+		]) {
+			const { status, json } = await call(method, `${prefix}/billing/v1/${endpoint}`);
+			assert.equal(status, 404);
+			assert.equal(json.code, 'not_found');
+		}
+	}
+});
+
 test('the account interface does not exist on the public entry point', async () => {
 	for (const m of ['GET', 'POST']) {
 		const r = await call(m, '/public/account/v1/session/resolve', {

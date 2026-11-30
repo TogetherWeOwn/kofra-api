@@ -1,0 +1,228 @@
+use kofra_store::Row;
+use serde::Deserialize;
+
+use super::{BillingResult, Plan, policy::Policy};
+
+/// The paid period never extends past the corresponding licensed item.
+/// A usage-only invoice, a free invoice, and a partially covered period
+/// are insufficient proof of paid capacity.
+pub(super) fn licensed_receipt(
+    invoice: Option<&Invoice>,
+    base_price: &str,
+    period_start: i64,
+    period_end: i64,
+) -> bool {
+    invoice.is_some_and(|invoice| {
+        if invoice.status != "paid"
+            || invoice.amount_paid <= 0
+            || invoice.collection_method != "charge_automatically"
+        {
+            return false;
+        }
+        invoice.has_collected_payment()
+            && invoice.lines.as_ref().is_some_and(|lines| {
+                lines.data.iter().any(|line| {
+                    line.pricing
+                        .as_ref()
+                        .is_some_and(|pricing| pricing.price_details.price == base_price)
+                        && line.period.start == period_start
+                        && line.period.end == period_end
+                        && line.amount > 0
+                })
+            })
+    })
+}
+
+#[derive(Deserialize)]
+pub(super) struct Invoice {
+    pub id: String,
+    pub status: String,
+    pub amount_paid: i64,
+    collection_method: String,
+    lines: Option<Lines>,
+    payments: Option<Payments>,
+    total_taxes: Option<Vec<Tax>>,
+}
+
+impl Invoice {
+    pub fn has_collected_payment(&self) -> bool {
+        self.status == "paid" && self.amount_paid > 0 && self.cash_excluding_tax().is_some()
+    }
+
+    fn cash_excluding_tax(&self) -> Option<u64> {
+        let payments = self
+            .payments
+            .as_ref()
+            .filter(|payments| !payments.has_more)?;
+        let cash = payments
+            .data
+            .iter()
+            .filter(|payment| payment.status == "paid" && payment.payment.kind == "payment_intent")
+            .try_fold(0_u64, |sum, payment| sum.checked_add(payment.amount_paid?))?;
+        let tax = self
+            .total_taxes
+            .as_ref()?
+            .iter()
+            .try_fold(0_u64, |sum, tax| sum.checked_add(tax.amount))?;
+        cash.checked_sub(tax).filter(|&net| net > 0)
+    }
+}
+
+#[derive(Deserialize)]
+struct Payments {
+    data: Vec<Payment>,
+    has_more: bool,
+}
+#[derive(Deserialize)]
+struct Payment {
+    status: String,
+    amount_paid: Option<u64>,
+    payment: PaymentSource,
+}
+#[derive(Deserialize)]
+struct PaymentSource {
+    #[serde(rename = "type")]
+    kind: String,
+}
+#[derive(Deserialize)]
+struct Tax {
+    amount: u64,
+}
+
+#[derive(Deserialize)]
+struct Lines {
+    data: Vec<Line>,
+}
+#[derive(Deserialize)]
+struct Line {
+    amount: i64,
+    period: Period,
+    pricing: Option<Pricing>,
+}
+#[derive(Deserialize)]
+struct Period {
+    start: i64,
+    end: i64,
+}
+#[derive(Deserialize)]
+struct Pricing {
+    price_details: PriceDetails,
+}
+#[derive(Deserialize)]
+struct PriceDetails {
+    price: String,
+}
+
+pub(super) fn capacity_status(
+    account: Option<&Row>,
+    plan: Option<&Plan>,
+    policy: &Policy,
+    clock: i64,
+) -> BillingResult<&'static str> {
+    let Some((account, plan)) = account.zip(plan) else {
+        return Ok("awaiting_payment");
+    };
+    let status = account.text("status")?;
+    let failed = account
+        .opt_u64("payment_failed_at")?
+        .and_then(|value| i64::try_from(value).ok());
+    let retrying = within_retry(&status, failed, policy.dunning_retry_days, clock);
+    if status != "active" && !retrying {
+        return Ok("paused");
+    }
+    if plan.capacity_tb.is_some() {
+        let paid = account
+            .opt_u64("funded_through")?
+            .and_then(|value| i64::try_from(value).ok());
+        return Ok(if paid.is_some_and(|end| end > clock || retrying) {
+            "paid"
+        } else {
+            "awaiting_payment"
+        });
+    }
+    Ok(if account.i64("payment_verified")? == 1 {
+        "paid"
+    } else {
+        "awaiting_payment"
+    })
+}
+
+fn within_retry(status: &str, failed: Option<i64>, days: i64, clock: i64) -> bool {
+    status == "past_due"
+        && failed.is_some_and(|failed| failed <= clock && clock - failed < days * 86_400)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_capacity_requires_cash_for_the_licensed_period() {
+        let fixture = |price: &str, amount: i64| {
+            serde_json::from_value::<Invoice>(serde_json::json!({
+                "id": "in_fixture", "status": "paid", "amount_paid": amount,
+                "collection_method": "charge_automatically", "total_taxes": [],
+                "payments": { "has_more": false, "data": [{
+                    "status": "paid", "amount_paid": amount, "payment": {"type": "payment_intent"}
+                }] },
+                "lines": { "data": [{
+                    "amount": amount, "period": {"start": 100, "end": 200},
+                    "pricing": {"price_details": {"price": price}}
+                }]}
+            }))
+            .unwrap()
+        };
+        assert!(!licensed_receipt(
+            Some(&fixture("price_download", 60_000)),
+            "price_base",
+            100,
+            200,
+        ));
+        assert!(!licensed_receipt(
+            Some(&fixture("price_base", 0)),
+            "price_base",
+            100,
+            200,
+        ));
+        assert!(licensed_receipt(
+            Some(&fixture("price_base", 60_000)),
+            "price_base",
+            100,
+            200,
+        ));
+        assert!(!licensed_receipt(
+            Some(&fixture("price_base", 60_000)),
+            "price_base",
+            200,
+            300,
+        ));
+    }
+
+    #[test]
+    fn retry_window_stops_paid_capacity_without_a_deletion_decision() {
+        assert!(within_retry("past_due", Some(10), 14, 10 + 14 * 86_400 - 1));
+        assert!(!within_retry("past_due", Some(10), 14, 10 + 14 * 86_400));
+        assert!(!within_retry("unpaid", Some(10), 14, 11));
+    }
+
+    #[test]
+    fn metered_capacity_waits_for_a_collected_first_payment() {
+        let plan = Plan::lookup("storage").unwrap();
+        let policy = super::super::tests::test_policy();
+        let account = |paid: i64| {
+            Row(vec![
+                ("status".into(), "active".into()),
+                ("payment_failed_at".into(), kofra_store::Value::Null),
+                ("payment_verified".into(), paid.into()),
+            ])
+        };
+        assert_eq!(
+            capacity_status(Some(&account(0)), Some(&plan), &policy, 10).unwrap(),
+            "awaiting_payment"
+        );
+        assert_eq!(
+            capacity_status(Some(&account(1)), Some(&plan), &policy, 10).unwrap(),
+            "paid"
+        );
+    }
+}

@@ -1,0 +1,170 @@
+use kofra_store::{Db, Row};
+use serde::Deserialize;
+use worker::Env;
+
+use super::{BillingResult, Fault, Plan, db, now, policy::Policy, stripe, stripe_config};
+
+const DAY: i64 = 86_400;
+
+pub(super) async fn status(
+    db: &impl Db,
+    workspace: &str,
+    account: Option<&Row>,
+    policy: &Policy,
+) -> BillingResult<serde_json::Value> {
+    let Some(row) = account else {
+        return Ok(serde_json::json!({"cancel": false, "withdraw": false, "pending": false}));
+    };
+    let can_cancel = row.opt_text("subscription_id")?.is_some()
+        && !matches!(
+            row.text("status")?.as_str(),
+            "none" | "canceled" | "checkout_pending"
+        );
+    let pending = if let Some(subscription) = row.opt_text("subscription_id")? {
+        db::one(
+            db,
+            "SELECT kind FROM billing_customer_actions
+            WHERE workspace_id = ?1 AND subscription_id = ?2 LIMIT 1",
+            vec![workspace.into(), subscription.into()],
+        )
+        .await?
+        .is_some()
+    } else {
+        false
+    };
+    Ok(serde_json::json!({
+        "cancel": can_cancel,
+        "withdraw": can_cancel && can_withdraw(row, policy)?,
+        "pending": pending,
+        "ends_at": row.opt_u64("cancellation_scheduled_at")?,
+    }))
+}
+
+fn can_withdraw(row: &Row, policy: &Policy) -> BillingResult<bool> {
+    let start = row
+        .opt_u64("contract_started_at")?
+        .and_then(|time| i64::try_from(time).ok());
+    Ok(start
+        .is_some_and(|start| now() >= start && now() - start <= policy.refund_window_days * DAY))
+}
+
+/// Record the customer's instruction once. Acknowledging this record does not
+/// assert that a Stripe cancellation or refund has succeeded.
+pub(super) async fn request(
+    db: &impl Db,
+    env: &Env,
+    workspace: &str,
+    owner: &str,
+    kind: &str,
+    policy: &Policy,
+) -> BillingResult<serde_json::Value> {
+    let lease = db::Lease::acquire(db, workspace).await?;
+    let outcome = async {
+        let row = db::account(db, workspace).await?.ok_or(Fault::NotFound)?;
+        let subscription = row.opt_text("subscription_id")?.ok_or(Fault::Conflict)?;
+        if matches!(
+            row.text("status")?.as_str(),
+            "none" | "canceled" | "checkout_pending"
+        ) || (kind == "withdraw" && !can_withdraw(&row, policy)?)
+        {
+            return Err(Fault::Conflict);
+        }
+        lease
+            .record_customer_action(&subscription, owner, kind)
+            .await?;
+        if kind == "cancel"
+            && !can_withdraw(&row, policy)?
+            && row.opt_u64("contract_started_at")?.is_some()
+        {
+            schedule_end(&lease, env, &row, &subscription).await?;
+        }
+        Ok(serde_json::json!({"received": true}))
+    }
+    .await;
+    lease.finish(outcome).await
+}
+
+#[derive(Deserialize)]
+struct RemoteSubscription {
+    id: String,
+    customer: String,
+    livemode: bool,
+    cancel_at: Option<i64>,
+    items: RemoteItems,
+}
+#[derive(Deserialize)]
+struct RemoteItems {
+    data: Vec<RemoteItem>,
+    has_more: bool,
+}
+#[derive(Deserialize)]
+struct RemoteItem {
+    price: RemotePrice,
+    current_period_start: i64,
+    current_period_end: i64,
+}
+#[derive(Deserialize)]
+struct RemotePrice {
+    id: String,
+}
+
+/// Monthly plans and first-year annual blocks outside the refund window
+/// stay active through the committed period. Cases that need a refund are
+/// retained in the customer action queue for a separate settlement.
+async fn schedule_end(
+    lease: &db::Lease<'_, impl Db>,
+    env: &Env,
+    row: &Row,
+    subscription: &str,
+) -> BillingResult<()> {
+    let stripe = stripe_config(env)?;
+    let customer = row.text("customer_id")?;
+    if !stripe::object_id(subscription, "sub_") || !stripe::object_id(&customer, "cus_") {
+        return Err(Fault::Unavailable);
+    }
+    let path = format!("/subscriptions/{subscription}");
+    let current: RemoteSubscription = stripe.get(&path).await?;
+    if current.id != subscription
+        || current.customer != customer
+        || current.livemode != stripe.live
+        || current.items.has_more
+    {
+        return Err(Fault::Unavailable);
+    }
+    let base_id = row.text("base_price_id")?;
+    let base = current
+        .items
+        .data
+        .iter()
+        .find(|item| item.price.id == base_id)
+        .ok_or(Fault::Unavailable)?;
+    let plan = Plan::lookup(&row.text("plan")?)?;
+    let contract = row.i64("contract_started_at")?;
+    if plan.interval == "year" && base.current_period_start != contract {
+        return Ok(());
+    }
+    let end = base.current_period_end;
+    if end <= now() {
+        return Err(Fault::Unavailable);
+    }
+    if current.cancel_at != Some(end) {
+        let end_value = end.to_string();
+        let changed: RemoteSubscription = stripe
+            .post(
+                &path,
+                &[("cancel_at", &end_value)],
+                Some(&format!("cancel-{subscription}-{end}")),
+            )
+            .await?;
+        if changed.id != subscription
+            || changed.customer != customer
+            || changed.livemode != stripe.live
+            || changed.cancel_at != Some(end)
+        {
+            return Err(Fault::Unavailable);
+        }
+    }
+    lease
+        .update("cancellation_scheduled_at = ?4", vec![end.into()])
+        .await
+}

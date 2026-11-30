@@ -103,6 +103,9 @@ jobs:
           mkdir -p release-bundle/api release-bundle/console
           cp -a workers/kofra-api/{entry.mjs,build,cost-telemetry} release-bundle/api/
           cp -a console-source/apps/console/.svelte-kit/cloudflare/. release-bundle/console/
+          if test -d console-source/packages/billing-policy; then
+            cp -a console-source/packages/billing-policy release-bundle/billing-policy
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.target == 'staging'
         with:
@@ -155,6 +158,25 @@ jobs:
           CURSOR_KEY: ${{ secrets.CURSOR_KEY }}
           STORAGE_MGMT_TOKEN: ${{ secrets.STORAGE_MGMT_TOKEN }}
           STORAGE_MGMT_TOKEN_CONFIRMED: ${{ secrets.STORAGE_MGMT_TOKEN_CONFIRMED }}
+          BILLING_ENABLED: ${{ vars.BILLING_ENABLED }}
+          BILLING_DATA_DELETE_ENABLED: ${{ vars.BILLING_DATA_DELETE_ENABLED }}
+          KOFRA_BILLING_CATALOG: ${{ secrets.KOFRA_BILLING_CATALOG }}
+          KOFRA_BILLING_OVERRIDES: ${{ vars.KOFRA_BILLING_OVERRIDES }}
+          SELLER_LEGAL_NAME: ${{ secrets.SELLER_LEGAL_NAME }}
+          SELLER_ADDRESS: ${{ secrets.SELLER_ADDRESS }}
+          SUPPORT_EMAIL: ${{ secrets.SUPPORT_EMAIL }}
+          BACKUP_PURGE_DAYS: ${{ vars.BACKUP_PURGE_DAYS }}
+          BILLING_METER_EVENTS_ENABLED: ${{ vars.BILLING_METER_EVENTS_ENABLED }}
+          STRIPE_PRICE_IDS: ${{ secrets.STRIPE_PRICE_IDS }}
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
+          STRIPE_WEBHOOK_SECRET: ${{ secrets.STRIPE_WEBHOOK_SECRET }}
+          STRIPE_PRICE_STORAGE_METERED: ${{ secrets.STRIPE_PRICE_STORAGE_METERED }}
+          STRIPE_PRICE_TEAM_METERED: ${{ secrets.STRIPE_PRICE_TEAM_METERED }}
+          STRIPE_PRICE_DOWNLOAD_OVERAGE: ${{ secrets.STRIPE_PRICE_DOWNLOAD_OVERAGE }}
+          STRIPE_METER_STORAGE: ${{ secrets.STRIPE_METER_STORAGE }}
+          STRIPE_METER_TEAM: ${{ secrets.STRIPE_METER_TEAM }}
+          STRIPE_METER_DOWNLOAD: ${{ secrets.STRIPE_METER_DOWNLOAD }}
+          STRIPE_PORTAL_CONFIGURATION: ${{ secrets.STRIPE_PORTAL_CONFIGURATION }}
         run: node tools/release/deploy.mjs
       - name: Check the staging console is behind Access
         if: inputs.target == 'staging'
