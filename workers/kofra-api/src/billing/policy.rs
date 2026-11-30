@@ -12,11 +12,9 @@ pub(super) struct Policy {
     pub price_extra_per_gb: f64,
     pub download_multiple: u64,
     pub minimum_monthly: f64,
-    pub free_storage_gb: u64,
-    pub free_download_gb: u64,
-    pub founding_block_sizes_tb: Vec<u64>,
+    pub founding_offers: Vec<Offer>,
     pub founding_block_limit: i64,
-    pub founding_annual_months: u64,
+    pub founding_default_years: u8,
     pub refund_window_days: i64,
     pub renewal_reminder_days: i64,
     pub annual_auto_renew: bool,
@@ -27,6 +25,22 @@ pub(super) struct Policy {
     pub deletion_warning_days: Vec<i64>,
     pub tax_inclusive_display_regions: Vec<String>,
     pub billing_data_delete_enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Offer {
+    pub capacity_tb: u64,
+    pub term_years: u8,
+    pub amount_usd: f64,
+    pub first_term: Option<FirstTerm>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FirstTerm {
+    pub amount_usd: f64,
+    pub coupon_id: String,
 }
 
 impl Policy {
@@ -44,10 +58,10 @@ impl Policy {
         ]
         .into_iter()
         .all(|days| (1..=3660).contains(&days));
-        if !positive_days
+        if !(1..=3).contains(&policy.founding_default_years)
+            || !positive_days
             || !(7..=30).contains(&policy.price_change_notice_days)
             || !(1..=3660).contains(&policy.founding_block_limit)
-            || !(1..=24).contains(&policy.founding_annual_months)
             || !(1..=100).contains(&policy.download_multiple)
             || [
                 policy.price_storage_per_tb,
@@ -57,11 +71,15 @@ impl Policy {
             ]
             .into_iter()
             .any(|price| !(0.0 < price && price <= 1_000_000.0))
-            || policy.founding_block_sizes_tb.is_empty()
-            || policy
-                .founding_block_sizes_tb
-                .iter()
-                .any(|size| !(1..=10_000).contains(size))
+            || policy.founding_offers.iter().any(|offer| {
+                !(1..=10_000).contains(&offer.capacity_tb)
+                    || !(1..=3).contains(&offer.term_years)
+                    || !(0.0 < offer.amount_usd && offer.amount_usd <= 1_000_000.0)
+                    || offer.first_term.as_ref().is_some_and(|first| {
+                        !(0.0 < first.amount_usd && first.amount_usd < offer.amount_usd)
+                            || !super::stripe::object_id(&first.coupon_id, "")
+                    })
+            })
             || policy.deletion_warning_days.is_empty()
             || policy
                 .deletion_warning_days

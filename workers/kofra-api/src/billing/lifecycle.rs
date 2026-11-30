@@ -16,7 +16,9 @@ impl Timeline {
     fn new(policy: &Policy, payment_failed_at: Option<i64>, ended_at: Option<i64>) -> Option<Self> {
         let read_only_at = payment_failed_at.map(|at| at + DAY * policy.dunning_retry_days);
         let end_at = ended_at
-            .or_else(|| read_only_at.map(|at| at + DAY * policy.read_only_before_end_days))?;
+            .into_iter()
+            .chain(read_only_at.map(|at| at + DAY * policy.read_only_before_end_days))
+            .max()?;
         Some(Self {
             read_only_at,
             end_at,
@@ -122,6 +124,15 @@ mod tests {
             ]
         );
         assert!(Timeline::new(&policy, None, None).is_none());
+    }
+
+    #[test]
+    fn stripe_cancellation_during_retries_cannot_accelerate_deletion() {
+        let start = 100 * DAY;
+        let policy = super::super::tests::test_policy();
+        let timeline = Timeline::new(&policy, Some(start), Some(start + 14 * DAY)).unwrap();
+        assert_eq!(timeline.end_at, start + 44 * DAY);
+        assert_eq!(timeline.delete_at, start + 74 * DAY);
     }
 
     #[test]

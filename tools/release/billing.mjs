@@ -15,9 +15,74 @@ const objectSettings = [
 
 export const migrationName = /^\d{4}_.+\.sql$/;
 
+function parseSetting(value, name) {
+	try {
+		return JSON.parse(value);
+	} catch {
+		throw new Error(`Invalid setting ${name}`);
+	}
+}
+
+export function approvedCatalog(value) {
+	const catalog = parseSetting(value, 'KOFRA_BILLING_CATALOG');
+	const priceKeys = [
+		'PRICE_STORAGE_PER_TB',
+		'PRICE_TEAM_PER_TB',
+		'PRICE_EXTRA_PER_GB',
+		'MINIMUM_MONTHLY'
+	];
+	const allowed = new Set([...priceKeys, 'DOWNLOAD_MULTIPLE', 'FOUNDING_OFFERS']);
+	const dollars = (amount) => typeof amount === 'number' && amount > 0 && amount <= 1_000_000;
+	if (
+		!catalog ||
+		typeof catalog !== 'object' ||
+		Array.isArray(catalog) ||
+		Object.keys(catalog).some((key) => !allowed.has(key)) ||
+		priceKeys.some((key) => !dollars(catalog[key])) ||
+		!Number.isSafeInteger(catalog.DOWNLOAD_MULTIPLE) ||
+		catalog.DOWNLOAD_MULTIPLE < 1 ||
+		catalog.DOWNLOAD_MULTIPLE > 100 ||
+		!Array.isArray(catalog.FOUNDING_OFFERS) ||
+		catalog.FOUNDING_OFFERS.length > 100
+	)
+		throw new Error('Invalid setting KOFRA_BILLING_CATALOG');
+	const seen = new Set();
+	for (const offer of catalog.FOUNDING_OFFERS) {
+		if (
+			!offer ||
+			typeof offer !== 'object' ||
+			Object.keys(offer).some(
+				(key) => !['capacity_tb', 'term_years', 'amount_usd', 'first_term'].includes(key)
+			) ||
+			!Number.isSafeInteger(offer.capacity_tb) ||
+			offer.capacity_tb < 1 ||
+			offer.capacity_tb > 10_000 ||
+			![1, 2, 3].includes(offer.term_years) ||
+			!dollars(offer.amount_usd)
+		)
+			throw new Error('Invalid Founding offer in KOFRA_BILLING_CATALOG');
+		const first = offer.first_term;
+		if (
+			first !== undefined &&
+			(!first ||
+				typeof first !== 'object' ||
+				Object.keys(first).length !== 2 ||
+				!dollars(first.amount_usd) ||
+				first.amount_usd >= offer.amount_usd ||
+				typeof first.coupon_id !== 'string' ||
+				!/^[A-Za-z0-9_]{1,100}$/.test(first.coupon_id))
+		)
+			throw new Error('Invalid first-term discount in KOFRA_BILLING_CATALOG');
+		const key = `${offer.capacity_tb}/${offer.term_years}`;
+		if (seen.has(key)) throw new Error('Duplicate Founding offer in KOFRA_BILLING_CATALOG');
+		seen.add(key);
+	}
+	return catalog;
+}
+
 function approvedPolicy(env, configDir) {
 	const defaults = JSON.parse(readFileSync(resolve(configDir, 'defaults.json'), 'utf8'));
-	const overrides = JSON.parse(env.KOFRA_BILLING_OVERRIDES || '{}');
+	const overrides = parseSetting(env.KOFRA_BILLING_OVERRIDES || '{}', 'KOFRA_BILLING_OVERRIDES');
 	if (overrides === null || typeof overrides !== 'object' || Array.isArray(overrides))
 		throw new Error('Invalid billing policy overrides.');
 	for (const [key, value] of Object.entries(overrides)) {
@@ -42,6 +107,8 @@ function approvedPolicy(env, configDir) {
 			if (!Number.isSafeInteger(value) || value > 3660)
 				throw new Error(`Invalid billing setting ${key}`);
 	}
+	if (![1, 2, 3].includes(policy.FOUNDING_DEFAULT_YEARS))
+		throw new Error('Invalid setting FOUNDING_DEFAULT_YEARS');
 	if (policy.PRICE_CHANGE_NOTICE_DAYS < 7 || policy.PRICE_CHANGE_NOTICE_DAYS > 30)
 		throw new Error('PRICE_CHANGE_NOTICE_DAYS must be between 7 and 30.');
 	if (
@@ -53,8 +120,6 @@ function approvedPolicy(env, configDir) {
 		throw new Error('Invalid setting DELETION_WARNING_DAYS');
 	if (policy.RENEWAL_REFUND_MODE !== 'prorata_whole_months')
 		throw new Error('Invalid setting RENEWAL_REFUND_MODE');
-	if (!policy.FOUNDING_BLOCK_SIZES_TB.every((size) => Number.isSafeInteger(size) && size > 0))
-		throw new Error('Invalid setting FOUNDING_BLOCK_SIZES_TB');
 	if (env.BILLING_DATA_DELETE_ENABLED && !/^(true|false)$/.test(env.BILLING_DATA_DELETE_ENABLED))
 		throw new Error('Invalid setting BILLING_DATA_DELETE_ENABLED');
 	if (env.BILLING_DATA_DELETE_ENABLED)
@@ -106,7 +171,10 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 	if (target !== 'staging') throw new Error('Billing is restricted to staging.');
 	if (!env.STORAGE_SERVICE) throw new Error('Billing requires STORAGE_SERVICE.');
 	if (meter) throw new Error('Meter delivery requires invoice hold and reconciliation.');
-	const policy = approvedPolicy(env, configDir);
+	const policy = {
+		...approvedPolicy(env, configDir),
+		...approvedCatalog(env.KOFRA_BILLING_CATALOG)
+	};
 	api.KOFRA_BILLING_POLICY = JSON.stringify(policy);
 	api.BILLING_DATA_DELETE_ENABLED = String(policy.BILLING_DATA_DELETE_ENABLED);
 	api.KOFRA_BILLING_TERMS = JSON.stringify(
@@ -115,11 +183,11 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 	if (Buffer.byteLength(api.KOFRA_BILLING_TERMS) >= 5120)
 		throw new Error('Billing terms exceed the Worker variable limit.');
 
-	const blockPrices = policy.FOUNDING_BLOCK_SIZES_TB.flatMap((tb) =>
-		['MONTHLY', 'ANNUAL'].map((term) => `STRIPE_PRICE_BLOCK_${tb}_${term}`)
+	const blockPrices = policy.FOUNDING_OFFERS.map(
+		({ capacity_tb, term_years }) => `STRIPE_PRICE_BLOCK_${capacity_tb}_${term_years}Y`
 	);
 	const prices = [...blockPrices, ...regularPrices];
-	const additionalPriceIds = JSON.parse(env.STRIPE_PRICE_IDS || '{}');
+	const additionalPriceIds = parseSetting(env.STRIPE_PRICE_IDS || '{}', 'STRIPE_PRICE_IDS');
 	if (
 		additionalPriceIds === null ||
 		typeof additionalPriceIds !== 'object' ||

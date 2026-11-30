@@ -2,6 +2,7 @@
 //! Stripe's signature in place of the existing owner assertion.
 mod actions;
 mod db;
+mod funding;
 mod lifecycle;
 mod notices;
 mod policy;
@@ -101,6 +102,7 @@ struct Plan {
     label: String,
     setting: String,
     interval: &'static str,
+    interval_count: u8,
     capacity_tb: Option<u64>,
 }
 
@@ -116,6 +118,7 @@ impl Plan {
                 label: label.into(),
                 setting: setting.into(),
                 interval: "month",
+                interval_count: 1,
                 capacity_tb: None,
             });
         }
@@ -128,34 +131,39 @@ impl Plan {
             .ok()
             .filter(|tb| (1..=10_000).contains(tb) && tb.to_string() == capacity)
             .ok_or(Fault::Invalid)?;
-        let (interval, label) = match term {
-            "monthly" => ("month", "Monthly"),
-            "annual" => ("year", "Annual"),
+        let years = match term {
+            "1y" => 1,
+            "2y" => 2,
+            "3y" => 3,
             _ => return Err(Fault::Invalid),
         };
         Ok(Self {
             id: id.into(),
-            label: format!("{tb} TB Founding Storage Block · {label}"),
-            setting: format!("STRIPE_PRICE_BLOCK_{tb}_{}", term.to_ascii_uppercase()),
-            interval,
+            label: format!("{tb} TB Founding Storage Block · {years}-year term"),
+            setting: format!("STRIPE_PRICE_BLOCK_{tb}_{years}Y"),
+            interval: "year",
+            interval_count: years,
             capacity_tb: Some(tb),
         })
     }
 
-    fn amount(&self, policy: &policy::Policy) -> f64 {
-        let rate = if self.id == "team" {
-            policy.price_team_per_tb
-        } else {
-            policy.price_storage_per_tb
-        };
-        self.capacity_tb.map_or(rate, |tb| {
-            let months = if self.interval == "year" {
-                policy.founding_annual_months
-            } else {
-                1
-            };
-            rate * (tb * months) as f64
-        })
+    fn offer<'a>(&self, policy: &'a policy::Policy) -> Option<&'a policy::Offer> {
+        let tb = self.capacity_tb?;
+        policy
+            .founding_offers
+            .iter()
+            .find(|offer| offer.capacity_tb == tb && offer.term_years == self.interval_count)
+    }
+
+    fn amount(&self, policy: &policy::Policy) -> BillingResult<f64> {
+        match self.capacity_tb {
+            None if self.id == "team" => Ok(policy.price_team_per_tb),
+            None => Ok(policy.price_storage_per_tb),
+            Some(_) => self
+                .offer(policy)
+                .map(|offer| offer.amount_usd)
+                .ok_or(Fault::Invalid),
+        }
     }
 }
 
@@ -356,33 +364,43 @@ async fn state(
     let ready = usage::checkout_ready(storage, tenant, current.as_ref()).await;
     let configured =
         stripe_config(env).is_ok() && price(env, "STRIPE_PRICE_DOWNLOAD_OVERAGE").is_ok();
-    let options: Vec<_> = ["storage".to_owned(), "team".to_owned()]
-        .into_iter()
-        .chain(policy.founding_block_sizes_tb.iter().flat_map(|size| {
-            [
-                format!("block_{size}_monthly"),
-                format!("block_{size}_annual"),
-            ]
+    let mut founding = policy.founding_offers.iter().collect::<Vec<_>>();
+    founding.sort_by_key(|offer| {
+        (
+            offer.term_years != policy.founding_default_years,
+            offer.term_years,
+            offer.capacity_tb,
+        )
+    });
+    let options: Vec<_> =
+        founding
+            .into_iter()
+            .map(|offer| format!("block_{}_{}y", offer.capacity_tb, offer.term_years))
+            .chain(["storage".to_owned(), "team".to_owned()])
+            .filter_map(|id| Plan::lookup(&id).ok())
+            .filter(|plan| price(env, &plan.setting).is_ok())
+            .filter_map(|plan| {
+                plan.amount(policy).ok().map(|amount| json!({
+            "id": plan.id, "label": plan.label, "amount": amount, "interval": plan.interval,
+            "interval_count": plan.interval_count, "capacity_tb": plan.capacity_tb,
+            "first_term_amount": plan.offer(policy).and_then(|offer| offer.first_term.as_ref()).map(|first| first.amount_usd),
+            "downloads_tb": plan.capacity_tb.map(|tb| tb * policy.download_multiple),
         }))
-        .filter_map(|id| Plan::lookup(&id).ok())
-        .filter(|plan| price(env, &plan.setting).is_ok())
-        .map(|plan| {
-            let amount = plan.amount(policy);
-            json!({
-                "id": plan.id, "label": plan.label, "amount": amount,
-                "interval": plan.interval, "capacity_tb": plan.capacity_tb,
-                "downloads_tb": plan.capacity_tb.map(|tb| tb * policy.download_multiple),
             })
-        })
-        .collect();
+            .collect();
+    let active_plan = plan.as_deref().and_then(|id| Plan::lookup(id).ok());
+    let capacity_status =
+        funding::capacity_status(account.as_ref(), active_plan.as_ref(), policy, now())?;
     let measured = usage::display(db, storage, workspace, tenant).await?;
     let actions = actions::status(db, workspace, account.as_ref(), policy).await?;
     Ok(json!({
         "status": status,
-        "plan": plan.and_then(|id| Plan::lookup(&id).ok()).map(|plan| plan.label),
+        "plan": active_plan.map(|plan| plan.label),
+        "capacity_status": capacity_status,
         "checkout": ready && configured && (status == "none" || status == "checkout_pending"),
         "checkout_unavailable": !ready,
         "portal": configured && customer.is_some(),
+        "preferred_plan": options.first().and_then(|option| option["id"].as_str()),
         "options": options,
         "terms": terms,
         "actions": actions,
@@ -390,7 +408,6 @@ async fn state(
             "minimum_monthly": policy.minimum_monthly, "download_multiple": policy.download_multiple,
             "extra_per_gb": policy.price_extra_per_gb, "annual_auto_renew": policy.annual_auto_renew,
             "refund_window_days": policy.refund_window_days, "tax_inclusive_regions": policy.tax_inclusive_display_regions,
-            "free_storage_gb": policy.free_storage_gb, "free_download_gb": policy.free_download_gb,
         },
         "usage": {
             "stored_bytes": current.map(|snapshot| snapshot.stored_bytes),
@@ -426,8 +443,8 @@ mod tests {
     pub(super) fn test_policy() -> super::policy::Policy {
         serde_json::from_value(serde_json::json!({
             "PRICE_STORAGE_PER_TB": 6, "PRICE_TEAM_PER_TB": 9, "PRICE_EXTRA_PER_GB": 0.01,
-            "DOWNLOAD_MULTIPLE": 3, "MINIMUM_MONTHLY": 1, "FREE_STORAGE_GB": 25, "FREE_DOWNLOAD_GB": 75,
-            "FOUNDING_BLOCK_SIZES_TB": [10, 25, 50], "FOUNDING_BLOCK_LIMIT": 50, "FOUNDING_ANNUAL_MONTHS": 10,
+            "DOWNLOAD_MULTIPLE": 3, "MINIMUM_MONTHLY": 1, "FOUNDING_DEFAULT_YEARS": 1, "FOUNDING_BLOCK_LIMIT": 50,
+            "FOUNDING_OFFERS": [{"capacity_tb":25,"term_years":1,"amount_usd":1200}],
             "REFUND_WINDOW_DAYS": 14, "RENEWAL_REMINDER_DAYS": 30, "ANNUAL_AUTO_RENEW": true, "DUNNING_RETRY_DAYS": 14,
             "READ_ONLY_BEFORE_END_DAYS": 30, "DATA_RETENTION_AFTER_END_DAYS": 30,
             "PRICE_CHANGE_NOTICE_DAYS": 30, "DELETION_WARNING_DAYS": [7, 1],

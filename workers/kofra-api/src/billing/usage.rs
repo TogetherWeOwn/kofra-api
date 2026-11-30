@@ -177,9 +177,12 @@ fn quantities(
     plan: Plan,
     policy: &Policy,
 ) -> BillingResult<(Option<u64>, u64)> {
-    let allowance = plan.capacity_tb.map_or(measured.storage_bytes * 3, |tb| {
-        u128::from(tb) * 3_000_000_000_000 * measured.days
-    });
+    let multiple = u128::from(policy.download_multiple);
+    let allowance = plan
+        .capacity_tb
+        .map_or(measured.storage_bytes * multiple, |tb| {
+            u128::from(tb) * 1_000_000_000_000 * multiple * measured.days
+        });
     let overage = (measured.downloads * measured.days).saturating_sub(allowance);
     let overage_mb = rounded(overage, measured.days * MB)?;
     let rate = if plan.id == "team" {
@@ -434,7 +437,7 @@ mod tests {
         assert_eq!(
             quantities(
                 &measured,
-                Plan::lookup("block_25_annual").unwrap(),
+                Plan::lookup("block_25_1y").unwrap(),
                 &super::super::tests::test_policy()
             )
             .unwrap(),

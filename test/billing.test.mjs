@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import {
+	approvedCatalog,
 	billingConfig,
 	billingMigrations,
 	legalConfig,
@@ -119,16 +120,44 @@ test('founding capacity admits at most the configured number of holds or sold bl
 			id,
 			'lease',
 			200,
-			'block_10_monthly',
+			'block_10_1y',
 			'price_base',
 			'price_overage',
 			attempt,
 			200,
 			1,
-			1
+			1,
+			null
 		).changes;
 	assert.equal(hold('ws_one', 'attempt_one'), 1);
 	assert.equal(hold('ws_two', 'attempt_two'), 0);
 	db.exec("UPDATE billing_accounts SET founding_state = 2 WHERE workspace_id = 'ws_one'");
 	assert.equal(hold('ws_two', 'attempt_two'), 0);
+});
+
+test('requires the approved catalog and accepts distinct one, two and three-year fixed offers', () => {
+	assert.throws(() => approvedCatalog(undefined), /Invalid setting KOFRA_BILLING_CATALOG/);
+	const catalog = {
+		PRICE_STORAGE_PER_TB: 12,
+		PRICE_TEAM_PER_TB: 16,
+		PRICE_EXTRA_PER_GB: 0.02,
+		MINIMUM_MONTHLY: 2,
+		DOWNLOAD_MULTIPLE: 2,
+		FOUNDING_OFFERS: [1, 2, 3].map((term_years) => ({
+			capacity_tb: 20,
+			term_years,
+			amount_usd: term_years * 850
+		}))
+	};
+	assert.deepEqual(approvedCatalog(JSON.stringify(catalog)), catalog);
+	assert.throws(
+		() =>
+			approvedCatalog(
+				JSON.stringify({
+					...catalog,
+					FOUNDING_OFFERS: [catalog.FOUNDING_OFFERS[0], catalog.FOUNDING_OFFERS[0]]
+				})
+			),
+		/Duplicate Founding offer/
+	);
 });

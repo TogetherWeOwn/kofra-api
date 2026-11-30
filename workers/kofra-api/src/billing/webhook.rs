@@ -1,3 +1,4 @@
+use super::funding::{self, Invoice};
 use kofra_store::{Db, Row};
 use serde::Deserialize;
 use serde_json::Value;
@@ -252,7 +253,9 @@ async fn reconcile(
         Ok(items) => items,
         Err(_) => return apply_status(lease, &sub, &row, "suspended", None).await,
     };
-    let attach = checked.is_none() && plan.interval == "year" && sub.invoice_paid();
+    let base_price = row.text("base_price_id")?;
+    let paid_until = licensed_payment(&sub, &row, &plan, &base_price)?;
+    let attach = checked.is_none() && plan.interval == "year" && paid_until > now();
     if attach {
         let _: Value = stripe
             .post(
@@ -275,13 +278,37 @@ async fn reconcile(
         return apply_status(lease, &sub, &row, "checkout_pending", None).await;
     };
     let previous = row.text("status")?;
+    let card = sub.default_payment_method.as_ref().is_some_and(|method| {
+        method.kind == "card" && method.customer.as_deref() == Some(customer)
+    });
     let eligible = sub.status == "active"
-        && (row.i64("ever_billed")? == 1
-            || (plan.capacity_tb.is_some() && sub.invoice_paid())
-            || (plan.capacity_tb.is_none() && sub.default_payment_method.is_some()));
+        && sub.collection_method == "charge_automatically"
+        && if plan.capacity_tb.is_some() {
+            paid_until > now()
+        } else {
+            card
+        };
     if !eligible {
         return apply_status(lease, &sub, &row, "checkout_pending", None).await;
     }
+    let paid = row.i64("payment_verified")? == 1
+        || sub
+            .latest_invoice
+            .as_ref()
+            .is_some_and(Invoice::has_collected_payment);
+    lease
+        .update(
+            "funded_through = ?4, payment_verified = ?5",
+            vec![
+                if plan.capacity_tb.is_some() {
+                    paid_until.into()
+                } else {
+                    kofra_store::Value::Null
+                },
+                i64::from(paid).into(),
+            ],
+        )
+        .await?;
     record_period(
         lease,
         item,
@@ -291,7 +318,6 @@ async fn reconcile(
         &plan,
     )
     .await?;
-    let base_price = row.text("base_price_id")?;
     let base = sub
         .items
         .data
@@ -344,6 +370,37 @@ async fn reconcile(
     apply_status(lease, &sub, &row, "active", None).await
 }
 
+fn licensed_payment(
+    sub: &Subscription,
+    row: &Row,
+    plan: &Plan,
+    base_price: &str,
+) -> BillingResult<i64> {
+    if plan.capacity_tb.is_none() {
+        return Ok(0);
+    }
+    let base = sub
+        .items
+        .data
+        .iter()
+        .find(|item| item.price.id == base_price)
+        .ok_or(Fault::Unavailable)?;
+    let previous = row
+        .opt_u64("funded_through")?
+        .and_then(|value| i64::try_from(value).ok())
+        .unwrap_or(0);
+    if funding::licensed_receipt(
+        sub.latest_invoice.as_ref(),
+        base_price,
+        base.current_period_start,
+        base.current_period_end,
+    ) {
+        return Ok(previous.max(base.current_period_end));
+    }
+    // Untested, unpaid coverage must never extend the stored period.
+    Ok(previous)
+}
+
 async fn record_period(
     lease: &db::Lease<'_, impl Db>,
     item: &Item,
@@ -376,9 +433,9 @@ async fn apply_status(
     let actually_paid = sub
         .latest_invoice
         .as_ref()
-        .is_some_and(|invoice| invoice.status == "paid" && invoice.amount_paid > 0);
+        .is_some_and(Invoice::has_collected_payment);
     let billed = actually_paid || row.i64("ever_billed")? == 1;
-    let failed = if matches!(status, "past_due" | "unpaid") {
+    let failed = if matches!(status, "past_due" | "unpaid" | "canceled") {
         let old = row
             .opt_u64("payment_failed_at")?
             .and_then(|at| i64::try_from(at).ok());
@@ -434,7 +491,8 @@ struct Subscription {
     customer: String,
     livemode: bool,
     status: String,
-    default_payment_method: Option<String>,
+    default_payment_method: Option<PaymentMethod>,
+    collection_method: String,
     ended_at: Option<i64>,
     start_date: i64,
     cancel_at_period_end: bool,
@@ -442,19 +500,11 @@ struct Subscription {
     items: Items,
 }
 
-impl Subscription {
-    fn invoice_paid(&self) -> bool {
-        self.latest_invoice
-            .as_ref()
-            .is_some_and(|invoice| invoice.status == "paid")
-    }
-}
-
 #[derive(Deserialize)]
-struct Invoice {
-    id: String,
-    status: String,
-    amount_paid: i64,
+struct PaymentMethod {
+    #[serde(rename = "type")]
+    kind: String,
+    customer: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -498,7 +548,7 @@ async fn get_subscription(
     customer: &str,
 ) -> BillingResult<Subscription> {
     let sub: Subscription = stripe
-        .get(&format!("/subscriptions/{id}?expand%5B%5D=latest_invoice"))
+        .get(&format!("/subscriptions/{id}?expand%5B%5D=latest_invoice&expand%5B%5D=latest_invoice.payments&expand%5B%5D=default_payment_method"))
         .await?;
     if sub.id != id || sub.customer != customer || sub.livemode != stripe.live {
         return Err(Fault::Unavailable);

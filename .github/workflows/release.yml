@@ -160,6 +160,7 @@ jobs:
           STORAGE_MGMT_TOKEN_CONFIRMED: ${{ secrets.STORAGE_MGMT_TOKEN_CONFIRMED }}
           BILLING_ENABLED: ${{ vars.BILLING_ENABLED }}
           BILLING_DATA_DELETE_ENABLED: ${{ vars.BILLING_DATA_DELETE_ENABLED }}
+          KOFRA_BILLING_CATALOG: ${{ secrets.KOFRA_BILLING_CATALOG }}
           KOFRA_BILLING_OVERRIDES: ${{ vars.KOFRA_BILLING_OVERRIDES }}
           SELLER_LEGAL_NAME: ${{ secrets.SELLER_LEGAL_NAME }}
           SELLER_ADDRESS: ${{ secrets.SELLER_ADDRESS }}
@@ -176,12 +177,6 @@ jobs:
           STRIPE_METER_TEAM: ${{ secrets.STRIPE_METER_TEAM }}
           STRIPE_METER_DOWNLOAD: ${{ secrets.STRIPE_METER_DOWNLOAD }}
           STRIPE_PORTAL_CONFIGURATION: ${{ secrets.STRIPE_PORTAL_CONFIGURATION }}
-          STRIPE_PRICE_BLOCK_10_MONTHLY: ${{ secrets.STRIPE_PRICE_BLOCK_10_MONTHLY }}
-          STRIPE_PRICE_BLOCK_10_ANNUAL: ${{ secrets.STRIPE_PRICE_BLOCK_10_ANNUAL }}
-          STRIPE_PRICE_BLOCK_25_MONTHLY: ${{ secrets.STRIPE_PRICE_BLOCK_25_MONTHLY }}
-          STRIPE_PRICE_BLOCK_25_ANNUAL: ${{ secrets.STRIPE_PRICE_BLOCK_25_ANNUAL }}
-          STRIPE_PRICE_BLOCK_50_MONTHLY: ${{ secrets.STRIPE_PRICE_BLOCK_50_MONTHLY }}
-          STRIPE_PRICE_BLOCK_50_ANNUAL: ${{ secrets.STRIPE_PRICE_BLOCK_50_ANNUAL }}
         run: node tools/release/deploy.mjs
       - name: Check the staging console is behind Access
         if: inputs.target == 'staging'
