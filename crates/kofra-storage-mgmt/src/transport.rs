@@ -139,7 +139,6 @@ mod tests {
             "tenant_reach",
             "delete_tenant",
             "restore_tenant",
-            "usage_days",
             "events",
         ];
         for e in EXAMPLES {

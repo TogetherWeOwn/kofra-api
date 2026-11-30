@@ -186,8 +186,8 @@ pub fn reach(r: &w::Reach) -> Reach {
     }
 }
 
-/// Usage totals. A part the plane does not build yet is used 0 with no
-/// limit.
+/// Usage totals. Unmetered parts report zero, with no limit where the public
+/// type accepts one.
 pub fn usage(u: &w::Usage) -> t::Usage {
     let upload = u.upload_24h.as_ref();
     let upload_limit = upload.and_then(|x| x.limit_bytes);
@@ -195,6 +195,7 @@ pub fn usage(u: &w::Usage) -> t::Usage {
     let downloads = u.downloads.as_ref();
     let allowance = downloads.and_then(|x| x.allowance_bytes);
     let downloaded = downloads.map_or(0, |x| x.used_bytes);
+    let open_uploads = u.open_uploads.as_ref();
     t::Usage {
         as_of: ts(u.as_of_ms),
         stored_bytes: int(u.stored_bytes),
@@ -214,8 +215,8 @@ pub fn usage(u: &w::Usage) -> t::Usage {
             used_bytes: int(downloaded),
         },
         open_uploads: t::OpenUploads {
-            count: int(u.open_uploads.count),
-            limit: int(u.open_uploads.limit),
+            count: open_uploads.map_or(0, |x| int(x.count)),
+            limit: open_uploads.map_or(0, |x| int(x.limit)),
         },
     }
 }

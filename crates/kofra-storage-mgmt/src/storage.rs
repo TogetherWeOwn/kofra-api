@@ -6,7 +6,7 @@ use kofra_api_core::{
 };
 use kofra_api_types as t;
 use mgmt_types::{
-    headers, paths,
+    Code, headers, paths,
     position::Day,
     query::{BucketQuery, KeyQuery, LIMITS, List, UsageDaysQuery},
     wire as w,
@@ -14,7 +14,7 @@ use mgmt_types::{
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
-    codes::{Refusal, storage_error},
+    codes::{MAX_RETRY_AFTER, Refusal, error_body, storage_error},
     shape,
     tokens::{Pass, Tokens},
     transport::{Method, Request, Response, Transport, TransportError},
@@ -546,12 +546,25 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
                 .transpose()?,
             list: list(after, limit),
         };
-        let p: w::Page<w::UsageDay> = self
-            .answer(&Call::read(paths::with_query(
+        let response = self
+            .send(&Call::read(paths::with_query(
                 path(paths::usage_days(tenant))?,
                 &q.to_query(),
             )))
             .await?;
+        // Older deployments have no daily usage route. Keep returning
+        // service_unavailable until the plane can provide measured days.
+        if response.status == 404
+            && error_body(&response).and_then(|b| b.known()) == Some(Code::NotFound)
+        {
+            return Err(StorageError::Unavailable {
+                retry_after: MAX_RETRY_AFTER,
+            });
+        }
+        if !(200..300).contains(&response.status) {
+            return refused(&response);
+        }
+        let p: w::Page<w::UsageDay> = parse(&response)?;
         page(&p, |d| Ok(Some(shape::usage_day(d))))
     }
 

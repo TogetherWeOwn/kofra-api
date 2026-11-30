@@ -344,6 +344,32 @@ fn a_usage_days_bound_before_the_planes_days_is_no_bound() {
 }
 
 #[test]
+fn legacy_usage_days_stays_unavailable_without_hiding_other_refusals() {
+    let (fake, _) = plane();
+    let s = with(&fake);
+    for (status, code, error) in [
+        (
+            404,
+            "not_found",
+            StorageError::Unavailable { retry_after: 3600 },
+        ),
+        (404, "tenant_not_found", StorageError::Upstream),
+        (403, "insufficient_scope", StorageError::Upstream),
+        (400, "invalid_position", StorageError::InvalidCursor),
+    ] {
+        fake.answer_next(Response {
+            status,
+            retry_after: None,
+            body: serde_json::to_vec(&json!({ "code": code })).unwrap(),
+        });
+        assert_eq!(
+            block_on(s.usage_days(TENANT, None, None, 10)).unwrap_err(),
+            error
+        );
+    }
+}
+
+#[test]
 fn tenant_holds_and_deletions_map_to_the_contracts_values() {
     use mgmt_types::wire as w;
     for (actor, reason) in [
@@ -423,6 +449,7 @@ fn usage_parts_that_are_built_map_with_their_limits() {
         .unwrap(),
     });
     let u = block_on(s.usage(TENANT)).unwrap();
+    assert_eq!((u.open_uploads.count, u.open_uploads.limit), (2, 100));
     assert_eq!(
         (
             u.upload_24h.limit_bytes,

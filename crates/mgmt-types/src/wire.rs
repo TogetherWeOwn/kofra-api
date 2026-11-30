@@ -509,9 +509,8 @@ impl fmt::Debug for KeyCreated {
 /// read.
 ///
 /// The plane checks in this order: (1) the same scope and the same
-/// fingerprint: the answer of [`crate::idem`], case 1 (the stored answer
-/// once applied; `409 idempotency_key_in_use` or a re-admission while
-/// reserved); (2) the key already has
+/// fingerprint: the answer of [`crate::idem`], case 1 (the call replays
+/// the applied answer, or is evaluated fresh); (2) the key already has
 /// exactly this list and name: `200`, and nothing is written; (3) the
 /// same scope with another fingerprint: `422 idempotency_key_reused`;
 /// (4) `if_seq` is not the key's `seq`: `409 key_changed`; (5) otherwise
@@ -625,8 +624,9 @@ pub enum PresignOp {
 }
 
 /// `POST …/objects/presign`. Each call mints a new URL, and no URL is
-/// ever stored, so it takes no `Idempotency-Key`. The acting principal
-/// needs a grant on the bucket.
+/// ever stored, so it takes no `Idempotency-Key`. The bucket must belong
+/// to the tenant. The URL is signed with the tenant's internal key and
+/// redeems against that key's current access to the object.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Presign {
@@ -697,7 +697,7 @@ pub struct Usage {
     pub storage_limit_bytes: Option<u64>,
     pub upload_24h: Option<Upload24h>,
     pub downloads: Option<Downloads>,
-    pub open_uploads: OpenUploads,
+    pub open_uploads: Option<OpenUploads>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -708,7 +708,7 @@ pub enum DayStatus {
     UnderReview,
 }
 
-/// One day of usage. The list is empty until the plane builds the days.
+/// One UTC day of usage. The open day can be provisional.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageDay {
     pub day: Day,

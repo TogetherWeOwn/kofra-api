@@ -352,11 +352,31 @@ test('invite, sign-up, verification, workspace, API, two-step and recovery', asy
 				keysAfterRevoke.json.data.map((k) => k.id),
 				[]
 			);
-			for (const route of ['/v1/usage/days', '/v1/events']) {
-				const deferred = await call('GET', route, { token: cs });
-				assert.equal(deferred.status, 503, deferred.json?.code);
-				assert.equal(deferred.json.code, 'service_unavailable');
-			}
+			const usage = await call('GET', '/v1/usage', { token: cs });
+			assert.equal(usage.status, 200, usage.json?.code);
+			assert.equal(usage.json.storage_limit_bytes, 10737418240);
+			assert.equal(usage.json.downloads.used_bytes, 2048);
+			assert.equal(usage.json.downloads.period_start, '2025-11-01T00:00:00Z');
+			assert.deepEqual(usage.json.open_uploads, { count: 0, limit: 0 });
+
+			const days = await call('GET', '/v1/usage/days?after=2025-11-21&limit=10', {
+				token: cs
+			});
+			assert.equal(days.status, 200, days.json?.code);
+			assert.deepEqual(days.json.data, [
+				{
+					day: '2025-11-22',
+					status: 'final',
+					peak_stored_bytes: 0,
+					uploaded_bytes: 0,
+					downloaded_bytes: 2048,
+					requests_approx: 3
+				}
+			]);
+
+			const events = await call('GET', '/v1/events', { token: cs });
+			assert.equal(events.status, 503, events.json?.code);
+			assert.equal(events.json.code, 'service_unavailable');
 		}
 		const tok = await call('POST', '/v1/tokens', {
 			token: cs,
