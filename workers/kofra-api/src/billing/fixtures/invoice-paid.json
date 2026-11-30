@@ -1,6 +1,7 @@
 {
 	"id": "evt_fixture_invoice",
 	"object": "event",
+	"created": 1798000000,
 	"livemode": false,
 	"type": "invoice.paid",
 	"data": {

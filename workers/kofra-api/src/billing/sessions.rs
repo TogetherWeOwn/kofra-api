@@ -1,8 +1,11 @@
+use kofra_api_core::ports::Storage as _;
+use kofra_api_types::AccountAccess;
 use kofra_store::{Db, Row, Value};
 use serde::Deserialize;
 use serde_json::json;
 use worker::Env;
 
+use super::policy::{Policy, Terms};
 use super::{
     BillingResult, Fault, Plan, db, nonce, now, price, stripe, stripe_config, usage, variable,
 };
@@ -15,14 +18,14 @@ pub(super) struct Checkout {
     pub status: String,
     pub customer: String,
     pub subscription: Option<String>,
-    pub client_reference_id: String,
+    pub client_reference_id: Option<String>,
     pub metadata: CheckoutMetadata,
     pub url: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct CheckoutMetadata {
-    pub kofra_attempt: String,
+    pub kofra_attempt: Option<String>,
 }
 
 impl Checkout {
@@ -35,8 +38,8 @@ impl Checkout {
     ) -> BillingResult<()> {
         if self.livemode != stripe.live
             || self.customer != customer
-            || self.client_reference_id != workspace
-            || self.metadata.kofra_attempt != attempt
+            || self.client_reference_id.as_deref() != Some(workspace)
+            || self.metadata.kofra_attempt.as_deref() != Some(attempt)
             || !stripe::object_id(&self.id, "cs_test_")
         {
             return Err(Fault::Unavailable);
@@ -63,6 +66,11 @@ struct Price {
     active: bool,
     livemode: bool,
     currency: String,
+    billing_scheme: String,
+    unit_amount_decimal: Option<String>,
+    unit_amount: Option<i64>,
+    transform_quantity: Option<serde_json::Value>,
+    tax_behavior: String,
     recurring: Recurring,
 }
 
@@ -79,9 +87,25 @@ async fn verify_price(
     id: &str,
     interval: &str,
     meter: Option<&str>,
+    cents: f64,
+    tax_inclusive: bool,
 ) -> BillingResult<()> {
     let p: Price = stripe.get(&format!("/prices/{id}")).await?;
+    let actual = p
+        .unit_amount_decimal
+        .as_ref()
+        .and_then(|value| value.parse::<f64>().ok())
+        .or_else(|| p.unit_amount.map(|amount| amount as f64));
     if p.id != id
+        || p.billing_scheme != "per_unit"
+        || p.transform_quantity.is_some()
+        || actual.is_none_or(|value| !value.is_finite() || (value - cents).abs() > 1e-9)
+        || p.tax_behavior
+            != if tax_inclusive {
+                "inclusive"
+            } else {
+                "exclusive"
+            }
         || !p.active
         || p.livemode != stripe.live
         || p.currency != "usd"
@@ -106,7 +130,7 @@ pub(super) fn meter_id(env: &Env, setting: &str) -> BillingResult<String> {
         .ok_or(Fault::Unavailable)
 }
 
-pub(super) fn storage_meter_setting(plan: Plan) -> &'static str {
+pub(super) fn storage_meter_setting(plan: &Plan) -> &'static str {
     if plan.id == "team" {
         "STRIPE_METER_TEAM"
     } else {
@@ -118,6 +142,34 @@ pub(super) fn storage_meter_setting(plan: Plan) -> &'static str {
 #[serde(deny_unknown_fields)]
 struct Selection {
     plan: String,
+    auto_renew_consent: bool,
+    terms_revision: String,
+    start_now: bool,
+    tax_region: String,
+}
+
+pub(super) struct Disclosures<'a> {
+    pub policy: &'a Policy,
+    pub terms: &'a Terms,
+    pub owner: &'a str,
+    pub workspace: &'a str,
+    pub tenant: &'a str,
+}
+
+impl Selection {
+    fn check(&self, disclosures: &Disclosures<'_>, plan: &Plan) -> BillingResult<()> {
+        if !self.auto_renew_consent
+            || self.terms_revision != disclosures.terms.revision
+            || !matches!(self.tax_region.as_str(), "EU" | "UK" | "other")
+            || (plan.interval == "year" && !disclosures.policy.annual_auto_renew)
+            || plan
+                .capacity_tb
+                .is_some_and(|size| !disclosures.policy.founding_block_sizes_tb.contains(&size))
+        {
+            return Err(Fault::Invalid);
+        }
+        Ok(())
+    }
 }
 
 pub(super) async fn checkout(
@@ -125,15 +177,27 @@ pub(super) async fn checkout(
     env: &Env,
     settings: &Settings,
     storage: &StoragePlane,
-    workspace: &str,
-    tenant: &str,
     body: &[u8],
+    disclosures: Disclosures<'_>,
 ) -> BillingResult<serde_json::Value> {
-    if body.len() > 256 {
+    let Disclosures {
+        workspace, tenant, ..
+    } = disclosures;
+    if body.len() > 512 {
         return Err(Fault::Invalid);
     }
     let selection: Selection = serde_json::from_slice(body).map_err(|_| Fault::Invalid)?;
     let plan = Plan::lookup(&selection.plan)?;
+    selection.check(&disclosures, &plan)?;
+    if storage
+        .tenant(tenant)
+        .await
+        .map_err(|_| Fault::Unavailable)?
+        .access
+        != AccountAccess::Full
+    {
+        return Err(Fault::AccountUnavailable);
+    }
     if !usage::checkout_ready(
         storage,
         tenant,
@@ -151,7 +215,16 @@ pub(super) async fn checkout(
     )
     .await?;
     let lease = db::Lease::acquire(db, workspace).await?;
-    let outcome = checkout_locked(&lease, env, settings, &stripe, plan).await;
+    let outcome = checkout_locked(
+        &lease,
+        env,
+        settings,
+        &stripe,
+        plan,
+        &selection,
+        &disclosures,
+    )
+    .await;
     lease.finish(outcome).await
 }
 
@@ -161,6 +234,8 @@ async fn checkout_locked(
     settings: &Settings,
     stripe: &stripe::Stripe,
     plan: Plan,
+    selection: &Selection,
+    disclosures: &Disclosures<'_>,
 ) -> BillingResult<serde_json::Value> {
     let mut row = db::account(lease.db, lease.workspace)
         .await?
@@ -168,49 +243,109 @@ async fn checkout_locked(
     if row.opt_text("subscription_id")?.is_some() {
         return Err(Fault::Conflict);
     }
-    if let Some(id) = row.opt_text("checkout_id")? {
-        let session = get_checkout(stripe, &id).await?;
+    if let Some(attempt) = row.opt_text("attempt_id")?
+        && row.opt_text("customer_id")?.is_none()
+        && now() >= row.i64("attempt_started_at")? + 25 * 60
+    {
+        // An initial customer request can be retried safely on its own. The
+        // next step will reconcile sessions before changing the attempt.
+        require_consent(lease.db, &attempt, selection).await?;
+        recover_customer(lease, stripe, &row).await?;
+        row = db::account(lease.db, lease.workspace)
+            .await?
+            .ok_or(Fault::Unavailable)?;
+    }
+    let current = existing_checkout(stripe, &row).await?;
+    if let Some(session) = current {
         session.check(
             stripe,
             &row.text("customer_id")?,
             lease.workspace,
             &row.text("attempt_id")?,
         )?;
-        match session.status.as_str() {
-            "open" if row.text("plan")? == plan.id => return checkout_link(session),
-            "expired" => {}
-            _ => return Err(Fault::Conflict),
+        if session.status == "open" && row.text("plan")? == plan.id {
+            require_consent(lease.db, &row.text("attempt_id")?, selection).await?;
+            return checkout_link(session);
         }
-    } else if row.opt_text("attempt_id")?.is_some() && row.text("plan")? != plan.id {
+        if session.status != "expired" {
+            return Err(Fault::Conflict);
+        }
+        let (set, args) = reset_checkout();
+        lease.update(set, args).await?;
+        row = db::account(lease.db, lease.workspace)
+            .await?
+            .ok_or(Fault::Unavailable)?;
+    }
+    if row.opt_text("attempt_id")?.is_some()
+        && row.opt_text("customer_id")?.is_some()
+        && now() >= row.i64("attempt_started_at")? + 3660
+    {
+        let (set, args) = reset_checkout();
+        lease.update(set, args).await?;
+        row = db::account(lease.db, lease.workspace)
+            .await?
+            .ok_or(Fault::Unavailable)?;
+    }
+    let retry = row.opt_text("attempt_id")?.is_some();
+    if retry && row.text("plan")? != plan.id {
         return Err(Fault::Conflict);
     }
-    if row.opt_text("attempt_id")?.is_none() || row.opt_text("checkout_id")?.is_some() {
-        let base = price(env, plan.setting)?;
-        let overage = price(env, "STRIPE_PRICE_DOWNLOAD_OVERAGE")?;
+    if !retry {
+        let policy = disclosures.policy;
+        let inclusive = policy
+            .tax_inclusive_display_regions
+            .contains(&selection.tax_region);
+        let suffix = if inclusive { "_TAX_INCLUSIVE" } else { "" };
+        let base = price(env, &format!("{}{suffix}", plan.setting))?;
+        let overage = price(env, &format!("STRIPE_PRICE_DOWNLOAD_OVERAGE{suffix}"))?;
         if base == overage {
             return Err(Fault::Unavailable);
         }
         let base_meter = if plan.capacity_tb.is_some() {
             None
         } else {
-            Some(meter_id(env, storage_meter_setting(plan))?)
+            Some(meter_id(env, storage_meter_setting(&plan))?)
         };
         let download_meter = meter_id(env, "STRIPE_METER_DOWNLOAD")?;
-        verify_price(stripe, &base, plan.interval, base_meter.as_deref()).await?;
-        verify_price(stripe, &overage, "month", Some(&download_meter)).await?;
-        lease
-            .update(
-                "plan = ?4, base_price_id = ?5, overage_price_id = ?6, attempt_id = ?7,
-             attempt_started_at = ?8, checkout_id = NULL, status = 'checkout_pending'",
-                vec![
-                    plan.id.into(),
-                    base.into(),
-                    overage.into(),
-                    nonce().into(),
-                    now().into(),
-                ],
-            )
+        let cents = plan.amount(policy) * 100.0
+            / if base_meter.is_some() {
+                1_000_000.0
+            } else {
+                1.0
+            };
+        verify_price(
+            stripe,
+            &base,
+            plan.interval,
+            base_meter.as_deref(),
+            cents,
+            inclusive,
+        )
+        .await?;
+        verify_price(
+            stripe,
+            &overage,
+            "month",
+            Some(&download_meter),
+            policy.price_extra_per_gb * 0.1,
+            inclusive,
+        )
+        .await?;
+        let attempt = nonce();
+        let reserved = lease
+            .reserve_checkout(vec![
+                (&plan.id).into(),
+                base.into(),
+                overage.into(),
+                attempt.into(),
+                now().into(),
+                i64::from(plan.capacity_tb.is_some()).into(),
+                disclosures.policy.founding_block_limit.into(),
+            ])
             .await?;
+        if !reserved {
+            return Err(Fault::Conflict);
+        }
         row = db::account(lease.db, lease.workspace)
             .await?
             .ok_or(Fault::Unavailable)?;
@@ -222,7 +357,8 @@ async fn checkout_locked(
         return Err(Fault::Unavailable);
     }
     let attempt = row.text("attempt_id")?;
-    let customer = customer(lease, stripe, &row, &attempt).await?;
+    record_consent(lease, &attempt, selection, disclosures).await?;
+    let customer = customer(lease, stripe, &row).await?;
     let session = create_checkout(
         stripe,
         settings,
@@ -240,11 +376,123 @@ async fn checkout_locked(
     checkout_link(session)
 }
 
+#[derive(Deserialize)]
+struct SessionList {
+    data: Vec<Checkout>,
+    has_more: bool,
+}
+
+async fn existing_checkout(stripe: &stripe::Stripe, row: &Row) -> BillingResult<Option<Checkout>> {
+    if let Some(id) = row.opt_text("checkout_id")? {
+        return get_checkout(stripe, &id).await.map(Some);
+    }
+    let Some(attempt) = row.opt_text("attempt_id")? else {
+        return Ok(None);
+    };
+    let started = row.i64("attempt_started_at")?;
+    if now() < started + 25 * 60 {
+        return Ok(None);
+    }
+    let Some(customer) = row.opt_text("customer_id")? else {
+        // A Checkout Session cannot have been created without a persisted customer ID.
+        return Err(Fault::Unavailable);
+    };
+    if !stripe::object_id(&customer, "cus_") {
+        return Err(Fault::Unavailable);
+    }
+    let sessions: SessionList = stripe
+        .get(&format!(
+            "/checkout/sessions?customer={customer}&created%5Bgte%5D={started}&limit=100"
+        ))
+        .await?;
+    if sessions.has_more {
+        return Err(Fault::Unavailable);
+    }
+    if let Some(session) = sessions
+        .data
+        .into_iter()
+        .find(|s| s.metadata.kofra_attempt.as_deref() == Some(attempt.as_str()))
+    {
+        return Ok(Some(session));
+    }
+    if now() < started + 3660 {
+        return Err(Fault::Conflict);
+    }
+    Ok(None)
+}
+
+async fn record_consent(
+    lease: &db::Lease<'_, impl Db>,
+    attempt: &str,
+    selection: &Selection,
+    disclosures: &Disclosures<'_>,
+) -> BillingResult<()> {
+    let terms = serde_json::to_string(disclosures.terms).map_err(|_| Fault::Unavailable)?;
+    db::run(lease.db,
+        "INSERT INTO billing_checkout_consent
+         (attempt_id, workspace_id, owner_id, plan, terms_revision, start_now, tax_region, consented_at, terms_snapshot)
+         SELECT attempt_id, workspace_id, ?3, ?4, ?5, ?6, ?7, ?8, ?9 FROM billing_accounts
+         WHERE workspace_id = ?1 AND attempt_id = ?2 AND lease_token = ?10 AND lease_until > ?8
+         ON CONFLICT(attempt_id) DO NOTHING",
+        vec![lease.workspace.into(), attempt.into(), disclosures.owner.into(),
+             (&selection.plan).into(), (&selection.terms_revision).into(), i64::from(selection.start_now).into(),
+             (&selection.tax_region).into(), now().into(), terms.into(), lease.token().into()],
+    ).await?;
+    require_consent(lease.db, attempt, selection).await
+}
+
+async fn require_consent(db: &impl Db, attempt: &str, selection: &Selection) -> BillingResult<()> {
+    let row = db::one(db,
+        "SELECT attempt_id FROM billing_checkout_consent
+         WHERE attempt_id = ?1 AND terms_revision = ?2 AND plan = ?3 AND start_now = ?4 AND tax_region = ?5",
+        vec![attempt.into(), (&selection.terms_revision).into(), (&selection.plan).into(),
+             i64::from(selection.start_now).into(), (&selection.tax_region).into()]
+    ).await?;
+    if row.is_none() {
+        return Err(Fault::Conflict);
+    }
+    Ok(())
+}
+#[derive(Deserialize)]
+struct CustomerSearch {
+    data: Vec<Customer>,
+    has_more: bool,
+}
+
+async fn recover_customer(
+    lease: &db::Lease<'_, impl Db>,
+    stripe: &stripe::Stripe,
+    row: &Row,
+) -> BillingResult<()> {
+    if now() < row.i64("attempt_started_at")? + 23 * 3600 {
+        customer(lease, stripe, row).await?;
+        return Ok(());
+    }
+    // Stripe only guarantees the create key for 24 hours. Search for a
+    // matching customer; don't create another one after an ambiguous result.
+    if !stripe::object_id(lease.workspace, "ws_") {
+        return Err(Fault::Unavailable);
+    }
+    let query = format!(
+        "/customers/search?query=metadata%5B%27kofra_workspace%27%5D%3A%27{}%27&limit=2",
+        lease.workspace
+    );
+    let search: CustomerSearch = stripe.get(&query).await?;
+    let [found] = search.data.as_slice() else {
+        return Err(Fault::Unavailable);
+    };
+    if search.has_more || found.livemode != stripe.live || !stripe::object_id(&found.id, "cus_") {
+        return Err(Fault::Unavailable);
+    }
+    lease
+        .update("customer_id = ?4", vec![(&found.id).into()])
+        .await
+}
+
 async fn customer(
     lease: &db::Lease<'_, impl Db>,
     stripe: &stripe::Stripe,
     row: &Row,
-    attempt: &str,
 ) -> BillingResult<String> {
     if let Some(id) = row.opt_text("customer_id")? {
         return if stripe::object_id(&id, "cus_") {
@@ -257,7 +505,7 @@ async fn customer(
         .post(
             "/customers",
             &[("metadata[kofra_workspace]", lease.workspace)],
-            Some(&format!("customer-{attempt}")),
+            Some(&format!("customer-{}", lease.workspace)),
         )
         .await?;
     if customer.livemode != stripe.live || !stripe::object_id(&customer.id, "cus_") {
@@ -294,6 +542,10 @@ async fn create_checkout(
         ("metadata[kofra_attempt]", &attempt),
         ("payment_method_types[0]", "card"),
         ("payment_method_collection", "always"),
+        ("automatic_tax[enabled]", "true"),
+        ("adaptive_pricing[enabled]", "false"),
+        ("billing_address_collection", "required"),
+        ("customer_update[address]", "auto"),
         ("subscription_data[billing_mode][type]", "flexible"),
         ("line_items[0][price]", &base),
     ];
@@ -380,7 +632,8 @@ pub(super) async fn portal(
 pub(super) fn reset_checkout() -> (&'static str, Vec<Value>) {
     (
         "plan = NULL, base_price_id = NULL, overage_price_id = NULL,
-      attempt_id = NULL, attempt_started_at = NULL, checkout_id = NULL, status = 'none'",
+      attempt_id = NULL, attempt_started_at = NULL, checkout_id = NULL, status = 'none',
+      founding_state = CASE WHEN founding_state = 1 THEN 0 ELSE founding_state END",
         vec![],
     )
 }

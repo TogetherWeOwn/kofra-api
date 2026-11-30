@@ -1,6 +1,10 @@
 //! The billing interface is private to the console binding. Only webhooks use
 //! Stripe's signature in place of the existing owner assertion.
+mod actions;
 mod db;
+mod lifecycle;
+mod notices;
+mod policy;
 mod sessions;
 mod stripe;
 mod usage;
@@ -11,14 +15,20 @@ use std::rc::Rc;
 use kofra_api_core::{
     auth,
     http::{Ingress, Request},
-    ports::Env as _,
+    ports::{Env as _, RateLimiter as _},
     scope::Role,
 };
 use kofra_store::{Db, DbError};
 use serde_json::json;
 use worker::{Env, Response, Result};
 
-use crate::{Plain, Settings, config::Deployment, d1::D1Db, env::WorkerEnv, problem};
+use crate::{
+    Plain, Settings,
+    config::{Deployment, StorageSetting},
+    d1::D1Db,
+    env::WorkerEnv,
+    problem,
+};
 
 type BillingResult<T> = std::result::Result<T, Fault>;
 
@@ -28,6 +38,8 @@ pub(super) enum Fault {
     Invalid,
     Conflict,
     NotFound,
+    AccountUnavailable,
+    BadConfig(&'static str),
 }
 
 impl From<worker::Error> for Fault {
@@ -45,18 +57,19 @@ impl From<DbError> for Fault {
 const STATE: &str = "/billing/v1/state";
 const CHECKOUT: &str = "/billing/v1/checkout";
 const PORTAL: &str = "/billing/v1/portal";
+const CANCEL: &str = "/billing/v1/cancel";
+const WITHDRAW: &str = "/billing/v1/withdraw";
 const WEBHOOK: &str = "/billing/v1/webhook";
 
 pub(super) fn routed(path: &str) -> bool {
-    matches!(path, STATE | CHECKOUT | PORTAL | WEBHOOK)
+    matches!(
+        path,
+        STATE | CHECKOUT | PORTAL | CANCEL | WITHDRAW | WEBHOOK
+    )
 }
 
 pub(super) fn enabled(env: &Env) -> bool {
     variable(env, "BILLING_ENABLED").as_deref() == Some("true")
-        && matches!(
-            variable(env, "KOFRA_ENV").as_deref(),
-            Some("local" | "staging")
-        )
 }
 
 fn variable(env: &Env, key: &str) -> Option<String> {
@@ -84,101 +97,67 @@ fn nonce() -> String {
     value
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Plan {
-    id: &'static str,
-    label: &'static str,
-    setting: &'static str,
+    id: String,
+    label: String,
+    setting: String,
     interval: &'static str,
     capacity_tb: Option<u64>,
-    minimum_mb: u64,
 }
 
-const PLANS: [Plan; 8] = [
-    Plan::block(
-        "block_10_monthly",
-        "10 TB Founding Storage Block · Monthly",
-        "STRIPE_PRICE_BLOCK_10_MONTHLY",
-        "month",
-        10,
-    ),
-    Plan::block(
-        "block_10_annual",
-        "10 TB Founding Storage Block · Annual",
-        "STRIPE_PRICE_BLOCK_10_ANNUAL",
-        "year",
-        10,
-    ),
-    Plan::block(
-        "block_25_monthly",
-        "25 TB Founding Storage Block · Monthly",
-        "STRIPE_PRICE_BLOCK_25_MONTHLY",
-        "month",
-        25,
-    ),
-    Plan::block(
-        "block_25_annual",
-        "25 TB Founding Storage Block · Annual",
-        "STRIPE_PRICE_BLOCK_25_ANNUAL",
-        "year",
-        25,
-    ),
-    Plan::block(
-        "block_50_monthly",
-        "50 TB Founding Storage Block · Monthly",
-        "STRIPE_PRICE_BLOCK_50_MONTHLY",
-        "month",
-        50,
-    ),
-    Plan::block(
-        "block_50_annual",
-        "50 TB Founding Storage Block · Annual",
-        "STRIPE_PRICE_BLOCK_50_ANNUAL",
-        "year",
-        50,
-    ),
-    Plan {
-        id: "storage",
-        label: "Storage",
-        setting: "STRIPE_PRICE_STORAGE_METERED",
-        interval: "month",
-        capacity_tb: None,
-        minimum_mb: 166_667,
-    },
-    Plan {
-        id: "team",
-        label: "Team",
-        setting: "STRIPE_PRICE_TEAM_METERED",
-        interval: "month",
-        capacity_tb: None,
-        minimum_mb: 1_000_000,
-    },
-];
-
 impl Plan {
-    const fn block(
-        id: &'static str,
-        label: &'static str,
-        setting: &'static str,
-        interval: &'static str,
-        tb: u64,
-    ) -> Self {
-        Self {
-            id,
-            label,
-            setting,
+    fn lookup(id: &str) -> BillingResult<Self> {
+        if let Some((label, setting)) = match id {
+            "storage" => Some(("Storage", "STRIPE_PRICE_STORAGE_METERED")),
+            "team" => Some(("Team", "STRIPE_PRICE_TEAM_METERED")),
+            _ => None,
+        } {
+            return Ok(Self {
+                id: id.into(),
+                label: label.into(),
+                setting: setting.into(),
+                interval: "month",
+                capacity_tb: None,
+            });
+        }
+        let (capacity, term) = id
+            .strip_prefix("block_")
+            .and_then(|value| value.split_once('_'))
+            .ok_or(Fault::Invalid)?;
+        let tb = capacity
+            .parse::<u64>()
+            .ok()
+            .filter(|tb| (1..=10_000).contains(tb) && tb.to_string() == capacity)
+            .ok_or(Fault::Invalid)?;
+        let (interval, label) = match term {
+            "monthly" => ("month", "Monthly"),
+            "annual" => ("year", "Annual"),
+            _ => return Err(Fault::Invalid),
+        };
+        Ok(Self {
+            id: id.into(),
+            label: format!("{tb} TB Founding Storage Block · {label}"),
+            setting: format!("STRIPE_PRICE_BLOCK_{tb}_{}", term.to_ascii_uppercase()),
             interval,
             capacity_tb: Some(tb),
-            minimum_mb: 0,
-        }
+        })
     }
 
-    fn lookup(id: &str) -> BillingResult<Self> {
-        PLANS
-            .iter()
-            .copied()
-            .find(|p| p.id == id)
-            .ok_or(Fault::Invalid)
+    fn amount(&self, policy: &policy::Policy) -> f64 {
+        let rate = if self.id == "team" {
+            policy.price_team_per_tb
+        } else {
+            policy.price_storage_per_tb
+        };
+        self.capacity_tb.map_or(rate, |tb| {
+            let months = if self.interval == "year" {
+                policy.founding_annual_months
+            } else {
+                1
+            };
+            rate * (tb * months) as f64
+        })
     }
 }
 
@@ -212,8 +191,18 @@ fn render(result: BillingResult<Option<serde_json::Value>>) -> Result<Response> 
         }
         Ok(None) => Ok(Response::empty()?.with_status(204)),
         Err(Fault::Unavailable) => problem("service_unavailable", Some(5)),
+        Err(Fault::BadConfig(setting)) => {
+            let mut response = Response::from_json(&json!({
+                "code": "billing_configuration_missing",
+                "message": format!("Billing requires a valid {setting}.")
+            }))?
+            .with_status(503);
+            response.headers_mut().set("Cache-Control", "no-store")?;
+            Ok(response)
+        }
         Err(Fault::Invalid) => problem("validation_failed", None),
         Err(Fault::NotFound) => problem("not_found", None),
+        Err(Fault::AccountUnavailable) => problem("account_unavailable", None),
         Err(Fault::Conflict) => {
             let mut response = Response::empty()?.with_status(409);
             response.headers_mut().set("Cache-Control", "no-store")?;
@@ -234,8 +223,19 @@ pub(super) async fn handle(
         response.headers_mut().set("Allow", method)?;
         return Ok(response);
     }
+    let terms = match policy::Terms::read(env) {
+        Ok(terms) => terms,
+        Err(err) => return render(Err(err)),
+    };
+    if settings.deployment == Deployment::Production {
+        return render(Err(Fault::Unavailable));
+    }
+    let policy = match policy::Policy::read(env) {
+        Ok(policy) => policy,
+        Err(err) => return render(Err(err)),
+    };
     if p.path == WEBHOOK {
-        return render(webhook::handle(env, &**db, &p).await);
+        return render(webhook::handle(env, &**db, &p, &policy).await);
     }
     let Some(storage) = crate::storage_plane(settings, env) else {
         return problem("service_unavailable", Some(5));
@@ -269,26 +269,61 @@ pub(super) async fn handle(
         Ok(_) => return problem("role_forbidden", None),
         Err(err) => return problem(err.code, None),
     };
+    let owner = principal.user_id;
     let workspace = principal.workspace.id;
     let Some(tenant) = principal.workspace.tenant_id else {
         return problem("account_unavailable", None);
     };
+    if matches!(req.path.as_str(), CHECKOUT | PORTAL | CANCEL | WITHDRAW) {
+        let limit = kofra_api_core::ratelimit::Policy {
+            name: "billing",
+            quota: 10,
+            window_secs: 60,
+        };
+        match ports
+            .rate
+            .take(&format!("ws:{workspace}"), &limit, WorkerEnv.now_ms())
+            .await
+        {
+            Ok(decision) if decision.allowed => {}
+            Ok(decision) => return problem("rate_limited", Some(decision.retry_after_secs)),
+            Err(_) => return problem("service_unavailable", Some(5)),
+        }
+    }
     let db = &**db;
     let result = match req.path.as_str() {
-        STATE => state(db, env, &ports.storage, &workspace, &tenant).await,
+        STATE => {
+            state(
+                db,
+                env,
+                &ports.storage,
+                &workspace,
+                &tenant,
+                &policy,
+                &terms,
+            )
+            .await
+        }
         CHECKOUT => {
             sessions::checkout(
                 db,
                 env,
                 settings,
                 &ports.storage,
-                &workspace,
-                &tenant,
                 &req.body,
+                sessions::Disclosures {
+                    policy: &policy,
+                    terms: &terms,
+                    owner: &owner,
+                    workspace: &workspace,
+                    tenant: &tenant,
+                },
             )
             .await
         }
         PORTAL => sessions::portal(db, env, settings, &workspace).await,
+        CANCEL => actions::request(db, env, &workspace, &owner, "cancel", &policy).await,
+        WITHDRAW => actions::request(db, env, &workspace, &owner, "withdraw", &policy).await,
         _ => Err(Fault::NotFound),
     };
     render(result.map(Some))
@@ -300,6 +335,8 @@ async fn state(
     storage: &crate::StoragePlane,
     workspace: &str,
     tenant: &str,
+    policy: &policy::Policy,
+    terms: &policy::Terms,
 ) -> BillingResult<serde_json::Value> {
     let account = db::account(db, workspace).await?;
     let status = account
@@ -321,12 +358,27 @@ async fn state(
     let ready = usage::checkout_ready(storage, tenant, current.as_ref()).await;
     let configured =
         stripe_config(env).is_ok() && price(env, "STRIPE_PRICE_DOWNLOAD_OVERAGE").is_ok();
-    let options: Vec<_> = PLANS
-        .iter()
-        .filter(|plan| price(env, plan.setting).is_ok())
-        .map(|plan| json!({ "id": plan.id, "label": plan.label }))
+    let options: Vec<_> = ["storage".to_owned(), "team".to_owned()]
+        .into_iter()
+        .chain(policy.founding_block_sizes_tb.iter().flat_map(|size| {
+            [
+                format!("block_{size}_monthly"),
+                format!("block_{size}_annual"),
+            ]
+        }))
+        .filter_map(|id| Plan::lookup(&id).ok())
+        .filter(|plan| price(env, &plan.setting).is_ok())
+        .map(|plan| {
+            let amount = plan.amount(policy);
+            json!({
+                "id": plan.id, "label": plan.label, "amount": amount,
+                "interval": plan.interval, "capacity_tb": plan.capacity_tb,
+                "downloads_tb": plan.capacity_tb.map(|tb| tb * policy.download_multiple),
+            })
+        })
         .collect();
     let measured = usage::display(db, storage, workspace, tenant).await?;
+    let actions = actions::status(db, workspace, account.as_ref(), policy).await?;
     Ok(json!({
         "status": status,
         "plan": plan.and_then(|id| Plan::lookup(&id).ok()).map(|plan| plan.label),
@@ -334,6 +386,14 @@ async fn state(
         "checkout_unavailable": !ready,
         "portal": configured && customer.is_some(),
         "options": options,
+        "terms": terms,
+        "actions": actions,
+        "pricing": {
+            "minimum_monthly": policy.minimum_monthly, "download_multiple": policy.download_multiple,
+            "extra_per_gb": policy.price_extra_per_gb, "annual_auto_renew": policy.annual_auto_renew,
+            "refund_window_days": policy.refund_window_days, "tax_inclusive_regions": policy.tax_inclusive_display_regions,
+            "free_storage_gb": policy.free_storage_gb, "free_download_gb": policy.free_download_gb,
+        },
         "usage": {
             "stored_bytes": current.map(|snapshot| snapshot.stored_bytes),
             "stored_gb_month": measured.storage_mb.map(|mb| mb / 1000),
@@ -346,12 +406,19 @@ pub(super) async fn scheduled(env: &Env, db: &D1Db, settings: &Settings) -> Bill
     if settings.deployment == Deployment::Production {
         return Ok(());
     }
+    policy::Terms::read(env)?;
+    let policy = policy::Policy::read(env)?;
     let Some(storage) = crate::storage_plane(settings, env) else {
         return Err(Fault::Unavailable);
     };
+    lifecycle::schedule_due(db, &policy).await?;
+    notices::deliver(db, env, settings).await?;
+    if matches!(settings.storage, StorageSetting::Stub) {
+        return Ok(());
+    }
     usage::sample(db, &storage).await?;
     if variable(env, "BILLING_METER_EVENTS_ENABLED").as_deref() == Some("true") {
-        usage::report(db, env, &storage).await?;
+        usage::report(db, env, &storage, &policy).await?;
     }
     Ok(())
 }

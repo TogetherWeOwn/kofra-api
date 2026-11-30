@@ -9,7 +9,7 @@ use serde::Deserialize;
 use time::{Date, OffsetDateTime, Time, macros::format_description};
 use worker::Env;
 
-use super::{BillingResult, Fault, Plan, db, now, stripe, stripe_config};
+use super::{BillingResult, Fault, Plan, db, now, policy::Policy, stripe, stripe_config};
 use crate::StoragePlane;
 
 const DAY: i64 = 86_400;
@@ -17,6 +17,9 @@ const MB: u128 = 1_000_000;
 const MAX_SAFE_INT: u64 = (1 << 53) - 1;
 
 pub(super) async fn current(storage: &StoragePlane, tenant: &str) -> Option<Usage> {
+    if matches!(storage, StoragePlane::Stub(_)) {
+        return None;
+    }
     storage.usage(tenant).await.ok()
 }
 
@@ -25,7 +28,9 @@ pub(super) async fn checkout_ready(
     tenant: &str,
     current: Option<&Usage>,
 ) -> bool {
-    if current.is_none_or(|usage| usage.storage_limit_bytes.is_none()) {
+    if matches!(storage, StoragePlane::Stub(_))
+        || current.is_none_or(|usage| usage.storage_limit_bytes.is_none())
+    {
         return false;
     }
     let end = now().div_euclid(DAY) * DAY;
@@ -167,16 +172,26 @@ fn rounded(value: u128, denominator: u128) -> BillingResult<u64> {
     u64::try_from((value + denominator / 2) / denominator).map_err(|_| Fault::Unavailable)
 }
 
-fn quantities(measured: &Measured, plan: Plan) -> BillingResult<(Option<u64>, u64)> {
+fn quantities(
+    measured: &Measured,
+    plan: Plan,
+    policy: &Policy,
+) -> BillingResult<(Option<u64>, u64)> {
     let allowance = plan.capacity_tb.map_or(measured.storage_bytes * 3, |tb| {
         u128::from(tb) * 3_000_000_000_000 * measured.days
     });
     let overage = (measured.downloads * measured.days).saturating_sub(allowance);
     let overage_mb = rounded(overage, measured.days * MB)?;
+    let rate = if plan.id == "team" {
+        policy.price_team_per_tb
+    } else {
+        policy.price_storage_per_tb
+    };
+    let floor = (policy.minimum_monthly * 1_000_000.0 / rate).ceil() as u64;
     Ok((
         plan.capacity_tb
             .is_none()
-            .then_some(measured.storage_mb.max(plan.minimum_mb)),
+            .then_some(measured.storage_mb.max(floor)),
         overage_mb,
     ))
 }
@@ -212,7 +227,12 @@ pub(super) async fn sample(db: &impl Db, storage: &StoragePlane) -> BillingResul
     Ok(())
 }
 
-pub(super) async fn report(db: &impl Db, env: &Env, storage: &StoragePlane) -> BillingResult<()> {
+pub(super) async fn report(
+    db: &impl Db,
+    env: &Env,
+    storage: &StoragePlane,
+    policy: &Policy,
+) -> BillingResult<()> {
     let stripe = stripe_config(env)?;
     let time = now();
     let rows = db::run(
@@ -221,24 +241,40 @@ pub(super) async fn report(db: &impl Db, env: &Env, storage: &StoragePlane) -> B
          JOIN api_workspaces AS w ON w.id = p.workspace_id AND w.state = 'active'
          WHERE p.end_at <= ?1 AND p.end_at > ?2
            AND p.start_at % 86400 = 0 AND p.end_at % 86400 = 0
+           AND p.next_check_at <= ?1
            AND NOT EXISTS (SELECT 1 FROM billing_meter_reports AS r
                WHERE r.workspace_id = p.workspace_id AND r.start_at = p.start_at)
-         ORDER BY p.end_at, p.workspace_id LIMIT 8",
+         ORDER BY p.next_check_at, p.end_at, p.workspace_id LIMIT 8",
         vec![time.into(), (time - 34 * DAY).into()],
     )
     .await?
     .rows;
     for row in rows {
-        enqueue(db, storage, &stripe, &row).await?;
+        if enqueue(db, storage, &stripe, &row, policy).await.is_err() {
+            worker::console_error!("cron: billing usage report could not be prepared");
+        }
+        db::run(
+            db,
+            "UPDATE billing_usage_periods SET next_check_at = ?3
+            WHERE workspace_id = ?1 AND start_at = ?2",
+            vec![
+                row.text("workspace_id")?.into(),
+                row.i64("start_at")?.into(),
+                (time + 3600).into(),
+            ],
+        )
+        .await?;
     }
     let pending = db::run(db,
         "SELECT r.* FROM billing_meter_reports AS r LEFT JOIN billing_meter_delivery AS d ON r.identifier = d.identifier
          WHERE r.event_at > ?1 AND d.accepted_at IS NULL
            AND (d.first_attempt_at IS NULL OR d.first_attempt_at > ?2)
-         ORDER BY r.event_at, r.identifier LIMIT 8",
+         ORDER BY coalesce(d.last_attempt_at, 0), r.event_at, r.identifier LIMIT 8",
         vec![(time - 34 * DAY).into(), (time - 23 * 3600).into()]).await?.rows;
     for row in pending {
-        deliver(db, &stripe, &row).await?;
+        if deliver(db, &stripe, &row).await.is_err() {
+            worker::console_error!("cron: billing meter event delivery failed");
+        }
     }
     Ok(())
 }
@@ -289,6 +325,7 @@ async fn enqueue(
     storage: &StoragePlane,
     stripe: &stripe::Stripe,
     row: &Row,
+    policy: &Policy,
 ) -> BillingResult<()> {
     let start = row.i64("start_at")?;
     let end = row.i64("end_at")?;
@@ -301,7 +338,7 @@ async fn enqueue(
         return Ok(());
     };
     let plan = Plan::lookup(&row.text("plan")?)?;
-    let (storage_mb, download_mb) = quantities(&measured, plan)?;
+    let (storage_mb, download_mb) = quantities(&measured, plan, policy)?;
     let mut events = vec![(
         "download",
         meter_name(stripe, &row.text("download_meter_id")?).await?,
@@ -334,8 +371,8 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
     let time = now();
     let delivery = db::one(
         db,
-        "INSERT INTO billing_meter_delivery (identifier, first_attempt_at) VALUES (?1, ?2)
-         ON CONFLICT(identifier) DO UPDATE SET identifier = excluded.identifier
+        "INSERT INTO billing_meter_delivery (identifier, first_attempt_at, last_attempt_at) VALUES (?1, ?2, ?2)
+         ON CONFLICT(identifier) DO UPDATE SET last_attempt_at = excluded.last_attempt_at
          RETURNING first_attempt_at, accepted_at",
         vec![(&identifier).into(), time.into()],
     )
@@ -386,11 +423,21 @@ mod tests {
             days: 31,
         };
         assert_eq!(
-            quantities(&measured, Plan::lookup("storage").unwrap()).unwrap(),
+            quantities(
+                &measured,
+                Plan::lookup("storage").unwrap(),
+                &super::super::lifecycle::tests::test_policy()
+            )
+            .unwrap(),
             (Some(166_667), 1500)
         );
         assert_eq!(
-            quantities(&measured, Plan::lookup("block_25_annual").unwrap()).unwrap(),
+            quantities(
+                &measured,
+                Plan::lookup("block_25_annual").unwrap(),
+                &super::super::lifecycle::tests::test_policy()
+            )
+            .unwrap(),
             (None, 0)
         );
     }

@@ -11,6 +11,13 @@ CREATE TABLE billing_accounts (
   attempt_id TEXT UNIQUE,
   attempt_started_at INTEGER,
   checkout_id TEXT UNIQUE,
+  founding_state INTEGER NOT NULL DEFAULT 0 CHECK (founding_state IN (0, 1, 2)),
+  ever_billed INTEGER NOT NULL DEFAULT 0 CHECK (ever_billed IN (0, 1)),
+  contract_started_at INTEGER,
+  cancellation_scheduled_at INTEGER,
+  payment_failed_at INTEGER,
+  billing_ended_at INTEGER,
+  next_lifecycle_at INTEGER,
   next_sample_at INTEGER NOT NULL DEFAULT 0,
   lease_token TEXT,
   lease_until INTEGER NOT NULL DEFAULT 0,
@@ -18,6 +25,45 @@ CREATE TABLE billing_accounts (
   CHECK ((plan IS NULL) = (base_price_id IS NULL)),
   CHECK ((plan IS NULL) = (overage_price_id IS NULL))
 ) STRICT;
+
+CREATE INDEX billing_founding_reservations ON billing_accounts (founding_state) WHERE founding_state > 0;
+CREATE INDEX billing_accounts_lifecycle ON billing_accounts (next_lifecycle_at, workspace_id)
+  WHERE next_lifecycle_at IS NOT NULL;
+
+CREATE TABLE billing_checkout_consent (
+  attempt_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES billing_accounts (workspace_id),
+  owner_id TEXT NOT NULL,
+  plan TEXT NOT NULL,
+  terms_revision TEXT NOT NULL,
+  terms_snapshot TEXT NOT NULL CHECK (json_valid(terms_snapshot)),
+  start_now INTEGER NOT NULL CHECK (start_now IN (0, 1)),
+  tax_region TEXT NOT NULL,
+  consented_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE billing_customer_actions (
+  workspace_id TEXT NOT NULL REFERENCES billing_accounts (workspace_id),
+  subscription_id TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('cancel', 'withdraw')),
+  requested_at INTEGER NOT NULL,
+  PRIMARY KEY (workspace_id, subscription_id, kind)
+) STRICT;
+
+CREATE TABLE billing_lifecycle_jobs (
+  workspace_id TEXT NOT NULL REFERENCES billing_accounts (workspace_id),
+  subscription_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  due_at INTEGER NOT NULL,
+  message TEXT,
+  notified_at INTEGER,
+  last_try_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (workspace_id, subscription_id, kind, due_at)
+) STRICT;
+
+CREATE INDEX billing_notice_queue ON billing_lifecycle_jobs (last_try_at, due_at)
+  WHERE message IS NOT NULL AND notified_at IS NULL;
 
 CREATE INDEX billing_accounts_sample ON billing_accounts (next_sample_at, workspace_id);
 
@@ -42,6 +88,7 @@ CREATE TABLE billing_usage_periods (
   customer_id TEXT NOT NULL,
   subscription_id TEXT NOT NULL,
   plan TEXT NOT NULL,
+  next_check_at INTEGER NOT NULL DEFAULT 0,
   download_meter_id TEXT NOT NULL,
   storage_meter_id TEXT,
   PRIMARY KEY (workspace_id, start_at)
@@ -66,5 +113,6 @@ CREATE TABLE billing_meter_reports (
 CREATE TABLE billing_meter_delivery (
   identifier TEXT PRIMARY KEY REFERENCES billing_meter_reports (identifier),
   first_attempt_at INTEGER NOT NULL,
+  last_attempt_at INTEGER NOT NULL,
   accepted_at INTEGER
 ) STRICT;

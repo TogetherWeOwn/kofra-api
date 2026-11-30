@@ -214,6 +214,8 @@ test('billing flag off leaves both entry points dark with the base schema', asyn
 			['GET', 'state'],
 			['POST', 'checkout'],
 			['POST', 'portal'],
+			['POST', 'cancel'],
+			['POST', 'withdraw'],
 			['POST', 'webhook']
 		]) {
 			const { status, json } = await call(method, `${prefix}/billing/v1/${endpoint}`);

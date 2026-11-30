@@ -1,14 +1,12 @@
-import { copyFileSync, mkdirSync, readdirSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 
-const blockPrices = [10, 25, 50].flatMap((tb) =>
-	['MONTHLY', 'ANNUAL'].map((term) => `STRIPE_PRICE_BLOCK_${tb}_${term}`)
-);
-const settings = [
-	...blockPrices.map((name) => [name, 'price_']),
-	['STRIPE_PRICE_STORAGE_METERED', 'price_'],
-	['STRIPE_PRICE_TEAM_METERED', 'price_'],
-	['STRIPE_PRICE_DOWNLOAD_OVERAGE', 'price_'],
+const regularPrices = [
+	'STRIPE_PRICE_STORAGE_METERED',
+	'STRIPE_PRICE_TEAM_METERED',
+	'STRIPE_PRICE_DOWNLOAD_OVERAGE'
+];
+const objectSettings = [
 	['STRIPE_METER_STORAGE', 'mtr_'],
 	['STRIPE_METER_TEAM', 'mtr_'],
 	['STRIPE_METER_DOWNLOAD', 'mtr_'],
@@ -17,22 +15,127 @@ const settings = [
 
 export const migrationName = /^\d{4}_.+\.sql$/;
 
-export function billingConfig(target, env) {
+function approvedPolicy(env, configDir) {
+	const defaults = JSON.parse(readFileSync(resolve(configDir, 'defaults.json'), 'utf8'));
+	const overrides = JSON.parse(env.KOFRA_BILLING_OVERRIDES || '{}');
+	if (overrides === null || typeof overrides !== 'object' || Array.isArray(overrides))
+		throw new Error('Invalid billing policy overrides.');
+	for (const [key, value] of Object.entries(overrides)) {
+		const expected = defaults[key];
+		const valid = Array.isArray(expected)
+			? Array.isArray(value) &&
+				value.length > 0 &&
+				value.every((v) => typeof v === typeof expected[0])
+			: typeof value === typeof expected;
+		if (!Object.hasOwn(defaults, key) || !valid) throw new Error(`Invalid billing setting ${key}`);
+	}
+	const policy = { ...defaults, ...overrides };
+	const positive = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0;
+	for (const [key, value] of Object.entries(policy)) {
+		if (typeof value === 'number' && !positive(value))
+			throw new Error(`Invalid billing setting ${key}`);
+		if (
+			(key.endsWith('_DAYS') && !Array.isArray(value)) ||
+			key.endsWith('_LIMIT') ||
+			key.endsWith('_MONTHS')
+		)
+			if (!Number.isSafeInteger(value) || value > 3660)
+				throw new Error(`Invalid billing setting ${key}`);
+	}
+	if (policy.PRICE_CHANGE_NOTICE_DAYS < 7 || policy.PRICE_CHANGE_NOTICE_DAYS > 30)
+		throw new Error('PRICE_CHANGE_NOTICE_DAYS must be between 7 and 30.');
+	if (
+		!policy.DELETION_WARNING_DAYS.every(
+			(days) =>
+				Number.isSafeInteger(days) && days > 0 && days < policy.DATA_RETENTION_AFTER_END_DAYS
+		)
+	)
+		throw new Error('Invalid setting DELETION_WARNING_DAYS');
+	if (policy.RENEWAL_REFUND_MODE !== 'prorata_whole_months')
+		throw new Error('Invalid setting RENEWAL_REFUND_MODE');
+	if (!policy.FOUNDING_BLOCK_SIZES_TB.every((size) => Number.isSafeInteger(size) && size > 0))
+		throw new Error('Invalid setting FOUNDING_BLOCK_SIZES_TB');
+	if (env.BILLING_DATA_DELETE_ENABLED && !/^(true|false)$/.test(env.BILLING_DATA_DELETE_ENABLED))
+		throw new Error('Invalid setting BILLING_DATA_DELETE_ENABLED');
+	if (env.BILLING_DATA_DELETE_ENABLED)
+		policy.BILLING_DATA_DELETE_ENABLED = env.BILLING_DATA_DELETE_ENABLED === 'true';
+	return policy;
+}
+
+export function legalConfig(env) {
+	const value = (name, pattern) => {
+		const text = env[name]?.trim() ?? '';
+		if (!pattern.test(text)) throw new Error(`Billing requires a valid ${name}.`);
+		return text;
+	};
+	return {
+		SELLER_LEGAL_NAME: value('SELLER_LEGAL_NAME', /^[^\x00-\x1f\x7f]{1,200}$/u),
+		SELLER_ADDRESS: value('SELLER_ADDRESS', /^[^\x00-\x09\x0b-\x1f\x7f]{1,500}$/u),
+		SUPPORT_EMAIL: value(
+			'SUPPORT_EMAIL',
+			/^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/u
+		),
+		BACKUP_PURGE_DAYS: value('BACKUP_PURGE_DAYS', /^[1-9][0-9]{0,3}$/u)
+	};
+}
+
+export function billingConfig(target, env, configDir = 'release-bundle/billing-policy') {
 	const enabled = env.BILLING_ENABLED === 'true';
 	const meter = env.BILLING_METER_EVENTS_ENABLED === 'true';
 	if (meter && !enabled) throw new Error('Meter events require billing.');
-	if (enabled && target !== 'staging') throw new Error('Billing is restricted to staging.');
+
 	const api = {
 		BILLING_ENABLED: enabled ? 'true' : 'false',
-		BILLING_METER_EVENTS_ENABLED: meter ? 'true' : 'false'
+		BILLING_METER_EVENTS_ENABLED: meter ? 'true' : 'false',
+		BILLING_DATA_DELETE_ENABLED: 'true'
 	};
 	const console = { BILLING_ENABLED: api.BILLING_ENABLED };
 	const secrets = {};
 	if (!enabled) return { enabled, api, console, secrets };
 
+	Object.assign(secrets, legalConfig(env));
+	if (target !== 'staging') throw new Error('Billing is restricted to staging.');
+	if (!env.STORAGE_SERVICE) throw new Error('Billing requires STORAGE_SERVICE.');
+	if (meter) throw new Error('Meter delivery requires invoice hold and reconciliation.');
+	const policy = approvedPolicy(env, configDir);
+	api.KOFRA_BILLING_POLICY = JSON.stringify(policy);
+	api.BILLING_DATA_DELETE_ENABLED = String(policy.BILLING_DATA_DELETE_ENABLED);
+	api.KOFRA_BILLING_TERMS = JSON.stringify(
+		JSON.parse(readFileSync(resolve(configDir, 'terms.json'), 'utf8'))
+	);
+	if (Buffer.byteLength(api.KOFRA_BILLING_TERMS) >= 5120)
+		throw new Error('Billing terms exceed the Worker variable limit.');
+
+	const blockPrices = policy.FOUNDING_BLOCK_SIZES_TB.flatMap((tb) =>
+		['MONTHLY', 'ANNUAL'].map((term) => `STRIPE_PRICE_BLOCK_${tb}_${term}`)
+	);
+	const prices = [...blockPrices, ...regularPrices];
+	const additionalPriceIds = JSON.parse(env.STRIPE_PRICE_IDS || '{}');
+	if (
+		additionalPriceIds === null ||
+		typeof additionalPriceIds !== 'object' ||
+		Array.isArray(additionalPriceIds)
+	)
+		throw new Error('Invalid setting STRIPE_PRICE_IDS');
+	const taxInclusive = prices.map((name) => `${name}_TAX_INCLUSIVE`);
+	if (
+		Object.keys(additionalPriceIds).some(
+			(key) => !prices.includes(key) && !taxInclusive.includes(key)
+		)
+	)
+		throw new Error('Invalid key in STRIPE_PRICE_IDS');
+	const settings = [
+		...[...prices, ...taxInclusive].map((name) => [name, 'price_']),
+		...objectSettings
+	];
+
 	for (const [name, prefix] of settings) {
-		const value = env[name] ?? '';
-		if (!new RegExp(`^${prefix}[a-zA-Z0-9_]{1,100}$`).test(value) || value.includes('placeholder'))
+		const value = additionalPriceIds[name] ?? env[name] ?? '';
+		if (
+			typeof value !== 'string' ||
+			!new RegExp(`^${prefix}[a-zA-Z0-9_]{1,100}$`).test(value) ||
+			value.includes('placeholder')
+		)
 			throw new Error(`Invalid setting ${name}`);
 		api[name] = value;
 	}

@@ -53,6 +53,23 @@ impl<'a, D: Db> Lease<'a, D> {
 
     /// Every workspace write is fenced, including a write from a stalled Worker.
     pub async fn update(&self, set: &str, args: Vec<Value>) -> BillingResult<()> {
+        let sql = format!(
+            "UPDATE billing_accounts SET {set}
+            WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3"
+        );
+        if self.fenced(&sql, args).await? {
+            Ok(())
+        } else {
+            Err(Fault::Unavailable)
+        }
+    }
+
+    pub async fn reserve_checkout(&self, args: Vec<Value>) -> BillingResult<bool> {
+        self.fenced(include_str!("reserve-checkout.sql"), args)
+            .await
+    }
+
+    async fn fenced(&self, sql: &str, args: Vec<Value>) -> BillingResult<bool> {
         let args = vec![
             self.workspace.into(),
             (&self.token).into(),
@@ -60,20 +77,8 @@ impl<'a, D: Db> Lease<'a, D> {
         ]
         .into_iter()
         .chain(args)
-        .collect::<Vec<_>>();
-        let done = run(
-            self.db,
-            &format!(
-                "UPDATE billing_accounts SET {set}
-                      WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3"
-            ),
-            args,
-        )
-        .await?;
-        if done.changes != 1 {
-            return Err(Fault::Unavailable);
-        }
-        Ok(())
+        .collect();
+        Ok(run(self.db, sql, args).await?.changes == 1)
     }
 
     pub async fn record_period(&self, period: Period<'_>) -> BillingResult<()> {
@@ -104,6 +109,64 @@ impl<'a, D: Db> Lease<'a, D> {
         if done.changes != 1 {
             return Err(Fault::Unavailable);
         }
+        Ok(())
+    }
+
+    pub(super) fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub async fn record_customer_action(
+        &self,
+        subscription: &str,
+        owner: &str,
+        kind: &str,
+    ) -> BillingResult<()> {
+        let result = run(self.db,
+            "INSERT INTO billing_customer_actions (workspace_id, subscription_id, owner_id, kind, requested_at)
+             SELECT workspace_id, ?4, ?5, ?6, ?3 FROM billing_accounts
+             WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3 AND subscription_id = ?4
+             ON CONFLICT(workspace_id, subscription_id, kind) DO UPDATE SET kind = excluded.kind",
+            vec![self.workspace.into(), (&self.token).into(), super::now().into(),
+                 subscription.into(), owner.into(), kind.into()],
+        ).await?;
+        if result.changes != 1 {
+            return Err(Fault::Unavailable);
+        }
+        Ok(())
+    }
+
+    pub async fn queue_job(
+        &self,
+        subscription: &str,
+        kind: &str,
+        due_at: i64,
+    ) -> BillingResult<()> {
+        run(
+            self.db,
+            "INSERT OR IGNORE INTO billing_lifecycle_jobs (workspace_id, subscription_id, kind, due_at)
+             SELECT workspace_id, ?4, ?5, ?6 FROM billing_accounts
+             WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3 AND subscription_id = ?4",
+            vec![self.workspace.into(), (&self.token).into(), super::now().into(),
+                 subscription.into(), kind.into(), due_at.into()],
+        ).await?;
+        Ok(())
+    }
+
+    pub async fn queue_notice(
+        &self,
+        subscription: &str,
+        kind: &str,
+        due_at: i64,
+        message: &str,
+    ) -> BillingResult<()> {
+        run(self.db,
+            "INSERT OR IGNORE INTO billing_lifecycle_jobs (workspace_id, subscription_id, kind, due_at, message)
+             SELECT workspace_id, ?4, ?5, ?6, ?7 FROM billing_accounts
+             WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3 AND subscription_id = ?4",
+            vec![self.workspace.into(), (&self.token).into(), super::now().into(),
+                 subscription.into(), kind.into(), due_at.into(), message.into()],
+        ).await?;
         Ok(())
     }
 

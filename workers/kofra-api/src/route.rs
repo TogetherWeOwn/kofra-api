@@ -77,7 +77,9 @@ mod tests {
 
     #[test]
     fn billing_is_only_routed_through_the_console_binding() {
-        for endpoint in ["state", "checkout", "portal", "webhook"] {
+        for endpoint in [
+            "state", "checkout", "portal", "cancel", "withdraw", "webhook",
+        ] {
             let path = format!("/billing/v1/{endpoint}");
             assert_eq!(target(Ingress::Public, &path), Target::NotFound);
             assert_eq!(target(Ingress::Console, &path), Target::Billing);

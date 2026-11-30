@@ -112,6 +112,15 @@ impl Mailer for WorkerMailer {
     }
 }
 
+pub(crate) async fn send_billing(
+    settings: &MailSettings,
+    env: &Env,
+    db: &D1Db,
+    mail: &Mail,
+) -> Result<(), &'static str> {
+    deliver(settings.mode_for(&mail.to), settings, env, db, mail).await
+}
+
 async fn deliver(
     mode: &MailMode,
     settings: &MailSettings,

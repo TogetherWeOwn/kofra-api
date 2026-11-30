@@ -16,7 +16,7 @@ Ground truth for measuring, optimizing or changing infra in this repo. Read this
 - **Costs:** per-minute cron (outbox clean-up, provisioning retries) plus D1 rows read/written; observability off. [`tools/release/deploy.mjs:92`] `triggers: { crons: ['* * * * *'] }` [`tools/release/deploy.mjs:80`] `observability: { enabled: false }`
 - **Cost telemetry:** the analytics collector and private report require `COST_TELEMETRY_ENABLED=true`. The protected release leaves the flag unset and configures only the Console service bindings. [`workers/kofra-api/cost-telemetry/runtime.mjs`] `env.COST_TELEMETRY_ENABLED === 'true'` [`tools/release/deploy.mjs`] !`COST_TELEMETRY_ENABLED`
 - **Deploy path:** manual workflow_dispatch of release.yml on main, staging first, production promotes a successful staging run; it also builds and deploys the kofra-web console. [`.github/workflows/release.yml:9`] `options: [staging, production]` [`.github/workflows/release.yml:77`] `repository: TogetherWeOwn/kofra-web` [`.github/workflows/ci.yml`] !`wrangler deploy`
-- **Environments:** GitHub environments staging/production; KOFRA_ENV is the target name; production mail to others is log-only. [`.github/workflows/release.yml:120`] `environment: ${{ inputs.target }}` [`tools/release/deploy.mjs:100`] `MAIL_OTHERS: production ? 'log' : 'outbox'`
+- **Environments:** GitHub environments staging/production; KOFRA_ENV is the target name; production mail to others is log-only. [`.github/workflows/release.yml:123`] `environment: ${{ inputs.target }}` [`tools/release/deploy.mjs:100`] `MAIL_OTHERS: production ? 'log' : 'outbox'`
 
 ## Contract changes
 

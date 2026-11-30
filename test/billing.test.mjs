@@ -2,31 +2,66 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { billingConfig, billingMigrations, migrationName } from '../tools/release/billing.mjs';
+import {
+	billingConfig,
+	billingMigrations,
+	legalConfig,
+	migrationName
+} from '../tools/release/billing.mjs';
+
+const legal = {
+	SELLER_LEGAL_NAME: 'Test Seller',
+	SELLER_ADDRESS: 'Temporary Fixture Address',
+	SUPPORT_EMAIL: `support${'@'}example.com`,
+	BACKUP_PURGE_DAYS: '30'
+};
 
 test('billing release configuration is default off and disallows a production switch', () => {
 	assert.deepEqual(billingConfig('production', {}), {
 		enabled: false,
-		api: { BILLING_ENABLED: 'false', BILLING_METER_EVENTS_ENABLED: 'false' },
+		api: {
+			BILLING_ENABLED: 'false',
+			BILLING_METER_EVENTS_ENABLED: 'false',
+			BILLING_DATA_DELETE_ENABLED: 'true'
+		},
 		console: { BILLING_ENABLED: 'false' },
 		secrets: {}
 	});
 	assert.throws(
-		() => billingConfig('production', { BILLING_ENABLED: 'true' }),
+		() => billingConfig('production', { BILLING_ENABLED: 'true', ...legal }),
 		/restricted to staging/
 	);
 	assert.throws(
 		() => billingConfig('staging', { BILLING_METER_EVENTS_ENABLED: 'true' }),
 		/require billing/
 	);
-	assert.throws(
-		() => billingConfig('staging', { BILLING_ENABLED: 'true' }),
-		/STRIPE_PRICE_BLOCK_10_MONTHLY/
-	);
+	assert.throws(() => billingConfig('staging', { BILLING_ENABLED: 'true' }), /SELLER_LEGAL_NAME/);
 	assert.equal(billingMigrations('migrations', false), 'migrations');
 });
 
-test('pending billing schema applies after the release schema and isolates billing records', () => {
+test('billing requires each seller detail and a verified positive backup purge window', () => {
+	assert.deepEqual(legalConfig(legal), legal);
+	for (const setting of Object.keys(legal)) {
+		assert.throws(() => legalConfig({ ...legal, [setting]: ' ' }), new RegExp(setting));
+	}
+	assert.throws(() => legalConfig({ ...legal, BACKUP_PURGE_DAYS: 'unknown' }), /BACKUP_PURGE_DAYS/);
+	assert.throws(
+		() => billingConfig('staging', { ...legal, BILLING_ENABLED: 'true' }),
+		/STORAGE_SERVICE/
+	);
+	assert.throws(
+		() =>
+			billingConfig('staging', {
+				...legal,
+				BILLING_ENABLED: 'true',
+				STORAGE_SERVICE: 'fixture',
+				BILLING_METER_EVENTS_ENABLED: 'true'
+			}),
+		/invoice hold/
+	);
+});
+
+function database() {
 	const db = new DatabaseSync(':memory:');
 	db.exec('PRAGMA foreign_keys = ON');
 	for (const file of readdirSync('migrations')
@@ -45,6 +80,11 @@ test('pending billing schema applies after the release schema and isolates billi
 		INSERT INTO billing_accounts (workspace_id, customer_id)
 		VALUES ('ws_one', 'cus_fixture');
 	`);
+	return db;
+}
+
+test('pending billing schema applies after the release schema and isolates billing records', () => {
+	const db = database();
 	assert.throws(
 		() =>
 			db.exec(
@@ -61,4 +101,34 @@ test('pending billing schema applies after the release schema and isolates billi
 	db.exec("UPDATE billing_webhook_events SET processed_at = 2 WHERE id = 'evt_fixture_checkout'");
 	assert.equal(event.get('evt_fixture_checkout', 3).processed_at, 2);
 	assert.equal(db.prepare('SELECT count(*) AS n FROM billing_webhook_events').get().n, 1);
+});
+
+test('founding capacity admits at most the configured number of holds or sold blocks', () => {
+	const db = database();
+	db.exec(`
+		UPDATE billing_accounts SET lease_token = 'lease' WHERE workspace_id = 'ws_one';
+		UPDATE billing_accounts SET lease_until = 300 WHERE workspace_id = 'ws_one';
+		INSERT INTO billing_accounts (workspace_id, lease_token, lease_until)
+		VALUES ('ws_two', 'lease', 300);
+	`);
+	const reserve = db.prepare(
+		readFileSync('workers/kofra-api/src/billing/reserve-checkout.sql', 'utf8')
+	);
+	const hold = (id, attempt) =>
+		reserve.run(
+			id,
+			'lease',
+			200,
+			'block_10_monthly',
+			'price_base',
+			'price_overage',
+			attempt,
+			200,
+			1,
+			1
+		).changes;
+	assert.equal(hold('ws_one', 'attempt_one'), 1);
+	assert.equal(hold('ws_two', 'attempt_two'), 0);
+	db.exec("UPDATE billing_accounts SET founding_state = 2 WHERE workspace_id = 'ws_one'");
+	assert.equal(hold('ws_two', 'attempt_two'), 0);
 });

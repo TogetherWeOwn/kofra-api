@@ -1,6 +1,7 @@
 {
 	"id": "evt_fixture_checkout",
 	"object": "event",
+	"created": 1798000000,
 	"livemode": false,
 	"type": "checkout.session.completed",
 	"data": {
