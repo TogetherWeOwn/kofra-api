@@ -697,7 +697,7 @@ pub struct Usage {
     pub storage_limit_bytes: Option<u64>,
     pub upload_24h: Option<Upload24h>,
     pub downloads: Option<Downloads>,
-    pub open_uploads: OpenUploads,
+    pub open_uploads: Option<OpenUploads>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -708,7 +708,7 @@ pub enum DayStatus {
     UnderReview,
 }
 
-/// One day of usage. The list is empty until the plane builds the days.
+/// One UTC day of usage. The open day can be provisional.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageDay {
     pub day: Day,

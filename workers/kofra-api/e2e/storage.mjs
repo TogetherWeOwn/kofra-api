@@ -69,6 +69,34 @@ export default {
 			return page(b && (!names.length || names.includes(b.name)) ? [b] : []);
 		}
 		if (method === 'GET' && route === '/keys') return page(tenant.key ? [tenant.key] : []);
+		if (method === 'GET' && route === '/usage') {
+			return json({
+				as_of_ms: 1763856000000,
+				stored_bytes: 4096,
+				object_count: 1,
+				storage_limit_bytes: tenant.wire.limits.storage_bytes,
+				upload_24h: null,
+				downloads: { period_start_ms: 1761955200000, allowance_bytes: null, used_bytes: 2048 },
+				open_uploads: null
+			});
+		}
+		if (method === 'GET' && route === '/usage/days') {
+			if (
+				url.searchParams.get('after_day') !== '2025-11-21' ||
+				url.searchParams.get('limit') !== '10'
+			)
+				return refusal(400, 'bad_request');
+			return page([
+				{
+					day: '2025-11-22',
+					status: 'final',
+					peak_stored_bytes: 0,
+					uploaded_bytes: 0,
+					downloaded_bytes: 2048,
+					requests_approx: 3
+				}
+			]);
+		}
 		if (
 			method !== 'GET' &&
 			(!/^usr_[a-z0-9]+$/.test(headers.get('Kofra-Acting-Owner-Ref') ?? '') ||
