@@ -104,8 +104,7 @@ Run the diagnostic with the current measured-cost fixture and example rates:
 node scripts/pricing-calc.mjs test/fixtures/pricing/example-catalog.json test/fixtures/pricing/current-costs.json
 ```
 
-The calculator also accepts an approved catalog JSON and a cost JSON, or reads the same
-environment settings as the billing release when no files are supplied. Set
+Supply the catalog and cost inputs as JSON files using the same fields as the billing release. Set
 `COMPARISON_PRICES_CHECKED_ON` and `COMPARISON_LIST_PRICES` for the dated competitor
 column. The list is input text, so a private scenario can add market benchmarks. The example catalog is
 for diagnostics. The release requires an approved catalog supplied separately.

@@ -2,11 +2,11 @@ import { readFileSync } from 'node:fs';
 import { approvedCatalog } from '../tools/release/billing.mjs';
 import { costPolicy, marginRows } from '../tools/release/pricing.mjs';
 
-const [catalogFile, costFile] = process.argv.slice(2);
-const catalog = approvedCatalog(
-	catalogFile ? readFileSync(catalogFile, 'utf8') : process.env.KOFRA_BILLING_CATALOG
-);
-const costSource = costFile ? JSON.parse(readFileSync(costFile, 'utf8')) : process.env;
+const [catalogFile, costFile, ...extra] = process.argv.slice(2);
+if (!catalogFile || !costFile || extra.length)
+	throw new Error('Usage: node scripts/pricing-calc.mjs <catalog.json> <costs.json>');
+const catalog = approvedCatalog(readFileSync(catalogFile, 'utf8'));
+const costSource = JSON.parse(readFileSync(costFile, 'utf8'));
 const costs = costPolicy(costSource, true);
 const checkedOn = costSource.COMPARISON_PRICES_CHECKED_ON;
 if (typeof checkedOn !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(checkedOn))
