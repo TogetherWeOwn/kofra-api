@@ -1,5 +1,5 @@
 import { addUsage, datasets } from './analytics.mjs';
-import { projectPlans } from './plan-costs.mjs';
+import { r2ReadRates, readWorkerRate, storageUnitRates } from './unit-costs.mjs';
 import prices from './prices.json' with { type: 'json' };
 
 const DAY_MS = 86_400_000;
@@ -190,24 +190,21 @@ export function buildReport({
 	const downloadedGb = ready('downloads')
 		? downloadRows.reduce((sum, row) => sum + row.usage.downloadResponseBytes, 0) / 1e9
 		: null;
-	const activitySources = ['r2Operations', 'queues', 'doRequests', 'doCompute'];
-	const storageActivityUsd = ready('workers', ...activitySources)
-		? roleListCost(lines, sourceMetrics.workers, 'storage') +
-			sumCost(
-				lines,
-				activitySources.flatMap((source) => sourceMetrics[source]),
-				true
-			)
-		: null;
-	const atRestUsd = {
-		planetScale: planetScaleUsd,
-		hyperdrive: 0,
-		storageBackend:
-			scope.storageBackendUsdPerMonth === undefined
-				? null
-				: (scope.storageBackendUsdPerMonth * days.length) / monthDays,
-		r2HotCache: ready('r2Storage') ? roleListCost(lines, r2Metrics, 'cache') : null
+	const variableStorageUsd = {
+		hotCache: ready('r2Storage') ? roleListCost(lines, r2Metrics, 'cache') : null,
+		safety: ready('r2Storage') ? roleListCost(lines, r2Metrics, 'safety') : null
 	};
+	const readSample = scope.downloadReadSample;
+	const readDayInPeriod =
+		readSample && readSample.observedOn >= bounds[0] && readSample.observedOn < bounds[1];
+	const r2ReadUsage = {};
+	addUsage(r2ReadUsage, totals.cache ?? {});
+	addUsage(r2ReadUsage, totals.safety ?? {});
+	const r2ReadCoverage =
+		ready('r2Operations') &&
+		parsedRows
+			.filter(({ dataset }) => dataset === 'r2Operations')
+			.every(({ usage }) => usage.getObjectVolumesIncluded === true);
 	const infrastructureListUsd =
 		storageUsd === null || activityUsd === null
 			? null
@@ -242,7 +239,7 @@ export function buildReport({
 			storageUsdPerManagedGbMonth: canAllocate ? divide(storageUsd, managedGbMonths) : null,
 			activityUsdPerMillionStorageFetches: divide(activityUsd, fetchInvocations / 1e6)
 		},
-		planCosts: {
+		storageRates: {
 			basis: {
 				logicalTbMonths,
 				logicalStorageSource: canAllocate
@@ -250,14 +247,20 @@ export function buildReport({
 					: inPeriod
 						? 'portfolio_snapshot'
 						: null,
-				portfolioObservedOn: !canAllocate && inPeriod ? portfolio.observedOn : null,
-				atRestUsd: atRestUsd,
-				sampledResponseGb: downloadedGb,
-				downloadSamplePoints,
-				storageActivityUsd,
-				downloadMethod: 'all_storage_activity_per_sampled_successful_s3_get_gb'
+				portfolioObservedOn: !canAllocate && inPeriod ? portfolio.observedOn : null
 			},
-			...projectPlans({ logicalTbMonths, atRestUsd: atRestUsd, downloadedGb, storageActivityUsd })
+			...storageUnitRates(
+				logicalTbMonths,
+				variableStorageUsd,
+				scope.storageBackendUsdPerMonth,
+				scope.planetScaleUsdPerMonth
+			)
+		},
+		downloads: {
+			sampledResponseGb: downloadedGb,
+			responseSamplePoints: downloadSamplePoints,
+			r2ReadRates: r2ReadRates(r2ReadUsage, r2ReadCoverage),
+			readWorkerRate: readWorkerRate(readDayInPeriod ? readSample : null)
 		},
 		workspaceCoverage: {
 			missingDays: missingWorkspaceDays,

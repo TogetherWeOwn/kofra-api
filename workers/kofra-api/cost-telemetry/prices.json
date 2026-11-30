@@ -12,6 +12,7 @@
 		"postgres": "https://planetscale.com/pricing"
 	},
 	"workersBaseUsdPerMonth": 5,
+	"r2InternetEgressUsdPerGb": 0,
 	"rates": {
 		"workerRequests": {
 			"included": 10000000,
