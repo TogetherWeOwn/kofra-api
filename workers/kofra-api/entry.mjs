@@ -44,3 +44,22 @@ export class Console extends WorkerEntrypoint {
 		return new Api(this.ctx, env).fetch(request);
 	}
 }
+
+// The mail content service validates its signed subject and checks mailbox
+// ownership. This private binding only reads that subject's account-wide epoch.
+export class CredentialEpoch extends WorkerEntrypoint {
+	async credentialEpoch(sub) {
+		if (typeof sub !== 'string' || sub.length !== 30 || !/^usr_[0-9a-hjkmnp-tv-z]{26}$/.test(sub))
+			return null;
+
+		try {
+			const epoch = await this.env.DB.prepare('SELECT epoch FROM account_users WHERE id = ?1')
+				.bind(sub)
+				.first('epoch');
+			return Number.isSafeInteger(epoch) && epoch >= 0 ? epoch : null;
+		} catch {
+			// A failed lookup must refuse access without exposing backend errors.
+			return null;
+		}
+	}
+}
