@@ -56,12 +56,36 @@ caller must authorize access because the binding grants platform-wide visibility
 
 Workspace logical bytes come from the existing storage usage request, sampled
 during the first two hours after midnight UTC. These are point-in-time readings.
+The sampler processes up to 960 workspaces per day. Incomplete coverage leaves
+the workspace allocation unset.
 R2 storage dollars can be allocated by the share of logical GB-months when
 sampling completed and the configured workspace population covers the measured
 buckets. The estimate keeps storage from untracked workspaces outside the
 allocation by default. Request metrics have no workspace dimension, so tenant
 request cost is unset. Unknown R2 operations or a billed Infrequent Access
 minimum duration can leave a unit cost unset.
+
+## Plan projections
+
+The report's `planCosts` section projects monthly costs for Free, Storage, Team,
+and the 10, 25 and 50 TB Founding blocks. The scenario file records the usage and
+monthly revenue assumptions used by this report. Storage and Team use a 1 TB
+reference workspace. Paid scenarios model downloads at three times stored
+capacity. The Free scenario reports the serving cost with no margin percentage.
+
+- At-rest cost allocates the fixed PlanetScale plan, included Hyperdrive, the
+  configured recurring storage backend cost and observed hot cache storage over
+  logical TB-months. A dated catalogue snapshot may stand in for covered
+  workspace samples when its date falls within the reporting period.
+- Daily download volume comes from Analytics Engine's sampled response lengths
+  for successful top-level S3 GETs. Both the application's weight and Cloudflare's
+  sampling interval are applied. These lengths include list responses and
+  bytes promised in headers before a client disconnects.
+- The download estimate allocates the entire observed storage-plane activity
+  pool to those bytes. The pool includes write and background work because the
+  current data cannot isolate the cost of reads. Use the resulting margin as a
+  scenario estimate. Separate ingest, payment and AI costs still need evidence
+  before billing can rely on a margin target.
 
 ## Enable through a reviewed release
 
@@ -82,10 +106,13 @@ minimum duration can leave a unit cost unset.
    | `queues`, `permitGate`                        | Queue ID array including the dead-letter queue, and the Durable Object namespace ID                |
    | `analyticsDataset`, `hyperdrive`              | Analytics Engine dataset name and array of Hyperdrive config IDs                                   |
    | `planetScaleUsdPerMonth`                      | Monthly plan price in USD                                                                          |
+   | `storageBackendUsdPerMonth`                   | Verified recurring storage backend cost in USD, required for at-rest projections                   |
+   | `portfolioStorage`                            | Optional aggregate catalogue snapshot with `storedTb` and UTC date `observedOn`                    |
    | `managedStorageCoversScope`                   | Optional Boolean, set only with evidence that the measured buckets cover this workspace population |
 
 3. Name and authorize the caller before adding its private binding. In staging,
-   exercise the actual collector query for all 11 datasets with the configured
+   exercise the actual queries for all 11 GraphQL datasets and the Analytics Engine
+   download aggregate with the configured
    Analytics Read token. Verify report reachability, coverage and the plan price.
    Reconcile the first collection against the provider totals after an authorized
    production enable.

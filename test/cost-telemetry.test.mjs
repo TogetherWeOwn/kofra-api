@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import {
 	datasets,
 	measure,
+	measureDownloads,
 	normalize,
 	parseScope
 } from '../workers/kofra-api/cost-telemetry/analytics.mjs';
@@ -27,6 +28,7 @@ const scope = {
 	analyticsDataset: 'fixture_metrics',
 	hyperdrive: [tag('4'), tag('5')],
 	planetScaleUsdPerMonth: 24,
+	storageBackendUsdPerMonth: 6,
 	managedStorageCoversScope: true
 };
 const first = '2026-11-01';
@@ -79,9 +81,21 @@ function setup(t) {
 
 function cloudflare(env, outcome = () => null) {
 	return async (url, options) => {
-		assert.equal(url, 'https://api.cloudflare.com/client/v4/graphql');
 		assert.equal(options.redirect, 'manual');
 		assert.equal(options.headers.Authorization, 'Bearer ' + env.COST_TELEMETRY_ANALYTICS_TOKEN);
+		if (url.endsWith('/analytics_engine/sql')) {
+			assert.equal(
+				url,
+				`https://api.cloudflare.com/client/v4/accounts/${scope.accountId}/analytics_engine/sql`
+			);
+			assert.match(options.body, /SUM\(_sample_interval \* double5 \* double4\)/);
+			assert.match(
+				options.body,
+				/AND blob1 = 'req' AND blob2 = 'GET' AND blob3 = '2xx' AND blob4 = 's3'/
+			);
+			return Response.json(fixtures.downloads);
+		}
+		assert.equal(url, 'https://api.cloudflare.com/client/v4/graphql');
 		const { query, variables } = JSON.parse(options.body);
 		assert.equal(variables.account, scope.accountId);
 		const key = Object.keys(datasets).find((name) => query.includes(datasets[name].name + '('));
@@ -171,6 +185,17 @@ test('refuses a provider redirect without resending the token', async () => {
 	assert.equal(calls, 1);
 });
 
+test('download analytics only interpolate validated dataset, account and date', async () => {
+	const fetcher = () => assert.fail('unexpected network request');
+	for (const [input, day] of [
+		[{ ...scope, analyticsDataset: 'fixture.other' }, second],
+		[{ ...scope, accountId: 'untrusted/account' }, second],
+		[scope, '2026-11-31']
+	]) {
+		await assert.rejects(measureDownloads(input, 'fixture', day, fetcher), /download scope/);
+	}
+});
+
 test('retries missing days without duplicating totals or erasing previous snapshots', async (t) => {
 	const { sql, env } = setup(t);
 	let clock = now;
@@ -181,14 +206,14 @@ test('retries missing days without duplicating totals or erasing previous snapsh
 		env,
 		cloudflare(env, (key, day) => key === 'queues' && day === second)
 	);
-	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 32);
+	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 35);
 	const original = sql
 		.prepare(
 			"SELECT observed_at, usage FROM cost_analytics_days WHERE day = ? AND dataset = 'workers'"
 		)
 		.get(second);
 	await collect(now + 3_600_000, env, cloudflare(env));
-	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 33);
+	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 36);
 	clock += 10;
 	await collect(
 		now,
@@ -208,7 +233,7 @@ test('retries missing days without duplicating totals or erasing previous snapsh
 			.get(second),
 		original
 	);
-	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 33);
+	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 36);
 });
 
 test('workspace sample batches converge on duplicate cursors and an empty population', async (t) => {
@@ -220,7 +245,15 @@ test('workspace sample batches converge on duplicate cursors and an empty popula
 		);
 	const insert = env.DB.prepare(sampleSql('insert'));
 	const advance = env.DB.prepare(sampleSql('advance'));
-	const applyPage = (day, cursor, last, createdAt, samples, finished) => {
+	const applyPage = (
+		day,
+		cursor,
+		last,
+		createdAt,
+		samples,
+		finished,
+		expected = Object.keys(samples).length
+	) => {
 		const sizes = Object.values(samples);
 		return env.DB.batch([
 			insert.bind(day, now, JSON.stringify(samples), cursor),
@@ -228,7 +261,7 @@ test('workspace sample batches converge on duplicate cursors and an empty popula
 				day,
 				last,
 				createdAt,
-				sizes.length,
+				expected,
 				sizes.length,
 				sizes.reduce((sum, bytes) => sum + bytes, 0),
 				finished,
@@ -245,6 +278,7 @@ test('workspace sample batches converge on duplicate cursors and an empty popula
 	await applyPage(first, 'ws_fixture', 'ws_other', 15, { ws_other: 180 }, 1);
 	await applyPage(second, '', '', 0, {}, 1);
 	await applyPage(second, '', '', 0, {}, 1);
+	await applyPage('2026-11-03', '', 'ws_other', 15, { ws_fixture: 12 }, 1, 2);
 
 	const coverage = sql
 		.prepare(
@@ -253,12 +287,13 @@ test('workspace sample batches converge on duplicate cursors and an empty popula
 		.all();
 	assert.deepEqual(coverage.map(Object.values), [
 		[2, 2, 30, 1],
-		[0, 0, 0, 1]
+		[0, 0, 0, 1],
+		[2, 1, 12, 0]
 	]);
 	assert.deepEqual(
 		sql
-			.prepare('SELECT stored_bytes FROM cost_workspace_days ORDER BY workspace_id')
-			.all()
+			.prepare('SELECT stored_bytes FROM cost_workspace_days WHERE day = ? ORDER BY workspace_id')
+			.all(first)
 			.map(Object.values),
 		[[12], [18]]
 	);
@@ -296,11 +331,27 @@ test('reports marginal and list costs and allocates only covered storage', async
 	assert.ok(report.unitCosts.activityUsdPerMillionStorageFetches > 0);
 	assert.ok(Math.abs(report.workspace.r2StorageAllocationUsd - 0.21) < 1e-9);
 	assert.equal(report.workspace.requestAllocationUsd, null);
+	const { planCosts } = report;
+	assert.equal(planCosts.basis.sampledResponseGb, 8);
+	assert.equal(planCosts.basis.logicalStorageSource, 'workspace_samples');
+	assert.ok(Math.abs(planCosts.atRestUsdPerTbMonth - 101.5) < 1e-9);
+	assert.ok(planCosts.downloadAllocatedUsdPerGb > 0);
+	assert.equal(planCosts.plans.length, 6);
+	assert.equal(planCosts.plans[0].modeledMarginFraction, null);
+	assert.equal(planCosts.plans.find((plan) => plan.id === 'storage').meetsTargetInModel, false);
+	assert.equal(planCosts.plans.find((plan) => plan.id === 'founding-50').downloadGb, 150000);
 
 	const dayResponse = await serveCostReport(new Request(reportPath + '?day=' + second), env, now);
 	const oneDay = await dayResponse.json();
 	assert.equal(oneDay.lines.r2StandardGbMonth.projectMarginalUsd, null);
 	assert.equal(oneDay.lines.r2StandardGbMonth.projectQuantity, 21);
+	const firstDay = await (
+		await serveCostReport(new Request(reportPath + '?day=' + first), env, now)
+	).json();
+	assert.equal(firstDay.lines.r2StandardGbMonth.projectMarginalUsd, null);
+	sql.prepare("DELETE FROM cost_analytics_days WHERE dataset IN ('analytics', 'hyperdrive')").run();
+	const withoutUnbilled = await (await serveCostReport(new Request(reportPath), env, now)).json();
+	assert.equal(withoutUnbilled.listUsd.activity, report.listUsd.activity);
 	sql.prepare('DELETE FROM cost_workspace_coverage WHERE day = ?').run(second);
 	sql.prepare("DELETE FROM cost_analytics_days WHERE day = ? AND dataset = 'queues'").run(second);
 	const incomplete = await (
@@ -310,6 +361,18 @@ test('reports marginal and list costs and allocates only covered storage', async
 	assert.equal(incomplete.listUsd.infrastructure, null);
 	assert.equal(incomplete.unitCosts.activityUsdPerMillionStorageFetches, null);
 	assert.deepEqual(incomplete.analyticsCoverage.queues.missingDays, [second]);
+	assert.equal(incomplete.planCosts.atRestUsdPerTbMonth, null);
+	assert.equal(incomplete.planCosts.downloadAllocatedUsdPerGb, null);
+
+	env.COST_TELEMETRY_SCOPE = JSON.stringify({
+		...scope,
+		portfolioStorage: { storedTb: 2, observedOn: second }
+	});
+	const snapshot = await (await serveCostReport(new Request(reportPath), env, now)).json();
+	assert.equal(snapshot.planCosts.basis.logicalStorageSource, 'portfolio_snapshot');
+	assert.equal(snapshot.planCosts.basis.portfolioObservedOn, second);
+	assert.equal(snapshot.planCosts.plans[0].monthlyCostUsd, null);
+	assert.ok(Math.abs(snapshot.planCosts.atRestUsdPerTbMonth - 15.225) < 1e-9);
 });
 
 test('the report rejects writes and ambiguous date queries before touching D1', async () => {

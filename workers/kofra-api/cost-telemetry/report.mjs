@@ -1,4 +1,5 @@
 import { addUsage, datasets } from './analytics.mjs';
+import { projectPlans } from './plan-costs.mjs';
 import prices from './prices.json' with { type: 'json' };
 
 const DAY_MS = 86_400_000;
@@ -111,17 +112,28 @@ function costLines(days, rows, fromMonthStart) {
 }
 
 function sumCost(lines, metrics, ready) {
-	return ready && metrics.every((metric) => lines[metric].observedListUsd !== null)
-		? metrics.reduce((sum, metric) => sum + lines[metric].observedListUsd, 0)
+	const billed = metrics.filter(
+		(metric) => prices.rates[metric].billed !== false && prices.rates[metric].usd > 0
+	);
+	return ready && billed.every((metric) => lines[metric].observedListUsd !== null)
+		? billed.reduce((sum, metric) => sum + lines[metric].observedListUsd, 0)
 		: null;
 }
 
 const divide = (cost, units) => (cost === null || !units ? null : cost / units);
 
+function roleListCost(lines, metrics, role) {
+	return metrics.reduce((sum, metric) => {
+		const rate = prices.rates[metric];
+		return sum + ((lines[metric].resources[role] ?? 0) * rate.usd) / rate.per;
+	}, 0);
+}
+
 export function buildReport({
 	month,
 	bounds,
 	monthDays,
+	monthly,
 	scope,
 	rows,
 	coverage,
@@ -129,16 +141,15 @@ export function buildReport({
 	samples
 }) {
 	const days = daysBetween(bounds);
+	const parsedRows = rows.map((row) => ({ ...row, usage: JSON.parse(row.usage) }));
+	const downloadRows = parsedRows.filter(({ dataset }) => dataset === 'downloads');
 	const {
 		lines,
 		coverage: analyticsCoverage,
 		totals,
 		problems
-	} = costLines(
-		days,
-		rows.map((row) => ({ ...row, usage: JSON.parse(row.usage) })),
-		bounds[0] === month + '-01'
-	);
+	} = costLines(days, parsedRows, monthly && bounds[0] === month + '-01');
+	analyticsCoverage.downloads = coverageFor(days, downloadRows);
 	const ready = (...sources) =>
 		days.length > 0 &&
 		sources.every((key) => analyticsCoverage[key].missingDays.length === 0 && !problems[key]);
@@ -167,6 +178,36 @@ export function buildReport({
 	const workspaceGbMonths = samples.reduce((sum, row) => sum + row.stored_bytes / GB_MONTH, 0);
 	const workersBaseUsd = (prices.workersBaseUsdPerMonth * days.length) / monthDays;
 	const planetScaleUsd = (scope.planetScaleUsdPerMonth * days.length) / monthDays;
+	const portfolio = scope.portfolioStorage;
+	const inPeriod =
+		portfolio && portfolio.observedOn >= bounds[0] && portfolio.observedOn < bounds[1];
+	const logicalTbMonths = canAllocate
+		? (managedGbMonths * 30) / monthDays / 1000
+		: inPeriod
+			? (portfolio.storedTb * days.length) / monthDays
+			: null;
+	const downloadSamplePoints = downloadRows.reduce((sum, row) => sum + row.usage.rowCount, 0);
+	const downloadedGb = ready('downloads')
+		? downloadRows.reduce((sum, row) => sum + row.usage.downloadResponseBytes, 0) / 1e9
+		: null;
+	const activitySources = ['r2Operations', 'queues', 'doRequests', 'doCompute'];
+	const storageActivityUsd = ready('workers', ...activitySources)
+		? roleListCost(lines, sourceMetrics.workers, 'storage') +
+			sumCost(
+				lines,
+				activitySources.flatMap((source) => sourceMetrics[source]),
+				true
+			)
+		: null;
+	const atRestUsd = {
+		planetScale: planetScaleUsd,
+		hyperdrive: 0,
+		storageBackend:
+			scope.storageBackendUsdPerMonth === undefined
+				? null
+				: (scope.storageBackendUsdPerMonth * days.length) / monthDays,
+		r2HotCache: ready('r2Storage') ? roleListCost(lines, r2Metrics, 'cache') : null
+	};
 	const infrastructureListUsd =
 		storageUsd === null || activityUsd === null
 			? null
@@ -200,6 +241,23 @@ export function buildReport({
 			r2UsdPerPhysicalGbMonth: divide(r2Usd, physicalGbMonths),
 			storageUsdPerManagedGbMonth: canAllocate ? divide(storageUsd, managedGbMonths) : null,
 			activityUsdPerMillionStorageFetches: divide(activityUsd, fetchInvocations / 1e6)
+		},
+		planCosts: {
+			basis: {
+				logicalTbMonths,
+				logicalStorageSource: canAllocate
+					? 'workspace_samples'
+					: inPeriod
+						? 'portfolio_snapshot'
+						: null,
+				portfolioObservedOn: !canAllocate && inPeriod ? portfolio.observedOn : null,
+				atRestUsd: atRestUsd,
+				sampledResponseGb: downloadedGb,
+				downloadSamplePoints,
+				storageActivityUsd,
+				downloadMethod: 'all_storage_activity_per_sampled_successful_s3_get_gb'
+			},
+			...projectPlans({ logicalTbMonths, atRestUsd: atRestUsd, downloadedGb, storageActivityUsd })
 		},
 		workspaceCoverage: {
 			missingDays: missingWorkspaceDays,

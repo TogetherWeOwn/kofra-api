@@ -392,5 +392,14 @@
 			}
 		},
 		"errors": null
+	},
+	"downloads": {
+		"data": [
+			{
+				"points": "80",
+				"response_bytes": 4000000000
+			}
+		],
+		"rows": 1
 	}
 }

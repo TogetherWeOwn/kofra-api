@@ -34,6 +34,14 @@ const FREE = new Set(['DeleteObject', 'DeleteBucket', 'AbortMultipartUpload']);
 const id = /^[a-f0-9]{32}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const name = /^[\w-]{1,128}$/;
+const datasetName = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const dayName = /^20\d\d-\d\d-\d\d$/;
+
+function validDay(value) {
+	if (typeof value !== 'string' || !dayName.test(value)) return false;
+	const date = new Date(value);
+	return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
 
 export function parseScope(raw) {
 	if (typeof raw !== 'string' || raw.length > 4096) throw new Error('scope');
@@ -63,8 +71,9 @@ export function parseScope(raw) {
 		!fits(accountId, id) ||
 		!fits(databaseId, uuid) ||
 		!fits(permitGate, id) ||
-		![apiWorker, consoleWorker, storageWorker, safetyBucket, cacheBucket, analyticsDataset].every(
-			(value) => fits(value, name)
+		!fits(analyticsDataset, datasetName) ||
+		![apiWorker, consoleWorker, storageWorker, safetyBucket, cacheBucket].every((value) =>
+			fits(value, name)
 		) ||
 		new Set([apiWorker, consoleWorker, storageWorker]).size !== 3 ||
 		safetyBucket === cacheBucket ||
@@ -72,6 +81,15 @@ export function parseScope(raw) {
 		!distinctIds(hyperdrive, 2) ||
 		(scope.managedStorageCoversScope !== undefined &&
 			typeof scope.managedStorageCoversScope !== 'boolean') ||
+		(scope.storageBackendUsdPerMonth !== undefined &&
+			(!Number.isFinite(scope.storageBackendUsdPerMonth) ||
+				scope.storageBackendUsdPerMonth < 0 ||
+				scope.storageBackendUsdPerMonth > 1e6)) ||
+		(scope.portfolioStorage !== undefined &&
+			(!Number.isFinite(scope.portfolioStorage?.storedTb) ||
+				scope.portfolioStorage.storedTb < 1e-12 ||
+				scope.portfolioStorage.storedTb > 1e9 ||
+				!validDay(scope.portfolioStorage.observedOn))) ||
 		!Number.isFinite(planetScaleUsdPerMonth) ||
 		planetScaleUsdPerMonth <= 0 ||
 		planetScaleUsdPerMonth > 100_000
@@ -293,4 +311,43 @@ export async function measure(dataset, scope, token, day, fetcher = fetch) {
 	});
 	if (!response.ok) throw new Error('analytics HTTP');
 	return normalize(await response.json(), dataset, scope);
+}
+
+export async function measureDownloads(scope, token, day, fetcher = fetch) {
+	if (
+		typeof scope.analyticsDataset !== 'string' ||
+		!datasetName.test(scope.analyticsDataset) ||
+		typeof scope.accountId !== 'string' ||
+		!id.test(scope.accountId) ||
+		!validDay(day)
+	)
+		throw new Error('download scope');
+	const end = new Date(Date.parse(day) + 86_400_000).toISOString().slice(0, 10);
+	const query = `SELECT count() AS points, SUM(_sample_interval * double5 * double4) AS response_bytes
+	FROM ${scope.analyticsDataset}
+	WHERE timestamp >= toDateTime('${day} 00:00:00') AND timestamp < toDateTime('${end} 00:00:00')
+	  AND blob1 = 'req' AND blob2 = 'GET' AND blob3 = '2xx' AND blob4 = 's3' AND double4 > 0
+	FORMAT JSON`;
+	const response = await fetcher(
+		`https://api.cloudflare.com/client/v4/accounts/${scope.accountId}/analytics_engine/sql`,
+		{
+			method: 'POST',
+			headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'text/plain' },
+			body: query,
+			redirect: 'manual',
+			signal: AbortSignal.timeout(15_000)
+		}
+	);
+	if (!response.ok) throw new Error('analytics HTTP');
+	const { data, rows } = await response.json();
+	if (rows !== 1 || !Array.isArray(data) || data.length !== 1)
+		throw new Error('download analytics coverage');
+	const { points, response_bytes: bytes } = data[0];
+	if (typeof points !== 'string' || !/^\d{1,16}$/.test(points))
+		throw new Error('download analytics points');
+	const rowCount = amount(Number(points));
+	const downloadResponseBytes = rowCount === 0 && bytes === null ? 0 : amount(bytes);
+	if (rowCount > 0 ? downloadResponseBytes < 1 : downloadResponseBytes !== 0)
+		throw new Error('download analytics amount');
+	return { rowCount, downloadResponseBytes };
 }

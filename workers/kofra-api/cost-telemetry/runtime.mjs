@@ -1,4 +1,4 @@
-import { datasets, measure, parseScope } from './analytics.mjs';
+import { datasets, measure, measureDownloads, parseScope } from './analytics.mjs';
 import { buildReport } from './report.mjs';
 
 const DAY_MS = 86_400_000;
@@ -18,15 +18,18 @@ async function collectDay(db, scope, token, day, refresh, fetcher) {
 		: (
 				await db.prepare('SELECT dataset FROM cost_analytics_days WHERE day = ?1').bind(day).all()
 			).results.map(({ dataset }) => dataset);
-	const pending = Object.entries(datasets).filter(([key]) => !seen.includes(key));
+	const pending = [...Object.keys(datasets), 'downloads'].filter((key) => !seen.includes(key));
 	const observedAt = Date.now();
 	// Workers allows six simultaneous outgoing connections. Keep room for
 	// D1 and the other cron work, and commit each successful source on its own.
 	for (let start = 0; start < pending.length; start += 3) {
 		await Promise.all(
-			pending.slice(start, start + 3).map(async ([key, dataset]) => {
+			pending.slice(start, start + 3).map(async (key) => {
 				try {
-					const usage = await measure(dataset, scope, token, day, fetcher);
+					const usage =
+						key === 'downloads'
+							? await measureDownloads(scope, token, day, fetcher)
+							: await measure(datasets[key], scope, token, day, fetcher);
 					await db
 						.prepare(UPSERT)
 						.bind(day, key, observedAt, usage.rowCount, JSON.stringify(usage))
@@ -150,6 +153,7 @@ export async function serveCostReport(request, env, now = Date.now()) {
 				month,
 				bounds,
 				monthDays: (next.getTime() - monthStart) / DAY_MS,
+				monthly: day === null,
 				scope,
 				rows: analytics.results,
 				coverage: coverage.results,

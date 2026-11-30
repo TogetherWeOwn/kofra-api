@@ -103,7 +103,10 @@ pub async fn sample(
         .collect()
         .await;
 
-    let stored_bytes: i64 = samples.values().sum();
+    let stored_bytes = samples
+        .values()
+        .try_fold(0_i64, |sum, &bytes| sum.checked_add(bytes))
+        .ok_or(DbError::Other)?;
     let json = serde_json::to_string(&samples).map_err(|_| DbError::Other)?;
     db.batch(&[
         Stmt::new(
