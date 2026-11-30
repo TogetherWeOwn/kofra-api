@@ -2,8 +2,9 @@
 
 The API Worker uses its existing minute cron to collect Cloudflare usage into D1.
 The collector and report require the string `COST_TELEMETRY_ENABLED=true`. The
-protected release configuration leaves the flag unset. The report has its own
-named service entry point, `CostTelemetry`, with no route or deployed caller.
+protected release reads the flag from the target GitHub environment and defaults
+to off. The report has its own named service entry point, `CostTelemetry`, with
+no route or deployed caller.
 
 ## Inputs
 
@@ -133,13 +134,9 @@ sign-up, storage or billing admission.
 
 ## Enable through a reviewed release
 
-1. The telemetry migration stays in `migrations/pending/cost-telemetry/` so
-   flag-off releases can continue without it. Plan a separate reviewed schema
-   release with a backup, isolated restore and rollback rehearsal. Verify the
-   migration on the target database before enabling collection.
-2. Supply a dedicated account-scoped Analytics Read token as
-   `COST_TELEMETRY_ANALYTICS_TOKEN`. Populate the private
-   `COST_TELEMETRY_SCOPE` JSON with the following fields.
+1. Supply a dedicated account-scoped Analytics Read token as the target
+   environment secret `COST_TELEMETRY_ANALYTICS_TOKEN`. Populate the matching
+   environment secret `COST_TELEMETRY_SCOPE` with the following JSON fields.
 
    | Fields                                        | Value                                                                                                                                               |
    | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -155,11 +152,22 @@ sign-up, storage or billing admission.
    | `downloadReadSample`                          | Optional GET evidence with `source` (`production` or `staging`), UTC `observedOn` and up to 64 `getSamples` as `[bodyBytes, cpuMs, billedRequests]` |
    | `managedStorageCoversScope`                   | Optional Boolean, set only with evidence that the measured buckets cover this workspace population                                                  |
 
-3. Name and authorize the caller before adding its private binding. In staging,
-   exercise the actual queries for all 11 GraphQL datasets and the Analytics Engine
-   download aggregate with the configured
-   Analytics Read token. Verify report reachability, coverage and the plan price.
-   Reconcile the first collection against the provider totals after an authorized
-   production enable.
-4. Disable the flag to stop reads and collection. Retain the D1 snapshots for
-   the rollback period. Verify that the caller receives 404 with the flag off.
+2. Set the staging environment variable and run the protected staging release.
+   Staging applies the telemetry migration from its own directory. Confirm
+   collection for all 11 GraphQL datasets and the Analytics Engine download
+   aggregate. Check report coverage and the plan price. Authorize any report caller
+   before granting it the private binding.
+3. Keep the production flag off during the reviewed schema release. Take a
+   backup and verify the isolated restore and rollback rehearsal. Run the
+   protected workflow with `target=production`, the verified staging run ID and
+   `telemetry_schema=true`. This action applies and verifies only the telemetry
+   migration on an existing API database. Check that the action succeeds before
+   enabling collection.
+4. Set `COST_TELEMETRY_ENABLED=true` in the production environment and promote
+   the verified staging run with `telemetry_schema=false`. The deploy verifies
+   the migration and uploads the private scope and token with the enabled Worker
+   version. Reconcile the first collection against provider totals.
+5. For rollback, set the environment variable to `false` and rerun the protected
+   production deployment using the same staged artifact. Keep the telemetry
+   tables. Verify that a private report caller receives 404 and that collection
+   stops.

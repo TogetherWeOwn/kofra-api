@@ -1,6 +1,16 @@
 import { spawnSync } from 'node:child_process';
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import {
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	readdirSync,
+	rmdirSync,
+	unlinkSync,
+	writeFileSync
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
+import { parseScope } from '../../workers/kofra-api/cost-telemetry/analytics.mjs';
 import { billingConfig, billingMigrations, migrationName } from './billing.mjs';
 
 class ReleaseError extends Error {}
@@ -19,9 +29,16 @@ const hexKey = /^[a-f0-9]{64}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const origin = /^https:\/\/[a-z0-9.-]+$/;
 const mailAddress = /^[^\s<>,@]+@[^\s<>,@]+$/;
+const telemetryMigration = '0007_cost_telemetry.sql';
+const telemetryMigrations = resolve('migrations/pending/cost-telemetry');
 
 async function main() {
 	if (!production && target !== 'staging') throw new ReleaseError('Invalid deployment environment');
+	const schemaOnly = setting('TELEMETRY_SCHEMA', /^(?:true|false)?$/) === 'true';
+	const telemetryFlag = setting('COST_TELEMETRY_ENABLED', /^(?:true|false)?$/);
+	const telemetryEnabled = telemetryFlag === 'true';
+	if (schemaOnly && (!production || telemetryEnabled))
+		throw new ReleaseError('The telemetry schema release requires production with telemetry off');
 
 	const apiName = setting('API_WORKER', workerName);
 	const consoleName = setting('CONSOLE_WORKER', workerName);
@@ -57,6 +74,28 @@ async function main() {
 		throw new ReleaseError('The API keys must be distinct');
 
 	const storage = process.env.STORAGE_SERVICE;
+	const telemetrySecrets = {};
+	if (telemetryEnabled) {
+		try {
+			const rawScope = process.env.COST_TELEMETRY_SCOPE;
+			const scope = parseScope(rawScope);
+			if (
+				scope.accountId !== account ||
+				scope.databaseId !== dbId ||
+				scope.apiWorker !== apiName ||
+				scope.consoleWorker !== consoleName ||
+				(storage && scope.storageWorker !== storage)
+			)
+				throw new Error('scope');
+			telemetrySecrets.COST_TELEMETRY_SCOPE = rawScope;
+		} catch {
+			throw new ReleaseError('Invalid setting COST_TELEMETRY_SCOPE');
+		}
+		const analyticsToken = setting('COST_TELEMETRY_ANALYTICS_TOKEN', /^[A-Za-z0-9_-]{20,256}$/);
+		if (analyticsToken === token)
+			throw new ReleaseError('Cost telemetry requires a separate read-only analytics token');
+		telemetrySecrets.COST_TELEMETRY_ANALYTICS_TOKEN = analyticsToken;
+	}
 	const services = [];
 	if (production || storage) {
 		const service = setting('STORAGE_SERVICE', workerName);
@@ -79,14 +118,13 @@ async function main() {
 		preview_urls: false,
 		observability: { enabled: false }
 	};
+	const database = { binding: 'DB', database_name: dbName, database_id: dbId };
 	writeConfig(apiConfig, {
 		...options,
 		name: apiName,
 		main: 'entry.mjs',
 		compatibility_date: '2026-11-19',
-		d1_databases: [
-			{ binding: 'DB', database_name: dbName, database_id: dbId, migrations_dir: migrations }
-		],
+		d1_databases: [{ ...database, migrations_dir: migrations }],
 		services,
 		send_email: [{ name: 'EMAIL', allowed_sender_addresses: [from] }],
 		triggers: { crons: ['* * * * *'] },
@@ -100,6 +138,7 @@ async function main() {
 			MAIL_OTHERS: production ? 'log' : 'outbox',
 			MAIL_FROM: from,
 			STORAGE_PLANE: services.length ? 'mgmt' : 'stub',
+			...(telemetryEnabled && { COST_TELEMETRY_ENABLED: 'true' }),
 			...billing.api
 		}
 	});
@@ -177,17 +216,32 @@ async function main() {
 
 	const migrationFiles = readdirSync(migrations).filter((file) => migrationName.test(file));
 	if (migrationFiles.length === 0) throw new ReleaseError('No migration files found');
+	const appliedMigrations = async () =>
+		new Set((await query('SELECT name FROM d1_migrations')).map((row) => row.name));
+	const verifyTelemetrySchema = async () => {
+		if (!(await appliedMigrations()).has(telemetryMigration))
+			throw new ReleaseError('The cost telemetry migration must be released before enablement');
+		// Prepare bounded reads against every migrated table and the sampler index.
+		await query(`SELECT
+			EXISTS(SELECT 1 FROM cost_analytics_days LIMIT 1),
+			EXISTS(SELECT 1 FROM cost_workspace_days LIMIT 1),
+			EXISTS(SELECT 1 FROM cost_workspace_coverage LIMIT 1),
+			EXISTS(SELECT 1 FROM api_workspaces INDEXED BY api_workspaces_cost_sampling
+			       WHERE state = 'active' AND tenant_id IS NOT NULL LIMIT 1)`);
+	};
 	const schema = production
 		? await query(
 				"SELECT name FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' LIMIT 1"
 			)
 		: [];
 	if (production && schema.length > 0) {
-		const applied = new Set((await query('SELECT name FROM d1_migrations')).map((row) => row.name));
+		const applied = await appliedMigrations();
 		if (migrationFiles.some((file) => !applied.has(file)))
 			throw new ReleaseError(
 				'Existing production D1 requires a separate reviewed migration release'
 			);
+	} else if (production && (telemetryEnabled || schemaOnly)) {
+		throw new ReleaseError('The telemetry release requires the existing API schema');
 	} else {
 		if (production) {
 			const snapshot = run('Request D1 Time Travel snapshot', apiConfig, [
@@ -201,20 +255,54 @@ async function main() {
 				throw new ReleaseError('D1 Time Travel bookmark is missing');
 		}
 		run('Apply D1 migrations', apiConfig, ['d1', 'migrations', 'apply', 'DB', '--remote']);
-		const applied = new Set((await query('SELECT name FROM d1_migrations')).map((row) => row.name));
+		const applied = await appliedMigrations();
 		if (migrationFiles.some((file) => !applied.has(file)))
 			throw new ReleaseError('D1 migrations are incomplete');
 		consoleLog('Verify D1 migrations');
 	}
 
-	const deploy = (label, config) =>
+	if (schemaOnly || (telemetryEnabled && !production)) {
+		const files = readdirSync(telemetryMigrations).filter((file) => migrationName.test(file));
+		if (files.length !== 1 || files[0] !== telemetryMigration)
+			throw new ReleaseError('Unexpected cost telemetry migration files');
+		const schemaConfig = resolve('release-bundle/api/wrangler.telemetry-schema.json');
+		writeConfig(schemaConfig, {
+			name: apiName,
+			d1_databases: [{ ...database, migrations_dir: telemetryMigrations }]
+		});
+		run('Apply cost telemetry migration', schemaConfig, [
+			'd1',
+			'migrations',
+			'apply',
+			'DB',
+			'--remote'
+		]);
+	}
+	if (telemetryEnabled || schemaOnly) {
+		await verifyTelemetrySchema();
+		consoleLog('Verify cost telemetry schema');
+	}
+	if (schemaOnly) return;
+
+	const deploy = (label, config, extra = []) =>
 		run(label, config, [
 			'deploy',
 			'--x-provision=false',
 			'--message',
-			`release ${process.env.GITHUB_RUN_ID}`
+			`release ${process.env.GITHUB_RUN_ID}`,
+			...extra
 		]);
-	deploy('Deploy API', apiConfig);
+	if (telemetryEnabled) {
+		const secretDirectory = mkdtempSync(resolve(tmpdir(), 'kofra-release-'));
+		const secretFile = resolve(secretDirectory, 'secrets.json');
+		try {
+			writeConfig(secretFile, telemetrySecrets);
+			deploy('Deploy API', apiConfig, ['--secrets-file', secretFile]);
+		} finally {
+			if (existsSync(secretFile)) unlinkSync(secretFile);
+			rmdirSync(secretDirectory);
+		}
+	} else deploy('Deploy API', apiConfig);
 	for (const [name, value] of Object.entries(apiSecrets))
 		run(`Set API secret ${name}`, apiConfig, ['secret', 'put', name], value);
 	deploy('Deploy console', consoleConfig);

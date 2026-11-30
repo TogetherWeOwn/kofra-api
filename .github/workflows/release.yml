@@ -11,6 +11,10 @@ on:
       staging_run:
         description: Successful staging run to promote to production
         type: string
+      telemetry_schema:
+        description: Apply only the reviewed production cost telemetry migration
+        type: boolean
+        default: false
 
 permissions:
   contents: read # Check out the two source trees.
@@ -35,6 +39,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ inputs.target }}
           STAGING_RUN: ${{ inputs.staging_run }}
+          TELEMETRY_SCHEMA: ${{ inputs.telemetry_schema }}
         run: |
           set -euo pipefail
           if [[ "$TARGET" == production ]]; then
@@ -50,6 +55,7 @@ jobs:
             printf 'artifact_run=%s\n' "$STAGING_RUN" >> "$GITHUB_OUTPUT"
           else
             [[ -z "$STAGING_RUN" ]]
+            [[ "$TELEMETRY_SCHEMA" == false ]]
             console_commit="$(gh api repos/TogetherWeOwn/kofra-web/git/ref/heads/main --jq .object.sha)"
             [[ "$console_commit" =~ ^[a-f0-9]{40}$ ]]
             for source in "$GITHUB_REPOSITORY:$GITHUB_SHA" "TogetherWeOwn/kofra-web:$console_commit"; do
@@ -140,6 +146,7 @@ jobs:
       - name: Apply the database schema and deploy
         env:
           TARGET: ${{ inputs.target }}
+          TELEMETRY_SCHEMA: ${{ inputs.telemetry_schema }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           # GitHub logs step env values unless they come from secrets.
@@ -158,6 +165,9 @@ jobs:
           CURSOR_KEY: ${{ secrets.CURSOR_KEY }}
           STORAGE_MGMT_TOKEN: ${{ secrets.STORAGE_MGMT_TOKEN }}
           STORAGE_MGMT_TOKEN_CONFIRMED: ${{ secrets.STORAGE_MGMT_TOKEN_CONFIRMED }}
+          COST_TELEMETRY_ENABLED: ${{ vars.COST_TELEMETRY_ENABLED }}
+          COST_TELEMETRY_SCOPE: ${{ secrets.COST_TELEMETRY_SCOPE }}
+          COST_TELEMETRY_ANALYTICS_TOKEN: ${{ secrets.COST_TELEMETRY_ANALYTICS_TOKEN }}
           BILLING_ENABLED: ${{ vars.BILLING_ENABLED }}
           BILLING_DATA_DELETE_ENABLED: ${{ vars.BILLING_DATA_DELETE_ENABLED }}
           COST_FIXED_MONTHLY_USD: ${{ secrets.COST_FIXED_MONTHLY_USD }}

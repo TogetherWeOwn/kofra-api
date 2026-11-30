@@ -20,13 +20,37 @@ test('private deployment settings use masked GitHub secret values', () => {
 		'D1_DATABASE_ID',
 		'STORAGE_SERVICE',
 		'STORAGE_ENTRYPOINT',
-		'MAIL_FROM'
+		'MAIL_FROM',
+		'COST_TELEMETRY_SCOPE',
+		'COST_TELEMETRY_ANALYTICS_TOKEN'
 	]) {
 		assert.ok(workflow.includes(setting + ': ${{ secrets.' + setting + ' }}'), setting);
 	}
 });
 
-function release(t, target, schema) {
+const telemetryToken = 'test-analytics-token-value';
+const telemetryScope = {
+	accountId: 'a'.repeat(32),
+	apiWorker: 'test-api',
+	consoleWorker: 'test-console',
+	storageWorker: 'test-storage',
+	databaseId: '00000000-0000-0000-0000-000000000000',
+	safetyBucket: 'test-safety',
+	cacheBucket: 'test-cache',
+	queues: ['b'.repeat(32)],
+	permitGate: 'c'.repeat(32),
+	analyticsDataset: 'test_requests',
+	hyperdrive: ['d'.repeat(32)],
+	planetScaleUsdPerMonth: 28,
+	storageBackendUsdPerMonth: 10
+};
+const enableTelemetry = {
+	COST_TELEMETRY_ENABLED: 'true',
+	COST_TELEMETRY_SCOPE: JSON.stringify(telemetryScope),
+	COST_TELEMETRY_ANALYTICS_TOKEN: telemetryToken
+};
+
+function release(t, target, schema, settings = {}, telemetryApplied = false) {
 	const dir = mkdtempSync(join(tmpdir(), 'kofra-release-'));
 	t.after(() => rmSync(dir, { recursive: true }));
 	const wrangler = 'workers/kofra-api/node_modules/.bin/wrangler';
@@ -48,11 +72,14 @@ function release(t, target, schema) {
 	);
 	writeFileSync(
 		join(dir, 'mock-fetch.mjs'),
-		`globalThis.fetch = async (_url, { body }) => {
+		`import { existsSync } from 'node:fs';
+    globalThis.fetch = async (_url, { body }) => {
       const { sql } = JSON.parse(body);
       const results = sql.includes('sqlite_schema')
         ? ${JSON.stringify(schema)}
         : [{ name: '0001_fixture.sql' }];
+      if (sql.includes('d1_migrations') && (${telemetryApplied} || existsSync('telemetry-applied')))
+        results.push({ name: '0007_cost_telemetry.sql' });
       return Response.json({ success: true, result: [{ success: true, results }] });
     };`
 	);
@@ -60,6 +87,14 @@ function release(t, target, schema) {
 		join(dir, wrangler),
 		`#!/bin/sh
 printf '%s\\n' "$*" >> commands
+if [ "$1 $2 $3" = 'd1 migrations apply' ] && case "$*" in *wrangler.telemetry-schema.json*) true;; *) false;; esac; then
+  touch telemetry-applied
+fi
+if [ "$1" = deploy ] && [ "$5" = --secrets-file ]; then
+  test "$(stat -c '%a' "$6")" = 600 || exit 1
+  cp "$6" uploaded-secrets
+  cat "$6"
+fi
 if [ "$1" = secret ]; then cat; fi
 if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '{"bookmark":"test-bookmark"}'; fi
 `,
@@ -91,15 +126,24 @@ if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '{"bookmark":"tes
 				STORAGE_ENTRYPOINT: 'Management',
 				STORAGE_MGMT_TOKEN: 'd'.repeat(64),
 				STORAGE_MGMT_TOKEN_CONFIRMED: 'e'.repeat(64)
-			})
+			}),
+			...settings
 		}
 	});
 	const config = (path) => JSON.parse(readFileSync(join(dir, 'release-bundle', path), 'utf8'));
 	return {
 		result,
 		commands: () => readFileSync(join(dir, 'commands'), 'utf8'),
-		api: config('api/wrangler.release.json'),
-		console: config('console/worker/wrangler.release.json')
+		get api() {
+			return config('api/wrangler.release.json');
+		},
+		get console() {
+			return config('console/worker/wrangler.release.json');
+		},
+		get schemaConfig() {
+			return config('api/wrangler.telemetry-schema.json');
+		},
+		readUploadedSecrets: () => JSON.parse(readFileSync(join(dir, 'uploaded-secrets'), 'utf8'))
 	};
 }
 
@@ -152,3 +196,47 @@ test('staging without a storage binding uses the stub and routes test mail to it
 	assert.equal(api.vars.STORAGE_PLANE, 'stub');
 	assert.equal(api.vars.MAIL_OTHERS, 'outbox');
 });
+
+const existingSchema = [{ name: 'account_users' }];
+
+test('production telemetry enablement refuses an unapplied migration', (t) => {
+	const { result } = release(t, 'production', existingSchema, enableTelemetry);
+	assert.equal(result.status, 1);
+	assert.match(result.stderr, /cost telemetry migration must be released/);
+	assert.doesNotMatch(result.stdout, /Deploy API/);
+});
+
+test('the production telemetry schema action applies only its migration and exits before deployment', (t) => {
+	const { result, commands, api, schemaConfig } = release(t, 'production', existingSchema, {
+		TELEMETRY_SCHEMA: 'true'
+	});
+	assert.equal(result.status, 0, result.stderr);
+	assert.match(schemaConfig.d1_databases[0].migrations_dir, /\/pending\/cost-telemetry$/);
+	assert.equal(api.vars.COST_TELEMETRY_ENABLED, undefined);
+	assert.match(commands(), /^d1 migrations apply /);
+	assert.doesNotMatch(commands(), /^(deploy|secret) /m);
+});
+
+for (const target of ['staging', 'production']) {
+	test(`the ${target} telemetry release deploys the enabled API with its secrets`, (t) => {
+		const { result, api, console, commands, readUploadedSecrets } = release(
+			t,
+			target,
+			existingSchema,
+			enableTelemetry,
+			target === 'production'
+		);
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(api.vars.COST_TELEMETRY_ENABLED, 'true');
+		assert.equal(console.vars.COST_TELEMETRY_ENABLED, undefined);
+		assert.deepEqual(readUploadedSecrets(), {
+			COST_TELEMETRY_SCOPE: enableTelemetry.COST_TELEMETRY_SCOPE,
+			COST_TELEMETRY_ANALYTICS_TOKEN: telemetryToken
+		});
+		for (const output of [result.stdout, result.stderr, commands(), JSON.stringify(api)])
+			assert.equal(output.includes(telemetryToken), false);
+		if (target === 'staging')
+			assert.match(commands(), /migrations apply .*wrangler\.telemetry-schema\.json/);
+		else assert.doesNotMatch(commands(), /migrations apply/);
+	});
+}
