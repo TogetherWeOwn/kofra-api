@@ -1,0 +1,15 @@
+{
+	"id": "evt_fixture_checkout",
+	"object": "event",
+	"livemode": false,
+	"type": "checkout.session.completed",
+	"data": {
+		"object": {
+			"id": "cs_test_fixture",
+			"object": "checkout.session",
+			"status": "complete",
+			"customer": "cus_fixture",
+			"subscription": "sub_fixture"
+		}
+	}
+}

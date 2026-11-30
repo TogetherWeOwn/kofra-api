@@ -34,6 +34,17 @@ SIGNUP_MODE = "invite"
 MAIL_MODE = "outbox"
 MAIL_FROM = "noreply@example.com"
 BREACH_CHECK = "off"
+BILLING_ENABLED = "false"
+BILLING_METER_EVENTS_ENABLED = "false"
+STRIPE_PRICE_BLOCK_10_MONTHLY = "price_placeholder_10_monthly"
+STRIPE_PRICE_BLOCK_10_ANNUAL = "price_placeholder_10_annual"
+STRIPE_PRICE_BLOCK_25_MONTHLY = "price_placeholder_25_monthly"
+STRIPE_PRICE_BLOCK_25_ANNUAL = "price_placeholder_25_annual"
+STRIPE_PRICE_BLOCK_50_MONTHLY = "price_placeholder_50_monthly"
+STRIPE_PRICE_BLOCK_50_ANNUAL = "price_placeholder_50_annual"
+STRIPE_PRICE_STORAGE_METERED = "price_placeholder_storage"
+STRIPE_PRICE_TEAM_METERED = "price_placeholder_team"
+STRIPE_PRICE_DOWNLOAD_OVERAGE = "price_placeholder_download"
 # ACCOUNT_SECRET_KEY, ASSERTION_KEY and CURSOR_KEY (64 hex digits each) are
 # secrets: `.dev.vars` locally (never committed), `wrangler secret put`
 # (from stdin) when deployed.

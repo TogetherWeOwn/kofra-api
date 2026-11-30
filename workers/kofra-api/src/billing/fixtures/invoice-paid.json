@@ -1,0 +1,17 @@
+{
+	"id": "evt_fixture_invoice",
+	"object": "event",
+	"livemode": false,
+	"type": "invoice.paid",
+	"data": {
+		"object": {
+			"id": "in_fixture",
+			"object": "invoice",
+			"customer": "cus_fixture",
+			"parent": {
+				"type": "subscription_details",
+				"subscription_details": { "subscription": "sub_fixture" }
+			}
+		}
+	}
+}

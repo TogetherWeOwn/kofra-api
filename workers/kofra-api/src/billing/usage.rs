@@ -1,0 +1,404 @@
+//! Local usage estimates and sandbox meter delivery. A report requires one
+//! stored-byte snapshot and one final traffic row for every full UTC day.
+use std::collections::BTreeMap;
+
+use kofra_api_core::ports::Storage as _;
+use kofra_api_types::{Usage, UsageDayStatus};
+use kofra_store::{Db, Row, Stmt};
+use serde::Deserialize;
+use time::{Date, OffsetDateTime, Time, macros::format_description};
+use worker::Env;
+
+use super::{BillingResult, Fault, Plan, db, now, stripe, stripe_config};
+use crate::StoragePlane;
+
+const DAY: i64 = 86_400;
+const MB: u128 = 1_000_000;
+const MAX_SAFE_INT: u64 = (1 << 53) - 1;
+
+pub(super) async fn current(storage: &StoragePlane, tenant: &str) -> Option<Usage> {
+    storage.usage(tenant).await.ok()
+}
+
+pub(super) async fn checkout_ready(
+    storage: &StoragePlane,
+    tenant: &str,
+    current: Option<&Usage>,
+) -> bool {
+    if current.is_none_or(|usage| usage.storage_limit_bytes.is_none()) {
+        return false;
+    }
+    let end = now().div_euclid(DAY) * DAY;
+    traffic(storage, tenant, end - DAY, end).await.is_some()
+}
+
+struct Measured {
+    storage_mb: u64,
+    storage_bytes: u128,
+    downloads: u128,
+    days: u128,
+}
+
+#[derive(Default)]
+struct Traffic {
+    requests: u64,
+    downloads: u128,
+}
+
+fn utc_day(timestamp: i64) -> Option<Date> {
+    OffsetDateTime::from_unix_timestamp(timestamp)
+        .ok()
+        .map(OffsetDateTime::date)
+}
+
+fn full_days(start: i64, end: i64) -> Option<usize> {
+    let duration = end.checked_sub(start)?;
+    if start <= 0 || start % DAY != 0 || end % DAY != 0 || !(DAY..=31 * DAY).contains(&duration) {
+        return None;
+    }
+    usize::try_from(duration / DAY).ok()
+}
+
+async fn traffic(storage: &StoragePlane, tenant: &str, start: i64, end: i64) -> Option<Traffic> {
+    let expected = full_days(start, end)?;
+    let format = format_description!("[year]-[month]-[day]");
+    let after = utc_day(start - DAY)?.format(format).ok()?;
+    let end = utc_day(end)?;
+    let result = storage
+        .usage_days(tenant, Some(&after), None, 32)
+        .await
+        .ok()?;
+    let mut days = BTreeMap::new();
+    for row in result.items {
+        let date = Date::parse(&row.day, format).ok()?;
+        if date >= end {
+            break;
+        }
+        if row.day <= after
+            || row.status != UsageDayStatus::Final
+            || days
+                .insert(
+                    date,
+                    (
+                        u64::try_from(row.requests_approx).ok()?,
+                        u128::try_from(row.downloaded_bytes).ok()?,
+                    ),
+                )
+                .is_some()
+        {
+            return None;
+        }
+    }
+    if days.len() != expected {
+        return None;
+    }
+    let mut total = Traffic::default();
+    for (requests, downloads) in days.into_values() {
+        total.requests = total.requests.checked_add(requests)?;
+        total.downloads += downloads;
+    }
+    (total.requests <= MAX_SAFE_INT).then_some(total)
+}
+
+async fn measure(
+    db: &impl Db,
+    workspace: &str,
+    start: i64,
+    end: i64,
+    traffic: Traffic,
+) -> BillingResult<Option<Measured>> {
+    let Some(days) = full_days(start, end) else {
+        return Ok(None);
+    };
+    let rows = db::run(
+        db,
+        "SELECT stored_bytes FROM billing_storage_daily
+         WHERE workspace_id = ?1 AND day >= ?2 AND day < ?3 ORDER BY day",
+        vec![workspace.into(), start.into(), end.into()],
+    )
+    .await?
+    .rows;
+    if rows.len() != days {
+        return Ok(None);
+    }
+    let mut storage_bytes = 0_u128;
+    for row in rows {
+        storage_bytes += u128::from(row.u64("stored_bytes")?);
+    }
+    let days = u128::try_from(days).map_err(|_| Fault::Unavailable)?;
+    Ok(Some(Measured {
+        storage_mb: rounded(storage_bytes, days * MB)?,
+        storage_bytes,
+        downloads: traffic.downloads,
+        days,
+    }))
+}
+
+pub(super) struct Display {
+    pub storage_mb: Option<u64>,
+    pub requests: Option<u64>,
+}
+
+pub(super) async fn display(
+    db: &impl Db,
+    storage: &StoragePlane,
+    workspace: &str,
+    tenant: &str,
+) -> BillingResult<Display> {
+    let end = now().div_euclid(DAY) * DAY;
+    let today = utc_day(end).ok_or(Fault::Unavailable)?;
+    let start = today
+        .replace_day(1)
+        .map_err(|_| Fault::Unavailable)?
+        .with_time(Time::MIDNIGHT)
+        .assume_utc()
+        .unix_timestamp();
+    let count = traffic(storage, tenant, start, end)
+        .await
+        .map(|value| value.requests);
+    let measured = measure(db, workspace, start, end, Traffic::default()).await?;
+    Ok(Display {
+        storage_mb: measured.map(|value| value.storage_mb),
+        requests: count,
+    })
+}
+
+fn rounded(value: u128, denominator: u128) -> BillingResult<u64> {
+    u64::try_from((value + denominator / 2) / denominator).map_err(|_| Fault::Unavailable)
+}
+
+fn quantities(measured: &Measured, plan: Plan) -> BillingResult<(Option<u64>, u64)> {
+    let allowance = plan.capacity_tb.map_or(measured.storage_bytes * 3, |tb| {
+        u128::from(tb) * 3_000_000_000_000 * measured.days
+    });
+    let overage = (measured.downloads * measured.days).saturating_sub(allowance);
+    let overage_mb = rounded(overage, measured.days * MB)?;
+    Ok((
+        plan.capacity_tb
+            .is_none()
+            .then_some(measured.storage_mb.max(plan.minimum_mb)),
+        overage_mb,
+    ))
+}
+
+pub(super) async fn sample(db: &impl Db, storage: &StoragePlane) -> BillingResult<()> {
+    let time = now();
+    let day = time.div_euclid(DAY) * DAY;
+    let rows = db::run(db,
+        "SELECT a.workspace_id, w.tenant_id FROM billing_accounts AS a INDEXED BY billing_accounts_sample
+         JOIN api_workspaces AS w ON w.id = a.workspace_id AND w.state = 'active'
+         WHERE a.next_sample_at <= ?1 ORDER BY a.next_sample_at, a.workspace_id LIMIT 16",
+        vec![time.into()]).await?.rows;
+    for row in rows {
+        let workspace = row.text("workspace_id")?;
+        let tenant = row.text("tenant_id")?;
+        let usage = current(storage, &tenant).await;
+        let mut batch = Vec::new();
+        let next = if let Some(usage) = usage {
+            batch.push(Stmt::new(
+                "INSERT OR IGNORE INTO billing_storage_daily (workspace_id, day, stored_bytes) VALUES (?1, ?2, ?3)",
+                vec![(&workspace).into(), day.into(), usage.stored_bytes.into()],
+            ));
+            day + DAY
+        } else {
+            time + 3600
+        };
+        batch.push(Stmt::new(
+            "UPDATE billing_accounts SET next_sample_at = max(next_sample_at, ?2) WHERE workspace_id = ?1",
+            vec![workspace.into(), next.into()],
+        ));
+        db.batch(&batch).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn report(db: &impl Db, env: &Env, storage: &StoragePlane) -> BillingResult<()> {
+    let stripe = stripe_config(env)?;
+    let time = now();
+    let rows = db::run(
+        db,
+        "SELECT w.tenant_id, p.* FROM billing_usage_periods AS p
+         JOIN api_workspaces AS w ON w.id = p.workspace_id AND w.state = 'active'
+         WHERE p.end_at <= ?1 AND p.end_at > ?2
+           AND p.start_at % 86400 = 0 AND p.end_at % 86400 = 0
+           AND NOT EXISTS (SELECT 1 FROM billing_meter_reports AS r
+               WHERE r.workspace_id = p.workspace_id AND r.start_at = p.start_at)
+         ORDER BY p.end_at, p.workspace_id LIMIT 8",
+        vec![time.into(), (time - 34 * DAY).into()],
+    )
+    .await?
+    .rows;
+    for row in rows {
+        enqueue(db, storage, &stripe, &row).await?;
+    }
+    let pending = db::run(db,
+        "SELECT r.* FROM billing_meter_reports AS r LEFT JOIN billing_meter_delivery AS d ON r.identifier = d.identifier
+         WHERE r.event_at > ?1 AND d.accepted_at IS NULL
+           AND (d.first_attempt_at IS NULL OR d.first_attempt_at > ?2)
+         ORDER BY r.event_at, r.identifier LIMIT 8",
+        vec![(time - 34 * DAY).into(), (time - 23 * 3600).into()]).await?.rows;
+    for row in pending {
+        deliver(db, &stripe, &row).await?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Meter {
+    id: String,
+    status: String,
+    event_name: String,
+    default_aggregation: Aggregation,
+    customer_mapping: CustomerMapping,
+    value_settings: ValueSettings,
+}
+
+#[derive(Deserialize)]
+struct Aggregation {
+    formula: String,
+}
+#[derive(Deserialize)]
+struct CustomerMapping {
+    event_payload_key: String,
+}
+#[derive(Deserialize)]
+struct ValueSettings {
+    event_payload_key: String,
+}
+
+async fn meter_name(stripe: &stripe::Stripe, id: &str) -> BillingResult<String> {
+    if !stripe::object_id(id, "mtr_") {
+        return Err(Fault::Unavailable);
+    }
+    let meter: Meter = stripe.get(&format!("/billing/meters/{id}")).await?;
+    if meter.id != id
+        || meter.status != "active"
+        || meter.default_aggregation.formula != "sum"
+        || meter.customer_mapping.event_payload_key != "stripe_customer_id"
+        || meter.value_settings.event_payload_key != "value"
+        || meter.event_name.is_empty()
+        || meter.event_name.len() > 100
+    {
+        return Err(Fault::Unavailable);
+    }
+    Ok(meter.event_name)
+}
+
+async fn enqueue(
+    db: &impl Db,
+    storage: &StoragePlane,
+    stripe: &stripe::Stripe,
+    row: &Row,
+) -> BillingResult<()> {
+    let start = row.i64("start_at")?;
+    let end = row.i64("end_at")?;
+    let workspace = row.text("workspace_id")?;
+    let customer = row.text("customer_id")?;
+    let Some(traffic) = traffic(storage, &row.text("tenant_id")?, start, end).await else {
+        return Ok(());
+    };
+    let Some(measured) = measure(db, &workspace, start, end, traffic).await? else {
+        return Ok(());
+    };
+    let plan = Plan::lookup(&row.text("plan")?)?;
+    let (storage_mb, download_mb) = quantities(&measured, plan)?;
+    let mut events = vec![(
+        "download",
+        meter_name(stripe, &row.text("download_meter_id")?).await?,
+        download_mb,
+    )];
+    if let Some(storage_mb) = storage_mb {
+        let meter = meter_name(stripe, &row.text("storage_meter_id")?).await?;
+        if events[0].1 == meter {
+            return Err(Fault::Unavailable);
+        }
+        events.push(("storage", meter, storage_mb));
+    }
+    let statements = events.into_iter().map(|(meter, event, quantity)| {
+        Ok(Stmt::new(
+            "INSERT INTO billing_meter_reports
+              (identifier, workspace_id, start_at, meter, event_name, quantity, event_at, customer_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(workspace_id, start_at, meter) DO NOTHING",
+            vec![format!("kofra-{workspace}-{start}-{meter}").into(), (&workspace).into(), start.into(),
+              meter.into(), event.into(), i64::try_from(quantity).map_err(|_| Fault::Unavailable)?.into(),
+              (end - 1).into(), (&customer).into()],
+        ))
+    }).collect::<BillingResult<Vec<_>>>()?;
+    db.batch(&statements).await?;
+    Ok(())
+}
+
+async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingResult<()> {
+    let identifier = row.text("identifier")?;
+    let time = now();
+    let delivery = db::one(
+        db,
+        "INSERT INTO billing_meter_delivery (identifier, first_attempt_at) VALUES (?1, ?2)
+         ON CONFLICT(identifier) DO UPDATE SET identifier = excluded.identifier
+         RETURNING first_attempt_at, accepted_at",
+        vec![(&identifier).into(), time.into()],
+    )
+    .await?
+    .ok_or(Fault::Unavailable)?;
+    // Stripe deduplicates for 24 hours. After that, an ambiguous attempt
+    // requires a manual reconciliation with the meter summary.
+    if delivery.opt_u64("accepted_at")?.is_some()
+        || time >= delivery.i64("first_attempt_at")? + 23 * 3600
+    {
+        return Ok(());
+    }
+    let timestamp = row.i64("event_at")?.to_string();
+    let quantity = row.i64("quantity")?.to_string();
+    let event = row.text("event_name")?;
+    let customer = row.text("customer_id")?;
+    let answer: serde_json::Value = stripe
+        .post(
+            "/billing/meter_events",
+            &[
+                ("identifier", &identifier),
+                ("timestamp", &timestamp),
+                ("event_name", &event),
+                ("payload[stripe_customer_id]", &customer),
+                ("payload[value]", &quantity),
+            ],
+            Some(&identifier),
+        )
+        .await?;
+    if answer["identifier"] != identifier || answer["livemode"] != stripe.live {
+        return Err(Fault::Unavailable);
+    }
+    db::run(db, "UPDATE billing_meter_delivery SET accepted_at = ?2 WHERE identifier = ?1 AND accepted_at IS NULL",
+        vec![identifier.into(), now().into()]).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn billing_uses_raw_average_before_the_minimum_and_rounds_once() {
+        let measured = Measured {
+            storage_mb: 100_000,
+            storage_bytes: 100_000_000_000 * 31,
+            downloads: 301_500_000_000,
+            days: 31,
+        };
+        assert_eq!(
+            quantities(&measured, Plan::lookup("storage").unwrap()).unwrap(),
+            (Some(166_667), 1500)
+        );
+        assert_eq!(
+            quantities(&measured, Plan::lookup("block_25_annual").unwrap()).unwrap(),
+            (None, 0)
+        );
+    }
+
+    #[test]
+    fn partial_days_cannot_be_billed_using_whole_day_traffic() {
+        let start = 20_000 * DAY;
+        assert_eq!(full_days(start, start + 31 * DAY), Some(31));
+        assert_eq!(full_days(start + 3600, start + 31 * DAY + 3600), None);
+    }
+}

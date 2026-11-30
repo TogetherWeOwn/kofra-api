@@ -1,0 +1,430 @@
+use kofra_store::{Db, Row};
+use serde::Deserialize;
+use serde_json::Value;
+use worker::Env;
+
+use super::{BillingResult, Fault, Plan, db, now, sessions, stripe, stripe_config};
+use crate::Plain;
+
+#[derive(Deserialize)]
+struct Event {
+    id: String,
+    livemode: bool,
+    #[serde(rename = "type")]
+    kind: String,
+    data: EventData,
+}
+
+#[derive(Deserialize)]
+struct EventData {
+    object: Value,
+}
+
+enum Signal<'a> {
+    Checkout(&'a str),
+    Subscription(&'a str),
+}
+
+impl Event {
+    fn parse(
+        key: &str,
+        signature: &str,
+        raw: &[u8],
+        live: bool,
+        clock: i64,
+    ) -> BillingResult<Self> {
+        if !stripe::verify(key.as_bytes(), signature, raw, clock) {
+            return Err(Fault::Invalid);
+        }
+        let event: Self = serde_json::from_slice(raw).map_err(|_| Fault::Invalid)?;
+        if event.livemode != live || !stripe::object_id(&event.id, "evt_") {
+            return Err(Fault::Invalid);
+        }
+        Ok(event)
+    }
+
+    fn signal(&self) -> BillingResult<Option<(&str, Signal<'_>)>> {
+        let object = &self.data.object;
+        let signal = match self.kind.as_str() {
+            "checkout.session.completed" | "checkout.session.expired" => Signal::Checkout(
+                object["id"]
+                    .as_str()
+                    .filter(|id| stripe::object_id(id, "cs_test_"))
+                    .ok_or(Fault::Invalid)?,
+            ),
+            "customer.subscription.updated" | "customer.subscription.deleted" => {
+                Signal::Subscription(
+                    object["id"]
+                        .as_str()
+                        .filter(|id| stripe::object_id(id, "sub_"))
+                        .ok_or(Fault::Invalid)?,
+                )
+            }
+            "invoice.paid" | "invoice.payment_failed" => {
+                let parent = &object["parent"]["subscription_details"]["subscription"];
+                let Some(id) = parent.as_str().or_else(|| object["subscription"].as_str()) else {
+                    return Ok(None);
+                };
+                if !stripe::object_id(id, "sub_") {
+                    return Err(Fault::Invalid);
+                }
+                Signal::Subscription(id)
+            }
+            _ => return Ok(None),
+        };
+        let customer = object["customer"]
+            .as_str()
+            .filter(|id| stripe::object_id(id, "cus_"))
+            .ok_or(Fault::Invalid)?;
+        Ok(Some((customer, signal)))
+    }
+}
+
+pub(super) async fn handle(
+    env: &Env,
+    database: &impl Db,
+    request: &Plain,
+) -> BillingResult<Option<Value>> {
+    let stripe = stripe_config(env)?;
+    let mut signatures = request
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("stripe-signature"));
+    let (_, signature) = signatures.next().ok_or(Fault::Invalid)?;
+    if signatures.next().is_some() {
+        return Err(Fault::Invalid);
+    }
+    let event = Event::parse(
+        &stripe.webhook_secret,
+        signature,
+        &request.body,
+        stripe.live,
+        now(),
+    )?;
+    let Some((customer, signal)) = event.signal()? else {
+        return Ok(None);
+    };
+    let record = db::one(
+        database,
+        "INSERT INTO billing_webhook_events (id, received_at) VALUES (?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET id = excluded.id RETURNING processed_at",
+        vec![(&event.id).into(), now().into()],
+    )
+    .await?
+    .ok_or(Fault::Unavailable)?;
+    if record.opt_u64("processed_at")?.is_some() {
+        return Ok(None);
+    }
+    if let Some(row) = db::one(
+        database,
+        "SELECT workspace_id FROM billing_accounts WHERE customer_id = ?1",
+        vec![customer.into()],
+    )
+    .await?
+    {
+        let workspace = row.text("workspace_id")?;
+        let lease = db::Lease::acquire(database, &workspace).await?;
+        let outcome = reconcile(&lease, &stripe, customer, signal).await;
+        lease.finish(outcome).await?;
+    }
+    // Stripe retries a non-2xx response. Reconciliation reads current Stripe
+    // state under the workspace lease, so a crash before this mark is safe.
+    db::run(
+        database,
+        "UPDATE billing_webhook_events SET processed_at = ?2
+        WHERE id = ?1 AND processed_at IS NULL",
+        vec![event.id.into(), now().into()],
+    )
+    .await?;
+    Ok(None)
+}
+
+async fn reconcile(
+    lease: &db::Lease<'_, impl Db>,
+    stripe: &stripe::Stripe,
+    customer: &str,
+    signal: Signal<'_>,
+) -> BillingResult<()> {
+    let row = db::account(lease.db, lease.workspace)
+        .await?
+        .ok_or(Fault::Unavailable)?;
+    let linked_sub = row.opt_text("subscription_id")?;
+    let linked_checkout = row.opt_text("checkout_id")?;
+    let attempt = row.opt_text("attempt_id")?;
+    let subscription_id = match signal {
+        Signal::Subscription(id) if linked_sub.as_deref() == Some(id) => id.to_owned(),
+        Signal::Subscription(_) => return Ok(()), // Checkout links the first subscription.
+        Signal::Checkout(id) => {
+            let Some(attempt) = attempt else {
+                return Ok(());
+            };
+            if linked_checkout
+                .as_deref()
+                .is_some_and(|linked| linked != id)
+            {
+                return Ok(());
+            }
+            let session = sessions::get_checkout(stripe, id).await?;
+            // An old session may belong to the same customer after a new
+            // attempt. Stripe metadata is matched to the persisted attempt.
+            if session.metadata.kofra_attempt != attempt {
+                return Ok(());
+            }
+            session.check(stripe, customer, lease.workspace, &attempt)?;
+            if session.status == "expired" && linked_sub.is_none() {
+                let (set, params) = sessions::reset_checkout();
+                return lease.update(set, params).await;
+            }
+            if session.status != "complete" {
+                return Err(Fault::Unavailable);
+            }
+            let sub = session
+                .subscription
+                .filter(|id| stripe::object_id(id, "sub_"))
+                .ok_or(Fault::Unavailable)?;
+            if linked_sub.as_deref().is_some_and(|linked| linked != sub) {
+                return Err(Fault::Conflict);
+            }
+            lease
+                .update(
+                    "checkout_id = ?4, subscription_id = ?5",
+                    vec![id.into(), (&sub).into()],
+                )
+                .await?;
+            sub
+        }
+    };
+    let plan = Plan::lookup(&row.text("plan")?)?;
+    let overage = row.text("overage_price_id")?;
+    let sub = get_subscription(stripe, &subscription_id, customer).await?;
+    let checked = verify_items(&sub, &row, plan)?;
+    // The first invoice must actually have been paid before adding the
+    // monthly item to an annual base. Never add it to an ended subscription.
+    let attach = checked.is_none()
+        && plan.interval == "year"
+        && sub.status == "active"
+        && sub.invoice_paid();
+    if attach {
+        let _: Value = stripe
+            .post(
+                "/subscription_items",
+                &[
+                    ("subscription", &subscription_id),
+                    ("price", &overage),
+                    ("proration_behavior", "none"),
+                ],
+                Some(&format!("annual-overage-{subscription_id}")),
+            )
+            .await?;
+    }
+    let sub = if attach {
+        get_subscription(stripe, &subscription_id, customer).await?
+    } else {
+        sub
+    };
+    let period = verify_items(&sub, &row, plan)?;
+    let status = match sub.status.as_str() {
+        "active"
+            if period.is_some()
+                && (linked_sub.is_some() && row.text("status")? != "checkout_pending"
+                    || (plan.capacity_tb.is_some() && sub.invoice_paid())
+                    || (plan.capacity_tb.is_none() && sub.default_payment_method.is_some())) =>
+        {
+            "active"
+        }
+        "active" | "incomplete" => "checkout_pending",
+        "past_due" => "past_due",
+        "unpaid" => "unpaid",
+        "canceled" | "incomplete_expired" => "canceled",
+        _ => return Err(Fault::Unavailable),
+    };
+    // Save the period before publishing the state. A failed update leaves a
+    // retryable event and the period insert is itself idempotent.
+    if status == "active" {
+        let (item, storage_meter) = period.ok_or(Fault::Unavailable)?;
+        lease
+            .record_period(db::Period {
+                start: item.current_period_start,
+                end: item.current_period_end,
+                customer,
+                subscription: &subscription_id,
+                plan: plan.id,
+                download_meter: item.price.meter().ok_or(Fault::Unavailable)?,
+                storage_meter,
+            })
+            .await?;
+    }
+    lease.update("status = ?4", vec![status.into()]).await
+}
+
+#[derive(Deserialize)]
+struct Subscription {
+    id: String,
+    customer: String,
+    livemode: bool,
+    status: String,
+    default_payment_method: Option<String>,
+    latest_invoice: Option<Invoice>,
+    items: Items,
+}
+
+impl Subscription {
+    fn invoice_paid(&self) -> bool {
+        self.latest_invoice
+            .as_ref()
+            .is_some_and(|invoice| invoice.status == "paid")
+    }
+}
+
+#[derive(Deserialize)]
+struct Invoice {
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct Items {
+    data: Vec<Item>,
+    has_more: bool,
+}
+
+#[derive(Deserialize)]
+struct Item {
+    price: ItemPrice,
+    quantity: Option<u64>,
+    current_period_start: i64,
+    current_period_end: i64,
+}
+
+#[derive(Deserialize)]
+struct ItemPrice {
+    id: String,
+    recurring: ItemRecurrence,
+}
+
+#[derive(Deserialize)]
+struct ItemRecurrence {
+    meter: Option<String>,
+}
+
+impl ItemPrice {
+    fn meter(&self) -> Option<&str> {
+        self.recurring
+            .meter
+            .as_deref()
+            .filter(|id| stripe::object_id(id, "mtr_"))
+    }
+}
+
+async fn get_subscription(
+    stripe: &stripe::Stripe,
+    id: &str,
+    customer: &str,
+) -> BillingResult<Subscription> {
+    let sub: Subscription = stripe
+        .get(&format!("/subscriptions/{id}?expand%5B%5D=latest_invoice"))
+        .await?;
+    if sub.id != id || sub.customer != customer || sub.livemode != stripe.live {
+        return Err(Fault::Unavailable);
+    }
+    Ok(sub)
+}
+
+fn verify_items<'a>(
+    sub: &'a Subscription,
+    row: &Row,
+    plan: Plan,
+) -> BillingResult<Option<(&'a Item, Option<&'a str>)>> {
+    let base = row.text("base_price_id")?;
+    let overage = row.text("overage_price_id")?;
+    if sub.items.has_more || sub.items.data.len() > 2 || base == overage {
+        return Err(Fault::Unavailable);
+    }
+    let Some(base) = sub.items.data.iter().find(|item| item.price.id == base) else {
+        return Err(Fault::Unavailable);
+    };
+    let storage_meter = if plan.capacity_tb.is_some() {
+        if base.quantity != Some(1) || base.price.recurring.meter.is_some() {
+            return Err(Fault::Unavailable);
+        }
+        None
+    } else {
+        Some(base.price.meter().ok_or(Fault::Unavailable)?)
+    };
+    let metered = sub.items.data.iter().find(|item| item.price.id == overage);
+    if let Some(metered) = metered {
+        if metered.price.meter().is_none()
+            || metered.price.meter() == storage_meter
+            || metered.current_period_start <= 0
+            || metered.current_period_end <= metered.current_period_start
+            || metered.current_period_end - metered.current_period_start > 32 * 86_400
+        {
+            return Err(Fault::Unavailable);
+        }
+        return Ok(Some((metered, storage_meter)));
+    }
+    if sub.items.data.len() == 1 && plan.interval == "year" {
+        return Ok(None);
+    }
+    Err(Fault::Unavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write;
+
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    const KEY: &str = "local fixture signing key";
+    const CLOCK: i64 = 1_798_000_000;
+    const CHECKOUT: &[u8] = include_bytes!("fixtures/checkout-completed.json");
+    const INVOICE: &[u8] = include_bytes!("fixtures/invoice-paid.json");
+
+    fn sign(raw: &[u8], stamp: i64) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(KEY.as_bytes()).unwrap();
+        mac.update(format!("{stamp}.").as_bytes());
+        mac.update(raw);
+        let mut signature = format!("t={stamp},v1={:064x},v1=", 0);
+        for byte in mac.finalize().into_bytes() {
+            write!(signature, "{byte:02x}").unwrap();
+        }
+        signature
+    }
+
+    #[test]
+    fn signed_checkout_and_invoice_signals_use_the_expected_object_ids() {
+        let got = Event::parse(KEY, &sign(CHECKOUT, CLOCK), CHECKOUT, false, CLOCK).unwrap();
+        assert!(matches!(
+            got.signal().unwrap(),
+            Some(("cus_fixture", Signal::Checkout("cs_test_fixture")))
+        ));
+        let got = Event::parse(KEY, &sign(INVOICE, CLOCK), INVOICE, false, CLOCK).unwrap();
+        assert!(matches!(
+            got.signal().unwrap(),
+            Some(("cus_fixture", Signal::Subscription("sub_fixture")))
+        ));
+    }
+
+    #[test]
+    fn signature_verification_refuses_changed_bytes_expired_timestamps_and_other_modes() {
+        let signature = sign(CHECKOUT, CLOCK);
+        for (raw, live, now) in [
+            (INVOICE, false, CLOCK),
+            (&CHECKOUT[1..], false, CLOCK),
+            (CHECKOUT, false, CLOCK + 301),
+            (CHECKOUT, false, CLOCK - 301),
+            (CHECKOUT, true, CLOCK),
+        ] {
+            assert!(matches!(
+                Event::parse(KEY, &signature, raw, live, now),
+                Err(Fault::Invalid)
+            ));
+        }
+        let repeated = format!("{signature},t={CLOCK}");
+        assert!(matches!(
+            Event::parse(KEY, &repeated, CHECKOUT, false, CLOCK),
+            Err(Fault::Invalid)
+        ));
+    }
+}

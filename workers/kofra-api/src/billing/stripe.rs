@@ -1,0 +1,122 @@
+use hmac::{Hmac, Mac};
+use serde::de::DeserializeOwned;
+use sha2::Sha256;
+use worker::{Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Url};
+
+use super::{BillingResult, Fault};
+
+pub(super) struct Stripe {
+    pub(super) key: String,
+    pub(super) webhook_secret: String,
+    pub(super) live: bool,
+}
+
+impl Stripe {
+    pub(super) async fn get<T: DeserializeOwned>(&self, path: &str) -> BillingResult<T> {
+        self.call(path, None, None).await
+    }
+
+    pub(super) async fn post<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        fields: &[(&str, &str)],
+        idempotency: Option<&str>,
+    ) -> BillingResult<T> {
+        self.call(path, Some(fields), idempotency).await
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        fields: Option<&[(&str, &str)]>,
+        idempotency: Option<&str>,
+    ) -> BillingResult<T> {
+        let headers = Headers::new();
+        headers.set("Authorization", &format!("Bearer {}", self.key))?;
+        headers.set("Stripe-Version", "2026-11-18.endive")?;
+        if let Some(key) = idempotency {
+            headers.set("Idempotency-Key", key)?;
+        }
+        let mut init = RequestInit::new();
+        init.with_redirect(RequestRedirect::Manual);
+        if let Some(fields) = fields {
+            headers.set("Content-Type", "application/x-www-form-urlencoded")?;
+            let mut form = Url::parse("https://example.com").map_err(|_| Fault::Unavailable)?;
+            form.query_pairs_mut().extend_pairs(fields.iter().copied());
+            init.with_method(Method::Post)
+                .with_body(Some(form.query().unwrap_or("").into()));
+        }
+        init.with_headers(headers);
+        let url = format!("https://api.stripe.com/v1{path}");
+        let mut response = Fetch::Request(Request::new_with_init(&url, &init)?)
+            .send()
+            .await?;
+        if response.status_code() != 200 {
+            return Err(Fault::Unavailable);
+        }
+        Ok(response.json().await?)
+    }
+}
+
+pub(super) fn object_id(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|suffix| {
+        !suffix.is_empty()
+            && suffix.len() <= 100
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+pub(super) fn hosted_url(value: &str, host: &str) -> bool {
+    Url::parse(value).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some(host)
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
+fn digest(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut value = [0; 32];
+    for (slot, pair) in value.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        *slot = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(value)
+}
+
+/// Stripe signs the exact bytes. Check every v1 signature to support secret rotation.
+pub(super) fn verify(secret: &[u8], header: &str, body: &[u8], now: i64) -> bool {
+    if header.len() > 4096 {
+        return false;
+    }
+    let fields = || header.split(',').filter_map(|field| field.split_once('='));
+    let mut timestamps = fields().filter(|(name, _)| *name == "t");
+    let Some((_, timestamp)) = timestamps.next() else {
+        return false;
+    };
+    if timestamps.next().is_some()
+        || timestamp.is_empty()
+        || !timestamp.bytes().all(|b| b.is_ascii_digit())
+        || !timestamp
+            .parse::<i64>()
+            .is_ok_and(|t| t.abs_diff(now) <= 300)
+    {
+        return false;
+    }
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret) else {
+        return false;
+    };
+    mac.update(timestamp.as_bytes());
+    mac.update(b".");
+    mac.update(body);
+    fields()
+        .filter(|(name, _)| *name == "v1")
+        .filter_map(|(_, tag)| digest(tag))
+        .any(|tag| mac.clone().verify_slice(&tag).is_ok())
+}

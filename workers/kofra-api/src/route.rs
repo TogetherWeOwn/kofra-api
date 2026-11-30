@@ -18,6 +18,8 @@ pub enum Target {
     Api,
     /// `kofra_account::handler::handle`
     Account,
+    /// Private billing interface, gated by the shell before configuration or body reads.
+    Billing,
     /// `404`
     NotFound,
 }
@@ -29,6 +31,9 @@ pub fn target(ingress: Ingress, path: &str) -> Target {
     }
     if ingress == Ingress::Console && path.starts_with(kofra_account::handler::PREFIX) {
         return Target::Account;
+    }
+    if ingress == Ingress::Console && crate::billing::routed(path) {
+        return Target::Billing;
     }
     Target::NotFound
 }
@@ -68,6 +73,19 @@ mod tests {
         assert_eq!(target(Console, "/account/v2/x"), Target::NotFound);
         assert_eq!(target(Console, "/v10/x"), Target::NotFound);
         assert_eq!(target(Public, "/"), Target::NotFound);
+    }
+
+    #[test]
+    fn billing_is_only_routed_through_the_console_binding() {
+        for endpoint in ["state", "checkout", "portal", "webhook"] {
+            let path = format!("/billing/v1/{endpoint}");
+            assert_eq!(target(Ingress::Public, &path), Target::NotFound);
+            assert_eq!(target(Ingress::Console, &path), Target::Billing);
+        }
+        assert_eq!(
+            target(Ingress::Console, "/billing/v1/other"),
+            Target::NotFound
+        );
     }
 
     #[test]

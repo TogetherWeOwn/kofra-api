@@ -1,0 +1,130 @@
+use kofra_store::{Db, Done, Row, Stmt, Value};
+
+use super::{BillingResult, Fault};
+
+pub(super) async fn run(db: &impl Db, sql: &str, args: Vec<Value>) -> BillingResult<Done> {
+    Ok(db.run(&Stmt::new(sql, args)).await?)
+}
+
+pub(super) async fn one(db: &impl Db, sql: &str, args: Vec<Value>) -> BillingResult<Option<Row>> {
+    Ok(run(db, sql, args).await?.rows.into_iter().next())
+}
+
+pub(super) async fn account(db: &impl Db, workspace: &str) -> BillingResult<Option<Row>> {
+    one(
+        db,
+        "SELECT * FROM billing_accounts WHERE workspace_id = ?1",
+        vec![workspace.into()],
+    )
+    .await
+}
+
+pub(super) struct Lease<'a, D> {
+    pub db: &'a D,
+    pub workspace: &'a str,
+    token: String,
+}
+
+impl<'a, D: Db> Lease<'a, D> {
+    pub async fn acquire(db: &'a D, workspace: &'a str) -> BillingResult<Self> {
+        let token = super::nonce();
+        let now = super::now();
+        let claim = run(
+            db,
+            "UPDATE billing_accounts SET lease_token = ?1, lease_until = ?2
+             WHERE workspace_id = ?3 AND lease_until <= ?4",
+            vec![
+                (&token).into(),
+                (now + 60).into(),
+                workspace.into(),
+                now.into(),
+            ],
+        )
+        .await?;
+        if claim.changes != 1 {
+            return Err(Fault::Unavailable);
+        }
+        Ok(Self {
+            db,
+            workspace,
+            token,
+        })
+    }
+
+    /// Every workspace write is fenced, including a write from a stalled Worker.
+    pub async fn update(&self, set: &str, args: Vec<Value>) -> BillingResult<()> {
+        let args = vec![
+            self.workspace.into(),
+            (&self.token).into(),
+            super::now().into(),
+        ]
+        .into_iter()
+        .chain(args)
+        .collect::<Vec<_>>();
+        let done = run(
+            self.db,
+            &format!(
+                "UPDATE billing_accounts SET {set}
+                      WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3"
+            ),
+            args,
+        )
+        .await?;
+        if done.changes != 1 {
+            return Err(Fault::Unavailable);
+        }
+        Ok(())
+    }
+
+    pub async fn record_period(&self, period: Period<'_>) -> BillingResult<()> {
+        let done = run(
+            self.db,
+            "INSERT INTO billing_usage_periods
+               (workspace_id, start_at, end_at, customer_id, subscription_id, plan, download_meter_id, storage_meter_id)
+             SELECT workspace_id, ?4, ?5, ?6, ?7, ?8, ?9, ?10 FROM billing_accounts
+             WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3
+             ON CONFLICT(workspace_id, start_at) DO UPDATE SET start_at = excluded.start_at
+             WHERE end_at = excluded.end_at AND customer_id = excluded.customer_id
+               AND subscription_id = excluded.subscription_id AND plan = excluded.plan
+               AND download_meter_id = excluded.download_meter_id AND storage_meter_id IS excluded.storage_meter_id",
+            vec![
+                self.workspace.into(),
+                (&self.token).into(),
+                super::now().into(),
+                period.start.into(),
+                period.end.into(),
+                period.customer.into(),
+                period.subscription.into(),
+                period.plan.into(),
+                period.download_meter.into(),
+                period.storage_meter.map_or(Value::Null, Value::from),
+            ],
+        )
+        .await?;
+        if done.changes != 1 {
+            return Err(Fault::Unavailable);
+        }
+        Ok(())
+    }
+
+    pub async fn finish<T>(self, outcome: BillingResult<T>) -> BillingResult<T> {
+        run(
+            self.db,
+            "UPDATE billing_accounts SET lease_token = NULL, lease_until = 0
+             WHERE workspace_id = ?1 AND lease_token = ?2",
+            vec![self.workspace.into(), self.token.into()],
+        )
+        .await?;
+        outcome
+    }
+}
+
+pub(super) struct Period<'a> {
+    pub start: i64,
+    pub end: i64,
+    pub customer: &'a str,
+    pub subscription: &'a str,
+    pub plan: &'a str,
+    pub download_meter: &'a str,
+    pub storage_meter: Option<&'a str>,
+}

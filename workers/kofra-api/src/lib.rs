@@ -26,6 +26,7 @@ const _: () = assert!(
     "the test-support feature of kofra-api-core is on in a Worker build"
 );
 
+mod billing;
 pub mod breach;
 pub mod config;
 mod cost_samples;
@@ -333,7 +334,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     };
     let path = req.url()?.path().to_owned();
     let target = route::target(ingress, &path);
-    if target == Target::NotFound {
+    if target == Target::NotFound || (target == Target::Billing && !billing::enabled(&env)) {
         return problem("not_found", None);
     }
     let s = match settings(&env) {
@@ -406,6 +407,10 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 }
             }
         }
+        Target::Billing => match with_deadline(billing::handle(&env, &db, &s, p)).await {
+            Some(result) => result,
+            None => problem("service_unavailable", Some(5)),
+        },
         Target::NotFound => problem("not_found", None),
     }
 }
@@ -442,6 +447,12 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let scheduled_at = event.schedule().max(0.0) as u64;
+    if billing::enabled(&env)
+        && scheduled_at % 3_600_000 < 60_000
+        && billing::scheduled(&env, &db, &s).await.is_err()
+    {
+        worker::console_error!("cron: billing work failed");
+    }
     if scheduled_at % 3_600_000 < 60_000 {
         match kofra_store::purge::run(&*db, now).await {
             Ok(n) => worker::console_log!("cron: purge deleted {:?}", n),
