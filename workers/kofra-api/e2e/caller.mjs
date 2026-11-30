@@ -80,6 +80,10 @@ export default {
 			to.pathname = url.pathname.slice('/public'.length);
 			return env.PUBLIC.fetch(new Request(to, request));
 		}
+		if (url.pathname === '/__test/cost-report') {
+			url.pathname = '/internal/cost/v1/report';
+			return env.COST_TELEMETRY.fetch(new Request(url, request));
+		}
 		return env.CONSOLE.fetch(request);
 	}
 };

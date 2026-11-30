@@ -9,11 +9,28 @@
 //   can make a public request look like a console one.
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import Api from './build/index.js';
+import { collect, serveCostReport } from './cost-telemetry/runtime.mjs';
 
 const MARK = 'KOFRA_CONSOLE_INGRESS';
 function consoleIngress() {}
 
-export default Api;
+export default class extends WorkerEntrypoint {
+	fetch(request) {
+		return new Api(this.ctx, this.env).fetch(request);
+	}
+
+	async scheduled(event) {
+		await new Api(this.ctx, this.env).scheduled(event);
+		await collect(event.scheduledTime, this.env);
+	}
+}
+
+// Only an explicit private service binding can reach this operator report.
+export class CostTelemetry extends WorkerEntrypoint {
+	fetch(request) {
+		return serveCostReport(request, this.env);
+	}
+}
 
 export class Console extends WorkerEntrypoint {
 	fetch(request) {

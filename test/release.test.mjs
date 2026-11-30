@@ -31,10 +31,17 @@ function release(t, target, schema) {
 	t.after(() => rmSync(dir, { recursive: true }));
 	const wrangler = 'workers/kofra-api/node_modules/.bin/wrangler';
 	mkdirSync(join(dir, 'migrations'), { recursive: true });
+	mkdirSync(join(dir, 'migrations/pending/cost-telemetry'), { recursive: true });
 	mkdirSync(join(dir, 'release-bundle/api'), { recursive: true });
 	mkdirSync(join(dir, 'release-bundle/console/worker'), { recursive: true });
 	mkdirSync(join(dir, 'workers/kofra-api/node_modules/.bin'), { recursive: true });
 	writeFileSync(join(dir, 'migrations/0001_fixture.sql'), '-- fixture\n');
+	writeFileSync(
+		join(dir, 'migrations/pending/cost-telemetry/0007_cost_telemetry.sql'),
+		readFileSync(
+			new URL('../migrations/pending/cost-telemetry/0007_cost_telemetry.sql', import.meta.url)
+		)
+	);
 	writeFileSync(
 		join(dir, 'release-bundle/console/worker/wrangler.json'),
 		JSON.stringify({ main: 'index.js', routes: [{ pattern: 'untrusted.example.com' }] })
@@ -129,11 +136,12 @@ test('production snapshots an empty database before migrating and deploys privat
 	}
 });
 
-test('production with an applied schema does not run migrations or snapshot again', (t) => {
-	const { result, commands } = release(t, 'production', [{ name: 'account_users' }]);
+test('production with an applied schema ignores pending migrations and does not snapshot again', (t) => {
+	const { result, commands, api } = release(t, 'production', [{ name: 'account_users' }]);
 	assert.equal(result.status, 0, result.stderr);
 	assert.match(commands(), /^deploy /);
 	assert.doesNotMatch(commands(), /d1 (time-travel|migrations apply)/);
+	assert.equal(api.vars.COST_TELEMETRY_ENABLED, undefined);
 });
 
 test('staging without a storage binding uses the stub and routes test mail to its outbox', (t) => {

@@ -3,8 +3,8 @@
 The Kofra management API: its OpenAPI 3.1 contract, error catalogue, naming registry, mock server, the Rust
 types generated from the contract, and the API's request pipeline and handlers (`kofra-api-core`).
 
-**Status: draft contract, nothing deployed.** The contract is published ahead of the service so that SDKs,
-the CLI, the MCP server and the console can be built against the mock.
+The API Worker is deployed without a public route. The console reaches it through service bindings.
+The published contract and mock support SDK, CLI, MCP server and console development.
 
 ## Layout
 
@@ -64,7 +64,7 @@ cargo test --workspace
 `crates/kofra-api-core` answers one request at a time: `Api::handle(Request) -> Response`. It reaches
 everything outside the process through the traits in `ports.rs` (its own database, the rate limiter, the
 storage management plane, the clock and the random source), so the same code runs in tests on the in-memory
-ports of `memory.rs` and, later, in the Workers shell on real bindings. It is not deployed yet.
+ports of `memory.rs` and in the Workers shell on real bindings.
 
 Every request runs one pipeline: request ID, route (from the contract's route table), authentication, client
 address, scopes and role, rate limits, validation, account state, idempotency, an audit row before any write,

@@ -1,0 +1,280 @@
+import { addUsage, datasets } from './analytics.mjs';
+import { projectPlans } from './plan-costs.mjs';
+import prices from './prices.json' with { type: 'json' };
+
+const DAY_MS = 86_400_000;
+const GB_MONTH = 30e9;
+
+const sourceMetrics = {
+	workers: ['workerRequests', 'workerCpuMs'],
+	d1: ['d1RowsRead', 'd1RowsWritten'],
+	d1Storage: ['d1StorageGbMonth'],
+	r2Operations: [
+		'r2StandardClassA',
+		'r2StandardClassB',
+		'r2InfrequentClassA',
+		'r2InfrequentClassB',
+		'r2InfrequentRetrievalGb'
+	],
+	r2Storage: ['r2StandardGbMonth', 'r2InfrequentGbMonth'],
+	queues: ['queueOperations'],
+	doRequests: ['doRequests'],
+	doCompute: ['doDurationGbSeconds', 'doRowsRead', 'doRowsWritten'],
+	doStorage: ['doStorageGbMonth'],
+	analytics: ['analyticsPoints'],
+	hyperdrive: ['hyperdriveQueries']
+};
+
+function overage(quantity, rate) {
+	const units = Math.max(0, quantity - rate.included) / rate.per;
+	return (rate.rounded ? Math.ceil(units) : units) * rate.usd;
+}
+
+function daysBetween([start, end]) {
+	const first = Date.parse(start);
+	return Array.from({ length: (Date.parse(end) - first) / DAY_MS }, (_, i) =>
+		new Date(first + i * DAY_MS).toISOString().slice(0, 10)
+	);
+}
+
+function coverageFor(days, rows) {
+	const observedDays = new Set(rows.map(({ day }) => day));
+	const missingDays = days.filter((day) => !observedDays.has(day));
+	const interval = Math.max(0, ...rows.map(({ usage }) => usage.maxSampleInterval ?? 0));
+	return { observedDays: observedDays.size, missingDays, maxSampleInterval: interval || null };
+}
+
+function r2Problem(source, usage) {
+	if (source === 'r2Storage' && (usage.r2UnclassifiedGbMonth || usage.r2InfrequentGbMonth)) {
+		return 'storage_class_or_minimum_duration';
+	}
+	if (source === 'r2Operations' && usage.r2UnclassifiedRequests) {
+		return 'unclassified_r2_operations';
+	}
+	return null;
+}
+
+function costLines(days, rows, fromMonthStart) {
+	const lines = {};
+	const coverage = {};
+	const totals = {};
+	const problems = {};
+	for (const source of Object.keys(datasets)) {
+		const data = rows.filter(({ dataset }) => dataset === source);
+		const status = coverageFor(days, data);
+		coverage[source] = status;
+		const account = {};
+		const resources = {};
+		for (const { usage } of data) {
+			addUsage(account, usage.account);
+			for (const [role, quantities] of Object.entries(usage.resources)) {
+				addUsage((resources[role] ??= {}), quantities);
+				addUsage((totals[role] ??= {}), quantities);
+			}
+		}
+
+		const projectProblem = Object.values(resources)
+			.map((usage) => r2Problem(source, usage))
+			.find(Boolean);
+		if (projectProblem) problems[source] = projectProblem;
+		const accountProblem = r2Problem(source, account);
+		if (accountProblem) status.marginalEstimateUnavailable = accountProblem;
+		const complete =
+			fromMonthStart && days.length > 0 && status.missingDays.length === 0 && !accountProblem;
+
+		for (const metric of sourceMetrics[source]) {
+			const rate = prices.rates[metric];
+			const quantities = Object.fromEntries(
+				Object.entries(resources).map(([role, usage]) => [role, usage[metric] ?? 0])
+			);
+			const project = Object.values(quantities).reduce((sum, quantity) => sum + quantity, 0);
+			const accountQuantity = account[metric] ?? 0;
+			const billable = rate.billed !== false;
+			lines[metric] = {
+				accountQuantity,
+				projectQuantity: project,
+				resources: quantities,
+				observedListUsd: !status.observedDays
+					? null
+					: billable
+						? (project * rate.usd) / rate.per
+						: 0,
+				accountOverageUsd: !complete ? null : billable ? overage(accountQuantity, rate) : 0,
+				projectMarginalUsd: !complete
+					? null
+					: billable
+						? overage(accountQuantity, rate) - overage(accountQuantity - project, rate)
+						: 0
+			};
+		}
+	}
+	return { lines, coverage, totals, problems };
+}
+
+function sumCost(lines, metrics, ready) {
+	const billed = metrics.filter(
+		(metric) => prices.rates[metric].billed !== false && prices.rates[metric].usd > 0
+	);
+	return ready && billed.every((metric) => lines[metric].observedListUsd !== null)
+		? billed.reduce((sum, metric) => sum + lines[metric].observedListUsd, 0)
+		: null;
+}
+
+const divide = (cost, units) => (cost === null || !units ? null : cost / units);
+
+function roleListCost(lines, metrics, role) {
+	return metrics.reduce((sum, metric) => {
+		const rate = prices.rates[metric];
+		return sum + ((lines[metric].resources[role] ?? 0) * rate.usd) / rate.per;
+	}, 0);
+}
+
+export function buildReport({
+	month,
+	bounds,
+	monthDays,
+	monthly,
+	scope,
+	rows,
+	coverage,
+	workspace,
+	samples
+}) {
+	const days = daysBetween(bounds);
+	const parsedRows = rows.map((row) => ({ ...row, usage: JSON.parse(row.usage) }));
+	const downloadRows = parsedRows.filter(({ dataset }) => dataset === 'downloads');
+	const {
+		lines,
+		coverage: analyticsCoverage,
+		totals,
+		problems
+	} = costLines(days, parsedRows, monthly && bounds[0] === month + '-01');
+	analyticsCoverage.downloads = coverageFor(days, downloadRows);
+	const ready = (...sources) =>
+		days.length > 0 &&
+		sources.every((key) => analyticsCoverage[key].missingDays.length === 0 && !problems[key]);
+	const r2Metrics = sourceMetrics.r2Storage;
+	const storageMetrics = [...r2Metrics, ...sourceMetrics.d1Storage, ...sourceMetrics.doStorage];
+	const activityMetrics = Object.keys(lines).filter((metric) => !storageMetrics.includes(metric));
+	const r2Usd = sumCost(lines, r2Metrics, ready('r2Storage'));
+	const storageUsd = sumCost(lines, storageMetrics, ready('r2Storage', 'd1Storage', 'doStorage'));
+	const activityUsd = sumCost(
+		lines,
+		activityMetrics,
+		ready('workers', 'd1', 'r2Operations', 'queues', 'doRequests', 'doCompute')
+	);
+	const physicalGbMonths = r2Metrics.reduce(
+		(sum, metric) => sum + lines[metric].projectQuantity,
+		0
+	);
+	const fetchInvocations = totals.storage?.fetchInvocations ?? 0;
+	const missingWorkspaceDays = days.filter(
+		(day) => !coverage.some((row) => row.day === day && row.complete === 1)
+	);
+	const managedGbMonths = coverage.reduce((sum, row) => sum + row.stored_bytes / GB_MONTH, 0);
+	const logicalCoverage = days.length > 0 && missingWorkspaceDays.length === 0;
+	const canAllocate =
+		logicalCoverage && scope.managedStorageCoversScope === true && managedGbMonths > 0;
+	const workspaceGbMonths = samples.reduce((sum, row) => sum + row.stored_bytes / GB_MONTH, 0);
+	const workersBaseUsd = (prices.workersBaseUsdPerMonth * days.length) / monthDays;
+	const planetScaleUsd = (scope.planetScaleUsdPerMonth * days.length) / monthDays;
+	const portfolio = scope.portfolioStorage;
+	const inPeriod =
+		portfolio && portfolio.observedOn >= bounds[0] && portfolio.observedOn < bounds[1];
+	const logicalTbMonths = canAllocate
+		? (managedGbMonths * 30) / monthDays / 1000
+		: inPeriod
+			? (portfolio.storedTb * days.length) / monthDays
+			: null;
+	const downloadSamplePoints = downloadRows.reduce((sum, row) => sum + row.usage.rowCount, 0);
+	const downloadedGb = ready('downloads')
+		? downloadRows.reduce((sum, row) => sum + row.usage.downloadResponseBytes, 0) / 1e9
+		: null;
+	const activitySources = ['r2Operations', 'queues', 'doRequests', 'doCompute'];
+	const storageActivityUsd = ready('workers', ...activitySources)
+		? roleListCost(lines, sourceMetrics.workers, 'storage') +
+			sumCost(
+				lines,
+				activitySources.flatMap((source) => sourceMetrics[source]),
+				true
+			)
+		: null;
+	const atRestUsd = {
+		planetScale: planetScaleUsd,
+		hyperdrive: 0,
+		storageBackend:
+			scope.storageBackendUsdPerMonth === undefined
+				? null
+				: (scope.storageBackendUsdPerMonth * days.length) / monthDays,
+		r2HotCache: ready('r2Storage') ? roleListCost(lines, r2Metrics, 'cache') : null
+	};
+	const infrastructureListUsd =
+		storageUsd === null || activityUsd === null
+			? null
+			: storageUsd + activityUsd + workersBaseUsd + planetScaleUsd;
+
+	return {
+		month,
+		from: bounds[0],
+		until: bounds[1],
+		priceAsOf: prices.asOf,
+		currency: prices.currency,
+		analyticsCoverage,
+		problems,
+		lines,
+		invocations: {
+			apiCron: totals.api?.cronInvocations ?? 0,
+			apiCronCpuMs: totals.api?.cronCpuMs ?? 0,
+			storageCron: totals.storage?.cronInvocations ?? 0,
+			storageCronCpuMs: totals.storage?.cronCpuMs ?? 0,
+			storageFetch: fetchInvocations
+		},
+		listUsd: {
+			storage: storageUsd,
+			activity: activityUsd,
+			workersBase: workersBaseUsd,
+			planetScale: planetScaleUsd,
+			infrastructure: infrastructureListUsd
+		},
+		unitCosts: {
+			r2PhysicalGbMonths: physicalGbMonths,
+			r2UsdPerPhysicalGbMonth: divide(r2Usd, physicalGbMonths),
+			storageUsdPerManagedGbMonth: canAllocate ? divide(storageUsd, managedGbMonths) : null,
+			activityUsdPerMillionStorageFetches: divide(activityUsd, fetchInvocations / 1e6)
+		},
+		planCosts: {
+			basis: {
+				logicalTbMonths,
+				logicalStorageSource: canAllocate
+					? 'workspace_samples'
+					: inPeriod
+						? 'portfolio_snapshot'
+						: null,
+				portfolioObservedOn: !canAllocate && inPeriod ? portfolio.observedOn : null,
+				atRestUsd: atRestUsd,
+				sampledResponseGb: downloadedGb,
+				downloadSamplePoints,
+				storageActivityUsd,
+				downloadMethod: 'all_storage_activity_per_sampled_successful_s3_get_gb'
+			},
+			...projectPlans({ logicalTbMonths, atRestUsd: atRestUsd, downloadedGb, storageActivityUsd })
+		},
+		workspaceCoverage: {
+			missingDays: missingWorkspaceDays,
+			managedObservedGbMonths: managedGbMonths
+		},
+		workspace:
+			workspace === null
+				? null
+				: {
+						id: workspace,
+						observedDays: samples.length,
+						observedGbMonths: workspaceGbMonths,
+						r2StorageAllocationUsd:
+							canAllocate && samples.length > 0 && r2Usd !== null
+								? (r2Usd * workspaceGbMonths) / managedGbMonths
+								: null,
+						requestAllocationUsd: null
+					}
+	};
+}
