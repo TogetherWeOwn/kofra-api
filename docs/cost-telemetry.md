@@ -96,6 +96,31 @@ cost and body-byte totals and reports an approximate 95% confidence range.
 The Worker estimate covers GET requests and CPU. R2 operations and Worker
 observations describe different parts of the request path.
 
+## Pricing calculator
+
+Run the diagnostic with the current measured-cost fixture and example rates:
+
+```sh
+node scripts/pricing-calc.mjs test/fixtures/pricing/example-catalog.json test/fixtures/pricing/current-costs.json
+```
+
+The calculator also accepts an approved catalog JSON and a cost JSON, or reads the same
+environment settings as the billing release when no files are supplied. Set
+`COMPARISON_PRICES_CHECKED_ON` for the dated competitor list prices. The example catalog is
+for diagnostics. The release requires an approved catalog supplied separately.
+
+The margin model assigns the full `COST_FIXED_MONTHLY_USD` to a quote. It adds monthly
+variable cost and the full included-download allowance at the configured unit cost.
+It includes one ingest per modeled TB in the prepaid first term and each PAYG month.
+PAYG validation checks the point where the monthly minimum meets metered pricing, and
+the marginal unit rate. Prepaid validation checks both the first payment and renewal
+for each priced term. The release refuses missing costs, quotes that miss
+`MARGIN_FLOOR_PCT` and an overage rate that misses the same floor.
+
+The current fixture includes fixed costs of $44.41 per month and variable storage costs
+of $1.1283 per TB-month. Ingest and downloads have pending measurements. The calculator
+shows known subtotals and leaves incomplete margins unmeasured.
+
 ## Owner spend alert
 
 The daily refresh can email the owner when the month-to-date cost estimate exceeds collected

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use kofra_store::Row;
 use serde::{Deserialize, Serialize};
 
-use super::{BillingResult, Fault, policy::Policy, stripe};
+use super::{BillingResult, Fault, margin::UnitCosts, policy::Policy, stripe};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,7 +15,10 @@ pub(super) struct Product {
     monthly_cents: u64,
     capacity_tb: Option<u64>,
     minimum_monthly_cents: Option<u64>,
+    #[serde(rename = "FOUNDERS_LIMIT")]
     founders_cap: Option<u32>,
+    #[serde(rename = "FOUNDERS_DISCOUNT_PCT")]
+    founders_discount_pct: Option<f64>,
     terms: Vec<Term>,
 }
 
@@ -23,15 +26,16 @@ pub(super) struct Product {
 #[serde(deny_unknown_fields)]
 struct Term {
     months: u8,
-    #[serde(default)]
-    discount_bps: u16,
+    #[serde(default, rename = "TERM_DISCOUNT_PCT")]
+    discount_pct: f64,
     first_term: Option<FirstDiscount>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FirstDiscount {
-    discount_bps: u16,
+    #[serde(rename = "FIRST_TERM_DISCOUNT_PCT")]
+    discount_pct: f64,
     coupon_id: String,
 }
 
@@ -59,69 +63,124 @@ fn discounted(cents: u64, bps: u16) -> u64 {
     (cents * u64::from(10_000 - bps) + 5000) / 10_000
 }
 
+fn basis_points(percent: f64) -> Option<u16> {
+    let exact = percent * 100.0;
+    let rounded = exact.round();
+    if (0.0..100.0).contains(&percent) && rounded < 10_000.0 && (rounded - exact).abs() <= 1e-8 {
+        Some(rounded as u16)
+    } else {
+        None
+    }
+}
+
 impl Product {
     pub fn validate_all(products: &[Self]) -> bool {
         let mut ids = BTreeSet::new();
         !products.is_empty()
-            && products.iter().all(|product| {
-                let mut terms = BTreeSet::new();
-                let metered = product.capacity_tb.is_none();
-                stripe::object_id(&product.id, "")
-                    && product.id.len() <= 24
-                    && product.id.bytes().all(|byte| {
-                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
-                    })
-                    && ids.insert(&product.id)
-                    && !product.label.trim().is_empty()
-                    && product.label.len() <= 100
-                    && (1..=100_000_000).contains(&product.monthly_cents)
-                    && !product.terms.is_empty()
-                    && product
-                        .capacity_tb
-                        .is_none_or(|tb| (1..=10_000).contains(&tb))
-                    && product
-                        .founders_cap
-                        .is_none_or(|cap| !metered && (1..=10_000).contains(&cap))
-                    && if metered {
-                        product
-                            .minimum_monthly_cents
-                            .is_some_and(|cents| (1..=100_000_000).contains(&cents))
-                            && product.terms.len() == 1
-                            && product.terms[0].months == 1
-                            && product.terms[0].discount_bps == 0
-                            && product.terms[0].first_term.is_none()
-                    } else {
-                        product.minimum_monthly_cents.is_none()
-                            && product.terms.iter().all(|term| {
-                                matches!(term.months, 1 | 12 | 24 | 36)
-                                    && terms.insert(term.months)
-                                    && term.discount_bps < 10_000
-                                    && discounted(
-                                        product.monthly_cents * u64::from(term.months),
-                                        term.discount_bps,
-                                    ) > 0
-                                    && term.first_term.as_ref().is_none_or(|first| {
-                                        (1..10_000).contains(&first.discount_bps)
-                                            && stripe::object_id(&first.coupon_id, "")
-                                            && {
-                                                let renewal = discounted(
-                                                    product.monthly_cents * u64::from(term.months),
-                                                    term.discount_bps,
-                                                );
-                                                let initial =
-                                                    discounted(renewal, first.discount_bps);
-                                                initial > 0 && initial < renewal
-                                            }
-                                    })
-                            })
-                    }
+            && products
+                .iter()
+                .all(|product| ids.insert(&product.id) && product.valid())
+    }
+
+    fn valid(&self) -> bool {
+        if !stripe::object_id(&self.id, "")
+            || self.id.len() > 24
+            || !self
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+            || self.label.trim().is_empty()
+            || self.label.len() > 100
+            || !(1..=100_000_000).contains(&self.monthly_cents)
+            || self.terms.is_empty()
+        {
+            return false;
+        }
+
+        let Some(tb) = self.capacity_tb else {
+            return self
+                .minimum_monthly_cents
+                .is_some_and(|cents| (1..=100_000_000).contains(&cents))
+                && self.founders_cap.is_none()
+                && self.founders_discount_pct.is_none()
+                && self.terms.len() == 1
+                && self.terms[0].months == 1
+                && self.terms[0].discount_pct == 0.0
+                && self.terms[0].first_term.is_none();
+        };
+        if !(1..=(1 << 53) - 1).contains(&tb)
+            || self.minimum_monthly_cents.is_some()
+            || self.founders_cap.is_some() != self.founders_discount_pct.is_some()
+            || self.founders_cap == Some(0)
+            || self
+                .founders_discount_pct
+                .is_some_and(|pct| basis_points(pct).is_none_or(|bps| bps == 0))
+        {
+            return false;
+        }
+
+        let mut ordered = self.terms.iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|term| term.months);
+        ordered.windows(2).all(|pair| {
+            pair[1].months > pair[0].months && pair[1].discount_pct > pair[0].discount_pct
+        }) && ordered.into_iter().all(|term| self.valid_term(term))
+    }
+
+    fn valid_term(&self, term: &Term) -> bool {
+        if !matches!(term.months, 12 | 24 | 36)
+            || basis_points(term.discount_pct).is_none()
+            || term.first_term.as_ref().is_some_and(|first| {
+                basis_points(first.discount_pct).is_none_or(|bps| bps == 0)
+                    || !stripe::object_id(&first.coupon_id, "")
             })
+        {
+            return false;
+        }
+        let list = discounted(
+            self.monthly_cents * u64::from(term.months),
+            basis_points(term.discount_pct).unwrap_or_default(),
+        );
+        let plan = self.quote(term);
+        plan.cents > 0
+            && (self.founders_cap.is_none() || plan.cents < list)
+            && plan
+                .first_term
+                .is_none_or(|first| first.cents > 0 && first.cents < plan.cents)
+    }
+
+    pub fn meets_margin(&self, costs: &UnitCosts, download_multiple: u64) -> bool {
+        let unit = costs.running_per_tb(download_multiple);
+        let fixed = costs.cost_fixed_monthly_usd;
+        let ingest = costs.cost_ingest_per_tb_usd;
+        if let Some(tb) = self.capacity_tb {
+            let size = tb as f64;
+            self.terms.iter().all(|term| {
+                let plan = self.quote(term);
+                let recurring = (fixed + size * unit) * f64::from(term.months);
+                let first = plan
+                    .first_term
+                    .as_ref()
+                    .map_or(plan.cents, |first| first.cents);
+                costs.meets(plan.cents, recurring) && costs.meets(first, recurring + size * ingest)
+            })
+        } else {
+            let minimum = self.minimum_monthly_cents.unwrap_or_default();
+            let crossover = minimum as f64 / self.monthly_cents as f64;
+            costs.meets(minimum, fixed + crossover * (unit + ingest))
+                && costs.meets(self.monthly_cents, unit + ingest)
+        }
     }
 
     fn quote(&self, term: &Term) -> Plan {
-        let cents = discounted(
+        let term_price = discounted(
             self.monthly_cents * u64::from(term.months),
-            term.discount_bps,
+            basis_points(term.discount_pct).unwrap_or_default(),
+        );
+        let cents = discounted(
+            term_price,
+            self.founders_discount_pct
+                .and_then(basis_points)
+                .unwrap_or_default(),
         );
         Plan {
             id: format!("{}-{}m", self.id, term.months),
@@ -137,7 +196,7 @@ impl Product {
             cents,
             minimum_monthly_cents: self.minimum_monthly_cents,
             first_term: term.first_term.as_ref().map(|first| FirstTerm {
-                cents: discounted(cents, first.discount_bps),
+                cents: discounted(cents, basis_points(first.discount_pct).unwrap_or_default()),
                 coupon_id: first.coupon_id.clone(),
             }),
             founders_cap: self.founders_cap,
@@ -208,11 +267,11 @@ mod tests {
         let policy = super::super::tests::test_policy();
         let plan = Plan::find(&policy, "vault-36m").unwrap();
         assert_eq!(plan.interval_count(), 3);
-        // Fixture: $10/month, 20% off the commitment, another 25% off the first term.
-        assert_eq!(plan.cents, 28_800);
-        assert_eq!(plan.first_term.as_ref().unwrap().cents, 21_600);
+        // Fixture: $10/month, 20% off the term, 10% Founders, 25% off the first term.
+        assert_eq!(plan.cents, 25_920);
+        assert_eq!(plan.first_term.as_ref().unwrap().cents, 19_440);
         let raw = plan.snapshot().unwrap();
         let stored: Plan = serde_json::from_str(&raw).unwrap();
-        assert_eq!(stored.cents, 28_800);
+        assert_eq!(stored.cents, 25_920);
     }
 }

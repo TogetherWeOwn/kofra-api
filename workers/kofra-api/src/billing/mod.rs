@@ -7,6 +7,7 @@ mod catalog;
 mod db;
 mod funding;
 mod lifecycle;
+mod margin;
 mod notices;
 mod policy;
 mod sessions;
@@ -14,7 +15,7 @@ mod stripe;
 mod usage;
 mod webhook;
 
-use std::rc::Rc;
+use std::{collections::BTreeMap, rc::Rc};
 
 use kofra_api_core::{
     auth,
@@ -317,21 +318,38 @@ async fn state(
     let ready = usage::checkout_ready(storage, tenant, current.as_ref()).await;
     let configured =
         stripe_config(env).is_ok() && price(env, "STRIPE_PRICE_DOWNLOAD_OVERAGE").is_ok();
-    let options: Vec<_> = Plan::choices(policy)
-        .into_iter()
-        .filter(|plan| price(env, &plan.setting).is_ok())
-        .map(|plan| {
-            let interval = plan.interval();
-            let count = plan.interval_count();
-            json!({
-                "id": plan.id, "label": plan.label, "amount": plan.cents as f64 / 100.0,
-                "interval": interval, "interval_count": count, "capacity_tb": plan.capacity_tb,
-                "minimum_monthly": plan.minimum_monthly_cents.map(|cents| cents as f64 / 100.0),
-                "first_term_amount": plan.first_term.map(|first| first.cents as f64 / 100.0),
-                "downloads_tb": plan.capacity_tb.map(|tb| tb * policy.download_multiple),
-            })
-        })
-        .collect();
+    let mut options = Vec::new();
+    let mut active_founders = BTreeMap::new();
+    for plan in Plan::choices(policy) {
+        if price(env, &plan.setting).is_err() {
+            continue;
+        }
+        let spots = if let Some((group, limit)) = plan.founder_group().zip(plan.founders_cap) {
+            let active = match active_founders.entry(group.to_owned()) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    *entry.insert(db::founders_active(db, group).await?)
+                }
+            };
+            Some(u64::from(limit).saturating_sub(active))
+        } else {
+            None
+        };
+        let interval = plan.interval();
+        let count = plan.interval_count();
+        options.push(json!({
+            "id": plan.id, "label": plan.label, "amount": plan.cents as f64 / 100.0,
+            "interval": interval, "interval_count": count, "capacity_tb": plan.capacity_tb,
+            "minimum_monthly": plan.minimum_monthly_cents.map(|cents| cents as f64 / 100.0),
+            "first_term_amount": plan.first_term.map(|first| first.cents as f64 / 100.0),
+            "downloads_tb": plan.capacity_tb.map(|tb| tb * policy.download_multiple),
+            "founders_spots_left": spots,
+        }));
+    }
+    let preferred_plan = options
+        .iter()
+        .find(|option| option["founders_spots_left"].as_u64() != Some(0))
+        .and_then(|option| option["id"].as_str());
     let active_plan = account
         .as_ref()
         .filter(|_| plan.is_some())
@@ -345,10 +363,10 @@ async fn state(
         "status": status,
         "plan": active_plan.map(|plan| plan.label),
         "capacity_status": capacity_status,
-        "checkout": ready && configured && (status == "none" || status == "checkout_pending"),
+        "checkout": ready && configured && !options.is_empty() && (status == "none" || status == "checkout_pending"),
         "checkout_unavailable": !ready,
         "portal": configured && customer.is_some(),
-        "preferred_plan": options.first().and_then(|option| option["id"].as_str()),
+        "preferred_plan": preferred_plan,
         "options": options,
         "terms": terms,
         "actions": actions,
@@ -390,11 +408,13 @@ pub(super) async fn scheduled(env: &Env, db: &D1Db, settings: &Settings) -> Bill
 mod tests {
     pub(super) fn test_policy() -> super::policy::Policy {
         serde_json::from_value(serde_json::json!({
+            "MARGIN_FLOOR_PCT":50, "COST_FIXED_MONTHLY_USD":0.10, "COST_VAR_PER_TB_MONTH_USD":0.001,
+            "COST_INGEST_PER_TB_USD":0.002, "COST_DOWNLOAD_PER_GB_USD":0.000001,
             "PRICE_EXTRA_PER_GB": 0.01, "DOWNLOAD_MULTIPLE": 3, "FOUNDING_DEFAULT_YEARS": 1,
             "PLANS": [
                 {"id":"storage","label":"Metered test plan","monthly_cents":600,"minimum_monthly_cents":100,"terms":[{"months":1}]},
-                {"id":"vault","label":"Test vault","monthly_cents":1000,"capacity_tb":25,"founders_cap":50,
-                 "terms":[{"months":12},{"months":36,"discount_bps":2000,"first_term":{"discount_bps":2500,"coupon_id":"test_coupon"}}]}
+                {"id":"vault","label":"Test vault","monthly_cents":1000,"capacity_tb":25,"FOUNDERS_LIMIT":50,"FOUNDERS_DISCOUNT_PCT":10,
+                 "terms":[{"months":12},{"months":36,"TERM_DISCOUNT_PCT":20,"first_term":{"FIRST_TERM_DISCOUNT_PCT":25,"coupon_id":"test_coupon"}}]}
             ],
             "REFUND_WINDOW_DAYS": 14, "RENEWAL_REMINDER_DAYS": 30, "ANNUAL_AUTO_RENEW": true, "DUNNING_RETRY_DAYS": 14,
             "READ_ONLY_BEFORE_END_DAYS": 30, "DATA_RETENTION_AFTER_END_DAYS": 30,

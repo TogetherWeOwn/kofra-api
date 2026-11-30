@@ -1,0 +1,54 @@
+import { readFileSync } from 'node:fs';
+import { approvedCatalog } from '../tools/release/billing.mjs';
+import { costPolicy, marginRows } from '../tools/release/pricing.mjs';
+
+const [catalogFile, costFile] = process.argv.slice(2);
+const catalog = approvedCatalog(
+	catalogFile ? readFileSync(catalogFile, 'utf8') : process.env.KOFRA_BILLING_CATALOG
+);
+const costSource = costFile ? JSON.parse(readFileSync(costFile, 'utf8')) : process.env;
+const costs = costPolicy(costSource, true);
+const checkedOn = costSource.COMPARISON_PRICES_CHECKED_ON;
+if (typeof checkedOn !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(checkedOn))
+	throw new Error('Set COMPARISON_PRICES_CHECKED_ON to YYYY-MM-DD.');
+
+const competitors =
+	'iDrive e2 $6 PAYG / ~$4.96 yearly, B2 $6.95, Storj $7, Hetzner ~$7.50, Wasabi $7.99, R2 $15, S3 ~$23';
+const dollars = (value) => `$${value.toFixed(2)}`;
+console.log(`Margin floor: ${costs.MARGIN_FLOOR_PCT}%`);
+if (costs.COST_FIXED_MONTHLY_USD !== null)
+	console.log(`Fixed cost: $${costs.COST_FIXED_MONTHLY_USD}/month`);
+if (costs.COST_VAR_PER_TB_MONTH_USD !== null)
+	console.log(`Variable cost: $${costs.COST_VAR_PER_TB_MONTH_USD}/TB-month`);
+if (costs.COST_DOWNLOAD_PER_GB_USD === null) console.log('download cost unmeasured');
+if (costs.COST_INGEST_PER_TB_USD === null) console.log('ingest cost unmeasured');
+console.log(
+	'Each row bears the fixed monthly cost. Capacity examples scale the catalog’s per-TB price.'
+);
+console.log(
+	`| Plan | TB | Months | Charge | Price | Cost | Margin | Floor | Competitor list prices as of ${checkedOn} (USD/TB-month) |`
+);
+console.log('|---|---:|---:|---|---:|---:|---:|---|---|');
+const rows = marginRows(catalog, costs, [1, 10, 50, 100]);
+for (const row of rows) {
+	const missing = row.cost.missing.length > 0;
+	const cost = `${missing ? 'known ' : ''}${dollars(row.cost.known)}`;
+	const margin =
+		missing || row.price === 0
+			? 'unmeasured'
+			: `${((1 - (row.cost.known * 100) / row.price) * 100).toFixed(2)}%`;
+	const floor = row.below
+		? missing
+			? 'below on known costs'
+			: 'below floor'
+		: missing
+			? 'unmeasured'
+			: 'passes';
+	console.log(
+		`| ${row.id} | ${row.size} | ${row.months} | ${row.phase} | ${dollars(row.price / 100)} | ${cost} | ${margin} | ${floor} | ${competitors} |`
+	);
+}
+
+console.log(
+	`${rows.filter((row) => row.below).length}/${rows.length} rows below the floor on known costs. ${rows.filter((row) => row.cost.missing.length).length}/${rows.length} rows have unmeasured costs.`
+);

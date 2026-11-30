@@ -1,4 +1,5 @@
 import { copyFileSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { costPolicy, discountBps, termPrices, validateMargins } from './pricing.mjs';
 import { resolve } from 'node:path';
 
 export const migrationName = /^\d{4}_.+\.sql$/;
@@ -36,7 +37,8 @@ export function approvedCatalog(value) {
 			'monthly_cents',
 			'capacity_tb',
 			'minimum_monthly_cents',
-			'founders_cap',
+			'FOUNDERS_LIMIT',
+			'FOUNDERS_DISCOUNT_PCT',
 			'terms'
 		];
 		if (
@@ -51,41 +53,65 @@ export function approvedCatalog(value) {
 			!plan.terms.length
 		)
 			throw new Error('Invalid plan in KOFRA_BILLING_CATALOG');
+		if (
+			(plan.FOUNDERS_LIMIT === undefined) !== (plan.FOUNDERS_DISCOUNT_PCT === undefined) ||
+			(plan.FOUNDERS_DISCOUNT_PCT !== undefined && discountBps(plan.FOUNDERS_DISCOUNT_PCT) === 0)
+		)
+			throw new Error('Founders pricing requires a cap and a positive discount.');
 		if (ids.has(plan.id)) throw new Error('Duplicate plan in KOFRA_BILLING_CATALOG');
 		ids.add(plan.id);
 		const metered = plan.capacity_tb === undefined;
 		if (
 			metered
 				? !int(plan.minimum_monthly_cents, 1, 100_000_000) ||
-					plan.founders_cap !== undefined ||
+					plan.FOUNDERS_LIMIT !== undefined ||
 					plan.terms.length !== 1
-				: !int(plan.capacity_tb, 1, 10_000) ||
+				: !int(plan.capacity_tb, 1, Number.MAX_SAFE_INTEGER) ||
 					plan.minimum_monthly_cents !== undefined ||
-					(plan.founders_cap !== undefined && !int(plan.founders_cap, 1, 10_000))
+					(plan.FOUNDERS_LIMIT !== undefined && !int(plan.FOUNDERS_LIMIT, 1, 4_294_967_295))
 		)
 			throw new Error('Invalid plan type in KOFRA_BILLING_CATALOG');
 		const terms = new Set();
 		for (const term of plan.terms) {
 			if (
-				!allowed(term, ['months', 'discount_bps', 'first_term']) ||
-				![1, 12, 24, 36].includes(term.months) ||
-				!int(term.discount_bps ?? 0, 0, 9999) ||
+				!allowed(term, ['months', 'TERM_DISCOUNT_PCT', 'first_term']) ||
+				!(metered ? [1] : [12, 24, 36]).includes(term.months) ||
 				(metered &&
-					(term.months !== 1 || (term.discount_bps ?? 0) !== 0 || term.first_term !== undefined)) ||
+					(term.months !== 1 ||
+						(term.TERM_DISCOUNT_PCT ?? 0) !== 0 ||
+						term.first_term !== undefined)) ||
 				terms.has(term.months)
 			)
 				throw new Error('Invalid or duplicate plan term in KOFRA_BILLING_CATALOG');
 			terms.add(term.months);
+			if (term.TERM_DISCOUNT_PCT !== undefined) discountBps(term.TERM_DISCOUNT_PCT);
 			const first = term.first_term;
 			if (
 				first !== undefined &&
-				(!allowed(first, ['discount_bps', 'coupon_id']) ||
-					!int(first.discount_bps, 1, 9999) ||
+				(!allowed(first, ['FIRST_TERM_DISCOUNT_PCT', 'coupon_id']) ||
+					discountBps(first.FIRST_TERM_DISCOUNT_PCT) === 0 ||
 					typeof first.coupon_id !== 'string' ||
 					!/^[A-Za-z0-9_]{1,100}$/.test(first.coupon_id))
 			)
 				throw new Error('Invalid first-term discount in KOFRA_BILLING_CATALOG');
+			const { renewal, first: firstPrice, termPrice } = termPrices(plan, term);
+			if (
+				!Number.isSafeInteger(renewal) ||
+				renewal <= 0 ||
+				firstPrice <= 0 ||
+				(term.first_term && firstPrice === renewal) ||
+				(plan.FOUNDERS_LIMIT && renewal === termPrice)
+			)
+				throw new Error('Discounted prices must be positive and reflect the discount.');
 		}
+		const ordered = [...plan.terms].sort((a, b) => a.months - b.months);
+		if (
+			ordered.some(
+				(term, i) =>
+					i > 0 && (term.TERM_DISCOUNT_PCT ?? 0) <= (ordered[i - 1].TERM_DISCOUNT_PCT ?? 0)
+			)
+		)
+			throw new Error('Longer terms require a larger discount.');
 	}
 	return catalog;
 }
@@ -197,9 +223,13 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 	if (target !== 'staging') throw new Error('Billing is restricted to staging.');
 	if (!env.STORAGE_SERVICE) throw new Error('Billing requires STORAGE_SERVICE.');
 	if (meter) throw new Error('Meter delivery requires invoice hold and reconciliation.');
+	const catalog = approvedCatalog(env.KOFRA_BILLING_CATALOG);
+	const costs = costPolicy(env);
+	validateMargins(catalog, costs);
 	const policy = {
 		...approvedPolicy(env, configDir),
-		...approvedCatalog(env.KOFRA_BILLING_CATALOG)
+		...catalog,
+		...costs
 	};
 	api.KOFRA_BILLING_POLICY = JSON.stringify(policy);
 	if (Buffer.byteLength(api.KOFRA_BILLING_POLICY) >= 5120)

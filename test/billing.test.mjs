@@ -137,11 +137,17 @@ test('the 51st Founders purchase waits until an active subscription ends', () =>
 		accounts.run(id);
 	}
 	for (const id of ids.slice(0, 50)) assert.equal(reserve(id), 1);
+	const active = db.prepare(
+		readFileSync('workers/kofra-api/src/billing/founders-count.sql', 'utf8')
+	);
+	assert.equal(active.get('vault').active, 0);
 	db.exec(
 		"UPDATE billing_accounts SET founding_state = 2, status = 'active', subscription_id = 'sub_' || workspace_id WHERE founder_group = 'vault'"
 	);
+	assert.equal(active.get('vault').active, 50);
 	assert.equal(reserve(ids[50]), 0);
 	db.prepare("UPDATE billing_accounts SET status = 'canceled' WHERE workspace_id = ?").run(ids[0]);
+	assert.equal(active.get('vault').active, 49);
 	assert.equal(reserve(ids[50]), 1);
 });
 
@@ -163,15 +169,15 @@ test('requires an approved catalog and accepts custom metered and fixed-term pro
 				label: 'Vault',
 				monthly_cents: 1000,
 				capacity_tb: 20,
-				founders_cap: 50,
+				FOUNDERS_LIMIT: 50,
+				FOUNDERS_DISCOUNT_PCT: 10,
 				terms: [
-					{ months: 1 },
 					{ months: 12 },
-					{ months: 24 },
+					{ months: 24, TERM_DISCOUNT_PCT: 10 },
 					{
 						months: 36,
-						discount_bps: 2000,
-						first_term: { discount_bps: 2500, coupon_id: 'coupon_fixture' }
+						TERM_DISCOUNT_PCT: 20,
+						first_term: { FIRST_TERM_DISCOUNT_PCT: 25, coupon_id: 'coupon_fixture' }
 					}
 				]
 			}

@@ -10,6 +10,14 @@ pub(super) async fn one(db: &impl Db, sql: &str, args: Vec<Value>) -> BillingRes
     Ok(run(db, sql, args).await?.rows.into_iter().next())
 }
 
+pub(super) async fn founders_active(db: &impl Db, group: &str) -> BillingResult<u64> {
+    one(db, include_str!("founders-count.sql"), vec![group.into()])
+        .await?
+        .ok_or(Fault::Unavailable)?
+        .u64("active")
+        .map_err(Into::into)
+}
+
 pub(super) async fn account(db: &impl Db, workspace: &str) -> BillingResult<Option<Row>> {
     one(
         db,

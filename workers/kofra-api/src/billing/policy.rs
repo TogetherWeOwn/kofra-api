@@ -2,13 +2,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use worker::Env;
 
-use super::{BillingResult, Fault, catalog::Product, secret, variable};
+use super::{BillingResult, Fault, catalog::Product, margin::UnitCosts, secret, variable};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(super) struct Policy {
     pub price_extra_per_gb: f64,
     pub plans: Vec<Product>,
+    #[serde(flatten)]
+    pub costs: UnitCosts,
     pub download_multiple: u64,
     pub founding_default_years: u8,
     pub refund_window_days: i64,
@@ -51,6 +53,12 @@ impl Policy {
                 .any(|&days| !(1..policy.data_retention_after_end_days).contains(&days))
         {
             return Err(Fault::BadConfig("KOFRA_BILLING_POLICY"));
+        }
+        if !policy
+            .costs
+            .permits(&policy.plans, policy.download_multiple)
+        {
+            return Err(Fault::BadConfig("MARGIN_FLOOR_PCT or unit costs"));
         }
         match variable(env, "BILLING_DATA_DELETE_ENABLED").as_deref() {
             Some("true") => policy.billing_data_delete_enabled = true,
