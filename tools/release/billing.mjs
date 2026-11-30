@@ -63,19 +63,28 @@ function approvedPolicy(env, configDir) {
 }
 
 export function legalConfig(env) {
-	const value = (name, pattern) => {
+	const value = (name, valid) => {
 		const text = env[name]?.trim() ?? '';
-		if (!pattern.test(text)) throw new Error(`Billing requires a valid ${name}.`);
+		if (!valid(text)) throw new Error(`Billing requires a valid ${name}.`);
 		return text;
 	};
+	const textField =
+		(max, multiline = false) =>
+		(text) =>
+			text.length > 0 &&
+			text.length <= max &&
+			[...text].every((character) => {
+				const code = character.codePointAt(0);
+				return (multiline && code === 10) || (code >= 32 && !(code >= 127 && code <= 159));
+			});
 	return {
-		SELLER_LEGAL_NAME: value('SELLER_LEGAL_NAME', /^[^\x00-\x1f\x7f]{1,200}$/u),
-		SELLER_ADDRESS: value('SELLER_ADDRESS', /^[^\x00-\x09\x0b-\x1f\x7f]{1,500}$/u),
+		SELLER_LEGAL_NAME: value('SELLER_LEGAL_NAME', textField(200)),
+		SELLER_ADDRESS: value('SELLER_ADDRESS', textField(500, true)),
 		SUPPORT_EMAIL: value(
 			'SUPPORT_EMAIL',
-			/^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/u
+			(text) => text.length <= 254 && /^[a-zA-Z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/u.test(text)
 		),
-		BACKUP_PURGE_DAYS: value('BACKUP_PURGE_DAYS', /^[1-9][0-9]{0,3}$/u)
+		BACKUP_PURGE_DAYS: value('BACKUP_PURGE_DAYS', (text) => /^[1-9][0-9]{0,3}$/u.test(text))
 	};
 }
 
