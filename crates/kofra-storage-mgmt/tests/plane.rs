@@ -449,6 +449,7 @@ fn usage_parts_that_are_built_map_with_their_limits() {
         .unwrap(),
     });
     let u = block_on(s.usage(TENANT)).unwrap();
+    assert_eq!((u.open_uploads.count, u.open_uploads.limit), (2, 100));
     assert_eq!(
         (
             u.upload_24h.limit_bytes,

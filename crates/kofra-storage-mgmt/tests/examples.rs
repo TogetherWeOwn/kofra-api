@@ -311,7 +311,7 @@ fn usage_answers_a_part_not_built_yet_as_used_zero_with_no_limit() {
         (0, None)
     );
     assert_eq!(u.downloads.over_bytes, 0);
-    assert_eq!((u.open_uploads.count, u.open_uploads.limit), (0, 100));
+    assert_eq!((u.open_uploads.count, u.open_uploads.limit), (0, 0));
 }
 
 #[test]
