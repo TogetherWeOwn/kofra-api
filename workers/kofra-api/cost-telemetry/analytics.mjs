@@ -1,0 +1,286 @@
+const ROW_LIMIT = 10_000;
+const GB_MONTH = 30e9;
+const GRAPHQL = 'https://api.cloudflare.com/client/v4/graphql';
+
+const CLASS_A = new Set([
+	'ListBuckets',
+	'PutBucket',
+	'ListObjects',
+	'PutObject',
+	'CopyObject',
+	'CompleteMultipartUpload',
+	'CreateMultipartUpload',
+	'LifecycleStorageTierTransition',
+	'ListMultipartUploads',
+	'UploadPart',
+	'UploadPartCopy',
+	'ListParts',
+	'PutBucketEncryption',
+	'PutBucketCors',
+	'PutBucketLifecycleConfiguration'
+]);
+const CLASS_B = new Set([
+	'HeadBucket',
+	'HeadObject',
+	'GetObject',
+	'UsageSummary',
+	'GetBucketEncryption',
+	'GetBucketLocation',
+	'GetBucketCors',
+	'GetBucketLifecycleConfiguration'
+]);
+const FREE = new Set(['DeleteObject', 'DeleteBucket', 'AbortMultipartUpload']);
+
+const id = /^[a-f0-9]{32}$/;
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const name = /^[\w-]{1,128}$/;
+
+export function parseScope(raw) {
+	if (typeof raw !== 'string' || raw.length > 4096) throw new Error('scope');
+	const scope = JSON.parse(raw);
+	const {
+		accountId,
+		apiWorker,
+		storageWorker,
+		databaseId,
+		safetyBucket,
+		cacheBucket,
+		queues,
+		permitGate,
+		analyticsDataset,
+		hyperdrive,
+		planetScaleUsdPerMonth
+	} = scope ?? {};
+	const fits = (value, regex) => typeof value === 'string' && regex.test(value);
+	const distinctIds = (values, max) =>
+		Array.isArray(values) &&
+		values.length > 0 &&
+		values.length <= max &&
+		values.every((value) => fits(value, id)) &&
+		new Set(values).size === values.length;
+	if (
+		!fits(accountId, id) ||
+		!fits(databaseId, uuid) ||
+		!fits(permitGate, id) ||
+		![apiWorker, storageWorker, safetyBucket, cacheBucket, analyticsDataset].every((value) =>
+			fits(value, name)
+		) ||
+		apiWorker === storageWorker ||
+		safetyBucket === cacheBucket ||
+		!distinctIds(queues, 64) ||
+		!distinctIds(hyperdrive, 2) ||
+		(scope.managedStorageCoversScope !== undefined &&
+			typeof scope.managedStorageCoversScope !== 'boolean') ||
+		!Number.isFinite(planetScaleUsdPerMonth) ||
+		planetScaleUsdPerMonth <= 0 ||
+		planetScaleUsdPerMonth > 100_000
+	)
+		throw new Error('scope');
+	return scope;
+}
+
+const api = (matches) => (matches ? 'api' : null);
+const storage = (matches) => (matches ? 'storage' : null);
+const workerRole = (d, s) =>
+	d.scriptName === s.apiWorker ? 'api' : storage(d.scriptName === s.storageWorker);
+const bucketRole = (d, s) =>
+	d.bucketName === s.safetyBucket ? 'safety' : d.bucketName === s.cacheBucket ? 'cache' : null;
+const databaseRole = (d, s) => api(d.databaseId === s.databaseId);
+const permitRole = (d, s) => storage(d.namespaceId === s.permitGate);
+
+function amount(value) {
+	if (!Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) {
+		throw new Error('analytics amount');
+	}
+	return value;
+}
+
+function workerUsage({ dimensions: { eventType }, sum }) {
+	const requests = amount(sum.requests);
+	const workerCpuMs = amount(sum.cpuTimeUs) / 1000;
+	const usage = { workerCpuMs, workerRequests: eventType === 'rpc' ? 0 : requests };
+	if (eventType === 'cron') {
+		usage.cronInvocations = requests;
+		usage.cronCpuMs = workerCpuMs;
+	}
+	if (eventType === 'fetch') usage.fetchInvocations = requests;
+	return usage;
+}
+
+function r2Operations({ dimensions: { actionType, storageClass }, sum }) {
+	const requests = amount(sum.requests);
+	if (FREE.has(actionType) || requests === 0) return {};
+	if (storageClass !== 'Standard' && storageClass !== 'InfrequentAccess') {
+		return { r2UnclassifiedRequests: requests };
+	}
+	const infrequent = storageClass === 'InfrequentAccess';
+	const prefix = infrequent ? 'r2Infrequent' : 'r2Standard';
+	const usage = {};
+	if (CLASS_A.has(actionType)) usage[prefix + 'ClassA'] = requests;
+	else if (CLASS_B.has(actionType)) usage[prefix + 'ClassB'] = requests;
+	else usage.r2UnclassifiedRequests = requests;
+	if (infrequent) usage.r2InfrequentRetrievalGb = amount(sum.responseBytes) / 1e9;
+	return usage;
+}
+
+function r2Storage({ dimensions: { storageClass }, max }) {
+	const units = (amount(max.payloadSize) + amount(max.metadataSize)) / GB_MONTH;
+	if (storageClass === 'Standard') return { r2StandardGbMonth: units };
+	if (storageClass === 'InfrequentAccess') return { r2InfrequentGbMonth: units };
+	return { r2UnclassifiedGbMonth: units };
+}
+
+export const datasets = {
+	workers: {
+		name: 'workersInvocationsAdaptive',
+		dimension: 'scriptName eventType',
+		selection: 'sum { requests cpuTimeUs }',
+		sample: true,
+		role: workerRole,
+		usage: workerUsage
+	},
+	d1: {
+		name: 'd1AnalyticsAdaptiveGroups',
+		dimension: 'databaseId',
+		selection: 'sum { rowsRead rowsWritten }',
+		sample: true,
+		role: databaseRole,
+		usage: ({ sum }) => ({
+			d1RowsRead: amount(sum.rowsRead),
+			d1RowsWritten: amount(sum.rowsWritten)
+		})
+	},
+	d1Storage: {
+		name: 'd1StorageAdaptiveGroups',
+		dimension: 'databaseId',
+		selection: 'max { databaseSizeBytes }',
+		role: databaseRole,
+		usage: ({ max }) => ({ d1StorageGbMonth: amount(max.databaseSizeBytes) / GB_MONTH })
+	},
+	r2Operations: {
+		name: 'r2OperationsAdaptiveGroups',
+		dimension: 'bucketName actionType storageClass',
+		selection: 'sum { requests responseBytes }',
+		role: bucketRole,
+		usage: r2Operations
+	},
+	r2Storage: {
+		name: 'r2StorageAdaptiveGroups',
+		dimension: 'bucketName storageClass',
+		selection: 'max { payloadSize metadataSize }',
+		role: bucketRole,
+		usage: r2Storage
+	},
+	queues: {
+		name: 'queueMessageOperationsAdaptiveGroups',
+		dimension: 'queueId',
+		selection: 'sum { billableOperations }',
+		sample: true,
+		role: (d, s) => storage(s.queues.includes(d.queueId)),
+		usage: ({ sum }) => ({ queueOperations: amount(sum.billableOperations) })
+	},
+	doRequests: {
+		name: 'durableObjectsInvocationsAdaptiveGroups',
+		dimension: 'namespaceId',
+		selection: 'sum { requests }',
+		sample: true,
+		role: permitRole,
+		usage: ({ sum }) => ({ doRequests: amount(sum.requests) })
+	},
+	doCompute: {
+		name: 'durableObjectsPeriodicGroups',
+		dimension: 'namespaceId',
+		selection: 'sum { duration rowsRead rowsWritten }',
+		sample: true,
+		role: permitRole,
+		usage: ({ sum }) => ({
+			doDurationGbSeconds: amount(sum.duration),
+			doRowsRead: amount(sum.rowsRead),
+			doRowsWritten: amount(sum.rowsWritten)
+		})
+	},
+	doStorage: {
+		name: 'durableObjectsSqlStorageGroups',
+		dimension: 'namespaceId',
+		selection: 'max { storedBytes }',
+		role: permitRole,
+		usage: ({ max }) => ({ doStorageGbMonth: amount(max.storedBytes) / GB_MONTH })
+	},
+	analytics: {
+		name: 'workersAnalyticsEngineAdaptiveGroups',
+		dimension: 'dataset',
+		selection: 'count',
+		role: (d, s) => storage(d.dataset === s.analyticsDataset),
+		usage: ({ count }) => ({ analyticsPoints: amount(count) })
+	},
+	hyperdrive: {
+		name: 'hyperdriveQueriesAdaptiveGroups',
+		dimension: 'configId',
+		selection: 'count',
+		sample: true,
+		role: (d, s) => storage(s.hyperdrive.includes(d.configId)),
+		usage: ({ count }) => ({ hyperdriveQueries: amount(count) })
+	}
+};
+
+export function addUsage(target, usage) {
+	for (const [key, value] of Object.entries(usage)) target[key] = (target[key] ?? 0) + value;
+}
+
+export function normalize(response, dataset, scope) {
+	const accounts = response?.data?.viewer?.accounts;
+	if (
+		(response?.errors != null && (!Array.isArray(response.errors) || response.errors.length)) ||
+		!Array.isArray(accounts) ||
+		accounts.length !== 1
+	)
+		throw new Error('analytics envelope');
+	const rows = accounts[0]?.usage;
+	if (!Array.isArray(rows) || rows.length >= ROW_LIMIT) throw new Error('analytics coverage');
+
+	const result = { account: {}, resources: {}, maxSampleInterval: null };
+	for (const row of rows) {
+		const dimensions = row.dimensions;
+		const group = dataset.dimension.split(' ').map((field) => dimensions[field]);
+		if (!group.every((value) => typeof value === 'string')) throw new Error('analytics dimension');
+		const role = dataset.role(dimensions, scope);
+		const usage = dataset.usage(row);
+		// The API Worker is reached through service bindings. Standard
+		// pricing charges the calling Worker for those requests and both for CPU.
+		if (dataset === datasets.workers && role === 'api' && dimensions.eventType === 'fetch') {
+			usage.workerRequests = 0;
+		}
+		addUsage(result.account, usage);
+		if (role) {
+			addUsage((result.resources[role] ??= {}), usage);
+			if (row.avg?.sampleInterval != null) {
+				result.maxSampleInterval = Math.max(
+					result.maxSampleInterval ?? 0,
+					amount(row.avg.sampleInterval)
+				);
+			}
+		}
+	}
+	return result;
+}
+
+export async function measure(dataset, scope, token, day, fetcher = fetch) {
+	const preview = dataset === datasets.workers ? ', isPreview: 0' : '';
+	const query = `query CostTelemetry($account: String!, $day: Date!) {
+		viewer { accounts(filter: { accountTag: $account }) {
+			usage: ${dataset.name}(limit: ${ROW_LIMIT}, filter: { date: $day${preview} }) {
+				dimensions { ${dataset.dimension} }
+				${dataset.selection} ${dataset.sample ? 'avg { sampleInterval }' : ''}
+			}
+		} }
+	}`;
+	const response = await fetcher(GRAPHQL, {
+		method: 'POST',
+		headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+		body: JSON.stringify({ query, variables: { account: scope.accountId, day } }),
+		redirect: 'error',
+		signal: AbortSignal.timeout(15_000)
+	});
+	if (!response.ok) throw new Error('analytics HTTP');
+	return normalize(await response.json(), dataset, scope);
+}

@@ -101,7 +101,7 @@ jobs:
           pnpm --dir console-source install --frozen-lockfile
           pnpm --dir console-source --filter @kofra/console run build
           mkdir -p release-bundle/api release-bundle/console
-          cp -a workers/kofra-api/entry.mjs workers/kofra-api/build release-bundle/api/
+          cp -a workers/kofra-api/{entry.mjs,build,cost-telemetry} release-bundle/api/
           cp -a console-source/apps/console/.svelte-kit/cloudflare/. release-bundle/console/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.target == 'staging'

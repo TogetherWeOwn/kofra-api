@@ -28,6 +28,7 @@ const _: () = assert!(
 
 pub mod breach;
 pub mod config;
+mod cost_samples;
 pub mod d1;
 pub mod env;
 pub mod mail;
@@ -446,5 +447,17 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
             Ok(n) => worker::console_log!("cron: purge deleted {:?}", n),
             Err(_) => worker::console_error!("cron: purge failed"),
         }
+    }
+    if env
+        .var("COST_TELEMETRY_ENABLED")
+        .is_ok_and(|value| value.to_string() == "true")
+        && let Some(midnight) = cost_samples::sample_cutoff(scheduled_at, now)
+        && matches!(s.storage, StorageSetting::Mgmt { .. })
+        && let Some(storage) = storage_plane(&s, &env)
+        && cost_samples::sample(&*db, &storage, midnight, now)
+            .await
+            .is_err()
+    {
+        worker::console_error!("cost telemetry: workspace samples unavailable");
     }
 }

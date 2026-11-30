@@ -192,6 +192,22 @@ function assertion(workspace, user, session) {
 	return `kofra_cs_${payload}.${b64url(tag)}`;
 }
 
+test(
+	'the cost report is absent on every ingress with the flag unset',
+	{ skip: !!EXTERNAL },
+	async () => {
+		for (const path of [
+			'/internal/cost/v1/report',
+			'/public/internal/cost/v1/report',
+			'/__test/cost-report'
+		]) {
+			const response = await fetch(`${BASE}${path}`);
+			assert.equal(response.status, 404, path);
+			assert.equal(response.headers.get('Cache-Control'), 'no-store');
+		}
+	}
+);
+
 test('the account interface does not exist on the public entry point', async () => {
 	for (const m of ['GET', 'POST']) {
 		const r = await call(m, '/public/account/v1/session/resolve', {

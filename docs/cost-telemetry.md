@@ -1,0 +1,89 @@
+# Internal cost telemetry
+
+The API Worker uses its existing minute cron to collect Cloudflare usage into D1.
+The collector and report require the string `COST_TELEMETRY_ENABLED=true`. The
+protected release configuration leaves the flag unset. The report has its own
+named service entry point, `CostTelemetry`, with no route or deployed caller.
+
+## Inputs
+
+- Worker requests and CPU by script and event type. The report identifies cron
+  invocations and their CPU separately. The API's service-binding fetches
+  contribute CPU. The request estimate counts storage Worker fetch invocations,
+  which include internal traffic that analytics cannot split out.
+- D1 rows read and written and peak database size for the API's database.
+- Class A and B operations and daily peak storage for both R2 buckets, Queues
+  billable operations, and PermitGate invocations, duration and SQLite usage.
+- Analytics Engine data points and Hyperdrive queries. Analytics Engine
+  currently has no usage charge and Hyperdrive is included in Workers Paid.
+- The Workers Paid subscription and the configured monthly PlanetScale plan.
+
+The collector retries missing results for the last three UTC days and refreshes
+the previous two each morning. Each successful dataset replaces its own daily
+snapshot. A failed refresh preserves the earlier result. A new install can
+build daily coverage from the most recent three days. The report distinguishes
+unobserved days and measured zeros, and reports available sampling intervals.
+The collector stores resource roles and quantities. It keeps provider names,
+resource IDs, tokens and raw responses out of D1.
+
+The price table records public USD rates and source URLs. The report uses decimal
+GB, a 30-day conversion for daily storage snapshots and calendar months for
+allowances. It calculates two estimates from observed usage.
+
+- List cost uses linear public rates before account-wide allowances and billing
+  rounding. Use it as an input to pricing.
+- Marginal cost estimates how much the Kofra usage adds to observed account
+  overage, with account-wide allowances and documented rounding. An incomplete
+  source or a range that starts after the first of the month leaves the marginal
+  cost unset. Actual bills may use a different renewal date or contract.
+
+The fixed monthly costs are prorated over calendar days at the configured plan
+price. The report holds these costs outside the storage and activity pools. The
+model covers the listed infrastructure. A price that recovers total operating
+cost must also include AI spend and any other vendor charges. Request cost per
+million uses storage Worker fetch invocations as the denominator and includes
+background activity in the numerator.
+
+## Read the report
+
+Bind an operator or pricing backend to `CostTelemetry`. Call
+`GET /internal/cost/v1/report?month=2026-11`, or use `day=2026-11-01` to read one
+observed day. Omit both for the current month through the last closed UTC day.
+An optional `workspace=ws_example` adds that workspace's logical usage and
+eligible storage allocation. Responses are private and non-cacheable. The
+caller must authorize access because the binding grants platform-wide visibility.
+
+Workspace logical bytes come from the existing storage usage request, sampled
+during the first two hours after midnight UTC. These are point-in-time readings.
+R2 storage dollars can be allocated by the share of logical GB-months when
+sampling completed and the configured workspace population covers the measured
+buckets. The estimate keeps storage from untracked workspaces outside the
+allocation by default. Request metrics have no workspace dimension, so tenant
+request cost is unset. Unknown R2 operations or a billed Infrequent Access
+minimum duration can leave a unit cost unset.
+
+## Enable through a reviewed release
+
+1. Apply the D1 migration through the protected schema release and rehearse
+   rollback before enabling collection.
+2. Supply a dedicated account-scoped Analytics Read token as
+   `COST_TELEMETRY_ANALYTICS_TOKEN`. Populate the private
+   `COST_TELEMETRY_SCOPE` JSON with the following fields.
+
+   | Fields                           | Value                                                                                              |
+   | -------------------------------- | -------------------------------------------------------------------------------------------------- |
+   | `accountId`                      | Cloudflare account for the metered resources                                                       |
+   | `apiWorker`, `storageWorker`     | Exact deployed script names                                                                        |
+   | `databaseId`                     | API D1 database ID                                                                                 |
+   | `safetyBucket`, `cacheBucket`    | Exact R2 bucket names                                                                              |
+   | `queues`, `permitGate`           | Queue ID array including the dead-letter queue, and the Durable Object namespace ID                |
+   | `analyticsDataset`, `hyperdrive` | Analytics Engine dataset name and array of Hyperdrive config IDs                                   |
+   | `planetScaleUsdPerMonth`         | Monthly plan price in USD                                                                          |
+   | `managedStorageCoversScope`      | Optional Boolean, set only with evidence that the measured buckets cover this workspace population |
+
+3. Add the private binding only to the authorized caller. Validate reachability,
+   per-source coverage, the plan price and the Analytics Read token in staging, then
+   run and reconcile the first collection against the provider totals after an
+   authorized production enable.
+4. Disable the flag to stop reads and collection. Retain the D1 snapshots for
+   the rollback period. Verify that the caller receives 404 with the flag off.
