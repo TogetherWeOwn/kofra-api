@@ -1,10 +1,10 @@
-export const COST_SETTINGS = [
-	'COST_FIXED_MONTHLY_USD',
-	'COST_PORTFOLIO_TB',
+const VARIABLE_COST_SETTINGS = [
 	'COST_VAR_PER_TB_MONTH_USD',
 	'COST_INGEST_PER_TB_USD',
 	'COST_DOWNLOAD_PER_GB_USD',
-	'COST_WORKER_GET_PER_GB_USD'
+	'COST_WORKER_GET_PER_GB_USD',
+	'COST_STRIPE_FEE_PCT',
+	'COST_STRIPE_FEE_PER_PAYMENT_USD'
 ];
 
 export function discountBps(percent) {
@@ -28,21 +28,23 @@ export function termPrices(plan, term, monthlyCents = plan.monthly_cents) {
 	return { renewal, first, termPrice };
 }
 
+function numericCost(raw) {
+	return typeof raw === 'number'
+		? raw
+		: typeof raw === 'string' && /^[0-9]+(?:[.][0-9]+)?$/.test(raw)
+			? Number(raw)
+			: NaN;
+}
+
 export function costPolicy(source, partial = false) {
-	const numeric = (key) => {
+	const numeric = (key, max = 1_000_000_000) => {
 		const raw = source[key];
 		if (raw === undefined || raw === null || raw === '') {
 			if (partial) return null;
 			throw new Error(`Missing ${key}.`);
 		}
-		const value =
-			typeof raw === 'number'
-				? raw
-				: typeof raw === 'string' && /^[0-9]+(?:[.][0-9]+)?$/.test(raw)
-					? Number(raw)
-					: NaN;
-		if (!Number.isFinite(value) || value < 0 || value > 1_000_000_000)
-			throw new Error(`Invalid ${key}.`);
+		const value = numericCost(raw);
+		if (!Number.isFinite(value) || value < 0 || value > max) throw new Error(`Invalid ${key}.`);
 		return value;
 	};
 	const floor =
@@ -51,33 +53,55 @@ export function costPolicy(source, partial = false) {
 			: numeric('MARGIN_FLOOR_PCT');
 	if (!(floor >= 50 && floor < 100))
 		throw new Error('MARGIN_FLOOR_PCT must be at least 50 and below 100.');
-	const costs = Object.fromEntries([
+	return Object.fromEntries([
 		['MARGIN_FLOOR_PCT', floor],
-		...COST_SETTINGS.map((key) => [key, numeric(key)])
+		...VARIABLE_COST_SETTINGS.map((key) => [
+			key,
+			numeric(key, key === 'COST_STRIPE_FEE_PCT' ? 100 : undefined)
+		])
 	]);
-	if (costs.COST_PORTFOLIO_TB === 0) throw new Error('Invalid COST_PORTFOLIO_TB.');
-	return costs;
 }
 
-// A quote bears the fixed monthly cost in proportion to its share of the portfolio's
-// stored TB, and never more than the whole fixed cost.
-const fixedShare = (costs, size) =>
-	costs.COST_PORTFOLIO_TB === null
-		? 0
-		: (costs.COST_FIXED_MONTHLY_USD ?? 0) * Math.min(size / costs.COST_PORTFOLIO_TB, 1);
+export function fixedCostReport(source) {
+	const fixedMonthly = numericCost(source.COST_FIXED_MONTHLY_USD);
+	const portfolioTb = numericCost(source.COST_PORTFOLIO_TB);
+	return {
+		fixedMonthly: fixedMonthly >= 0 && fixedMonthly <= 1_000_000_000 ? fixedMonthly : null,
+		portfolioTb: portfolioTb > 0 && portfolioTb <= 1_000_000_000 ? portfolioTb : null
+	};
+}
+
+export function fixedCostForQuote({ fixedMonthly, portfolioTb }, { size, months, price, cost }) {
+	const fixedShare =
+		fixedMonthly === null || portfolioTb === null
+			? null
+			: fixedMonthly * Math.min(size / portfolioTb, 1) * months;
+	const contribution = price / 100 - cost.known;
+	// Extrapolate the quote's monthly contribution per TB to the full portfolio.
+	const breakEvenTb =
+		fixedMonthly === null || cost.missing.length
+			? null
+			: contribution > 0
+				? (fixedMonthly * size * months) / contribution
+				: Infinity;
+	return { fixedShare, breakEvenTb };
+}
 
 const downloadPerGb = (costs) =>
 	(costs.COST_DOWNLOAD_PER_GB_USD ?? 0) + (costs.COST_WORKER_GET_PER_GB_USD ?? 0);
 
+const stripePercentCost = (costs, price) => (price * (costs.COST_STRIPE_FEE_PCT ?? 0)) / 10_000;
+
 // The Worker gate evaluates these sums in the same order, so both agree at the floor.
-export function quoteCost(costs, downloadMultiple, size, months, ingest) {
+function quoteCost(costs, downloadMultiple, size, months, ingest, price) {
+	const runningPerTb =
+		(costs.COST_VAR_PER_TB_MONTH_USD ?? 0) + 1000 * downloadMultiple * downloadPerGb(costs);
 	const known =
-		(fixedShare(costs, size) +
-			size *
-				((costs.COST_VAR_PER_TB_MONTH_USD ?? 0) + 1000 * downloadMultiple * downloadPerGb(costs))) *
-			months +
-		(ingest ? size * (costs.COST_INGEST_PER_TB_USD ?? 0) : 0);
-	const missing = COST_SETTINGS.filter(
+		size * runningPerTb * months +
+		(ingest ? size * (costs.COST_INGEST_PER_TB_USD ?? 0) : 0) +
+		stripePercentCost(costs, price) +
+		(costs.COST_STRIPE_FEE_PER_PAYMENT_USD ?? 0);
+	const missing = VARIABLE_COST_SETTINGS.filter(
 		(key) => costs[key] === null && (key !== 'COST_INGEST_PER_TB_USD' || ingest)
 	);
 	return { known, missing };
@@ -110,7 +134,8 @@ export function marginRows(catalog, costs, sizes) {
 						catalog.DOWNLOAD_MULTIPLE,
 						size,
 						term.months,
-						phase === 'first'
+						phase === 'first',
+						price
 					);
 					const below = cost.known * 10_000 > price * (100 - costs.MARGIN_FLOOR_PCT);
 					rows.push({
@@ -138,15 +163,16 @@ export function validateMargins(catalog, costs) {
 		throw new Error(
 			`Billing margin cannot be met for ${rejected.id}, ${rejected.months} month(s), ${rejected.phase}.`
 		);
-	// A nonnegative fixed cost means the PAYG minimum-to-unit-price crossover is
-	// its worst margin. Validate the marginal rate explicitly as well.
+	// The per-payment fee is charged at the PAYG crossover. The marginal rate
+	// checks the incremental cost of each TB, including the percentage fee.
 	for (const plan of catalog.PLANS.filter((plan) => plan.capacity_tb === undefined)) {
 		const { known } = quoteCost(
-			{ ...costs, COST_FIXED_MONTHLY_USD: 0 },
+			{ ...costs, COST_STRIPE_FEE_PER_PAYMENT_USD: 0 },
 			catalog.DOWNLOAD_MULTIPLE,
 			1,
 			1,
-			true
+			true,
+			plan.monthly_cents
 		);
 		if (known * 10_000 > plan.monthly_cents * (100 - costs.MARGIN_FLOOR_PCT))
 			throw new Error(`Billing margin cannot be met for ${plan.id} at scale.`);

@@ -153,7 +153,7 @@ impl Product {
         let ingest = costs.cost_ingest_per_tb_usd;
         if let Some(tb) = self.capacity_tb {
             let size = tb as f64;
-            let monthly = costs.fixed_share(size) + size * unit;
+            let monthly = size * unit;
             self.terms.iter().all(|term| {
                 let plan = self.quote(term);
                 let recurring = monthly * f64::from(term.months);
@@ -161,18 +161,17 @@ impl Product {
                     .first_term
                     .as_ref()
                     .map_or(plan.cents, |first| first.cents);
-                costs.meets(plan.cents, recurring) && costs.meets(first, recurring + size * ingest)
+                costs.meets(plan.cents, recurring, true)
+                    && costs.meets(first, recurring + size * ingest, true)
             })
         } else {
             let minimum = self.minimum_monthly_cents.unwrap_or_default();
             // Below the crossover the minimum is fixed while cost grows. Above it the
-            // fixed share per TB cannot grow, so the crossover is the worst point.
+            // flat Stripe fee per TB only decreases, so the crossover is the worst point.
             // The release validator evaluates these sums in the same order.
             let crossover = minimum as f64 / self.monthly_cents as f64;
-            costs.meets(
-                minimum,
-                costs.fixed_share(crossover) + crossover * unit + crossover * ingest,
-            ) && costs.meets(self.monthly_cents, unit + ingest)
+            costs.meets(minimum, crossover * unit + crossover * ingest, true)
+                && costs.meets(self.monthly_cents, unit + ingest, false)
         }
     }
 
