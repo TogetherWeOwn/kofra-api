@@ -29,15 +29,22 @@ const out = opt('--out');
 const ttl = opt('--ttl-minutes');
 const tokenFile = opt('--token-file');
 // The console origin the link must point at, when given.
-const consoleOrigin = opt('--console')?.replace(/\/$/, '');
+const consoleOrigin = args.includes('--console')
+	? (opt('--console') ?? '').replace(/\/$/, '')
+	: undefined;
+const origin = /^https:\/\/[^/?#@\s]+$|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/;
 const usage =
 	'usage: --api <url> (--email <address> | --smoke [--email <address>]) --out <file> [--ttl-minutes n] [--token-file file] [--console <origin>]';
 if (!api || !out || (!smoke && !email) || (ttl !== undefined && !/^[1-9][0-9]{0,5}$/.test(ttl))) {
 	console.error(usage);
 	process.exit(2);
 }
-if (!/^https:\/\/[^/?#@]+$/.test(api) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(api)) {
+if (!origin.test(api)) {
 	console.error('--api must be the API origin');
+	process.exit(2);
+}
+if (consoleOrigin !== undefined && !origin.test(consoleOrigin)) {
+	console.error('--console must be the console origin');
 	process.exit(2);
 }
 let token = process.env.KOFRA_OPERATOR_TOKEN;
@@ -90,24 +97,13 @@ try {
 	});
 	const body = await response.json().catch(() => ({}));
 	if (response.status !== 201) {
-		const code = knownCodes.has(body.code) ? ` ${body.code}` : '';
+		const code = knownCodes.has(body?.code) ? ` ${body.code}` : '';
 		throw new Error(`invite refused: HTTP ${response.status}${code}`);
 	}
 	// Only a well-formed answer is used, so nothing unexpected (a link or a
-	// token in another field) reaches the terminal.
-	const prefix = body.smoke === true ? 'inv_smoke_' : 'inv_';
-	if (
-		!new RegExp(`^${prefix}[0-9a-hjkmnp-tv-z]{26}$`).test(body.id) ||
-		body.smoke !== smoke ||
-		!Number.isSafeInteger(body.expires_at_ms) ||
-		typeof body.url !== 'string' ||
-		!/^https?:\/\/[^/?#@\s]+\/signup\?invite=[A-Za-z0-9_-]{43}$/.test(body.url) ||
-		(consoleOrigin && !body.url.startsWith(`${consoleOrigin}/signup?invite=`)) ||
-		(smoke && !/^smoke[A-Za-z0-9.+-]{0,57}@fixtures\.kofra\.invalid$/.test(body.email))
-	) {
-		throw new Error('invite refused: the answer was not a well-formed invite');
-	}
-	minted = body;
+	// token in another field) reaches the terminal or the file.
+	minted = wellFormed(body);
+	if (!minted) throw new Error('invite refused: the answer was not a well-formed invite');
 } catch (e) {
 	closeSync(fd);
 	rmSync(file);
@@ -118,6 +114,61 @@ try {
 writeSync(fd, `${minted.url}\n`);
 closeSync(fd);
 console.log(
-	`invite ${minted.id} written to ${file}; expires ${new Date(minted.expires_at_ms).toISOString()}` +
-		(minted.smoke ? `; fixture ${minted.email}` : '')
+	`invite ${minted.id} written to ${file}; expires ${minted.expires}` +
+		(smoke ? `; fixture ${minted.email}` : '')
 );
+
+/** The answer's fields, checked and formatted; `null` if any is off. */
+function wellFormed(body) {
+	if (typeof body !== 'object' || body === null || body.smoke !== smoke) return null;
+	const id = body.id;
+	if (
+		typeof id !== 'string' ||
+		!new RegExp(`^${smoke ? 'inv_smoke_' : 'inv_'}[0-9a-hjkmnp-tv-z]{26}$`).test(id)
+	)
+		return null;
+	// Expires in the future and within the longest lifetime (30 days).
+	const at = body.expires_at_ms;
+	if (!Number.isSafeInteger(at) || at <= Date.now() || at > Date.now() + 31 * 86_400_000)
+		return null;
+	let link;
+	try {
+		link = new URL(body.url);
+	} catch {
+		return null;
+	}
+	const invite = link.searchParams.get('invite') ?? '';
+	if (
+		typeof body.url !== 'string' ||
+		!origin.test(link.origin) ||
+		(consoleOrigin !== undefined && link.origin !== new URL(consoleOrigin).origin) ||
+		link.pathname !== '/signup' ||
+		[...link.searchParams.keys()].join() !== 'invite' ||
+		!/^[A-Za-z0-9_-]{43}$/.test(invite) ||
+		link.username ||
+		link.password ||
+		link.hash
+	)
+		return null;
+	let address;
+	if (smoke) {
+		// The service's own address rules, in the fixture domain; the one asked
+		// for, when given.
+		address = body.email;
+		if (
+			typeof address !== 'string' ||
+			!/^[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]{1,64}@fixtures\.kofra\.invalid$/.test(address) ||
+			address.startsWith('.') ||
+			address.includes('..') ||
+			address.includes('.@') ||
+			(email !== undefined && address !== email.toLowerCase())
+		)
+			return null;
+	}
+	return {
+		id,
+		email: address,
+		url: `${link.origin}/signup?invite=${invite}`,
+		expires: new Date(at).toISOString()
+	};
+}

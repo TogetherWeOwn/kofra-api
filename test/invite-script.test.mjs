@@ -60,7 +60,7 @@ test('a smoke invite is minted through the operator interface into an owner-only
 								email: fixture,
 								smoke: true,
 								url: LINK,
-								expires_at_ms: 1_800_000_000_000
+								expires_at_ms: Date.now() + 3_600_000
 							}
 						]
 					: [401, { code: 'unauthenticated' }],
@@ -93,6 +93,52 @@ test('a smoke invite is minted through the operator interface into an owner-only
 	}
 });
 
+test('a named fixture is minted, and malformed answers write no file', async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), 'kofra-invite-'));
+	try {
+		const named = `release_qa${'@'}fixtures.kofra.invalid`;
+		const good = {
+			id: 'inv_smoke_0000000000000000000000000b',
+			email: named,
+			smoke: true,
+			url: LINK,
+			expires_at_ms: Date.now() + 3_600_000
+		};
+		for (const [label, answer, extra, code] of [
+			['named fixture', good, ['--email', named], 0],
+			['another address than asked', good, ['--email', `other${'@'}fixtures.kofra.invalid`], 1],
+			['no host', { ...good, url: `https://:/signup?invite=${'a'.repeat(43)}` }, [], 1],
+			['far expiry', { ...good, expires_at_ms: Number.MAX_SAFE_INTEGER }, [], 1],
+			['past expiry', { ...good, expires_at_ms: 1 }, [], 1],
+			['id not a string', { ...good, id: 7 }, [], 1],
+			['extra query', { ...good, url: `${LINK}&next=x` }, [], 1]
+		]) {
+			const out = path.join(dir, label.replaceAll(' ', '-'));
+			await withApi(
+				() => [201, answer],
+				async (api) => {
+					const r = await run(['--api', api, '--smoke', ...extra, '--out', out], {
+						KOFRA_OPERATOR_TOKEN: TOKEN
+					});
+					assert.equal(r.code, code, `${label}: ${r.stderr}`);
+					assert.equal(existsSync(out), code === 0, label);
+				}
+			);
+		}
+		// A bare or invalid --console is refused before any request.
+		for (const extra of [['--console'], ['--console', 'console.example.com']]) {
+			const out = path.join(dir, 'console');
+			const r = await run(['--api', 'http://127.0.0.1:9', '--smoke', '--out', out, ...extra], {
+				KOFRA_OPERATOR_TOKEN: TOKEN
+			});
+			assert.equal(r.code, 2, extra.join(' '));
+			assert.equal(existsSync(out), false);
+		}
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});
+
 test('a malformed success answer is not used or echoed', async () => {
 	const dir = mkdtempSync(path.join(tmpdir(), 'kofra-invite-'));
 	try {
@@ -105,7 +151,7 @@ test('a malformed success answer is not used or echoed', async () => {
 					email: TOKEN,
 					smoke: true,
 					url: LINK,
-					expires_at_ms: 1_800_000_000_000
+					expires_at_ms: Date.now() + 3_600_000
 				}
 			],
 			async (api) => {

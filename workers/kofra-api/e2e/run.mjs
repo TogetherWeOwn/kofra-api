@@ -48,8 +48,12 @@ const OPERATOR_ON = !EXTERNAL || process.env.KOFRA_E2E_OPERATOR !== 'off';
 // deployed copy its HTTPS API origin (KOFRA_E2E_API) directly, so the
 // operator's token never passes through the stand-in console.
 const OPERATOR_BASE = EXTERNAL ? process.env.KOFRA_E2E_API : `${BASE}/public`;
-if (EXTERNAL && OPERATOR_TOKEN && !/^https:\/\/[^/?#@]+$/.test(OPERATOR_BASE ?? '')) {
-	throw new Error('KOFRA_E2E_OPERATOR_TOKEN needs KOFRA_E2E_API, the HTTPS API origin');
+if (
+	EXTERNAL &&
+	(OPERATOR_TOKEN || OPERATOR_BASE) &&
+	!/^https:\/\/[^/?#@]+$/.test(OPERATOR_BASE ?? '')
+) {
+	throw new Error('KOFRA_E2E_API must be the HTTPS API origin');
 }
 const keys = {
 	ACCOUNT_SECRET_KEY: randomBytes(32).toString('hex'),
