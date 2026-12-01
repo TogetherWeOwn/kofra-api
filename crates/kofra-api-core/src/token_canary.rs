@@ -3,7 +3,7 @@
 use crate::{
     Api,
     audit::{ActorType, AuditRecord, Outcome},
-    idempotency::{Begin, Stored, TTL_MS, fingerprint},
+    idempotency::{Begin, Stored, TTL_MS},
     ids,
     ports::{
         AuditStore, Directory, Env, IdempotencyStore, MemberStatus, PortError, Ports, Storage,
@@ -19,6 +19,8 @@ pub struct Canary<'a> {
     pub owner: &'a str,
     pub run: &'a str,
     pub until_ms: u64,
+    /// Fresh fingerprint shared only by this deploy and its scheduled Worker.
+    pub deployment: [u8; 32],
 }
 
 /// The two public HTTP checks, with revocation between them.
@@ -58,12 +60,18 @@ impl<P: Ports> Api<P> {
         }
 
         let key = format!("release-token-canary:{}", canary.run);
-        let digest = fingerprint(canary.owner, "POST", "/v1/tokens", "", key.as_bytes());
         // A claim cannot be taken over while this release window exists, even
         // after a crash. A lost bearer expires without issuing a replacement.
         let claims = self.ports.idempotency();
         let Begin::Started { claimed_at_ms } = claims
-            .begin(canary.workspace, &key, &digest, now, TTL_MS, TTL_MS)
+            .begin(
+                canary.workspace,
+                &key,
+                &canary.deployment,
+                now,
+                TTL_MS,
+                TTL_MS,
+            )
             .await?
         else {
             return Ok(None);
@@ -155,7 +163,7 @@ impl<P: Ports> Api<P> {
             .finish(
                 canary.workspace,
                 &key,
-                &digest,
+                &canary.deployment,
                 claimed_at_ms,
                 &Stored {
                     status: if passed { 204 } else { 500 },

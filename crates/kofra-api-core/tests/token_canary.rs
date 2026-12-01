@@ -14,6 +14,7 @@ fn canary() -> Canary<'static> {
         owner: "usr_owner",
         run: "00112233445566778899aabbccddeeff",
         until_ms: T0 + 300_000,
+        deployment: [1; 32],
     }
 }
 
@@ -46,11 +47,17 @@ fn token_canary_is_read_only_scoped_and_single_use() {
             })
             .await;
         assert_eq!(run, Ok(Some(true)));
-        let second = h
-            .api
-            .token_canary(&settings, async |_, _| panic!("started twice"))
-            .await;
-        assert_eq!(second, Ok(None));
+        let reused = Canary {
+            deployment: [2; 32],
+            ..settings
+        };
+        for repeated in [settings, reused] {
+            let second = h
+                .api
+                .token_canary(&repeated, async |_, _| panic!("started twice"))
+                .await;
+            assert_eq!(second, Ok(None));
+        }
         assert_eq!(get(&h, &unrelated, "/v1/tokens/verify").await.status, 200);
         let rows = h
             .api

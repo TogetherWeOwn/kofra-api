@@ -14,6 +14,7 @@ struct Config {
     owner: String,
     run: String,
     until_ms: u64,
+    deployment: [u8; 32],
 }
 
 impl Config {
@@ -48,6 +49,7 @@ pub(super) async fn scheduled(api: &Api<ApiPorts>, host: &'static str, config: &
         owner: &config.owner,
         run: &config.run,
         until_ms: config.until_ms,
+        deployment: config.deployment,
     };
     let result = api
         .token_canary(&canary, async |step, bearer| {

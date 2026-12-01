@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import {
 	existsSync,
 	mkdtempSync,
@@ -49,7 +50,7 @@ function tokenCanary(value, apiHost, schemaOnly) {
 		config.until_ms > now + 20 * 60 * 1000
 	)
 		throw new ReleaseError('Invalid setting TOKEN_CANARY_CONFIG');
-	return config;
+	return { ...config, deployment: [...randomBytes(32)] };
 }
 
 const workerName = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -327,6 +328,14 @@ async function main() {
 		consoleLog('Verify cost telemetry schema');
 	}
 	if (schemaOnly) return;
+	const canaryKey = canary && `release-token-canary:${canary.run}`;
+	if (canary) {
+		const previous = await query(
+			'SELECT 1 FROM api_idempotency WHERE workspace_id = ? AND key = ?',
+			[canary.workspace, canaryKey]
+		);
+		if (previous.length !== 0) throw new ReleaseError('Token canary run has already been used');
+	}
 
 	const deploy = (label, config, extra = []) =>
 		run(label, config, [
@@ -369,8 +378,9 @@ async function main() {
 		const waitMs = Math.max(0, Math.min(canaryReadAt, canary.until_ms) - Date.now());
 		if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
 		const rows = await query(
-			'SELECT state, status, length(body) AS body_size FROM api_idempotency WHERE workspace_id = ? AND key = ?',
-			[canary.workspace, `release-token-canary:${canary.run}`]
+			`SELECT state, status, length(body) AS body_size FROM api_idempotency
+			 WHERE workspace_id = ? AND key = ? AND hex(fingerprint) = ?`,
+			[canary.workspace, canaryKey, Buffer.from(canary.deployment).toString('hex').toUpperCase()]
 		);
 		if (
 			rows.length !== 1 ||
