@@ -48,7 +48,7 @@ function run(args, env = {}) {
 const erased = (after) => ({
 	user_id: 'usr_0000000000000000000000000a',
 	workspaces: ['ws_0000000000000000000000000a'],
-	storage: { keys_revoked: 0, buckets: 0, tenants_retained: 1 },
+	storage: { keys_revoked: 0, keys_left: 0, buckets: 0, tenants_retained: 1 },
 	tables: [
 		{ table: 'account_users', before: 1, after },
 		{ table: 'api_workspaces', before: 1, after: 0 }
@@ -134,4 +134,39 @@ test('a malformed token or an unreachable API never prints the token', async () 
 	assert.equal(down.code, 1);
 	assert.match(down.stderr, /could not be reached/);
 	assert.ok(!down.stdout.includes(TOKEN) && !down.stderr.includes(TOKEN));
+});
+
+test('a stopped fixture is erased after the drain the API asks for', async () => {
+	let calls = 0;
+	await withApi(
+		() =>
+			++calls === 1
+				? [
+						202,
+						{
+							status: 'draining',
+							retry_after: 1,
+							tables: [{ table: 'account_sessions', before: 1 }]
+						}
+					]
+				: [200, erased(0)],
+		async (api, seen) => {
+			const r = await run(['--api', api, '--email', FIXTURE], { KOFRA_OPERATOR_TOKEN: TOKEN });
+			assert.equal(r.code, 0, r.stderr);
+			assert.match(r.stdout, /account_sessions\s+at stop\s+1/);
+			assert.match(r.stdout, /erasing in 1 s/);
+			assert.equal(seen.length, 2);
+		}
+	);
+});
+
+test('a fixture still draining after the wait fails the run', async () => {
+	await withApi(
+		() => [202, { status: 'draining', retry_after: 0, tables: [] }],
+		async (api, seen) => {
+			const r = await run(['--api', api, '--email', FIXTURE], { KOFRA_OPERATOR_TOKEN: TOKEN });
+			assert.equal(r.code, 1);
+			assert.equal(seen.length, 2);
+		}
+	);
 });

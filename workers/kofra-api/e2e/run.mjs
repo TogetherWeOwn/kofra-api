@@ -414,7 +414,7 @@ test(
 
 test(
 	'the operator erases a smoke fixture and nothing that names it is left',
-	{ skip: !OPERATOR_TOKEN },
+	{ skip: !OPERATOR_TOKEN, timeout: 120_000 },
 	async (t) => {
 		const email = fixtureAt('erase');
 		const path = '/public/operator/v1/fixtures/erase';
@@ -470,40 +470,49 @@ test(
 			assert.equal(person.json.error, 'fixture_required');
 		});
 
-		await t.test('the erase answers each count before and after', async () => {
-			const r = await call('POST', path, { token: OPERATOR_TOKEN, body: { email } });
-			assert.equal(r.status, 200, r.json?.error);
-			assert.equal(r.headers.get('Cache-Control'), 'no-store');
-			assert.equal(r.json.complete, true);
-			assert.equal(r.json.user_id, me.user.id);
-			assert.deepEqual(r.json.workspaces, [me.workspaces[0].id]);
-			assert.equal(r.json.storage.buckets, 0);
-			const counts = Object.fromEntries(r.json.tables.map((x) => [x.table, x]));
-			for (const table of [
-				'account_users',
-				'account_sessions',
-				'account_invites',
-				'api_workspaces',
-				'api_members',
-				'api_tokens',
-				'api_audit'
-			])
-				assert.ok(counts[table].before >= 1, table);
-			for (const { table, after } of r.json.tables) assert.equal(after, 0, table);
-			const audit = await fetch(`${BASE}/__test/audit?target=${me.user.id}`);
-			assert.deepEqual(await audit.json(), {
-				workspace_id: '_operator',
-				actor_type: 'token',
-				actor_id: null,
-				credential_id: 'operator',
-				operation: 'operator.fixtures.erase',
-				outcome: 'succeeded',
-				status: 200,
-				request_id: r.headers.get('Kofra-Request-Id'),
-				ip: null,
-				user_agent: null
-			});
-		});
+		await t.test(
+			'the first request stops the fixture, the second after the drain erases',
+			async () => {
+				const first = await call('POST', path, { token: OPERATOR_TOKEN, body: { email } });
+				assert.equal(first.status, 202, first.json?.error);
+				assert.equal(first.json.status, 'draining');
+				assert.ok(first.json.retry_after >= 30, 'longer than a request can run');
+				const stopped = Object.fromEntries(first.json.tables.map((x) => [x.table, x.before]));
+				assert.ok(stopped.account_sessions >= 1);
+				// Stopped: its session and its workspace refuse at once.
+				const cs = assertion(me.workspaces[0].id, me.user.id, me.session.id);
+				assert.equal((await call('GET', '/v1/account', { token: cs })).status, 401);
+				const early = await call('POST', path, { token: OPERATOR_TOKEN, body: { email } });
+				assert.equal(early.status, 202, 'nothing is erased during the drain');
+				await new Promise((r) => setTimeout(r, first.json.retry_after * 1000 + 500));
+				const r = await call('POST', path, { token: OPERATOR_TOKEN, body: { email } });
+				assert.equal(r.status, 200, r.json?.error);
+				assert.equal(r.headers.get('Cache-Control'), 'no-store');
+				assert.equal(r.json.complete, true);
+				assert.equal(r.json.user_id, me.user.id);
+				assert.deepEqual(r.json.workspaces, [me.workspaces[0].id]);
+				assert.equal(r.json.storage.buckets, 0);
+				assert.equal(r.json.storage.keys_left, 0);
+				const counts = Object.fromEntries(r.json.tables.map((x) => [x.table, x]));
+				for (const table of [
+					'account_users',
+					'account_invites',
+					'api_workspaces',
+					'api_members',
+					'api_tokens',
+					'api_audit'
+				])
+					assert.ok(counts[table].before >= 1, table);
+				for (const { table, after } of r.json.tables) assert.equal(after, 0, table);
+				const audit = await fetch(`${BASE}/__test/audit?target=${me.user.id}`);
+				const row = await audit.json();
+				assert.equal(row.workspace_id, '_operator');
+				assert.equal(row.credential_id, 'operator');
+				assert.equal(row.actor_id, null);
+				assert.equal(row.ip, null);
+				assert.equal(row.user_agent, null);
+			}
+		);
 
 		await t.test('the fixture is gone', async () => {
 			const login = await call('POST', '/account/v1/login/password', {

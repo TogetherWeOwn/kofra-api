@@ -49,23 +49,38 @@ if (!/@fixtures\.kofra\.invalid$/i.test(email)) {
 	process.exit(2);
 }
 
-let res;
-try {
-	res = await fetch(`${api}/operator/v1/fixtures/erase`, {
-		method: 'POST',
-		headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-		body: JSON.stringify({ email })
-	});
-} catch {
-	// Never the exception: its text can quote the request's headers.
-	console.error('erase not sent: the API could not be reached');
-	process.exit(1);
+// The erase takes two requests: the first stops the fixture and answers
+// 202 with `retry_after` (seconds); the second, after that wait, erases.
+async function send() {
+	try {
+		return await fetch(`${api}/operator/v1/fixtures/erase`, {
+			method: 'POST',
+			headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+			body: JSON.stringify({ email })
+		});
+	} catch {
+		// Never the exception: its text can quote the request's headers.
+		console.error('erase not sent: the API could not be reached');
+		process.exit(1);
+	}
 }
-const body = await res.json().catch(() => null);
-const request = res.headers.get('Kofra-Request-Id') ?? '-';
-if (!body?.tables) {
+
+let res = await send();
+let body = await res.json().catch(() => null);
+let request = res.headers.get('Kofra-Request-Id') ?? '-';
+if (res.status === 202 && body?.status === 'draining') {
+	for (const { table, before } of body.tables ?? [])
+		console.log(`${table.padEnd(26)} at stop ${String(before).padStart(4)}`);
+	const wait = Math.min(Math.max(Number(body.retry_after) || 0, 0), 120);
+	console.log(`fixture stopped (request ${request}); erasing in ${wait} s`);
+	await new Promise((r) => setTimeout(r, wait * 1000 + 500));
+	res = await send();
+	body = await res.json().catch(() => null);
+	request = res.headers.get('Kofra-Request-Id') ?? '-';
+}
+if (!body?.tables || res.status === 202) {
 	console.error(
-		`erase refused: HTTP ${res.status} ${body?.error ?? body?.code ?? ''} (request ${request})`
+		`erase refused: HTTP ${res.status} ${body?.error ?? body?.code ?? body?.status ?? ''} (request ${request})`
 	);
 	process.exit(1);
 }
@@ -73,7 +88,7 @@ for (const { table, before, after } of body.tables)
 	console.log(`${table.padEnd(26)} before ${String(before).padStart(4)}  after ${after}`);
 const s = body.storage;
 console.log(
-	`storage: ${s.keys_revoked} key(s) revoked, ${s.buckets} bucket(s), ${s.tenants_retained} empty tenant(s) left in place`
+	`storage: ${s.keys_revoked} key(s) revoked, ${s.keys_left} key(s) and ${s.buckets} bucket(s) left, ${s.tenants_retained} empty tenant(s) kept`
 );
 console.log(`HTTP ${res.status}, complete ${body.complete} (request ${request})`);
 process.exit(res.status === 200 && body.complete === true ? 0 : 1);
