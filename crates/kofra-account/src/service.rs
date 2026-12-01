@@ -652,10 +652,22 @@ impl<P: Ports> Accounts<P> {
         email_in: &str,
         name: &str,
         pw: &str,
+        legal_version: Option<&str>,
         client: &Client,
     ) -> Result<()> {
         if self.config.signup == SignupMode::Closed {
             return Err(Code::SignupClosed.into());
+        }
+        if legal_version.is_some_and(|version| {
+            let bytes = version.as_bytes();
+            bytes.len() != 10
+                || !bytes.iter().enumerate().all(|(index, byte)| match index {
+                    4 | 7 => *byte == b'-',
+                    _ => byte.is_ascii_digit(),
+                })
+        }) {
+            return Err(AccountError::new(Code::InvalidRequest)
+                .detail("The legal document version is not valid."));
         }
         self.limit(&Self::ip_key("signup", client), 10, HOUR)
             .await?;
@@ -726,7 +738,7 @@ impl<P: Ports> Accounts<P> {
             updated_at: now,
         };
         match store
-            .insert_user(&user, invite_hash.as_ref(), self.now())
+            .insert_user(&user, invite_hash.as_ref(), self.now(), legal_version)
             .await?
         {
             InsertUser::Created => {}

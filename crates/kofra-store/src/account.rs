@@ -371,27 +371,34 @@ impl<D: Db> Store for SqlStore<D> {
         u: &UserRecord,
         invite: Option<&[u8; 32]>,
         now_ms: u64,
+        legal_version: Option<&str>,
     ) -> PortResult<InsertUser> {
-        let user_params = || -> Vec<Value> {
-            params![
-                &u.id,
-                &u.email,
-                &u.email_key,
-                &u.name,
-                &u.password_hash,
-                u.email_verified_at,
-                u.epoch,
-                u.created_at,
-                u.updated_at
-            ]
+        let mut p: Vec<Value> = params![
+            &u.id,
+            &u.email,
+            &u.email_key,
+            &u.name,
+            &u.password_hash,
+            u.email_verified_at,
+            u.epoch,
+            u.created_at,
+            u.updated_at
+        ];
+        // Omit the new column for private invitations before legal publication. This
+        // keeps the existing signup flow compatible before the separate migration.
+        let (extra_column, extra_value) = if let Some(version) = legal_version {
+            p.push(version.into());
+            (", legal_version", ", ?10")
+        } else {
+            ("", "")
         };
         let insert = format!(
-            "INSERT INTO account_users ({USER_COLS}) \
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 \
+            "INSERT INTO account_users ({USER_COLS}{extra_column}) \
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9{extra_value} \
              WHERE NOT EXISTS (SELECT 1 FROM account_users WHERE email_key = ?3)"
         );
         let Some(hash) = invite else {
-            let d = self.run(&insert, user_params()).await?;
+            let d = self.run(&insert, p).await?;
             return Ok(if d.changes == 1 {
                 InsertUser::Created
             } else {
@@ -403,7 +410,8 @@ impl<D: Db> Store for SqlStore<D> {
         // password hash, whose salt is new for every request): both or
         // neither, in one transaction. The last statement classifies a
         // refusal in the same transaction.
-        let mut p = user_params();
+        let token_param = p.len() + 1;
+        let expiry_param = token_param + 1;
         p.push(hash.into());
         p.push(now_ms.into());
         let done = self
@@ -411,7 +419,7 @@ impl<D: Db> Store for SqlStore<D> {
                 Stmt::new(
                     format!(
                         "{insert} AND EXISTS (SELECT 1 FROM account_invites \
-                         WHERE token_hash = ?10 AND used_at IS NULL AND expires_at > ?11)"
+                         WHERE token_hash = ?{token_param} AND used_at IS NULL AND expires_at > ?{expiry_param})"
                     ),
                     p,
                 ),

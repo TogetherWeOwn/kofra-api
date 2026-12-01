@@ -165,9 +165,12 @@ impl Store for SqlTestStore {
         user: &UserRecord,
         invite: Option<&[u8; 32]>,
         now_ms: u64,
+        legal_version: Option<&str>,
     ) -> PortResult<InsertUser> {
         self.check()?;
-        self.inner.insert_user(user, invite, now_ms).await
+        self.inner
+            .insert_user(user, invite, now_ms, legal_version)
+            .await
     }
 
     async fn set_name(&self, user_id: &str, name: &str, now_ms: u64) -> PortResult<()> {

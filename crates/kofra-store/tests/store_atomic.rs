@@ -112,7 +112,7 @@ fn setup() -> S {
     let store = SqlStore::new(Rc::clone(&db));
     for (u, e) in [("usr_a", "a@example.com"), ("usr_b", "b@example.com")] {
         assert_eq!(
-            block_on(store.insert_user(&user(u, e), None, T0)).unwrap(),
+            block_on(store.insert_user(&user(u, e), None, T0, None)).unwrap(),
             InsertUser::Created
         );
     }
@@ -417,6 +417,13 @@ fn epoch_bumps_and_code_sets_refuse_stale_epochs() {
 #[test]
 fn sign_up_with_an_invite_is_all_or_nothing() {
     let s = setup();
+    s.db.conn
+        .borrow()
+        .execute_batch(include_str!(
+            "../../../migrations/pending/signup-legal/0001_signup_legal_version.sql"
+        ))
+        .unwrap();
+    let version = Some("2026-01-01");
     let invite = |hash: u8, expires_at: u64, used_at: Option<u64>| InviteRecord {
         id: format!("inv_{hash}"),
         token_hash: [hash; 32],
@@ -433,7 +440,8 @@ fn sign_up_with_an_invite_is_all_or_nothing() {
             s.unchanged(|| block_on(s.store.insert_user(
                 &user("usr_c", "c@example.com"),
                 Some(&[hash; 32]),
-                T0
+                T0,
+                version,
             ))
             .unwrap()),
             InsertUser::InviteUnusable
@@ -444,7 +452,8 @@ fn sign_up_with_an_invite_is_all_or_nothing() {
         s.unchanged(|| block_on(s.store.insert_user(
             &user("usr_x", "a@example.com"),
             Some(&[1; 32]),
-            T0
+            T0,
+            version,
         ))
         .unwrap()),
         InsertUser::AddressTaken
@@ -452,11 +461,20 @@ fn sign_up_with_an_invite_is_all_or_nothing() {
     assert_eq!(
         block_on(
             s.store
-                .insert_user(&user("usr_c", "c@example.com"), Some(&[1; 32]), T0)
+                .insert_user(&user("usr_c", "c@example.com"), Some(&[1; 32]), T0, version)
         )
         .unwrap(),
         InsertUser::Created
     );
+    let rows = s.db.rows(
+        "SELECT legal_version, created_at FROM account_users WHERE id = 'usr_c'",
+        &[],
+    );
+    assert_eq!(
+        rows[0].opt_text("legal_version").unwrap().as_deref(),
+        version
+    );
+    assert_eq!(rows[0].u64("created_at").unwrap(), T0);
     assert_eq!(
         block_on(s.store.invite(&[1; 32])).unwrap().unwrap().used_at,
         Some(T0)
@@ -465,7 +483,8 @@ fn sign_up_with_an_invite_is_all_or_nothing() {
         s.unchanged(|| block_on(s.store.insert_user(
             &user("usr_d", "d@example.com"),
             Some(&[1; 32]),
-            T0
+            T0,
+            version,
         ))
         .unwrap()),
         InsertUser::InviteUnusable

@@ -75,13 +75,14 @@ pub trait Store {
     async fn user(&self, id: &str) -> PortResult<Option<UserRecord>>;
     /// A user by normalised address.
     async fn user_by_email(&self, email_key: &str) -> PortResult<Option<UserRecord>>;
-    /// Inserts a user and, when `invite` is given, spends that invite, in
-    /// one batch: either both happen or neither.
+    /// Inserts a user and their accepted legal version together. When an invite
+    /// is given, the same write also spends the invite in one atomic batch.
     async fn insert_user(
         &self,
         user: &UserRecord,
         invite: Option<&[u8; 32]>,
         now_ms: u64,
+        legal_version: Option<&str>,
     ) -> PortResult<InsertUser>;
     /// Sets the display name. Each user write touches only its own columns,
     /// so two requests that race never put back a value the other replaced
