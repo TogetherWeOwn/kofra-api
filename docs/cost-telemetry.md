@@ -110,17 +110,25 @@ Supply the catalog and cost inputs as JSON files using the same fields as the bi
 column. The list is input text, so a private scenario can add market benchmarks. The example catalog is
 for diagnostics. The release requires an approved catalog supplied separately.
 
-The margin model gives each quote a share of `COST_FIXED_MONTHLY_USD` in proportion to its
-TB out of `COST_PORTFOLIO_TB`, the stored portfolio size from the latest ledger reading. A
-quote never bears more than the whole fixed cost. The model adds monthly variable cost and
-the full included-download allowance. Each downloaded GB costs `COST_DOWNLOAD_PER_GB_USD`
+The margin gate uses monthly variable storage cost and the full included-download allowance.
+Each downloaded GB costs `COST_DOWNLOAD_PER_GB_USD`
 plus the measured Worker GET cost, `COST_WORKER_GET_PER_GB_USD`. The overage floor uses the
 same per-GB total.
 It includes one ingest per modeled TB in the prepaid first term and each PAYG month.
+Each payment includes the Stripe percentage fee (`COST_STRIPE_FEE_PCT`) and flat fee in USD
+(`COST_STRIPE_FEE_PER_PAYMENT_USD`). Supply both from the applicable fee schedule.
 PAYG validation checks the point where the monthly minimum meets metered pricing, and
 the marginal unit rate. Prepaid validation checks both the first payment and renewal
-for each priced term. The release refuses missing costs, quotes that miss
+for each priced term. The release refuses missing variable costs, quotes that miss
 `MARGIN_FLOOR_PCT` and an overage rate that misses the same floor.
+
+Run the calculator with `--validate` before the catalog path to check the actual catalog
+quotes and return a failing exit status when either gate fails. This mode needs no comparison
+prices. The report shows the current stored `COST_PORTFOLIO_TB` and each quote's share of
+`COST_FIXED_MONTHLY_USD`, proportional to its TB and capped at the full monthly cost, then
+multiplied by the number of months. Break-even TB estimates the storage needed to cover the
+monthly fixed cost if the portfolio earns that quote's contribution per TB-month. These are
+finance figures and have no effect on the validation result.
 
 Supply measured costs from a private input file. The example fixture omits ingest and
 download costs to demonstrate how the calculator shows known subtotals and leaves
