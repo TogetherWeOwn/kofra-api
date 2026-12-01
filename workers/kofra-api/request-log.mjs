@@ -60,11 +60,24 @@ function internalError(id) {
 	});
 }
 
+export function countError(errors, entry, operation, errorClass, status) {
+	try {
+		errors?.writeDataPoint({ blobs: [entry, operation, errorClass], doubles: [status] });
+	} catch {
+		console.warn('Worker error counter unavailable');
+	}
+}
+
 /**
  * Answers `request` with `handle()` and writes its line. A throw is answered
  * `500 internal_error`; the line says `thrown` and reads nothing of the error.
  */
-export async function served(request, entry, handle, { now = Date.now, log = console.log } = {}) {
+export async function served(
+	request,
+	entry,
+	handle,
+	{ now = Date.now, log = console.log, errors } = {}
+) {
 	const started = now();
 	let response;
 	let thrown = false;
@@ -76,6 +89,7 @@ export async function served(request, entry, handle, { now = Date.now, log = con
 	const id = (!thrown && response.headers.get(REQUEST_ID_HEADER)) || requestId(started);
 	if (thrown) response = internalError(id);
 	const operation = response.headers.get(OPERATION_HEADER);
+	const op = operation !== null && OPERATION.test(operation) ? operation : 'unrouted';
 	const problem = response.headers.get(PROBLEM_HEADER);
 	// A copy, so the headers can change whatever made the answer; the body
 	// stream is passed on as it is and never read here.
@@ -88,6 +102,7 @@ export async function served(request, entry, handle, { now = Date.now, log = con
 	if (thrown) errorClass = 'thrown';
 	else if (status >= 400)
 		errorClass = problem !== null && PROBLEM_CODE.test(problem) ? problem : `http_${status}`;
+	if (errorClass !== null) countError(errors, entry, op, errorClass, status);
 	// An object, so Workers Logs indexes its fields. The ray ID without the
 	// data center suffix, as the S3 endpoint's request IDs have it.
 	log({
@@ -96,7 +111,7 @@ export async function served(request, entry, handle, { now = Date.now, log = con
 		cfRay: RAY.exec(request.headers.get('cf-ray') ?? '')?.[1] ?? null,
 		entry,
 		method: /^[A-Z]{1,16}$/.test(request.method) ? request.method : 'OTHER',
-		op: operation !== null && OPERATION.test(operation) ? operation : 'unrouted',
+		op,
 		status,
 		durationMs: Math.max(0, now() - started),
 		bytesIn: length(request.headers),
