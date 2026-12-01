@@ -99,6 +99,38 @@ fn nonempty(env: &Env, name: &'static str, max: usize) -> BillingResult<String> 
         .ok_or(Fault::BadConfig(name))
 }
 
+fn valid_support_email(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    let Some((_, top)) = domain.rsplit_once('.') else {
+        return false;
+    };
+    local.len() <= 64
+        && local.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+' | b'-'))
+        })
+        && (2..=63).contains(&top.len())
+        && top.bytes().all(|byte| byte.is_ascii_alphabetic())
+        && domain.split('.').all(|label| {
+            label.len() <= 63
+                && label
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                && label
+                    .as_bytes()
+                    .last()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
 impl Terms {
     pub fn plain_text(&self) -> String {
         use std::fmt::Write;
@@ -116,14 +148,7 @@ impl Terms {
         let seller_legal_name = nonempty(env, "SELLER_LEGAL_NAME", 200)?;
         let seller_address = nonempty(env, "SELLER_ADDRESS", 500)?;
         let support_email = nonempty(env, "SUPPORT_EMAIL", 254)?;
-        if !support_email.split_once('@').is_some_and(|(user, domain)| {
-            !user.is_empty()
-                && domain.contains('.')
-                && support_email
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '@'))
-                && !domain.contains('@')
-        }) {
+        if !valid_support_email(&support_email) {
             return Err(Fault::BadConfig("SUPPORT_EMAIL"));
         }
         let backup = nonempty(env, "BACKUP_PURGE_DAYS", 4)?;
@@ -172,5 +197,23 @@ impl Terms {
             clauses,
             revision,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seller_support_email_requires_valid_ascii_labels() {
+        assert!(valid_support_email("ops+sales@example.com"));
+        for invalid in [
+            "ops..desk@example.com",
+            concat!("ops", "@", "-example.com"),
+            "ops@example..com",
+            "ops@example",
+        ] {
+            assert!(!valid_support_email(invalid));
+        }
     }
 }

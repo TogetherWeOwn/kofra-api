@@ -45,6 +45,13 @@ test('billing requires each seller detail and a verified positive backup purge w
 	for (const setting of Object.keys(legal)) {
 		assert.throws(() => legalConfig({ ...legal, [setting]: ' ' }), new RegExp(setting));
 	}
+	for (const email of ['ops..desk@example.com', `ops${'@'}-example.com`, 'ops@example..com']) {
+		assert.throws(() => legalConfig({ ...legal, SUPPORT_EMAIL: email }), /SUPPORT_EMAIL/);
+	}
+	assert.throws(
+		() => legalConfig({ ...legal, SELLER_LEGAL_NAME: 'é'.repeat(101) }),
+		/SELLER_LEGAL_NAME/
+	);
 	assert.throws(() => legalConfig({ ...legal, BACKUP_PURGE_DAYS: 'unknown' }), /BACKUP_PURGE_DAYS/);
 	assert.throws(
 		() => billingConfig('staging', { ...legal, BILLING_ENABLED: 'true' }),

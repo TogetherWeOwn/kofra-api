@@ -1,0 +1,108 @@
+# Billing go-live
+
+The production release currently refuses `BILLING_ENABLED=true`. Keep it off until
+the storage, payment and retention checks below pass. The console renders the seller
+details and retention period from the API's versioned terms.
+
+## Provision Stripe
+
+Use the reviewed `KOFRA_BILLING_CATALOG` and the Stripe Tax product classification
+approved for the service in `STRIPE_PRODUCT_TAX_CODE`. The catalog supplies
+`DOWNLOAD_MULTIPLE`, the capacity of each fixed block and its term. Set exact
+`monthly_cents` for each one-term block to the rate in cents times its capacity in TB.
+A Founders product can declare its locked price directly and set `FOUNDERS_LIMIT`.
+All terms on that product draw from the same cap.
+
+Run `node tools/release/stripe-provision.mjs --plan` to see the intervals and
+Stripe billing units without calling Stripe. Compare the output to the approved
+PAYG, fixed-term, Founders and overage prices, including any first-term amount,
+before provisioning.
+Set `STRIPE_ACCOUNT_ID`, `STRIPE_PROVISIONING_KEY` and the protected release's
+`CONSOLE_ORIGIN` in the operator process. Allow Stripe delivery through an
+exact-path access exception for `/webhooks/stripe`. Keep the staging endpoint
+and production endpoint separate.
+
+With the sandbox key, run the following command using a private path outside every
+checkout. For a reviewed live provisioning run, change `test` to `live` and use the
+live account and key.
+
+```sh
+node tools/release/stripe-provision.mjs --apply test "$billing_receipt"
+```
+
+The provisioner reads back matching products, prices, summed meters, Portal
+configuration and webhook endpoint. A rerun with a receipt uses read-only requests
+and fails on drift. If the webhook was created before the receipt could be written, recover its
+signing secret in Stripe Workbench. Set `STRIPE_WEBHOOK_ID` and
+`STRIPE_WEBHOOK_SECRET` in the process and rerun with a fresh receipt path. The
+provisioner writes the receipt with owner-only permissions.
+
+For any approved first-term discount, provision the product and price first.
+Create the coupon with the catalog's `coupon_id`, a duration of `once`, and
+eligibility limited to the exact product shown in the plan. Set the USD amount
+off to the renewal `cents` minus `firstTermCents`. Verify it in Checkout before
+enabling the offer.
+
+Wire these values into the matching protected release environment as GitHub
+environment secrets. Pass secret values through stdin. Keep the receipt private.
+Use a separate restricted runtime key and keep the provisioning key in the
+operator process.
+
+| Secret                        | Source                               |
+| ----------------------------- | ------------------------------------ |
+| `STRIPE_SECRET_KEY`           | Mode-specific restricted runtime key |
+| `STRIPE_WEBHOOK_SECRET`       | Provisioner receipt                  |
+| `STRIPE_PRICE_IDS`            | Receipt object serialized as JSON    |
+| `STRIPE_METER_DOWNLOAD`       | Provisioner receipt                  |
+| `STRIPE_PORTAL_CONFIGURATION` | Provisioner receipt                  |
+| `KOFRA_BILLING_CATALOG`       | Approved catalog JSON                |
+
+Stripe Tax needs an active live account configuration with the seller's tax origin
+and applicable registrations. Verify the registration inventory and tax outcomes in
+the jurisdictions served. Checkout enables automatic tax and uses tax-inclusive
+prices for EU and UK consumers. Verify that the billing address and displayed tax
+treatment agree before enabling purchases. Set subscription payment retries to a
+two-week window in Stripe Revenue Recovery. Verify the retry schedule in the
+isolated test account.
+
+## Release evidence
+
+1. Prove a finite retention bound for every recoverable copy of erased member data,
+   including database restores, retained object versions, recovery and key copies,
+   and logs. Verify a scoped synthetic erasure and that restoring a backup cannot
+   resurrect access. Set the proved `BACKUP_PURGE_DAYS` in the release environment
+   and check that the rendered terms show that value.
+2. Verify a real storage tenant with an authoritative limit and a final previous
+   UTC day of traffic. In staging, run the production build against Stripe test
+   mode. Sign in as a synthetic owner, confirm `checkout_ready`, accept current
+   terms, and complete hosted Checkout. Check the signed webhook, paid capacity,
+   the Customer Portal and a declined payment. Exercise PAYG first-payment admission,
+   full-day meter reconciliation and tax-inclusive and exclusive invoices.
+3. Verify that a failed payment retries for 14 days. Confirm read-only access on day
+   14, subscription end on day 44, warnings on days 67 and 73, and scoped erasure on
+   day 74. Verify that recovery restores writes and cancels pending deletion. The
+   existing timeline test verifies job dates. The storage and email effects require
+   an end-to-end staging run.
+4. Verify refunds, withdrawal, and renewal disclosures. Apply the billing schema
+   through the reviewed migration release. Stage the exact production artifact
+   with billing off, pass its smoke checks, and use the protected production
+   promotion. Keep the previous artifact available for rollback.
+
+## Human inputs
+
+- `SELLER_LEGAL_NAME`, `SELLER_ADDRESS` and `SUPPORT_EMAIL` for the published terms.
+- For Stripe activation, the legal entity and business information Stripe requests
+  for its country and business type. This includes the entity name, business address,
+  entity type, tax or registration number where required, and website or description
+  of what is sold.
+- Stripe's identity verification for the authorized representative and any required
+  owners, directors, or controllers. This can include legal name, date of birth,
+  residential address, government identification and ownership information.
+- Payout bank details in Stripe, including account holder, routing or bank identifier
+  and account number or IBAN as applicable. Enter any existing tax registrations
+  and complete tax registration where required.
+
+Enter account activation, identity and bank details in Stripe's verified onboarding
+flow. Product, price, meter, Portal and webhook IDs come from provisioning. An
+authorized operator issues the runtime API key and wires the receipt into the
+protected release environment.
