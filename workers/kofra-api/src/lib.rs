@@ -414,8 +414,31 @@ where
     }
 }
 
+/// Every answer names its operation for the log line `entry.mjs` writes
+/// ([`route::OPERATION_HEADER`]). An error is answered here as
+/// `internal_error`: returned to the runtime, its text (which can hold the
+/// request URL) would be logged and the client would get no request ID.
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
+    let mut operation = "unrouted";
+    let answered = answer(req, env, ctx, &mut operation).await;
+    let mut resp = match answered {
+        Ok(resp) => resp,
+        // A fixed text if even that fails: the macro logs what it gets.
+        Err(_) => problem("internal_error", None)
+            .map_err(|_| worker::Error::RustError("internal_error answer failed".into()))?,
+    };
+    // Only the log line misses it if this fails; the answer stands.
+    let _ = resp.headers_mut().set(route::OPERATION_HEADER, operation);
+    Ok(resp)
+}
+
+async fn answer(
+    req: Request,
+    env: Env,
+    ctx: Context,
+    operation: &mut &'static str,
+) -> Result<Response> {
     let ingress = if is_console(&env) {
         Ingress::Console
     } else {
@@ -423,6 +446,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     };
     let path = req.url()?.path().to_owned();
     let target = route::target(ingress, &path);
+    *operation = route::operation(target, &req.inner().method().to_ascii_uppercase(), &path);
     if target == Target::NotFound || (target == Target::Billing && !billing::enabled(&env)) {
         return problem("not_found", None);
     }

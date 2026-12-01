@@ -485,6 +485,10 @@ impl<P: Ports> Api<P> {
                         body: stored.body,
                     };
                     r.set_header("Idempotent-Replayed", "true");
+                    // The log line's error class, from the stored problem.
+                    if let Some(code) = crate::problem::stored_code(r.status, &r.body) {
+                        r.set_header(crate::problem::PROBLEM_HEADER, code);
+                    }
                     return Ok(r);
                 } else {
                     let Begin::Started { claimed_at_ms } = begin else {
@@ -638,6 +642,10 @@ impl<P: Ports> Api<P> {
                         .filter(|(n, _)| {
                             !n.eq_ignore_ascii_case("Retry-After")
                                 && !n.eq_ignore_ascii_case("Kofra-Request-Id")
+                                // Internal; a stored copy would reach the
+                                // client through a Worker that does not
+                                // remove it (a rollback).
+                                && !n.eq_ignore_ascii_case(crate::problem::PROBLEM_HEADER)
                         })
                         .cloned()
                         .collect(),

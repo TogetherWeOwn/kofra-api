@@ -44,6 +44,24 @@ pub fn target(ingress: Ingress, path: &str) -> Target {
     Target::NotFound
 }
 
+/// Response header that carries [`operation`] to `entry.mjs`, which writes
+/// it on the request's log line and removes it before the answer leaves.
+pub const OPERATION_HEADER: &str = "Kofra-Operation";
+
+/// The name a request's log line gives its operation: the contract's
+/// operation ID for the API (`buckets.list`), the service for the console's
+/// private interfaces, `unrouted` for anything else. A fixed name, never
+/// path data (paths hold bucket names and IDs).
+pub fn operation(target: Target, method: &str, path: &str) -> &'static str {
+    match target {
+        Target::Api => kofra_api_core::router::route(method, path).map_or("unrouted", |m| m.op.id),
+        Target::Account => "account",
+        Target::Billing => "billing",
+        Target::Operator => "operator",
+        Target::NotFound => "unrouted",
+    }
+}
+
 /// Largest request body read. The API and the account interface each
 /// refuse smaller bodies themselves; this only stops a large one from
 /// being read into memory.
@@ -107,6 +125,31 @@ mod tests {
             Target::NotFound
         );
         assert_eq!(target(Ingress::Public, "/operator/v1"), Target::NotFound);
+    }
+
+    #[test]
+    fn operations_are_fixed_names_never_path_data() {
+        assert_eq!(operation(Target::Api, "GET", "/v1/buckets"), "buckets.list");
+        assert_eq!(operation(Target::Api, "GET", "/v1/account"), "account.get");
+        assert_eq!(
+            operation(Target::Api, "GET", "/v1/buckets/member-photos"),
+            "buckets.get"
+        );
+        assert_eq!(operation(Target::Api, "PUT", "/v1/buckets"), "unrouted");
+        assert_eq!(operation(Target::Api, "GET", "/v1/secret-path"), "unrouted");
+        assert_eq!(
+            operation(Target::Account, "POST", "/account/v1/invites/abc"),
+            "account"
+        );
+        assert_eq!(
+            operation(Target::Billing, "POST", "/billing/v1/webhook"),
+            "billing"
+        );
+        assert_eq!(
+            operation(Target::Operator, "POST", "/operator/v1/invites"),
+            "operator"
+        );
+        assert_eq!(operation(Target::NotFound, "GET", "/x"), "unrouted");
     }
 
     #[test]

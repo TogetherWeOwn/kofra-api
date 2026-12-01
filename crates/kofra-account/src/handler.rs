@@ -98,6 +98,8 @@ impl Response {
         let mut headers = vec![
             ("Content-Type".into(), "application/problem+json".into()),
             ("Cache-Control".into(), "no-store".into()),
+            // For the Worker's request log line; `entry.mjs` removes it.
+            ("Kofra-Problem".into(), code.as_str().into()),
         ];
         if let Some(r) = e.retry_after {
             headers.push(("Retry-After".into(), r.to_string()));

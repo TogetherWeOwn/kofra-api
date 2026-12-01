@@ -10,6 +10,7 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import Api from './build/index.js';
 import { collect, serveCostReport } from './cost-telemetry/runtime.mjs';
+import { countError, served } from './request-log.mjs';
 
 const MARK = 'KOFRA_CONSOLE_INGRESS';
 function consoleIngress() {}
@@ -17,27 +18,44 @@ function consoleIngress() {}
 export default class extends WorkerEntrypoint {
 	fetch(request) {
 		const { KOFRA_ENV: stage, PUBLIC_API_HOST: host } = this.env;
-		// Wrangler leaves an existing custom domain attached when a deploy
-		// omits it. The release can still close HTTP ingress in one deployment.
-		if (
-			(stage === 'production' || stage === 'staging') &&
-			(!host || new URL(request.url).hostname !== host)
-		) {
-			return new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store' } });
-		}
-		return new Api(this.ctx, this.env).fetch(request);
+		const handle = () => {
+			// Wrangler leaves an existing custom domain attached when a deploy
+			// omits it. The release can still close HTTP ingress in one deployment.
+			if (
+				(stage === 'production' || stage === 'staging') &&
+				(!host || new URL(request.url).hostname !== host)
+			) {
+				return new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store' } });
+			}
+			return new Api(this.ctx, this.env).fetch(request);
+		};
+		return served(request, 'public', handle, { errors: this.env.WORKER_ERRORS });
 	}
 
 	async scheduled(event) {
-		await new Api(this.ctx, this.env).scheduled(event);
-		await collect(event.scheduledTime, this.env);
+		try {
+			await new Api(this.ctx, this.env).scheduled(event);
+			await collect(event.scheduledTime, this.env);
+		} catch {
+			countError(this.env.WORKER_ERRORS, 'scheduled', 'scheduled', 'thrown', 500);
+			throw new Error('Scheduled invocation failed');
+		}
 	}
 }
 
 // Only an explicit private service binding can reach this operator report.
 export class CostTelemetry extends WorkerEntrypoint {
-	fetch(request) {
-		return serveCostReport(request, this.env);
+	async fetch(request) {
+		const response = await serveCostReport(request, this.env);
+		if (response.status >= 400)
+			countError(
+				this.env.WORKER_ERRORS,
+				'cost_report',
+				'cost_report',
+				`http_${response.status}`,
+				response.status
+			);
+		return response;
 	}
 }
 
@@ -50,7 +68,9 @@ export class Console extends WorkerEntrypoint {
 		// Constructed through the build's class wrapper, so a module that
 		// must be re-instantiated after a fatal error is, as for the default
 		// entry point.
-		return new Api(this.ctx, env).fetch(request);
+		return served(request, 'console', () => new Api(this.ctx, env).fetch(request), {
+			errors: this.env.WORKER_ERRORS
+		});
 	}
 }
 
@@ -68,6 +88,7 @@ export class CredentialEpoch extends WorkerEntrypoint {
 			return Number.isSafeInteger(epoch) && epoch >= 0 ? epoch : null;
 		} catch {
 			// A failed lookup must refuse access without exposing backend errors.
+			countError(this.env.WORKER_ERRORS, 'credential_epoch', 'credential_epoch', 'thrown', 500);
 			return null;
 		}
 	}

@@ -10,6 +10,10 @@ class ReleaseError extends Error {}
 const { TARGET: target } = process.env;
 const production = target === 'production';
 
+function workerErrors(worker) {
+	return [{ binding: 'WORKER_ERRORS', dataset: `kofra_${worker}_errors_${target}` }];
+}
+
 function setting(name, pattern) {
 	const value = process.env[name] ?? '';
 	if (!pattern.test(value)) throw new ReleaseError(`Invalid setting ${name}`);
@@ -60,6 +64,9 @@ async function main() {
 	const schemaOnly = setting('TELEMETRY_SCHEMA', /^(?:true|false)?$/) === 'true';
 	const telemetryFlag = setting('COST_TELEMETRY_ENABLED', /^(?:true|false)?$/);
 	const telemetryEnabled = telemetryFlag === 'true';
+	const observabilityEnabled =
+		setting('WORKERS_OBSERVABILITY_ENABLED', /^(?:true|false)?$/) === 'true';
+	const observabilityOff = { enabled: false, redact_query_string: true };
 	if (schemaOnly && (!production || telemetryEnabled))
 		throw new ReleaseError('The telemetry schema release requires production with telemetry off');
 
@@ -176,6 +183,7 @@ async function main() {
 		routes: apiHost ? [{ pattern: apiHost, custom_domain: true }] : [],
 		compatibility_date: '2026-11-19',
 		d1_databases: [{ ...database, migrations_dir: migrations }],
+		analytics_engine_datasets: workerErrors('api'),
 		services,
 		send_email: [{ name: 'EMAIL', allowed_sender_addresses: [from] }],
 		triggers: { crons: ['* * * * *'] },
@@ -194,13 +202,15 @@ async function main() {
 			...(telemetryEnabled && { COST_TELEMETRY_ENABLED: 'true' }),
 			...billing.api
 		},
-		observability: {
-			enabled: true,
-			redact_query_string: true,
-			// Preserve failed invocations and exceptions even when the trace is sampled out.
-			logs: { enabled: true, invocation_logs: true, head_sampling_rate: 1 },
-			traces: { enabled: true, head_sampling_rate: 0.25 }
-		}
+		observability: observabilityEnabled
+			? {
+					enabled: true,
+					redact_query_string: true,
+					// The API already emits one compact, redacted log for every HTTP request.
+					logs: { enabled: true, invocation_logs: false, head_sampling_rate: 1 },
+					traces: { enabled: true, head_sampling_rate: 1 }
+				}
+			: observabilityOff
 	});
 	const console = JSON.parse(
 		readFileSync(resolve('release-bundle/console/worker/wrangler.json'), 'utf8')
@@ -218,7 +228,11 @@ async function main() {
 		...console,
 		...options,
 		name: consoleName,
-		observability: console.observability ?? { enabled: false },
+		analytics_engine_datasets: workerErrors('console'),
+		observability:
+			observabilityEnabled && console.observability?.redact_query_string === true
+				? console.observability
+				: observabilityOff,
 		services: ['ACCOUNT', 'API'].map((binding) => ({
 			binding,
 			service: apiName,

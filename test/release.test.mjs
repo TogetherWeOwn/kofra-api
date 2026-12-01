@@ -128,6 +128,9 @@ if [ "$1" = deploy ] && [ "$5" = --secrets-file ]; then
   test "$6" = /dev/stdin || exit 1
   cat "$6" > uploaded-secrets
   cat uploaded-secrets
+  # One line per upload, in order, for tests that compare the Workers.
+  tr -d '\\n' < uploaded-secrets >> uploaded-secrets-each
+  echo >> uploaded-secrets-each
 fi
 if [ "$1" = secret ]; then cat; fi
 if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '{"bookmark":"test-bookmark"}'; fi
@@ -177,13 +180,18 @@ if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '{"bookmark":"tes
 		get schemaConfig() {
 			return config('api/wrangler.telemetry-schema.json');
 		},
-		readUploadedSecrets: () => JSON.parse(readFileSync(join(dir, 'uploaded-secrets'), 'utf8'))
+		readUploadedSecrets: () => JSON.parse(readFileSync(join(dir, 'uploaded-secrets'), 'utf8')),
+		readEachUpload: () =>
+			readFileSync(join(dir, 'uploaded-secrets-each'), 'utf8')
+				.trim()
+				.split('\n')
+				.map((line) => JSON.parse(line))
 	};
 }
 
 test('only the console receives the Web Analytics token', (t) => {
 	const token = 'f'.repeat(32);
-	const { result, commands, readUploadedSecrets } = release(t, 'staging', [], {
+	const { result, commands, readEachUpload } = release(t, 'staging', [], {
 		KOFRA_WEB_ANALYTICS_TOKEN: token
 	});
 	assert.equal(result.status, 0, result.stderr);
@@ -195,7 +203,10 @@ test('only the console receives the Web Analytics token', (t) => {
 	assert.equal(secretUploads.length, 2);
 	assert.match(secretUploads[0], /api\/wrangler\.release\.json$/);
 	assert.match(secretUploads[1], /console\/worker\/wrangler\.release\.json$/);
-	assert.deepEqual(readUploadedSecrets(), { KOFRA_WEB_ANALYTICS_TOKEN: token });
+	assert.deepEqual(readEachUpload(), [
+		{ OPERATOR_TOKEN_SHA256: 'off' },
+		{ KOFRA_WEB_ANALYTICS_TOKEN: token }
+	]);
 	assert.ok(!result.stdout.includes(token));
 	assert.ok(!result.stderr.includes(token));
 });
@@ -211,7 +222,14 @@ test('production snapshots an empty database before migrating and deploys privat
 	assert.equal(api.vars.TOKEN_CANARY_ENABLED, 'false');
 	assert.equal(console.workers_dev, false);
 	assert.equal(console.preview_urls, false);
-	assert.deepEqual(console.observability, { enabled: false });
+	assert.deepEqual(api.observability, { enabled: false, redact_query_string: true });
+	assert.deepEqual(console.observability, { enabled: false, redact_query_string: true });
+	assert.deepEqual(api.analytics_engine_datasets, [
+		{ binding: 'WORKER_ERRORS', dataset: 'kofra_api_errors_production' }
+	]);
+	assert.deepEqual(console.analytics_engine_datasets, [
+		{ binding: 'WORKER_ERRORS', dataset: 'kofra_console_errors_production' }
+	]);
 	assert.equal('routes' in console, false);
 	assert.deepEqual(api.services, [
 		{ binding: 'STORAGE_MGMT', service: 'test-storage', entrypoint: 'Management' }
@@ -245,17 +263,35 @@ test('release keeps API error logs unsampled and uses the bundled console observ
 		logs: { enabled: true, invocation_logs: true },
 		traces: { enabled: true }
 	};
-	const { result, api, console } = release(t, 'production', [], {}, false, {
-		consoleObservability
-	});
+	const { result, api, console } = release(
+		t,
+		'production',
+		[],
+		{ WORKERS_OBSERVABILITY_ENABLED: 'true' },
+		false,
+		{ consoleObservability }
+	);
 	assert.equal(result.status, 0, result.stderr);
 	assert.deepEqual(api.observability, {
 		enabled: true,
 		redact_query_string: true,
-		logs: { enabled: true, invocation_logs: true, head_sampling_rate: 1 },
-		traces: { enabled: true, head_sampling_rate: 0.25 }
+		logs: { enabled: true, invocation_logs: false, head_sampling_rate: 1 },
+		traces: { enabled: true, head_sampling_rate: 1 }
 	});
 	assert.deepEqual(console.observability, consoleObservability);
+});
+
+test('release leaves observability off on a console artifact without URL redaction', (t) => {
+	const { result, console } = release(
+		t,
+		'staging',
+		[],
+		{ WORKERS_OBSERVABILITY_ENABLED: 'true' },
+		false,
+		{ consoleObservability: { enabled: true } }
+	);
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(console.observability, { enabled: false, redact_query_string: true });
 });
 
 test('a configured token canary is armed only on the API with a masked subject', (t) => {

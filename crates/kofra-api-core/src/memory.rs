@@ -378,6 +378,21 @@ impl MemoryIdempotency {
     pub fn is_empty(&self) -> bool {
         self.claims.borrow().is_empty()
     }
+
+    /// The header names of the stored response for `key`, if one is stored.
+    pub fn stored_header_names(&self, workspace: &str, key: &str) -> Option<Vec<String>> {
+        match &self
+            .claims
+            .borrow()
+            .get(&(workspace.to_owned(), key.to_owned()))?
+            .state
+        {
+            ClaimState::Done(stored) => {
+                Some(stored.headers.iter().map(|(n, _)| n.clone()).collect())
+            }
+            ClaimState::Pending => None,
+        }
+    }
 }
 
 impl IdempotencyStore for MemoryIdempotency {
