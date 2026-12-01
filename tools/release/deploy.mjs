@@ -159,8 +159,7 @@ async function main() {
 	const consoleConfig = resolve('release-bundle/console/worker/wrangler.release.json');
 	const options = {
 		workers_dev: false,
-		preview_urls: false,
-		observability: { enabled: false }
+		preview_urls: false
 	};
 	const database = { binding: 'DB', database_name: dbName, database_id: dbId };
 	writeConfig(apiConfig, {
@@ -187,6 +186,13 @@ async function main() {
 			STORAGE_PLANE: services.length ? 'mgmt' : 'stub',
 			...(telemetryEnabled && { COST_TELEMETRY_ENABLED: 'true' }),
 			...billing.api
+		},
+		observability: {
+			enabled: true,
+			redact_query_string: true,
+			// Preserve failed invocations and exceptions even when the trace is sampled out.
+			logs: { enabled: true, invocation_logs: true, head_sampling_rate: 1 },
+			traces: { enabled: true, head_sampling_rate: 0.25 }
 		}
 	});
 	const console = JSON.parse(
@@ -205,6 +211,7 @@ async function main() {
 		...console,
 		...options,
 		name: consoleName,
+		observability: console.observability ?? { enabled: false },
 		services: ['ACCOUNT', 'API'].map((binding) => ({
 			binding,
 			service: apiName,
