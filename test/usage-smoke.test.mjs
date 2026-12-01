@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { checkSignedInUsage } from '../tools/release/usage-smoke.mjs';
 
 const settings = {
@@ -10,12 +12,13 @@ const settings = {
 	CONSOLE_SMOKE_ACCESS_SECRET: 'example-secret'
 };
 
-function fixture(usageStatus, usageBody = '<p>Stored now</p>') {
+function fixture(usageStatus, usageBody = '<p>Stored now</p>', signOutStatus = 303) {
 	const paths = [];
 	const cookie = '__Host-kofra_session=example-session';
 	const fetch = async (url, request) => {
 		assert.equal(url.origin, settings.CONSOLE_ORIGIN);
 		assert.equal(request.redirect, 'manual');
+		assert.equal(request.headers.get('Accept'), 'text/html');
 		assert.equal(request.headers.get('CF-Access-Client-Id'), settings.CONSOLE_SMOKE_ACCESS_ID);
 		assert.equal(
 			request.headers.get('CF-Access-Client-Secret'),
@@ -42,7 +45,7 @@ function fixture(usageStatus, usageBody = '<p>Stored now</p>') {
 			return new Response('<input type="hidden" name="_csrf" value="example-token">');
 		}
 		assert.equal(request.body.get('_csrf'), 'example-token');
-		return new Response(null, { status: 303 });
+		return new Response(null, { status: signOutStatus });
 	};
 	return { fetch, paths };
 }
@@ -64,6 +67,13 @@ test('a 200 response still needs workspace usage content', async () => {
 	);
 });
 
+test('a sign-out failure preserves the original 503', async () => {
+	await assert.rejects(
+		checkSignedInUsage(settings, fixture(503, 'Unavailable', 503).fetch),
+		/Signed-in \/usage returned HTTP 503/
+	);
+});
+
 test('the usage smoke refuses to send credentials to an invalid origin', async () => {
 	await assert.rejects(
 		checkSignedInUsage({ ...settings, CONSOLE_ORIGIN: 'http://console.example.com' }, () => {
@@ -71,4 +81,17 @@ test('the usage smoke refuses to send credentials to an invalid origin', async (
 		}),
 		/requires an HTTPS origin/
 	);
+});
+
+test('the CLI announces an absent fixture and fails a partially configured one', () => {
+	const script = fileURLToPath(new URL('../tools/release/usage-smoke.mjs', import.meta.url));
+	const absent = spawnSync(process.execPath, [script], { env: {}, encoding: 'utf8' });
+	assert.equal(absent.status, 0);
+	assert.match(absent.stderr, /::warning::Signed-in \/usage smoke skipped/);
+	const partial = spawnSync(process.execPath, [script], {
+		env: { CONSOLE_SMOKE_EMAIL: settings.CONSOLE_SMOKE_EMAIL },
+		encoding: 'utf8'
+	});
+	assert.equal(partial.status, 1);
+	assert.match(partial.stderr, /only partially configured/);
 });

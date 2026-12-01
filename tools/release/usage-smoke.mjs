@@ -18,6 +18,7 @@ export async function checkSignedInUsage(settings, fetch = globalThis.fetch) {
 	const headers = new Headers({
 		'CF-Access-Client-Id': settings.CONSOLE_SMOKE_ACCESS_ID,
 		'CF-Access-Client-Secret': settings.CONSOLE_SMOKE_ACCESS_SECRET,
+		accept: 'text/html',
 		origin
 	});
 	const request = (path, form) =>
@@ -55,9 +56,11 @@ export async function checkSignedInUsage(settings, fetch = globalThis.fetch) {
 		if (!(await usage.text()).includes('>Stored now<')) {
 			throw new SmokeError('Signed-in /usage did not render workspace usage');
 		}
-	} finally {
-		if (session) await endSession();
+	} catch (error) {
+		if (session) await endSession().catch(() => undefined);
+		throw error;
 	}
+	await endSession();
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
