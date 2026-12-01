@@ -5,7 +5,15 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import {
+	chmodSync,
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync
+} from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -138,7 +146,11 @@ test('a named fixture is minted, and malformed answers write no file', async () 
 			);
 		}
 		// A bare or invalid --console is refused before any request.
-		for (const extra of [['--console'], ['--console', 'console.example.com']]) {
+		for (const extra of [
+			['--console'],
+			['--console', 'console.example.com'],
+			['--console', 'https://console.example.com:bad']
+		]) {
 			const out = path.join(dir, 'console');
 			const r = await run(['--api', 'http://127.0.0.1:9', '--smoke', '--out', out, ...extra], {
 				KOFRA_OPERATOR_TOKEN: TOKEN
@@ -146,6 +158,69 @@ test('a named fixture is minted, and malformed answers write no file', async () 
 			assert.equal(r.code, 2, extra.join(' '));
 			assert.equal(existsSync(out), false);
 		}
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});
+
+test("a person's invite is minted with the token from an owner-only file", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), 'kofra-invite-'));
+	try {
+		const out = path.join(dir, 'link');
+		const tokenFile = path.join(dir, 'token');
+		writeFileSync(tokenFile, `${TOKEN}\n`, { mode: 0o600 });
+		const person = `Ada${'@'}Example.com`;
+		await withApi(
+			(req) =>
+				req.headers.authorization === `Bearer ${TOKEN}`
+					? [
+							201,
+							{
+								id: 'inv_0000000000000000000000000c',
+								email: person.toLowerCase(),
+								smoke: false,
+								url: LINK,
+								expires_at_ms: Date.now() + 7 * 86_400_000
+							}
+						]
+					: [401, { code: 'unauthenticated' }],
+			async (api, seen) => {
+				const r = await run([
+					'--api',
+					api,
+					'--email',
+					person,
+					'--console',
+					'https://console.example.com',
+					'--token-file',
+					tokenFile,
+					'--out',
+					out
+				]);
+				assert.equal(r.code, 0, r.stderr);
+				assert.deepEqual(JSON.parse(seen[0].body), { smoke: false, email: person });
+				assert.equal(readFileSync(out, 'utf8'), `${LINK}\n`);
+				// A person's address is not printed.
+				assert.ok(!r.stdout.toLowerCase().includes(person.toLowerCase()));
+				assert.match(r.stdout, /^invite inv_0000000000000000000000000c written/);
+				// A token file others can read is refused before any request.
+				chmodSync(tokenFile, 0o640);
+				const shared = path.join(dir, 'shared');
+				const refused = await run([
+					'--api',
+					api,
+					'--smoke',
+					'--token-file',
+					tokenFile,
+					'--out',
+					shared
+				]);
+				assert.equal(refused.code, 2);
+				assert.match(refused.stderr, /owner only/);
+				assert.equal(seen.length, 1);
+				assert.equal(existsSync(shared), false);
+			}
+		);
 	} finally {
 		rmSync(dir, { recursive: true });
 	}

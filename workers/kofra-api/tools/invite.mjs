@@ -47,7 +47,21 @@ if (smoke && email !== undefined && !/@fixtures\.kofra\.invalid$/i.test(email)) 
 	console.error('a smoke invite is for an address in fixtures.kofra.invalid');
 	process.exit(2);
 }
-if (consoleOrigin !== undefined && !origin.test(consoleOrigin)) {
+const parsesAsOrigin = (value) => {
+	try {
+		return new URL(value).origin === value;
+	} catch {
+		return false;
+	}
+};
+if (!parsesAsOrigin(api)) {
+	console.error('--api must be the API origin');
+	process.exit(2);
+}
+if (
+	consoleOrigin !== undefined &&
+	(!origin.test(consoleOrigin) || !parsesAsOrigin(consoleOrigin))
+) {
 	console.error('--console must be the console origin');
 	process.exit(2);
 }
