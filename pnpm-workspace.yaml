@@ -3,6 +3,9 @@
 packages:
   - sdk/typescript
   - workers/kofra-api
+overrides:
+  # GHSA-37g9-w4hg-h9qr affects the version pinned by this Miniflare release.
+  'miniflare@5.20261119.0-beta>ws': 8.23.0
 # The Workers runtime and its bundler ship native binaries.
 onlyBuiltDependencies:
   - esbuild
