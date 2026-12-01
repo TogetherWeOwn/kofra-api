@@ -24,6 +24,34 @@ function setting(name, pattern) {
 	return value;
 }
 
+function tokenCanary(value, apiHost, schemaOnly) {
+	if (!value) return '';
+	let config;
+	try {
+		config = JSON.parse(value);
+	} catch {
+		throw new ReleaseError('Invalid setting TOKEN_CANARY_CONFIG');
+	}
+	const now = Date.now();
+	if (
+		!apiHost ||
+		schemaOnly ||
+		!config ||
+		Object.keys(config).length !== 4 ||
+		typeof config.workspace !== 'string' ||
+		!/^ws_[a-z0-9]{26}$/.test(config.workspace) ||
+		typeof config.owner !== 'string' ||
+		!/^usr_[a-z0-9]{26}$/.test(config.owner) ||
+		typeof config.run !== 'string' ||
+		!/^[0-9a-f]{32}$/.test(config.run) ||
+		!Number.isSafeInteger(config.until_ms) ||
+		config.until_ms <= now ||
+		config.until_ms > now + 20 * 60 * 1000
+	)
+		throw new ReleaseError('Invalid setting TOKEN_CANARY_CONFIG');
+	return JSON.stringify(config);
+}
+
 const workerName = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const hexKey = /^[a-f0-9]{64}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -60,6 +88,7 @@ async function main() {
 	) {
 		throw new ReleaseError('PUBLIC_API_HOST must be a dedicated hostname');
 	}
+	const canary = tokenCanary(process.env.TOKEN_CANARY_CONFIG, apiHost, schemaOnly);
 	const from = setting('MAIL_FROM', mailAddress);
 	const allow = (process.env.MAIL_ALLOW ?? '').split(',');
 	if (!allow.every((email) => mailAddress.test(email)))
@@ -143,6 +172,7 @@ async function main() {
 		vars: {
 			KOFRA_ENV: target,
 			PUBLIC_API_HOST: apiHost,
+			TOKEN_CANARY_ENABLED: canary ? 'true' : 'false',
 			CONSOLE_ORIGIN: consoleOrigin,
 			S3_ENDPOINT: endpoint,
 			SIGNUP_MODE: 'invite',
@@ -305,11 +335,14 @@ async function main() {
 			`release ${process.env.GITHUB_RUN_ID}`,
 			...extra
 		]);
-	if (telemetryEnabled) {
+	if (telemetryEnabled || canary) {
 		const secretDirectory = mkdtempSync(resolve(tmpdir(), 'kofra-release-'));
 		const secretFile = resolve(secretDirectory, 'secrets.json');
 		try {
-			writeConfig(secretFile, telemetrySecrets);
+			writeConfig(secretFile, {
+				...telemetrySecrets,
+				...(canary && { TOKEN_CANARY_CONFIG: canary })
+			});
 			deploy('Deploy API', apiConfig, ['--secrets-file', secretFile]);
 		} finally {
 			if (existsSync(secretFile)) unlinkSync(secretFile);

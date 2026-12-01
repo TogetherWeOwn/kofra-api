@@ -22,7 +22,8 @@ test('private deployment settings use masked GitHub secret values', () => {
 		'STORAGE_ENTRYPOINT',
 		'MAIL_FROM',
 		'COST_TELEMETRY_SCOPE',
-		'COST_TELEMETRY_ANALYTICS_TOKEN'
+		'COST_TELEMETRY_ANALYTICS_TOKEN',
+		'TOKEN_CANARY_CONFIG'
 	]) {
 		assert.ok(workflow.includes(setting + ': ${{ secrets.' + setting + ' }}'), setting);
 	}
@@ -155,6 +156,7 @@ test('production snapshots an empty database before migrating and deploys privat
 	assert.equal(api.preview_urls, false);
 	assert.deepEqual(api.routes, []);
 	assert.equal(api.vars.PUBLIC_API_HOST, '');
+	assert.equal(api.vars.TOKEN_CANARY_ENABLED, 'false');
 	assert.equal(console.workers_dev, false);
 	assert.equal(console.preview_urls, false);
 	assert.equal('routes' in console, false);
@@ -179,6 +181,45 @@ test('production snapshots an empty database before migrating and deploys privat
 		assert.equal(commands().includes(value), false);
 		assert.equal(JSON.stringify(api).includes(value), false);
 		assert.equal(JSON.stringify(console).includes(value), false);
+	}
+});
+
+test('a configured token canary is armed only on the API with a masked subject', (t) => {
+	const config = JSON.stringify({
+		workspace: `ws_${'a'.repeat(26)}`,
+		owner: `usr_${'b'.repeat(26)}`,
+		run: 'c'.repeat(32),
+		until_ms: Date.now() + 300_000
+	});
+	const { result, api, console, commands, readUploadedSecrets } = release(t, 'staging', [], {
+		PUBLIC_API_HOST: 'api-staging.kofra.app',
+		TOKEN_CANARY_CONFIG: config
+	});
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(api.vars.TOKEN_CANARY_ENABLED, 'true');
+	assert.equal(console.vars.TOKEN_CANARY_ENABLED, undefined);
+	assert.deepEqual(readUploadedSecrets(), { TOKEN_CANARY_CONFIG: config });
+	for (const output of [result.stdout, result.stderr, commands(), JSON.stringify(api)]) {
+		assert.equal(output.includes('b'.repeat(26)), false);
+	}
+});
+
+test('the release refuses an expired or incomplete token canary before deploying', (t) => {
+	for (const config of [
+		{ workspace: `ws_${'a'.repeat(26)}` },
+		{
+			workspace: `ws_${'a'.repeat(26)}`,
+			owner: `usr_${'b'.repeat(26)}`,
+			run: 'c'.repeat(32),
+			until_ms: 1
+		}
+	]) {
+		const { result } = release(t, 'staging', [], {
+			PUBLIC_API_HOST: 'api-staging.kofra.app',
+			TOKEN_CANARY_CONFIG: JSON.stringify(config)
+		});
+		assert.equal(result.status, 1);
+		assert.match(result.stderr, /Invalid setting TOKEN_CANARY_CONFIG/);
 	}
 });
 

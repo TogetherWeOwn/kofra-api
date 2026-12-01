@@ -35,6 +35,7 @@ pub mod env;
 pub mod mail;
 pub mod route;
 pub mod storage;
+mod token_canary;
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -514,4 +515,5 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     {
         worker::console_error!("cost telemetry: workspace samples unavailable");
     }
+    token_canary::scheduled(&env, &db, &s).await;
 }

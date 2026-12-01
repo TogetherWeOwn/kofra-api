@@ -31,5 +31,6 @@ pub mod router;
 pub mod scope;
 pub mod timefmt;
 pub mod token;
+pub mod token_canary;
 pub mod validate;
 pub use pipeline::{Api, Config};
