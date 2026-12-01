@@ -478,8 +478,8 @@ fn the_purge_deletes_only_what_has_expired() {
         db.exec(insert, &[format!("{table}-old").into(), Value::from(old)]);
         db.exec(insert, &[format!("{table}-new").into(), Value::from(new)]);
     }
-    let deleted = block_on(kofra_store::purge::run(&*db, T0)).unwrap();
-    assert_eq!(deleted, vec![1; 8]);
+    let counts = block_on(kofra_store::purge::run(&*db, T0)).unwrap();
+    assert_eq!(counts.deleted, vec![1; 8]);
     // The row left is the live one: its time column holds the newer value.
     let times = [
         "tat",
@@ -496,6 +496,95 @@ fn the_purge_deletes_only_what_has_expired() {
         assert_eq!(rows.len(), 1, "{table} keeps one row");
         assert_eq!(rows[0].u64("t").unwrap(), new, "{table} keeps its live row");
     }
+}
+
+#[test]
+fn the_purge_clears_old_ip_and_user_agent() {
+    const DAY: u64 = 86_400_000;
+    let db = db();
+    db.exec(
+        "INSERT INTO account_users (id, email, email_key, name, password_hash, epoch, created_at, \
+         updated_at) VALUES ('usr_p', 'p@example.com', 'p@example.com', 'P', 'h', 0, 1, 1)",
+        &[],
+    );
+    for (days, ip, agent) in [
+        (364, Some("192.0.2.1"), Some("Example/1")),
+        (365, Some("192.0.2.1"), Some("Example/1")),
+        (366, Some("192.0.2.1"), Some("Example/1")),
+        (367, None, Some("Example/1")),
+        (368, Some("192.0.2.1"), None),
+        (401, Some("192.0.2.1"), Some("Example/1")),
+    ] {
+        let at = T0 - days * DAY;
+        db.exec(
+            "INSERT INTO api_audit (id, workspace_id, created_at, actor_type, operation, \
+             dry_run, outcome, request_id, ip, user_agent) \
+             VALUES (?1, 'ws', ?2, 'user', 'example', 0, 'succeeded', 'req', ?3, ?4)",
+            &kofra_store::params![format!("aud_{days}"), at, ip, agent],
+        );
+        db.exec(
+            "INSERT INTO account_security_events (id, user_id, kind, at, ip, user_agent) \
+             VALUES (?1, 'usr_p', 'sign_in', ?2, ?3, ?4)",
+            &kofra_store::params![format!("sev_{days}"), at, ip, agent.unwrap_or("")],
+        );
+    }
+
+    let counts = block_on(kofra_store::purge::run(&*db, T0)).unwrap();
+    assert_eq!(counts.api_audit_redacted, 4);
+    assert_eq!(counts.account_security_events_redacted, 3);
+    for (sql, blank_agent, days) in [
+        (
+            "SELECT id, ip, user_agent FROM api_audit ORDER BY id",
+            None,
+            &[364, 365, 366, 367, 368, 401][..],
+        ),
+        (
+            "SELECT id, ip, user_agent FROM account_security_events ORDER BY id",
+            Some(""),
+            &[364, 365, 366, 367, 368][..],
+        ),
+    ] {
+        let rows = db.rows(sql, &[]);
+        assert_eq!(rows.len(), days.len());
+        for (row, day) in rows.iter().zip(days) {
+            assert!(row.text("id").unwrap().ends_with(&day.to_string()));
+            let (ip, agent) = if *day <= 365 {
+                (Some("192.0.2.1"), Some("Example/1"))
+            } else {
+                (None, blank_agent)
+            };
+            assert_eq!(row.opt_text("ip").unwrap().as_deref(), ip);
+            assert_eq!(row.opt_text("user_agent").unwrap().as_deref(), agent);
+        }
+    }
+
+    let repeated = block_on(kofra_store::purge::run(&*db, T0)).unwrap();
+    assert_eq!(repeated.deleted, vec![0; 8]);
+    assert_eq!(repeated.api_audit_redacted, 0);
+    assert_eq!(repeated.account_security_events_redacted, 0);
+}
+
+#[test]
+fn the_purge_clears_the_oldest_audit_rows_in_bounded_batches() {
+    let db = db();
+    let old = T0 - 366 * 86_400_000;
+    db.exec(
+        "WITH RECURSIVE items(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM items WHERE n < 1000) \
+         INSERT INTO api_audit (id, workspace_id, created_at, actor_type, operation, \
+         dry_run, outcome, request_id, ip) \
+         SELECT 'aud_' || n, 'ws', ?1 - n, 'user', 'example', 0, 'succeeded', 'req', '192.0.2.1' \
+         FROM items",
+        &kofra_store::params![old],
+    );
+
+    let first = block_on(kofra_store::purge::run(&*db, T0)).unwrap();
+    assert_eq!(first.api_audit_redacted, 1_000);
+    let remaining = db.rows("SELECT id FROM api_audit WHERE ip IS NOT NULL", &[]);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].text("id").unwrap(), "aud_0");
+
+    let second = block_on(kofra_store::purge::run(&*db, T0)).unwrap();
+    assert_eq!(second.api_audit_redacted, 1);
 }
 
 /// Records every statement it runs, for query-plan checks.

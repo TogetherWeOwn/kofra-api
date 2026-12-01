@@ -566,7 +566,8 @@ async fn answer(
 /// Every minute: delete expired outbox mail (it holds working links) and
 /// retry workspaces still setting up. In the run scheduled for the first
 /// minute of each hour (the event's own scheduled time, so a late start
-/// still counts): delete every other expired row ([`kofra_store::purge`]).
+/// still counts): delete expired rows and clear old client data
+/// ([`kofra_store::purge`]).
 /// Retention cutoffs use the clock.
 #[event(scheduled)]
 async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
@@ -603,7 +604,12 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     }
     if scheduled_at % 3_600_000 < 60_000 {
         match kofra_store::purge::run(&*db, now).await {
-            Ok(n) => worker::console_log!("cron: purge deleted {:?}", n),
+            Ok(counts) => worker::console_log!(
+                "cron: purge deleted {:?}, redacted api_audit={} account_security_events={}",
+                counts.deleted,
+                counts.api_audit_redacted,
+                counts.account_security_events_redacted
+            ),
             Err(_) => worker::console_error!("cron: purge failed"),
         }
     }
