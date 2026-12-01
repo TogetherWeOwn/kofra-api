@@ -256,25 +256,27 @@ test('the account interface does not exist on the public entry point', async () 
 
 test('the operator interface needs its token and exists only on the public entry point', async () => {
 	const path = '/public/operator/v1/invites';
+	// Without a configured token (a deployed copy with the interface off)
+	// every caller gets 404; with one, every caller without it gets 401.
+	const refused = OPERATOR_TOKEN ? 401 : 404;
 	const none = await call('POST', path, { body: { smoke: true } });
-	assert.equal(none.status, 401);
-	assert.equal(none.json.code, 'unauthenticated');
+	assert.equal(none.status, refused);
 	assert.equal(none.headers.get('Cache-Control'), 'no-store');
 	const wrong = await call('POST', path, {
 		token: randomBytes(32).toString('base64url'),
 		body: { smoke: true }
 	});
-	assert.equal(wrong.status, 401);
-	assert.equal(wrong.json.code, 'unauthenticated');
+	assert.equal(wrong.status, refused);
 	// A console session assertion is not the operator's token.
 	const forged = await call('POST', path, {
 		token: assertion('ws_x', 'usr_x', 'ses_x'),
 		body: { smoke: true }
 	});
-	assert.equal(forged.status, 401);
+	assert.equal(forged.status, refused);
+	if (OPERATOR_TOKEN) assert.equal(none.json.code, 'unauthenticated');
 	// The console binding has no operator interface at all.
 	const console = await call('POST', '/operator/v1/invites', {
-		token: OPERATOR_TOKEN,
+		token: OPERATOR_TOKEN ?? randomBytes(32).toString('base64url'),
 		body: { smoke: true }
 	});
 	assert.equal(console.status, 404);
@@ -344,6 +346,9 @@ test(
 			session = r.json.session.token;
 			me = (await call('POST', '/account/v1/session/resolve', { session })).json;
 			assert.equal(me.needs, 'workspace', 'verified: no address check is asked for');
+			// A deployed copy may provision a real storage tenant, which this
+			// run's clean-up cannot close: workspaces are made locally only.
+			if (EXTERNAL) return;
 			const ws = await call('POST', '/account/v1/workspaces', {
 				session,
 				body: { name: 'Release smoke' }
@@ -360,6 +365,7 @@ test(
 			await new Promise((r) => setTimeout(r, 500));
 			const outbox = await fetch(`${BASE}/__test/outbox?to=${encodeURIComponent(email)}`);
 			assert.equal(outbox.status, 404, 'nothing kept for the fixture');
+			if (EXTERNAL) return;
 			const cs = assertion(me.workspaces[0].id, me.user.id, me.session.id);
 			const upload = await call('POST', '/v1/keys', {
 				token: cs,

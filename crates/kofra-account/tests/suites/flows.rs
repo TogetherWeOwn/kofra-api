@@ -2403,7 +2403,7 @@ fn only_a_smoke_invite_creates_a_fixture() {
 }
 
 #[test]
-fn a_pending_email_change_link_cannot_move_an_account_into_the_fixture_domain() {
+fn a_pending_email_change_link_cannot_move_an_account_into_or_out_of_the_fixture_domain() {
     let h = Harness::new(SignupMode::Invite);
     let s = h.signed_up("ada");
     let user = h.call("POST", "session/resolve", Some(&s), None).body["user"]["id"]
@@ -2430,6 +2430,45 @@ fn a_pending_email_change_link_cannot_move_an_account_into_the_fixture_domain() 
     assert_eq!(v.code(), "token_invalid");
     let r = h.call("POST", "session/resolve", Some(&s), None);
     assert_eq!(r.body["user"]["email"], addr("ada"));
+
+    // Nor out of it: a fixture keeps its address.
+    let fixture = fixture_addr("smoke-out");
+    let inv = h.invite(&fixture);
+    let up = h.call(
+        "POST",
+        "signup",
+        None,
+        Some(json!({"invite": inv, "email": fixture, "name": "Smoke", "password": PW})),
+    );
+    assert_eq!(up.status, 202, "{}", up.body);
+    let fs = h.login(&fixture);
+    let fid = h.call("POST", "session/resolve", Some(&fs), None).body["user"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fstored = pollster::block_on(h.ports().store.user(&fid))
+        .unwrap()
+        .unwrap();
+    let (token, hash) = crypto::new_token([10; 32]);
+    pollster::block_on(
+        h.ports()
+            .store
+            .insert_email_token(&kofra_account::model::EmailToken {
+                token_hash: hash,
+                purpose: Purpose::EmailChange,
+                user_id: fid.clone(),
+                email: addr("smoke-out"),
+                epoch: fstored.epoch,
+                created_at: T0,
+                expires_at: T0 + 60 * MINUTE,
+                used_at: None,
+            }),
+    )
+    .unwrap();
+    let v = h.call("POST", "email/verify", None, Some(json!({"token": token})));
+    assert_eq!(v.code(), "token_invalid");
+    let r = h.call("POST", "session/resolve", Some(&fs), None);
+    assert_eq!(r.body["user"]["email"], fixture);
 }
 
 #[test]

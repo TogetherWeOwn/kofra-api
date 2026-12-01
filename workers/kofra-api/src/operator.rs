@@ -148,8 +148,13 @@ pub fn plan(
     body: &[u8],
     generated: impl FnOnce() -> String,
 ) -> std::result::Result<MintPlan, &'static str> {
-    let b: MintBody = serde_json::from_slice(body)
-        .map_err(|_| "The body is a JSON object with `email`, `smoke` and `ttl_minutes` only.")?;
+    const SHAPE: &str = "The body is a JSON object with `email`, `smoke` and `ttl_minutes` only.";
+    // An object only: serde would also read a positional array into the struct.
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| SHAPE)?;
+    if !value.is_object() {
+        return Err(SHAPE);
+    }
+    let b: MintBody = serde_json::from_value(value).map_err(|_| SHAPE)?;
     let (minutes, default) = if b.smoke {
         (5..=24 * 60, 60)
     } else {
@@ -379,6 +384,8 @@ mod tests {
             br#"{"smoke": true, "role": "admin"}"#,
             br#"{"smoke": "yes"}"#,
             b"[]",
+            br#"["smoke-1@fixtures.kofra.invalid", true, 60]"#,
+            br#"[null, true]"#,
         ] {
             assert!(
                 plan(bad, named).is_err(),
