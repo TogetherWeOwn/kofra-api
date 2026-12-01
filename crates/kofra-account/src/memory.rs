@@ -27,6 +27,7 @@ type RecoveryRow = (String, [u8; 32], Option<u64>);
 #[derive(Default)]
 pub struct MemoryStore {
     users: RefCell<Vec<UserRecord>>,
+    legal_versions: RefCell<HashMap<String, String>>,
     sessions: RefCell<Vec<SessionRecord>>,
     email_tokens: RefCell<Vec<EmailToken>>,
     invites: RefCell<Vec<InviteRecord>>,
@@ -55,6 +56,11 @@ pub struct MemoryStore {
 }
 
 impl MemoryStore {
+    /// The version accepted when the user signed up, if recorded.
+    pub fn legal_version(&self, user_id: &str) -> Option<String> {
+        self.legal_versions.borrow().get(user_id).cloned()
+    }
+
     fn check(&self) -> PortResult<()> {
         match self.fail.get() {
             Some(e) => Err(e),
@@ -155,6 +161,7 @@ impl Store for MemoryStore {
         user: &UserRecord,
         invite: Option<&[u8; 32]>,
         now_ms: u64,
+        legal_version: Option<&str>,
     ) -> PortResult<InsertUser> {
         self.check()?;
         let mut users = self.users.borrow_mut();
@@ -172,6 +179,11 @@ impl Store for MemoryStore {
             i.used_at = Some(now_ms);
         }
         users.push(user.clone());
+        if let Some(version) = legal_version {
+            self.legal_versions
+                .borrow_mut()
+                .insert(user.id.clone(), version.to_owned());
+        }
         Ok(InsertUser::Created)
     }
 

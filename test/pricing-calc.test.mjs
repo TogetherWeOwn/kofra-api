@@ -155,6 +155,7 @@ test('billing release refuses to start with unmeasured or below-floor inputs', (
 		KOFRA_BILLING_CATALOG: rawCatalog,
 		SELLER_LEGAL_NAME: 'Test Seller',
 		SELLER_ADDRESS: 'Test Address',
+		SELLER_JURISDICTION: 'Fixture Jurisdiction',
 		SUPPORT_EMAIL: `operator${'@'}example.com`,
 		BACKUP_PURGE_DAYS: '30',
 		...costs

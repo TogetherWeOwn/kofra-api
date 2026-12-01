@@ -86,7 +86,7 @@ interface SecurityEvent { at: string; kind: string; user_agent: string; country:
 
 | Method and path | Session | Body | Answer |
 |---|---|---|---|
-| `POST /account/v1/signup` | none | `{ invite?: string, email, name, password }` | `202 { "state": "verify_email" }` whether or not the address had an account |
+| `POST /account/v1/signup` | none | `{ invite?: string, email, name, password, legal_version?: string }` | `202 { "state": "verify_email" }` whether or not the address had an account |
 | `POST /account/v1/email/resend` | none | `{ email }` | `202 {}` always |
 | `POST /account/v1/email/verify` | none | `{ token, password? }` (`password` is required for a sign-up link: the person who confirms must know the account's password) | `200 { "state": "verified", "what": "address" \| "email_changed" }`. A link never signs anyone in: after a sign-up link, send the person to sign in. The first confirmation ends every session of the account and voids the other confirmation links. A wrong or missing password answers `invalid_credentials` and leaves the link usable. |
 | `POST /account/v1/login/password` | none | `{ email, password }` | `200 SignInAnswer` |
@@ -110,6 +110,9 @@ interface SecurityEvent { at: string; kind: string; user_agent: string; country:
 | `POST /account/v1/recovery-codes` | full, fresh step | none | `200 { "recovery_codes": string[] }` |
 | `POST /account/v1/workspaces` | full, verified | `{ name }` | `201 WorkspaceSummary` |
 | `GET /account/v1/security-log` | full | | `200 { data: SecurityEvent[] }` (newest first, at most 50) |
+
+Send `legal_version` as a YYYY-MM-DD date when the published documents were shown at sign-up. The
+first successful account creation records the date. Existing private invitations can omit it.
 
 ### Passkeys
 

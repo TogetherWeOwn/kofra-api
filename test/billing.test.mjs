@@ -1,15 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
 	approvedCatalog,
 	billingConfig,
 	billingMigrations,
 	legalConfig,
+	sellerSettings,
 	migrationName
 } from '../tools/release/billing.mjs';
 
+const jurisdiction = { SELLER_JURISDICTION: 'Fixture Jurisdiction' };
 const legal = {
 	SELLER_LEGAL_NAME: 'Test Seller',
 	SELLER_ADDRESS: 'Temporary Fixture Address',
@@ -29,7 +33,7 @@ test('billing release configuration is default off and disallows a production sw
 		secrets: {}
 	});
 	assert.throws(
-		() => billingConfig('production', { BILLING_ENABLED: 'true', ...legal }),
+		() => billingConfig('production', { BILLING_ENABLED: 'true', ...legal, ...jurisdiction }),
 		/restricted to staging/
 	);
 	assert.throws(
@@ -54,18 +58,46 @@ test('billing requires each seller detail and a verified positive backup purge w
 	);
 	assert.throws(() => legalConfig({ ...legal, BACKUP_PURGE_DAYS: 'unknown' }), /BACKUP_PURGE_DAYS/);
 	assert.throws(
-		() => billingConfig('staging', { ...legal, BILLING_ENABLED: 'true' }),
+		() => billingConfig('staging', { ...legal, ...jurisdiction, BILLING_ENABLED: 'true' }),
 		/STORAGE_SERVICE/
 	);
 	assert.throws(
 		() =>
 			billingConfig('staging', {
 				...legal,
+				...jurisdiction,
 				BILLING_ENABLED: 'true',
 				STORAGE_SERVICE: 'fixture',
 				BILLING_METER_EVENTS_ENABLED: 'true'
 			}),
 		/invoice hold/
+	);
+});
+
+test('billing uses the shared public support address while keeping the seller facts required', (t) => {
+	const dir = mkdtempSync(join(tmpdir(), 'kofra-seller-'));
+	t.after(() => rmSync(dir, { recursive: true }));
+	writeFileSync(
+		join(dir, 'seller-defaults.json'),
+		JSON.stringify({ SUPPORT_EMAIL: legal.SUPPORT_EMAIL })
+	);
+	assert.equal(sellerSettings({ SUPPORT_EMAIL: '' }, dir).SUPPORT_EMAIL, legal.SUPPORT_EMAIL);
+	assert.equal(
+		sellerSettings({ SUPPORT_EMAIL: 'help@example.com' }, dir).SUPPORT_EMAIL,
+		'help@example.com'
+	);
+	assert.throws(
+		() => billingConfig('staging', { ...legal, BILLING_ENABLED: 'true' }, dir),
+		/SELLER_JURISDICTION/
+	);
+	assert.throws(
+		() =>
+			billingConfig(
+				'staging',
+				{ SELLER_JURISDICTION: 'Fixture Jurisdiction', BILLING_ENABLED: 'true' },
+				dir
+			),
+		/SELLER_LEGAL_NAME/
 	);
 });
 

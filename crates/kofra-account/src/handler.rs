@@ -161,6 +161,7 @@ fn no_body(req: &Request) -> Result<(), AccountError> {
 #[serde(deny_unknown_fields)]
 struct Signup {
     invite: Option<String>,
+    legal_version: Option<String>,
     email: String,
     name: String,
     password: String,
@@ -330,8 +331,15 @@ async fn route<P: Ports>(acc: &Accounts<P>, req: &Request) -> Result<Response, A
     match (req.method.as_str(), segments.as_slice()) {
         ("POST", ["signup"]) => {
             let b: Signup = body(req)?;
-            acc.signup(b.invite.as_deref(), &b.email, &b.name, &b.password, &c)
-                .await?;
+            acc.signup(
+                b.invite.as_deref(),
+                &b.email,
+                &b.name,
+                &b.password,
+                b.legal_version.as_deref(),
+                &c,
+            )
+            .await?;
             Ok(Response::json(202, &json!({ "state": "verify_email" })))
         }
         ("POST", ["email", "resend"]) => {

@@ -72,6 +72,12 @@ function release(
 	const wrangler = 'workers/kofra-api/node_modules/.bin/wrangler';
 	mkdirSync(join(dir, 'migrations'), { recursive: true });
 	mkdirSync(join(dir, 'migrations/pending/cost-telemetry'), { recursive: true });
+	mkdirSync(join(dir, 'migrations/pending/signup-legal'), { recursive: true });
+	writeFileSync(
+		join(dir, 'migrations/pending/signup-legal/0008_signup_legal_version.sql'),
+		'-- fixture\n'
+	);
+
 	mkdirSync(join(dir, 'release-bundle/api'), { recursive: true });
 	mkdirSync(join(dir, 'release-bundle/console/worker'), { recursive: true });
 	mkdirSync(join(dir, 'workers/kofra-api/node_modules/.bin'), { recursive: true });
@@ -109,6 +115,8 @@ function release(
           throw new Error('Canary readback did not use the deployed fingerprint');
         return Response.json({ success: true, result: [{ success: true, results: ${JSON.stringify(canaryRows)} }] });
       }
+      if (sql.includes('pragma_table_info'))
+        return Response.json({ success: true, result: [{ success: true, results: existsSync('signup-legal-applied') ? [{ name: 'legal_version' }] : [] }] });
       const results = sql.includes('sqlite_schema')
         ? ${JSON.stringify(schema)}
         : [{ name: '0001_fixture.sql' }];
@@ -124,6 +132,10 @@ printf '%s\\n' "$*" >> commands
 if [ "$1 $2 $3" = 'd1 migrations apply' ] && case "$*" in *wrangler.telemetry-schema.json*) true;; *) false;; esac; then
   touch telemetry-applied
 fi
+if [ "$1 $2 $3" = 'd1 migrations apply' ] && case "$*" in *wrangler.signup-legal-schema.json*) true;; *) false;; esac; then
+  touch signup-legal-applied
+fi
+
 if [ "$1" = deploy ] && [ "$5" = --secrets-file ]; then
   test "$6" = /dev/stdin || exit 1
   cat "$6" > uploaded-secrets
@@ -214,7 +226,10 @@ test('only the console receives the Web Analytics token', (t) => {
 test('production snapshots an empty database before migrating and deploys private bindings', (t) => {
 	const { result, commands, api, console } = release(t, 'production', []);
 	assert.equal(result.status, 0, result.stderr);
-	assert.match(commands(), /^d1 time-travel info[^\n]*\nd1 migrations apply[^\n]*\ndeploy/m);
+	assert.match(
+		commands(),
+		/^d1 time-travel info[^\n]*\nd1 migrations apply[^\n]*(?:\nd1 migrations apply[^\n]*)?\ndeploy/m
+	);
 	assert.equal(api.workers_dev, false);
 	assert.equal(api.preview_urls, false);
 	assert.deepEqual(api.routes, []);
@@ -235,7 +250,9 @@ test('production snapshots an empty database before migrating and deploys privat
 		{ binding: 'STORAGE_MGMT', service: 'test-storage', entrypoint: 'Management' }
 	]);
 	assert.deepEqual(
-		console.services.map(({ entrypoint }) => entrypoint),
+		console.services
+			.filter(({ binding }) => binding !== 'LEGAL_SITE')
+			.map(({ entrypoint }) => entrypoint),
 		['Console', 'Console']
 	);
 	assert.match(commands(), /secret put STORAGE_MGMT_TOKEN --config /);
@@ -430,7 +447,9 @@ test('a configured public hostname reaches only the default API entry point', (t
 		assert.equal(api.vars.PUBLIC_API_HOST, hostname);
 		assert.equal('routes' in console, false);
 		assert.deepEqual(
-			console.services.map(({ entrypoint }) => entrypoint),
+			console.services
+				.filter(({ binding }) => binding !== 'LEGAL_SITE')
+				.map(({ entrypoint }) => entrypoint),
 			['Console', 'Console']
 		);
 	}
@@ -539,4 +558,29 @@ test('the operator token hash is uploaded as a secret and checked', (t) => {
 		assert.equal(refused.result.status, 1);
 		assert.match(refused.result.stderr, /Invalid setting OPERATOR_TOKEN_SHA256/);
 	}
+});
+
+test('sign-up release binds the site and reports whether the acceptance schema exists', (t) => {
+	const stage = release(t, 'staging', []);
+	assert.equal(stage.result.status, 0, stage.result.stderr);
+	assert.equal(stage.console.vars.SIGNUP_LEGAL_READY, 'true');
+	assert.ok(
+		stage.console.services.some(
+			(service) => service.binding === 'LEGAL_SITE' && service.service === 'kofra-site-staging'
+		)
+	);
+
+	const prod = release(t, 'production', [{ name: 'account_users' }]);
+	assert.equal(prod.result.status, 0, prod.result.stderr);
+	assert.equal(prod.console.vars.SIGNUP_LEGAL_READY, 'false');
+	assert.doesNotMatch(prod.commands(), /wrangler.signup-legal-schema/);
+});
+
+test('schema-only production release applies sign-up acceptance without deploying a Worker', (t) => {
+	const prod = release(t, 'production', [{ name: 'account_users' }], {
+		SIGNUP_LEGAL_SCHEMA: 'true'
+	});
+	assert.equal(prod.result.status, 0, prod.result.stderr);
+	assert.match(prod.commands(), /wrangler.signup-legal-schema/);
+	assert.doesNotMatch(prod.commands(), /^deploy /m);
 });
