@@ -207,7 +207,8 @@ test('production snapshots an empty database before migrating and deploys privat
 	assert.equal(api.vars.TOKEN_CANARY_ENABLED, 'false');
 	assert.equal(console.workers_dev, false);
 	assert.equal(console.preview_urls, false);
-	assert.deepEqual(console.observability, { enabled: false });
+	assert.deepEqual(api.observability, { enabled: false, redact_query_string: true });
+	assert.deepEqual(console.observability, { enabled: false, redact_query_string: true });
 	assert.equal('routes' in console, false);
 	assert.deepEqual(api.services, [
 		{ binding: 'STORAGE_MGMT', service: 'test-storage', entrypoint: 'Management' }
@@ -241,9 +242,14 @@ test('release keeps API error logs unsampled and uses the bundled console observ
 		logs: { enabled: true, invocation_logs: true },
 		traces: { enabled: true }
 	};
-	const { result, api, console } = release(t, 'production', [], {}, false, {
-		consoleObservability
-	});
+	const { result, api, console } = release(
+		t,
+		'production',
+		[],
+		{ WORKERS_OBSERVABILITY_ENABLED: 'true' },
+		false,
+		{ consoleObservability }
+	);
 	assert.equal(result.status, 0, result.stderr);
 	assert.deepEqual(api.observability, {
 		enabled: true,
@@ -252,6 +258,19 @@ test('release keeps API error logs unsampled and uses the bundled console observ
 		traces: { enabled: true, head_sampling_rate: 0.25 }
 	});
 	assert.deepEqual(console.observability, consoleObservability);
+});
+
+test('release leaves observability off on a console artifact without URL redaction', (t) => {
+	const { result, console } = release(
+		t,
+		'staging',
+		[],
+		{ WORKERS_OBSERVABILITY_ENABLED: 'true' },
+		false,
+		{ consoleObservability: { enabled: true } }
+	);
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(console.observability, { enabled: false, redact_query_string: true });
 });
 
 test('a configured token canary is armed only on the API with a masked subject', (t) => {
