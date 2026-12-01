@@ -123,6 +123,8 @@ pub struct Settings {
     pub mail: MailSettings,
     /// Run the breached-password check (off only in local tests).
     pub breach_check: bool,
+    /// One empty release fixture that cannot get writable S3 credentials.
+    pub smoke_workspace: Option<String>,
     /// The storage plane.
     pub storage: StorageSetting,
 }
@@ -319,6 +321,13 @@ impl Settings {
         if account_secret == cursor_key || console_key == cursor_key {
             return Err(BadSetting("CURSOR_KEY"));
         }
+        let smoke_workspace = get("CONSOLE_SMOKE_WORKSPACE");
+        if smoke_workspace
+            .as_deref()
+            .is_some_and(|id| !kofra_api_core::ids::is_id(id, "ws"))
+        {
+            return Err(BadSetting("CONSOLE_SMOKE_WORKSPACE"));
+        }
         Ok(Self {
             deployment,
             console_origin,
@@ -336,6 +345,7 @@ impl Settings {
                 reply_to,
             },
             breach_check,
+            smoke_workspace,
             storage,
         })
     }
@@ -413,6 +423,19 @@ mod tests {
         assert_eq!(s.api().console_key, Some([0x22; 32]));
         // Debug never shows a key.
         assert!(!format!("{s:?}").contains("11111111"));
+    }
+
+    #[test]
+    fn smoke_workspace_is_optional_validated_and_hidden_from_debug() {
+        let mut m = base();
+        let fixture = kofra_api_core::ids::make("ws", 1, [1; 10]);
+        assert!(parse(&m).unwrap().smoke_workspace.is_none());
+        m.insert("CONSOLE_SMOKE_WORKSPACE", fixture.clone());
+        let settings = parse(&m).unwrap();
+        assert_eq!(settings.smoke_workspace.as_deref(), Some(fixture.as_str()));
+        assert!(!format!("{settings:?}").contains(&fixture));
+        m.insert("CONSOLE_SMOKE_WORKSPACE", "invalid".to_owned());
+        assert_eq!(parse(&m).err(), Some(BadSetting("CONSOLE_SMOKE_WORKSPACE")));
     }
 
     #[test]

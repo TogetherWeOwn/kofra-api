@@ -47,6 +47,18 @@ Conventions (all in the contract's `info.description`): bearer API tokens with s
 every write, `dry_run=true` on every delete, `Kofra-Request-Id` and `RateLimit` headers on every response,
 unknown request fields refused.
 
+## Signed-in release checks
+
+Use a new, empty workspace with an active synthetic Owner and no storage keys or billing account.
+Set `CONSOLE_SMOKE_WORKSPACE` to its ID in the protected release environment's secrets. The API
+refuses new or widened upload keys for that workspace, keeping its storage at zero bytes while the
+console still reads real storage. Keep this setting enabled for the lifetime of the fixture.
+
+Store the fixture sign-in credentials and the console's dedicated Access service token in the same
+protected environment. After verifying the fixture, set `CONSOLE_SMOKE_REQUIRED=true` there. The
+optional one-shot `TOKEN_CANARY_CONFIG` must target that workspace and uses a short-lived read-only
+API token to verify storage access and revocation.
+
 ## Working on it
 
 ```sh

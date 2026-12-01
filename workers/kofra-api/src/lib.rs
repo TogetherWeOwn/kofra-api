@@ -77,6 +77,7 @@ pub struct ApiPorts {
     audit: SqlAudit<Rc<D1Db>>,
     rate: SqlRate<Rc<D1Db>>,
     billing: Option<(Rc<D1Db>, Env)>,
+    smoke_workspace: Option<String>,
     storage: StoragePlane,
     env: WorkerEnv,
 }
@@ -104,6 +105,10 @@ impl kofra_api_core::ports::Ports for ApiPorts {
         &self.storage
     }
     async fn check_storage_write(&self, workspace: &str) -> std::result::Result<(), Problem> {
+        if self.smoke_workspace.as_deref() == Some(workspace) {
+            return Err(Problem::new("account_read_only")
+                .detail("The release smoke workspace cannot issue upload keys."));
+        }
         match &self.billing {
             Some((db, env)) => billing::check_storage_write(env, &**db, workspace).await,
             None => Ok(()),
@@ -236,6 +241,7 @@ fn api(db: &Rc<D1Db>, s: &Settings, storage: StoragePlane, env: &Env) -> Api<Api
             audit: SqlAudit::new(Rc::clone(db)),
             rate: SqlRate::new(Rc::clone(db)),
             billing: billing::enabled(env).then(|| (Rc::clone(db), env.clone())),
+            smoke_workspace: s.smoke_workspace.clone(),
             storage,
             env: WorkerEnv,
         },
@@ -536,6 +542,12 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     if let Some((host, config)) = token_canary_settings(&env)
         && let Some(storage) = storage_plane(&s, &env)
     {
-        token_canary::scheduled(&api(&db, &s, storage, &env), host, &config).await;
+        token_canary::scheduled(
+            &api(&db, &s, storage, &env),
+            host,
+            &config,
+            s.smoke_workspace.as_deref(),
+        )
+        .await;
     }
 }

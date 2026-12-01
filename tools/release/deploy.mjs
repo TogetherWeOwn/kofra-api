@@ -1,15 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import {
-	existsSync,
-	mkdtempSync,
-	readFileSync,
-	readdirSync,
-	rmdirSync,
-	unlinkSync,
-	writeFileSync
-} from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseScope } from '../../workers/kofra-api/cost-telemetry/analytics.mjs';
 import { billingConfig, billingMigrations, migrationName } from './billing.mjs';
@@ -62,6 +53,7 @@ const mailAddress = /^[^\s<>,@]+@[^\s<>,@]+$/;
 const telemetryMigration = '0007_cost_telemetry.sql';
 const telemetryMigrations = resolve('migrations/pending/cost-telemetry');
 const canaryGraceMs = 150_000;
+const smokeWorkspaceId = /^ws_[0-9abcdefghjkmnpqrstvwxyz]{26}$/;
 
 async function main() {
 	if (!production && target !== 'staging') throw new ReleaseError('Invalid deployment environment');
@@ -91,6 +83,16 @@ async function main() {
 		throw new ReleaseError('PUBLIC_API_HOST must be a dedicated hostname');
 	}
 	const canary = tokenCanary(process.env.TOKEN_CANARY_CONFIG, apiHost, schemaOnly);
+	const smokeWorkspace = process.env.CONSOLE_SMOKE_WORKSPACE;
+	if (smokeWorkspace && !smokeWorkspaceId.test(smokeWorkspace)) {
+		throw new ReleaseError('Invalid setting CONSOLE_SMOKE_WORKSPACE');
+	}
+	if (!schemaOnly && process.env.CONSOLE_SMOKE_REQUIRED === 'true' && !smokeWorkspace) {
+		throw new ReleaseError('The required console smoke workspace is not configured');
+	}
+	if (canary && canary.workspace !== smokeWorkspace) {
+		throw new ReleaseError('The token canary must target the configured console smoke workspace');
+	}
 	const from = setting('MAIL_FROM', mailAddress);
 	const allow = (process.env.MAIL_ALLOW ?? '').split(',');
 	if (!allow.every((email) => mailAddress.test(email)))
@@ -230,7 +232,13 @@ async function main() {
 	function run(label, config, args, input) {
 		// Wrangler may print environment-specific binding values even on success.
 		// The public workflow records only the result of each named operation.
-		const result = spawnSync(wrangler, [...args, '--config', config], {
+		const command = [wrangler, ...args, '--config', config];
+		// Use a POSIX pipe for Wrangler's /dev/stdin reader. Node's spawn input
+		// is a socket, which cannot be reopened as a file on Linux.
+		const [program, ...parameters] = args.includes('--secrets-file')
+			? ['bash', '-o', 'pipefail', '-c', 'cat | "$@"', '--', ...command]
+			: command;
+		const result = spawnSync(program, parameters, {
 			env: childEnv,
 			input,
 			encoding: 'utf8',
@@ -337,31 +345,32 @@ async function main() {
 		if (previous.length !== 0) throw new ReleaseError('Token canary run has already been used');
 	}
 
-	const deploy = (label, config, extra = []) =>
-		run(label, config, [
-			'deploy',
-			'--x-provision=false',
-			'--message',
-			`release ${process.env.GITHUB_RUN_ID}`,
-			...extra
-		]);
+	const deploy = (label, config, secrets) =>
+		run(
+			label,
+			config,
+			[
+				'deploy',
+				'--x-provision=false',
+				'--message',
+				`release ${process.env.GITHUB_RUN_ID}`,
+				...(secrets ? ['--secrets-file', '/dev/stdin'] : [])
+			],
+			secrets
+		);
 	if (canary && canary.until_ms - Date.now() < canaryGraceMs) {
 		throw new ReleaseError('Too little time remains in the token canary window');
 	}
-	if (telemetryEnabled || canary) {
-		const secretDirectory = mkdtempSync(resolve(tmpdir(), 'kofra-release-'));
-		const secretFile = resolve(secretDirectory, 'secrets.json');
-		try {
-			writeConfig(secretFile, {
-				...telemetrySecrets,
-				...(canary && { TOKEN_CANARY_CONFIG: JSON.stringify(canary) })
-			});
-			deploy('Deploy API', apiConfig, ['--secrets-file', secretFile]);
-		} finally {
-			if (existsSync(secretFile)) unlinkSync(secretFile);
-			rmdirSync(secretDirectory);
-		}
-	} else deploy('Deploy API', apiConfig);
+	const uploadSecrets = {
+		...telemetrySecrets,
+		...(smokeWorkspace && { CONSOLE_SMOKE_WORKSPACE: smokeWorkspace }),
+		...(canary && { TOKEN_CANARY_CONFIG: JSON.stringify(canary) })
+	};
+	deploy(
+		'Deploy API',
+		apiConfig,
+		Object.keys(uploadSecrets).length ? JSON.stringify(uploadSecrets) : undefined
+	);
 	const canaryReadAt = Date.now() + canaryGraceMs;
 	for (const [name, value] of Object.entries(apiSecrets))
 		run(`Set API secret ${name}`, apiConfig, ['secret', 'put', name], value);
