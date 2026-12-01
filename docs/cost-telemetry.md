@@ -110,8 +110,12 @@ Supply the catalog and cost inputs as JSON files using the same fields as the bi
 column. The list is input text, so a private scenario can add market benchmarks. The example catalog is
 for diagnostics. The release requires an approved catalog supplied separately.
 
-The margin model assigns the full `COST_FIXED_MONTHLY_USD` to a quote. It adds monthly
-variable cost and the full included-download allowance at the configured unit cost.
+The margin model gives each quote a share of `COST_FIXED_MONTHLY_USD` in proportion to its
+TB out of `COST_PORTFOLIO_TB`, the stored portfolio size from the latest ledger reading. A
+quote never bears more than the whole fixed cost. The model adds monthly variable cost and
+the full included-download allowance. Each downloaded GB costs `COST_DOWNLOAD_PER_GB_USD`
+plus the measured Worker GET cost, `COST_WORKER_GET_PER_GB_USD`. The overage floor uses the
+same per-GB total.
 It includes one ingest per modeled TB in the prepaid first term and each PAYG month.
 PAYG validation checks the point where the monthly minimum meets metered pricing, and
 the marginal unit rate. Prepaid validation checks both the first payment and renewal

@@ -19,12 +19,15 @@ const dollars = (value) => `$${value.toFixed(2)}`;
 console.log(`Margin floor: ${costs.MARGIN_FLOOR_PCT}%`);
 if (costs.COST_FIXED_MONTHLY_USD !== null)
 	console.log(`Fixed cost: $${costs.COST_FIXED_MONTHLY_USD}/month`);
+if (costs.COST_PORTFOLIO_TB !== null) console.log(`Portfolio: ${costs.COST_PORTFOLIO_TB} TB`);
+else console.log('portfolio size unmeasured');
 if (costs.COST_VAR_PER_TB_MONTH_USD !== null)
 	console.log(`Variable cost: $${costs.COST_VAR_PER_TB_MONTH_USD}/TB-month`);
 if (costs.COST_DOWNLOAD_PER_GB_USD === null) console.log('download cost unmeasured');
+if (costs.COST_WORKER_GET_PER_GB_USD === null) console.log('Worker GET cost unmeasured');
 if (costs.COST_INGEST_PER_TB_USD === null) console.log('ingest cost unmeasured');
 console.log(
-	'Each row bears the fixed monthly cost. Capacity examples scale the catalog’s per-TB price.'
+	'Each row bears its TB share of the fixed monthly cost across the portfolio, up to the whole cost. Capacity examples scale the catalog’s per-TB price.'
 );
 console.log(
 	`| Plan | TB | Months | Charge | Price | Cost | Margin | Floor | Competitor list prices as of ${checkedOn} (USD/TB-month) |`

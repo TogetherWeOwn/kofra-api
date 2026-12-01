@@ -1,8 +1,10 @@
 export const COST_SETTINGS = [
 	'COST_FIXED_MONTHLY_USD',
+	'COST_PORTFOLIO_TB',
 	'COST_VAR_PER_TB_MONTH_USD',
 	'COST_INGEST_PER_TB_USD',
-	'COST_DOWNLOAD_PER_GB_USD'
+	'COST_DOWNLOAD_PER_GB_USD',
+	'COST_WORKER_GET_PER_GB_USD'
 ];
 
 export function discountBps(percent) {
@@ -49,18 +51,30 @@ export function costPolicy(source, partial = false) {
 			: numeric('MARGIN_FLOOR_PCT');
 	if (!(floor >= 50 && floor < 100))
 		throw new Error('MARGIN_FLOOR_PCT must be at least 50 and below 100.');
-	return Object.fromEntries([
+	const costs = Object.fromEntries([
 		['MARGIN_FLOOR_PCT', floor],
 		...COST_SETTINGS.map((key) => [key, numeric(key)])
 	]);
+	if (costs.COST_PORTFOLIO_TB === 0) throw new Error('Invalid COST_PORTFOLIO_TB.');
+	return costs;
 }
 
+// A quote bears the fixed monthly cost in proportion to its share of the portfolio's
+// stored TB, and never more than the whole fixed cost.
+const fixedShare = (costs, size) =>
+	costs.COST_PORTFOLIO_TB === null
+		? 0
+		: (costs.COST_FIXED_MONTHLY_USD ?? 0) * Math.min(size / costs.COST_PORTFOLIO_TB, 1);
+
+const downloadPerGb = (costs) =>
+	(costs.COST_DOWNLOAD_PER_GB_USD ?? 0) + (costs.COST_WORKER_GET_PER_GB_USD ?? 0);
+
+// The Worker gate evaluates these sums in the same order, so both agree at the floor.
 export function quoteCost(costs, downloadMultiple, size, months, ingest) {
 	const known =
-		((costs.COST_FIXED_MONTHLY_USD ?? 0) +
+		(fixedShare(costs, size) +
 			size *
-				((costs.COST_VAR_PER_TB_MONTH_USD ?? 0) +
-					1000 * downloadMultiple * (costs.COST_DOWNLOAD_PER_GB_USD ?? 0))) *
+				((costs.COST_VAR_PER_TB_MONTH_USD ?? 0) + 1000 * downloadMultiple * downloadPerGb(costs))) *
 			months +
 		(ingest ? size * (costs.COST_INGEST_PER_TB_USD ?? 0) : 0);
 	const missing = COST_SETTINGS.filter(
@@ -79,7 +93,11 @@ export function marginRows(catalog, costs, sizes) {
 		for (const term of plan.terms) {
 			for (const size of modeledSizes) {
 				const prices = metered
-					? { first: Math.max(plan.minimum_monthly_cents, plan.monthly_cents * size) }
+					? {
+							first: sizes
+								? Math.max(plan.minimum_monthly_cents, plan.monthly_cents * size)
+								: plan.minimum_monthly_cents
+						}
 					: termPrices(
 							plan,
 							term,
@@ -112,10 +130,7 @@ export function marginRows(catalog, costs, sizes) {
 }
 
 export function validateMargins(catalog, costs) {
-	if (
-		costs.COST_DOWNLOAD_PER_GB_USD * 100 >
-		catalog.PRICE_EXTRA_PER_GB * (100 - costs.MARGIN_FLOOR_PCT)
-	)
+	if (downloadPerGb(costs) * 100 > catalog.PRICE_EXTRA_PER_GB * (100 - costs.MARGIN_FLOOR_PCT))
 		throw new Error('Download overage does not meet the configured margin.');
 
 	const rejected = marginRows(catalog, costs).find((row) => row.below || row.cost.missing.length);
