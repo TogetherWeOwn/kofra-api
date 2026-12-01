@@ -592,6 +592,51 @@ pub async fn erase<D: Db>(db: &D, f: &Fixture, audit: &AuditRow) -> Result<(), D
     db.batch(&statements(f, audit)).await.map(|_| ())
 }
 
+/// Deletes the invites for a fixture address that has no account, with
+/// the audit row, in one transaction; `None` when there are none. An
+/// account made meanwhile keeps them (a repeat erases the account). Answers
+/// the invite count before and after.
+pub async fn erase_invites<D: Db>(
+    db: &D,
+    email_key: &str,
+    audit: &AuditRow,
+) -> Result<Option<(u64, u64)>, DbError> {
+    if !kofra_account::email::is_fixture(email_key) {
+        return Err(DbError::Other);
+    }
+    let count = Stmt::new(
+        "SELECT COUNT(*) AS n FROM account_invites WHERE email_key = ?1",
+        params![email_key],
+    );
+    let before = db
+        .run(&count)
+        .await?
+        .rows
+        .first()
+        .ok_or(DbError::Other)?
+        .u64("n")?;
+    if before == 0 {
+        return Ok(None);
+    }
+    db.batch(&[
+        Stmt::new(
+            "DELETE FROM account_invites WHERE email_key = ?1 \
+             AND NOT EXISTS (SELECT 1 FROM account_users WHERE email_key = ?1)",
+            params![email_key],
+        ),
+        audit_stmt(audit),
+    ])
+    .await?;
+    let after = db
+        .run(&count)
+        .await?
+        .rows
+        .first()
+        .ok_or(DbError::Other)?
+        .u64("n")?;
+    Ok(Some((before, after)))
+}
+
 /// Records a refusal or a failure.
 pub async fn record<D: Db>(db: &D, audit: &AuditRow) -> Result<(), DbError> {
     db.run(&audit_stmt(audit)).await.map(|_| ())
@@ -817,7 +862,42 @@ pub async fn run<D: Db, S: Storage, E: Env>(
     let f = match find(db, &address.key).await {
         Ok(Found::Fixture(f)) => f,
         Ok(Found::NotFixture) => return refuse(None, Refused(403, "fixture_required")).await,
-        Ok(Found::Missing) => return refuse(None, Refused(404, "fixture_not_found")).await,
+        // No account: an invite minted for the address may still be there (a
+        // sign-up that never happened). It goes, with the audit row.
+        Ok(Found::Missing) => {
+            return match erase_invites(
+                db,
+                &address.key,
+                &row(
+                    AUDIT_WORKSPACE,
+                    OPERATION,
+                    None,
+                    "succeeded",
+                    Some(200),
+                    None,
+                ),
+            )
+            .await
+            {
+                Ok(Some((before, after))) => Reply {
+                    status: if after == 0 { 200 } else { 409 },
+                    body: serde_json::json!({
+                        "user_id": null,
+                        "workspaces": [],
+                        "storage": {
+                            "keys_revoked": 0,
+                            "keys_left": 0,
+                            "buckets": 0,
+                            "tenants_retained": 0,
+                        },
+                        "tables": [{ "table": "account_invites", "before": before, "after": after }],
+                        "complete": after == 0,
+                    }),
+                },
+                Ok(None) => refuse(None, Refused(404, "fixture_not_found")).await,
+                Err(_) => reply(503, "service_unavailable"),
+            };
+        }
         Ok(Found::Shared) => {
             return refuse(None, Refused(409, "fixture_workspace_shared")).await;
         }

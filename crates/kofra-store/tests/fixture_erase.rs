@@ -582,6 +582,58 @@ mod operator_request {
     }
 
     #[test]
+    fn an_invite_whose_sign_up_never_happened_is_erased() {
+        let (db, m) = setup();
+        // A person's invite for another address stays.
+        account(&db, 1, &person_address());
+        for (n, key) in [(1, fixture_address()), (2, fixture_address())] {
+            db.exec(
+                "INSERT INTO account_invites (id, token_hash, email_key, created_at, expires_at) \
+                 VALUES (?1, ?2, ?3, 1, 2)",
+                &[
+                    t(&format!("inv_smoke_{n}")),
+                    Value::Blob(vec![40 + n; 32]),
+                    t(&key),
+                ],
+            );
+        }
+        let before = whole(&db);
+        let r = call(&db, &m, &fixture_address());
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(r.body["complete"], json!(true));
+        assert_eq!(
+            r.body["tables"],
+            json!([{ "table": "account_invites", "before": 2, "after": 0 }])
+        );
+        let mut now = whole(&db);
+        for (table, n) in &mut now {
+            match table.as_str() {
+                "account_invites" => *n += 2,
+                "api_audit" => *n -= 1,
+                _ => {}
+            }
+        }
+        assert_eq!(now, before, "only the fixture's invites went");
+        assert_eq!(audit_codes(&db), vec![("succeeded".to_owned(), None)]);
+        // Nothing is left: a repeat is not found.
+        assert_eq!(call(&db, &m, &fixture_address()).status, 404);
+    }
+
+    #[test]
+    fn an_invite_is_kept_once_its_account_exists() {
+        let db = SqliteDb::new();
+        account(&db, 2, &fixture_address());
+        let a = audit(None);
+        let r = block_on(fixture::erase_invites(&db, &fixture_address(), &a)).unwrap();
+        assert_eq!(
+            r,
+            Some((1, 1)),
+            "the account's invite stays for the account erase"
+        );
+        assert!(block_on(fixture::erase_invites(&db, &person_address(), &a)).is_err());
+    }
+
+    #[test]
     fn the_answer_counts_every_table_before_and_after() {
         let (db, m) = setup();
         let (usr, ws) = account(&db, 2, &fixture_address());
