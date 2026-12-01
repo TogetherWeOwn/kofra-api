@@ -166,7 +166,7 @@ test('a fixture still waiting after the bounded attempts fails the run', async (
 		async (api, seen) => {
 			const r = await run(['--api', api, '--email', FIXTURE], { KOFRA_OPERATOR_TOKEN: TOKEN });
 			assert.equal(r.code, 1);
-			assert.equal(seen.length, 10);
+			assert.equal(seen.length, 25);
 		}
 	);
 });
@@ -178,6 +178,23 @@ test('a 200 that still shows a row fails the run', async () => {
 			const r = await run(['--api', api, '--email', FIXTURE], { KOFRA_OPERATOR_TOKEN: TOKEN });
 			assert.equal(r.code, 1);
 			assert.match(r.stdout, /clean false/);
+		}
+	);
+});
+
+test('a long revocation queue is followed to the end', async () => {
+	let calls = 0;
+	await withApi(
+		() =>
+			++calls === 1
+				? [202, { status: 'draining', retry_after: 0, tables: [] }]
+				: calls <= 17
+					? [202, { status: 'revoking', retry_after: 0, tables: [] }]
+					: [200, erased(0)],
+		async (api, seen) => {
+			const r = await run(['--api', api, '--email', FIXTURE], { KOFRA_OPERATOR_TOKEN: TOKEN });
+			assert.equal(r.code, 0, r.stderr);
+			assert.equal(seen.length, 18);
 		}
 	);
 });

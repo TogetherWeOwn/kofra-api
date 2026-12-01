@@ -17,9 +17,11 @@ use crate::{d1::D1Db, env::WorkerEnv, storage::StoragePlane};
 pub const PATH: &str = "/operator/v1/fixtures/erase";
 
 /// Answers one request to [`PATH`] that passed the operator gate.
+/// `storage` is the management plane; `None` with the stub, which refuses
+/// the erase of a fixture with a tenant.
 pub async fn handle(
     db: &Rc<D1Db>,
-    storage: &StoragePlane,
+    storage: Option<&StoragePlane>,
     method: &str,
     body: &[u8],
 ) -> Result<Response> {

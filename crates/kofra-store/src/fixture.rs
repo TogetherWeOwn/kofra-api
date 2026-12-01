@@ -447,7 +447,10 @@ pub async fn pending_keys<D: Db>(
     f: &Fixture,
     rows: &[AuditRow],
 ) -> Result<Vec<(String, String)>, DbError> {
-    let mut stmts: Vec<Stmt> = rows.iter().map(audit_stmt).collect();
+    // Behind the guard: no record is written for a fixture that changed
+    // (or was erased by another request) since the lookup.
+    let mut stmts: Vec<Stmt> = vec![f.guard()];
+    stmts.extend(rows.iter().map(audit_stmt));
     stmts.push(Stmt::new(
         format!(
             "SELECT DISTINCT workspace_id, target FROM api_audit \
@@ -482,8 +485,9 @@ pub async fn revoked<D: Db>(db: &D, workspace: &str, key: &str) -> Result<(), Db
     .map(drop)
 }
 
-/// The API operations whose audit rows name an access key (their target).
-const KEY_OPERATIONS: [&str; 3] = ["keys.create", "keys.update", "keys.revoke"];
+/// The API operations whose audit rows name an access key (their target):
+/// a rotation names its source key, which it leaves disabled.
+const KEY_OPERATIONS: [&str; 4] = ["keys.create", "keys.update", "keys.rotate", "keys.revoke"];
 
 /// The access keys the fixture workspaces' own audit logs name, with those
 /// already recorded for revocation by an erase. Storage lists only active
@@ -506,14 +510,15 @@ pub async fn logged_keys<D: Db>(
             Stmt::new(
                 format!(
                     "SELECT DISTINCT workspace_id, target FROM api_audit \
-                     WHERE workspace_id IN {ws} AND operation IN (?2, ?3, ?4) \
-                       AND target IS NOT NULL ORDER BY workspace_id, target LIMIT ?5"
+                     WHERE workspace_id IN {ws} AND operation IN (?2, ?3, ?4, ?5) \
+                       AND target IS NOT NULL ORDER BY workspace_id, target LIMIT ?6"
                 ),
                 params![
                     &list,
                     KEY_OPERATIONS[0],
                     KEY_OPERATIONS[1],
                     KEY_OPERATIONS[2],
+                    KEY_OPERATIONS[3],
                     i64::try_from(2 * MAX_KEYS + 1).unwrap_or(i64::MAX)
                 ],
             ),
@@ -645,7 +650,10 @@ fn tenants(f: &Fixture) -> impl Iterator<Item = (&str, &str)> {
 /// Revokes `key`, once more on a failure: a revoke is safe to repeat, and
 /// a repeat finishes one that stopped half-way. A key the tenant does not
 /// have (`KeyNotFound`) needs nothing more.
-async fn revoke<S: Storage>(storage: &S, tenant: &str, user: &str, key: &str) -> bool {
+async fn revoke<S: Storage>(storage: Option<&S>, tenant: &str, user: &str, key: &str) -> bool {
+    let Some(storage) = storage else {
+        return false;
+    };
     for _ in 0..2 {
         let acting = Acting {
             tenant,
@@ -669,10 +677,19 @@ struct Held {
 }
 
 /// Lists every tenant before anything is changed. Reads only.
-async fn held<S: Storage>(storage: &S, f: &Fixture) -> Result<Held, Option<Refused>> {
+/// Without a storage plane (`None`), only a fixture without tenants is
+/// listed, as holding nothing.
+async fn held<S: Storage>(storage: Option<&S>, f: &Fixture) -> Result<Held, Option<Refused>> {
     let mut out = Held {
         buckets: 0,
         keys: Vec::new(),
+    };
+    let Some(storage) = storage else {
+        return if tenants(f).next().is_none() {
+            Ok(out)
+        } else {
+            Err(None)
+        };
     };
     for (ws, tenant) in tenants(f) {
         out.buckets += storage
@@ -742,7 +759,7 @@ pub const REVOKES_PER_REQUEST: usize = 100;
 /// recorded is answered `503`.
 pub async fn run<D: Db, S: Storage, E: Env>(
     db: &D,
-    storage: &S,
+    storage: Option<&S>,
     env: &E,
     request_id: &str,
     body: &[u8],
@@ -838,6 +855,11 @@ pub async fn run<D: Db, S: Storage, E: Env>(
                 Err(_) => unavailable(),
             };
         }
+    }
+    // A tenant's storage must be the real one: a stand-in would list it
+    // empty, and its rows would go while its keys and buckets stayed.
+    if storage.is_none() && tenants(&f).next().is_some() {
+        return refuse(Some(user), Refused(409, "fixture_storage_unreachable")).await;
     }
     // Once more, without a mark: a session made since is ended too.
     match reserve(db, &f, now, None).await {

@@ -66,11 +66,13 @@ async function send() {
 }
 
 // Waits out a drain or a revocation batch as the API asks, a bounded number
-// of times.
+// of times: enough for the most revocations the API queues (1500, 100 per
+// request) and a few drain restarts.
+const ATTEMPTS = 25;
 let res;
 let body;
 let request = '-';
-for (let attempt = 0; attempt < 10; attempt++) {
+for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
 	res = await send();
 	body = await res.json().catch(() => null);
 	request = res.headers.get('Kofra-Request-Id') ?? '-';

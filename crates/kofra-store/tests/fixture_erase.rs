@@ -493,7 +493,7 @@ mod operator_request {
 
     fn call(db: &SqliteDb, m: &Memory, email: &str) -> Reply {
         let body = serde_json::to_vec(&json!({ "email": email })).unwrap();
-        block_on(run(db, &m.storage, &*m.env, "req_test", &body))
+        block_on(run(db, Some(&m.storage), &*m.env, "req_test", &body))
     }
 
     /// Both requests of an erase, the drain apart; or the first answer when
@@ -563,7 +563,7 @@ mod operator_request {
             &serde_json::to_vec(&json!({ "email": fixture_address(), "force": true })).unwrap(),
             br#"{"email": "not an address"}"#,
         ] {
-            let r = block_on(run(&db, &m.storage, &*m.env, "req_test", body));
+            let r = block_on(run(&db, Some(&m.storage), &*m.env, "req_test", body));
             assert_eq!(r.status, 400);
             assert_eq!(r.body, json!({ "error": "invalid_request" }));
         }
@@ -692,9 +692,13 @@ mod operator_request {
             .id
             .to_string();
         block_on(m.storage.revoke_key(acting, &half)).unwrap();
-        for (n, (op, target)) in [("keys.create", half.as_str()), ("keys.revoke", "AKgone")]
-            .into_iter()
-            .enumerate()
+        for (n, (op, target)) in [
+            ("keys.create", half.as_str()),
+            ("keys.revoke", "AKgone"),
+            ("keys.rotate", "AKrotated"),
+        ]
+        .into_iter()
+        .enumerate()
         {
             db.exec(
                 "INSERT INTO api_audit (id, workspace_id, created_at, actor_type, operation, \
@@ -705,8 +709,41 @@ mod operator_request {
         }
         let r = erase(&db, &m, &fixture_address());
         assert_eq!(r.status, 200, "{}", r.body);
-        // Both are sent again; the unknown one needs nothing more.
-        assert_eq!(r.body["storage"]["keys_revoked"], json!(2));
+        // All are sent again; the unknown ones need nothing more.
+        assert_eq!(r.body["storage"]["keys_revoked"], json!(3));
+    }
+
+    #[test]
+    fn without_the_storage_plane_a_tenant_refuses_and_none_erases() {
+        use kofra_api_core::memory::MemoryStorage;
+        let (db, m) = setup();
+        let (_, ws) = account(&db, 2, &fixture_address());
+        let body = serde_json::to_vec(&json!({ "email": fixture_address() })).unwrap();
+        let go = || {
+            block_on(run::<_, MemoryStorage, _>(
+                &db, None, &*m.env, "req_test", &body,
+            ))
+        };
+        assert_eq!(go().status, 202);
+        m.env.advance(fixture::DRAIN_MS);
+        let stopped = whole(&db);
+        let r = go();
+        assert_eq!(r.status, 409);
+        assert_eq!(r.body, json!({ "error": "fixture_storage_unreachable" }));
+        let mut now = whole(&db);
+        for (table, n) in &mut now {
+            if table == "api_audit" {
+                *n -= 1;
+            }
+        }
+        assert_eq!(now, stopped);
+        // A fixture that never got a tenant needs no storage.
+        db.exec(
+            "UPDATE api_workspaces SET tenant_id = NULL WHERE id = ?1",
+            &[t(&ws)],
+        );
+        let done = go();
+        assert_eq!(done.status, 200, "{}", done.body);
     }
 
     #[test]
@@ -928,14 +965,32 @@ fn a_revocation_recorded_by_an_earlier_attempt_is_found_again() {
             .unwrap()
             .is_empty()
     );
+    // A fixture that changed since its lookup gets no record.
+    db.exec(
+        "UPDATE account_users SET email_key = 'moved' WHERE id = ?1",
+        &[t(&f.user_id)],
+    );
+    let mut late = audit(Some("key-2".into()));
+    late.id = "aud_late".into();
+    late.workspace_id = ws.clone();
+    late.operation = fixture::REVOKE_KEY;
+    assert!(block_on(fixture::pending_keys(&db, &f, &[late])).is_err());
+    db.exec(
+        "UPDATE account_users SET email_key = ?2 WHERE id = ?1",
+        &[t(&f.user_id), t(&f.email_key)],
+    );
     // The erase removes the records with the workspace's log.
     block_on(fixture::reserve(&db, &f, 1, None)).unwrap();
     block_on(fixture::erase(&db, &f, &audit(None))).unwrap();
-    assert!(
-        block_on(fixture::pending_keys(&db, &f, &[]))
-            .unwrap()
-            .is_empty()
-    );
+    let left = db.rows(
+        "SELECT COUNT(*) AS n FROM api_audit WHERE operation = ?1",
+        &[t(fixture::REVOKE_KEY)],
+    )[0]
+    .u64("n")
+    .unwrap();
+    assert_eq!(left, 0);
+    // And no record is written for an erased fixture.
+    assert!(block_on(fixture::pending_keys(&db, &f, &[])).is_err());
 }
 
 #[test]

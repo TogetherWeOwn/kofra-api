@@ -531,11 +531,26 @@ async fn answer(
             None => problem("service_unavailable", Some(5)),
         },
         Target::Operator if p.path == fixture_erase::PATH => {
-            let Some(storage) = storage_plane(&s, &env) else {
-                worker::console_error!("config: no STORAGE_MGMT binding");
-                return problem("internal_error", None);
+            // The real storage plane only: the stub would list a fixture's
+            // tenant as empty.
+            let storage = match &s.storage {
+                StorageSetting::Stub => None,
+                StorageSetting::Mgmt { .. } => {
+                    let Some(storage) = storage_plane(&s, &env) else {
+                        worker::console_error!("config: no STORAGE_MGMT binding");
+                        return problem("internal_error", None);
+                    };
+                    Some(storage)
+                }
             };
-            match with_deadline(fixture_erase::handle(&db, &storage, &p.method, &p.body)).await {
+            match with_deadline(fixture_erase::handle(
+                &db,
+                storage.as_ref(),
+                &p.method,
+                &p.body,
+            ))
+            .await
+            {
                 Some(result) => result,
                 None => problem("service_unavailable", Some(5)),
             }
