@@ -69,6 +69,7 @@ const fixedShare = (costs, size) =>
 const downloadPerGb = (costs) =>
 	(costs.COST_DOWNLOAD_PER_GB_USD ?? 0) + (costs.COST_WORKER_GET_PER_GB_USD ?? 0);
 
+// The Worker gate evaluates these sums in the same order, so both agree at the floor.
 export function quoteCost(costs, downloadMultiple, size, months, ingest) {
 	const known =
 		(fixedShare(costs, size) +
@@ -92,7 +93,11 @@ export function marginRows(catalog, costs, sizes) {
 		for (const term of plan.terms) {
 			for (const size of modeledSizes) {
 				const prices = metered
-					? { first: Math.max(plan.minimum_monthly_cents, plan.monthly_cents * size) }
+					? {
+							first: sizes
+								? Math.max(plan.minimum_monthly_cents, plan.monthly_cents * size)
+								: plan.minimum_monthly_cents
+						}
 					: termPrices(
 							plan,
 							term,

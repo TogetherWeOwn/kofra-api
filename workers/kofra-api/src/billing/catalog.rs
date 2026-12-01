@@ -167,10 +167,11 @@ impl Product {
             let minimum = self.minimum_monthly_cents.unwrap_or_default();
             // Below the crossover the minimum is fixed while cost grows. Above it the
             // fixed share per TB cannot grow, so the crossover is the worst point.
+            // The release validator evaluates these sums in the same order.
             let crossover = minimum as f64 / self.monthly_cents as f64;
             costs.meets(
                 minimum,
-                costs.fixed_share(crossover) + crossover * (unit + ingest),
+                costs.fixed_share(crossover) + crossover * unit + crossover * ingest,
             ) && costs.meets(self.monthly_cents, unit + ingest)
         }
     }

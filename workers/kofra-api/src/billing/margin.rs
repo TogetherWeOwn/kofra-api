@@ -121,6 +121,25 @@ mod tests {
     }
 
     #[test]
+    fn payg_crossover_at_the_exact_floor_matches_the_release_validator() {
+        // Shared with test/pricing-calc.test.mjs: the crossover cost is exactly half of $1.
+        let mut floor = costs(44.0, 100.0, 0.00003);
+        floor.cost_var_per_tb_month_usd = 1.86;
+        floor.cost_ingest_per_tb_usd = 0.55;
+        floor.cost_download_per_gb_usd = 0.00002;
+        let payg = |minimum: u64| -> Vec<Product> {
+            serde_json::from_value(serde_json::json!([
+                {"id":"storage","label":"Synthetic metered plan","monthly_cents":600,
+                 "minimum_monthly_cents":minimum,"terms":[{"months":1}]}
+            ]))
+            .unwrap()
+        };
+        assert!(floor.permits(&payg(100), 3, 0.01));
+        floor.cost_fixed_monthly_usd = 44.01;
+        assert!(!floor.permits(&payg(100), 3, 0.01));
+    }
+
+    #[test]
     fn worker_get_cost_counts_toward_included_downloads() {
         // $36 a month for 10 TB with 30 TB of included downloads each month.
         let plans = plans(1000, 3600);

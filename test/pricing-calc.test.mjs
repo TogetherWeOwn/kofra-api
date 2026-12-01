@@ -94,6 +94,27 @@ test('keeps the overage floor and counts the Worker GET cost in it', () => {
 	);
 });
 
+test('agrees with the Worker gate at the exact PAYG floor', () => {
+	// Shared with margin.rs: the crossover cost is exactly half of $1.
+	const payg = {
+		...catalog,
+		PLANS: [{ ...catalog.PLANS.find((plan) => plan.id === 'storage'), minimum_monthly_cents: 100 }]
+	};
+	const floor = {
+		COST_FIXED_MONTHLY_USD: 44,
+		COST_PORTFOLIO_TB: 100,
+		COST_VAR_PER_TB_MONTH_USD: 1.86,
+		COST_INGEST_PER_TB_USD: 0.55,
+		COST_DOWNLOAD_PER_GB_USD: 0.00002,
+		COST_WORKER_GET_PER_GB_USD: 0.00003
+	};
+	assert.doesNotThrow(() => validateMargins(payg, costPolicy(floor)));
+	assert.throws(
+		() => validateMargins(payg, costPolicy({ ...floor, COST_FIXED_MONTHLY_USD: 44.01 })),
+		/Billing margin cannot be met for storage/
+	);
+});
+
 test('charges the Worker GET cost on included downloads', () => {
 	const capacity = { ...catalog, PLANS: catalog.PLANS.filter((plan) => plan.id === 'capacity') };
 	const served = { ...costs, COST_FIXED_MONTHLY_USD: 0, COST_PORTFOLIO_TB: 100 };
