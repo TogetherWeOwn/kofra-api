@@ -6,8 +6,11 @@
 //   KOFRA_OPERATOR_TOKEN=... node tools/fixture-erase.mjs \
 //     --api https://api.example.com --email smoke-<id>@fixtures.kofra.invalid
 //
-// The token is read from the environment only, never from the command
-// line. Exits 0 only when the API answers 200 with every after count zero.
+// The operator token comes from the environment (or `--token-file`, a file
+// readable by its owner only), never from the command line. Exits 0 only
+// when the API answers 200 with every after count zero.
+import { readFileSync, statSync } from 'node:fs';
+
 const args = process.argv.slice(2);
 const opt = (name) => {
 	const i = args.indexOf(name);
@@ -15,7 +18,15 @@ const opt = (name) => {
 };
 const api = opt('--api')?.replace(/\/$/, '');
 const email = opt('--email')?.trim();
-const token = process.env.KOFRA_OPERATOR_TOKEN;
+const tokenFile = opt('--token-file');
+let token = process.env.KOFRA_OPERATOR_TOKEN;
+if (tokenFile) {
+	if ((statSync(tokenFile).mode & 0o077) !== 0) {
+		console.error('--token-file must be readable by its owner only');
+		process.exit(2);
+	}
+	token = readFileSync(tokenFile, 'utf8').trim();
+}
 if (
 	!api ||
 	!email ||
@@ -23,7 +34,7 @@ if (
 	(!/^https:\/\/[^/?#@]+$/.test(api) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(api))
 ) {
 	console.error(
-		'usage: KOFRA_OPERATOR_TOKEN=<token> node tools/fixture-erase.mjs --api <origin> --email <fixture address>'
+		'usage: --api <origin> --email <fixture address> [--token-file file] (or KOFRA_OPERATOR_TOKEN)'
 	);
 	process.exit(2);
 }

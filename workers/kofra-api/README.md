@@ -101,6 +101,24 @@ workspaces cannot issue or widen upload keys and cannot start a checkout. An
 invite for a person is valid 1 hour to 30 days (default 7 days) and is never
 for that domain.
 
+`node tools/fixture-erase.mjs --api <origin> --email <fixture address>` erases
+a release smoke fixture right after its check, through `POST
+/operator/v1/fixtures/erase` (same token). It acts only on an address in
+`fixtures.kofra.invalid` (any other: `403 fixture_required`) whose workspaces
+have no other member (`409 fixture_workspace_shared`). A tenant with a bucket
+is refused (`409 fixture_storage_not_empty`): this path never deletes stored
+data. Otherwise it revokes each tenant's access keys, then deletes, in one
+transaction, the account with its sessions, links, second factors, passkeys
+and security events; its invites and captured mail; and each workspace with
+its membership, API tokens, audit rows, idempotency records, deletion request,
+provisioning clock and rate-limit rows. A workspace with billing records rolls
+the whole erase back (`409 fixture_not_erasable`). The answer gives each
+table's rows naming the fixture before and after; `200` means every after
+count is zero. The erase and each refusal write an audit row (workspace
+`_operator`, no address). Not erased: throttle rows, which name no one and
+expire within a day, and the empty storage tenant, until the storage plane
+serves tenant deletion. Customer deletion stays a request (`account.delete`).
+
 Deploying: give the Worker its own configuration with the database ID and
 the settings, apply `migrations/` with `wrangler d1 migrations apply`, and set
 each secret with `wrangler secret put` from standard input.
