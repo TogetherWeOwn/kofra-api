@@ -307,7 +307,10 @@ test('the console smoke workspace stays protected when the token canary is off',
 	});
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(api.vars.TOKEN_CANARY_ENABLED, 'false');
-	assert.deepEqual(readUploadedSecrets(), { CONSOLE_SMOKE_WORKSPACE: smokeWorkspace });
+	assert.deepEqual(readUploadedSecrets(), {
+		CONSOLE_SMOKE_WORKSPACE: smokeWorkspace,
+		OPERATOR_TOKEN_SHA256: 'off'
+	});
 	assert.doesNotMatch(JSON.stringify({ api, console }), new RegExp(smokeWorkspace));
 });
 
@@ -421,7 +424,8 @@ for (const target of ['staging', 'production']) {
 		assert.equal(console.vars.COST_TELEMETRY_ENABLED, undefined);
 		assert.deepEqual(readUploadedSecrets(), {
 			COST_TELEMETRY_SCOPE: enableTelemetry.COST_TELEMETRY_SCOPE,
-			COST_TELEMETRY_ANALYTICS_TOKEN: telemetryToken
+			COST_TELEMETRY_ANALYTICS_TOKEN: telemetryToken,
+			OPERATOR_TOKEN_SHA256: 'off'
 		});
 		for (const output of [result.stdout, result.stderr, commands(), JSON.stringify(api)])
 			assert.equal(output.includes(telemetryToken), false);
@@ -432,6 +436,10 @@ for (const target of ['staging', 'production']) {
 }
 
 test('the operator token hash is uploaded as a secret and checked', (t) => {
+	// Unset, the release overwrites any earlier hash: the interface turns off.
+	const off = release(t, 'production', []);
+	assert.equal(off.result.status, 0, off.result.stderr);
+	assert.deepEqual(off.readUploadedSecrets(), { OPERATOR_TOKEN_SHA256: 'off' });
 	const hash = 'e'.repeat(64);
 	const { result, api, console, commands, readUploadedSecrets } = release(t, 'production', [], {
 		OPERATOR_TOKEN_SHA256: hash

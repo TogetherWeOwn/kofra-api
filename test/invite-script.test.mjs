@@ -103,6 +103,22 @@ test('a refused mint leaves no file, and the token never comes from argv', async
 				assert.equal(existsSync(out), false);
 			}
 		);
+		// A malformed token is refused before any request and never echoed.
+		const secretish = `${TOKEN}\nInjected: header`;
+		const malformed = await run(['--api', 'http://127.0.0.1:9', '--smoke', '--out', out], {
+			KOFRA_OPERATOR_TOKEN: secretish
+		});
+		assert.equal(malformed.code, 2);
+		assert.ok(!malformed.stderr.includes(TOKEN) && !malformed.stdout.includes(TOKEN));
+		assert.equal(existsSync(out), false);
+		// An unreachable API gives a fixed message.
+		const down = await run(['--api', 'http://127.0.0.1:9', '--smoke', '--out', out], {
+			KOFRA_OPERATOR_TOKEN: TOKEN
+		});
+		assert.equal(down.code, 1);
+		assert.match(down.stderr, /could not be reached/);
+		assert.ok(!down.stderr.includes(TOKEN));
+		assert.equal(existsSync(out), false);
 		const remote = await run(['--api', 'http://api.example.com', '--smoke', '--out', out], {
 			KOFRA_OPERATOR_TOKEN: TOKEN
 		});

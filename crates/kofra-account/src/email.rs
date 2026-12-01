@@ -18,6 +18,12 @@ pub const MAX_LEN: usize = 254;
 /// sent to it.
 pub const FIXTURE_DOMAIN: &str = "fixtures.kofra.invalid";
 
+/// The ID prefix of an invite the operator minted for a smoke fixture
+/// (`inv_smoke_<time ID body>`). Sign-up in the fixture domain accepts only
+/// such an invite, so an invite made any other way never creates a marked
+/// account.
+pub const SMOKE_INVITE_PREFIX: &str = "inv_smoke_";
+
 /// Whether an address (a lookup key, or as typed) is a smoke fixture's:
 /// the part after its last `@` is exactly [`FIXTURE_DOMAIN`], ignoring case.
 pub fn is_fixture(address: &str) -> bool {

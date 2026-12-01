@@ -307,7 +307,7 @@ test(
 			assert.equal(r.headers.get('Cache-Control'), 'no-store');
 			assert.equal(r.json.email, email);
 			assert.equal(r.json.smoke, true);
-			assert.match(r.json.id, /^inv_[0-9a-hjkmnp-tv-z]{26}$/);
+			assert.match(r.json.id, /^inv_smoke_[0-9a-hjkmnp-tv-z]{26}$/);
 			assert.ok(r.json.expires_at_ms > before + 29 * 60_000);
 			assert.ok(r.json.expires_at_ms <= Date.now() + 30 * 60_000);
 			const m = /\/signup\?invite=([A-Za-z0-9_-]{43})$/.exec(r.json.url);

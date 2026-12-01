@@ -50,14 +50,32 @@ if (!token) {
 	console.error('set KOFRA_OPERATOR_TOKEN or pass --token-file');
 	process.exit(2);
 }
+// Checked before it goes into a header: a malformed value would otherwise
+// reach an error message that quotes the header.
+if (!/^[A-Za-z0-9._~+/=-]{1,512}$/.test(token)) {
+	console.error('the operator token is malformed');
+	process.exit(2);
+}
+// Problem codes the operator interface answers with; anything else is not
+// repeated, so no unexpected text from the network reaches the terminal.
+const knownCodes = new Set([
+	'unauthenticated',
+	'not_found',
+	'method_not_allowed',
+	'validation_failed',
+	'payload_too_large',
+	'service_unavailable',
+	'internal_error'
+]);
 
 // The link's file first: new (never an existing file or a link to one),
 // readable by its owner only. Removed again if the mint fails.
 const file = path.resolve(out);
 const fd = openSync(file, 'wx', 0o600);
 let minted;
+let response;
 try {
-	const response = await fetch(`${api}/operator/v1/invites`, {
+	response = await fetch(`${api}/operator/v1/invites`, {
 		method: 'POST',
 		headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
 		body: JSON.stringify({
@@ -70,15 +88,15 @@ try {
 	});
 	const body = await response.json().catch(() => ({}));
 	if (response.status !== 201 || typeof body.url !== 'string') {
-		throw new Error(
-			`invite refused: HTTP ${response.status} ${body.code ?? ''} ${body.detail ?? ''}`.trim()
-		);
+		const code = knownCodes.has(body.code) ? ` ${body.code}` : '';
+		throw new Error(`invite refused: HTTP ${response.status}${code}`);
 	}
 	minted = body;
 } catch (e) {
 	closeSync(fd);
 	rmSync(file);
-	console.error(e.message);
+	// A fixed message: transport errors can quote the request's headers.
+	console.error(response ? e.message : 'invite request failed: the API could not be reached');
 	process.exit(1);
 }
 writeSync(fd, `${minted.url}\n`);

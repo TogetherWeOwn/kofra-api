@@ -370,7 +370,9 @@ async function main() {
 	const uploadSecrets = {
 		...telemetrySecrets,
 		...(smokeWorkspace && { CONSOLE_SMOKE_WORKSPACE: smokeWorkspace }),
-		...(operatorTokenHash && { OPERATOR_TOKEN_SHA256: operatorTokenHash }),
+		// Always written: Wrangler keeps an existing secret that a deploy omits,
+		// so an unset hash must overwrite the old one to turn the interface off.
+		OPERATOR_TOKEN_SHA256: operatorTokenHash || 'off',
 		...(canary && { TOKEN_CANARY_CONFIG: JSON.stringify(canary) })
 	};
 	deploy(

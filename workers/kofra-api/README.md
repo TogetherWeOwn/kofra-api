@@ -93,7 +93,8 @@ goes to a new file with mode 0600, never to the terminal.
 
 `--smoke` mints an invite for a release smoke fixture: an address in the
 reserved domain `fixtures.kofra.invalid`, generated when none is given, valid
-5 to 1440 minutes (default 60). Only such an invite can create an account in
+5 to 1440 minutes (default 60), with an ID starting `inv_smoke_`. Only such an
+invite can create an account in
 that domain, in every sign-up mode, and no address can be changed into or
 out of it. The account is verified at sign-up and never receives mail. Its
 workspaces cannot issue or widen upload keys and cannot start a checkout. An

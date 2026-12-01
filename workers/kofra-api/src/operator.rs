@@ -210,7 +210,17 @@ async fn mint(
     let mut id_random = [0_u8; 10];
     WorkerEnv.fill_random(&mut id_random);
     let invite = InviteRecord {
-        id: codec::time_id("inv", now, id_random),
+        // A smoke invite's ID carries its kind: sign-up in the fixture domain
+        // accepts no other (`email::SMOKE_INVITE_PREFIX`).
+        id: codec::time_id(
+            if plan.smoke {
+                email::SMOKE_INVITE_PREFIX.trim_end_matches('_')
+            } else {
+                "inv"
+            },
+            now,
+            id_random,
+        ),
         token_hash,
         email_key: plan.email_key,
         created_at: now,
@@ -265,6 +275,8 @@ mod tests {
         assert_eq!(token_hash(Some(&"ab".repeat(31))), None);
         assert_eq!(token_hash(Some(&format!("{hex}0"))), None);
         assert_eq!(token_hash(Some(&"zz".repeat(32))), None);
+        // What the release writes when the interface is off.
+        assert_eq!(token_hash(Some("off")), None);
     }
 
     #[test]

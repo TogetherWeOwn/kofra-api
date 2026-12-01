@@ -675,8 +675,14 @@ impl<P: Ports> Accounts<P> {
                     return Err(Code::InviteInvalid.into());
                 }
                 let h = crypto::token_hash(t);
+                // A fixture's invite must also be one the operator minted as
+                // a smoke invite: an invite made any other way never creates
+                // a marked account.
                 let usable = store.invite(&h).await?.is_some_and(|i| {
-                    i.used_at.is_none() && i.expires_at > now && i.email_key == email.key
+                    i.used_at.is_none()
+                        && i.expires_at > now
+                        && i.email_key == email.key
+                        && (!fixture || i.id.starts_with(email::SMOKE_INVITE_PREFIX))
                 });
                 if !usable {
                     return Err(Code::InviteInvalid.into());
@@ -810,6 +816,12 @@ impl<P: Ports> Accounts<P> {
         {
             let user = store.user(&t.user_id).await?.ok_or(Code::TokenInvalid)?;
             let new = email::parse(&t.email).ok_or(Code::TokenInvalid)?;
+            // Checked again here, not only when the link was sent: a link
+            // made before the fixture domain was reserved must not move an
+            // account into or out of it.
+            if email::is_fixture(&new.key) || email::is_fixture(&user.email_key) {
+                return Err(Code::TokenInvalid.into());
+            }
             if !store
                 .set_email(&user.id, &new.display, &new.key, t.epoch, now)
                 .await?
