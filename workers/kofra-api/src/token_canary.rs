@@ -1,10 +1,11 @@
-use std::rc::Rc;
-
-use kofra_api_core::token_canary::{Canary, Probe};
+use kofra_api_core::{
+    Api,
+    token_canary::{Canary, Probe},
+};
 use serde::Deserialize;
-use worker::{Env, Fetch, Headers, Request, RequestInit, RequestRedirect};
+use worker::{Fetch, Headers, Request, RequestInit, RequestRedirect};
 
-use crate::{Settings, api, d1::D1Db, storage_plane, with_deadline};
+use crate::{ApiPorts, with_deadline};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,43 +38,11 @@ impl Config {
     }
 }
 
-pub(super) async fn scheduled(env: &Env, db: &Rc<D1Db>, settings: &Settings) {
-    if !env
-        .var("TOKEN_CANARY_ENABLED")
-        .is_ok_and(|v| v.to_string() == "true")
-    {
-        return;
-    }
-    let host = match env
-        .var("KOFRA_ENV")
-        .ok()
-        .as_ref()
-        .map(ToString::to_string)
-        .as_deref()
-    {
-        Some("production") => "api.kofra.app",
-        Some("staging") => "api-staging.kofra.app",
-        _ => return,
-    };
-    if !env
-        .var("PUBLIC_API_HOST")
-        .is_ok_and(|v| v.to_string() == host)
-    {
-        return;
-    }
-    let Some(config) = env
-        .secret("TOKEN_CANARY_CONFIG")
-        .ok()
-        .and_then(|v| Config::parse(&v.to_string()))
-    else {
+pub(super) async fn scheduled(api: &Api<ApiPorts>, host: &'static str, config: &str) {
+    let Some(config) = Config::parse(config) else {
         worker::console_error!("token canary: invalid configuration");
         return;
     };
-    let Some(storage) = storage_plane(settings, env) else {
-        worker::console_error!("token canary: storage unavailable");
-        return;
-    };
-    let api = api(db, settings, storage, env);
     let canary = Canary {
         workspace: &config.workspace,
         owner: &config.owner,
@@ -120,10 +89,15 @@ async fn probe(host: &str, step: Probe, bearer: &str) -> Option<bool> {
                     .is_some_and(Vec::is_empty),
             )
         }
-        Probe::RevokedBearer if response.status_code() == 401 => Some(
-            response.headers().get("WWW-Authenticate").ok()?.as_deref()
-                == Some(r#"Bearer realm="kofra", error="invalid_token""#),
-        ),
+        Probe::RevokedBearer if response.status_code() == 401 => {
+            let challenge = response.headers().get("WWW-Authenticate").ok()?;
+            let body = response.json::<serde_json::Value>().await.ok()?;
+            Some(
+                challenge.as_deref() == Some(r#"Bearer realm="kofra", error="invalid_token""#)
+                    && body.get("code").and_then(serde_json::Value::as_str)
+                        == Some("unauthenticated"),
+            )
+        }
         _ => Some(false),
     }
 }

@@ -51,7 +51,14 @@ const enableTelemetry = {
 	COST_TELEMETRY_ANALYTICS_TOKEN: telemetryToken
 };
 
-function release(t, target, schema, settings = {}, telemetryApplied = false) {
+function release(
+	t,
+	target,
+	schema,
+	settings = {},
+	telemetryApplied = false,
+	canaryRows = [{ state: 'done', status: 204, body_size: 0 }]
+) {
 	const dir = mkdtempSync(join(tmpdir(), 'kofra-release-'));
 	t.after(() => rmSync(dir, { recursive: true }));
 	const wrangler = 'workers/kofra-api/node_modules/.bin/wrangler';
@@ -74,8 +81,16 @@ function release(t, target, schema, settings = {}, telemetryApplied = false) {
 	writeFileSync(
 		join(dir, 'mock-fetch.mjs'),
 		`import { existsSync } from 'node:fs';
+    const timer = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, _delay, ...args) => timer(fn, 0, ...args);
     globalThis.fetch = async (_url, { body }) => {
-      const { sql } = JSON.parse(body);
+      const { sql, params } = JSON.parse(body);
+      if (sql.includes('api_idempotency')) {
+        const { workspace, run } = JSON.parse(process.env.TOKEN_CANARY_CONFIG);
+        if (params.length !== 2 || params[0] !== workspace || params[1] !== 'release-token-canary:' + run)
+          throw new Error('Canary readback did not use the exact configured key');
+        return Response.json({ success: true, result: [{ success: true, results: ${JSON.stringify(canaryRows)} }] });
+      }
       const results = sql.includes('sqlite_schema')
         ? ${JSON.stringify(schema)}
         : [{ name: '0001_fixture.sql' }];
@@ -199,8 +214,33 @@ test('a configured token canary is armed only on the API with a masked subject',
 	assert.equal(api.vars.TOKEN_CANARY_ENABLED, 'true');
 	assert.equal(console.vars.TOKEN_CANARY_ENABLED, undefined);
 	assert.deepEqual(readUploadedSecrets(), { TOKEN_CANARY_CONFIG: config });
+	assert.match(
+		result.stdout,
+		/Verify token canary signed read \(200\) and revoked bearer \(401\): success/
+	);
 	for (const output of [result.stdout, result.stderr, commands(), JSON.stringify(api)]) {
 		assert.equal(output.includes('b'.repeat(26)), false);
+	}
+});
+
+test('an armed release fails if the scheduled token canary did not pass', (t) => {
+	const settings = {
+		PUBLIC_API_HOST: 'api-staging.kofra.app',
+		TOKEN_CANARY_CONFIG: JSON.stringify({
+			workspace: `ws_${'a'.repeat(26)}`,
+			owner: `usr_${'b'.repeat(26)}`,
+			run: 'c'.repeat(32),
+			until_ms: Date.now() + 300_000
+		})
+	};
+	for (const rows of [
+		[],
+		[{ state: 'pending', status: null, body_size: null }],
+		[{ state: 'done', status: 500, body_size: 0 }]
+	]) {
+		const { result } = release(t, 'staging', [], settings, false, rows);
+		assert.equal(result.status, 1);
+		assert.match(result.stderr, /Token canary did not confirm the signed read and revocation/);
 	}
 });
 

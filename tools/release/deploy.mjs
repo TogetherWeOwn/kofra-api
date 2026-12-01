@@ -25,7 +25,7 @@ function setting(name, pattern) {
 }
 
 function tokenCanary(value, apiHost, schemaOnly) {
-	if (!value) return '';
+	if (!value) return null;
 	let config;
 	try {
 		config = JSON.parse(value);
@@ -49,7 +49,7 @@ function tokenCanary(value, apiHost, schemaOnly) {
 		config.until_ms > now + 20 * 60 * 1000
 	)
 		throw new ReleaseError('Invalid setting TOKEN_CANARY_CONFIG');
-	return JSON.stringify(config);
+	return config;
 }
 
 const workerName = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -60,6 +60,7 @@ const publicApiHosts = { production: 'api.kofra.app', staging: 'api-staging.kofr
 const mailAddress = /^[^\s<>,@]+@[^\s<>,@]+$/;
 const telemetryMigration = '0007_cost_telemetry.sql';
 const telemetryMigrations = resolve('migrations/pending/cost-telemetry');
+const canaryGraceMs = 150_000;
 
 async function main() {
 	if (!production && target !== 'staging') throw new ReleaseError('Invalid deployment environment');
@@ -241,19 +242,19 @@ async function main() {
 		return result.stdout;
 	}
 
-	async function query(sql) {
+	async function query(sql, params) {
 		const response = await fetch(
 			`https://api.cloudflare.com/client/v4/accounts/${account}/d1/database/${dbId}/query`,
 			{
 				method: 'POST',
 				headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-				body: JSON.stringify({ sql }),
+				body: JSON.stringify({ sql, params }),
 				signal: AbortSignal.timeout(20_000)
 			}
 		);
 		const body = await response.json();
 		if (!response.ok || !body.success || !body.result?.[0]?.success)
-			throw new ReleaseError('D1 read-only schema check failed');
+			throw new ReleaseError('D1 read-only release check failed');
 		return body.result[0].results;
 	}
 
@@ -335,13 +336,16 @@ async function main() {
 			`release ${process.env.GITHUB_RUN_ID}`,
 			...extra
 		]);
+	if (canary && canary.until_ms - Date.now() < canaryGraceMs) {
+		throw new ReleaseError('Too little time remains in the token canary window');
+	}
 	if (telemetryEnabled || canary) {
 		const secretDirectory = mkdtempSync(resolve(tmpdir(), 'kofra-release-'));
 		const secretFile = resolve(secretDirectory, 'secrets.json');
 		try {
 			writeConfig(secretFile, {
 				...telemetrySecrets,
-				...(canary && { TOKEN_CANARY_CONFIG: canary })
+				...(canary && { TOKEN_CANARY_CONFIG: JSON.stringify(canary) })
 			});
 			deploy('Deploy API', apiConfig, ['--secrets-file', secretFile]);
 		} finally {
@@ -349,6 +353,7 @@ async function main() {
 			rmdirSync(secretDirectory);
 		}
 	} else deploy('Deploy API', apiConfig);
+	const canaryReadAt = Date.now() + canaryGraceMs;
 	for (const [name, value] of Object.entries(apiSecrets))
 		run(`Set API secret ${name}`, apiConfig, ['secret', 'put', name], value);
 	deploy('Deploy console', consoleConfig);
@@ -358,6 +363,25 @@ async function main() {
 		['secret', 'put', 'ASSERTION_KEY'],
 		apiSecrets.ASSERTION_KEY
 	);
+	if (canary) {
+		// Give the scheduled Worker time to finish. Read the one durable result
+		// once, with enough time left in the workflow for failure reporting.
+		const waitMs = Math.max(0, Math.min(canaryReadAt, canary.until_ms) - Date.now());
+		if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+		const rows = await query(
+			'SELECT state, status, length(body) AS body_size FROM api_idempotency WHERE workspace_id = ? AND key = ?',
+			[canary.workspace, `release-token-canary:${canary.run}`]
+		);
+		if (
+			rows.length !== 1 ||
+			rows[0].state !== 'done' ||
+			rows[0].status !== 204 ||
+			rows[0].body_size !== 0
+		) {
+			throw new ReleaseError('Token canary did not confirm the signed read and revocation');
+		}
+		consoleLog('Verify token canary signed read (200) and revoked bearer (401)');
+	}
 }
 
 function consoleLog(label) {

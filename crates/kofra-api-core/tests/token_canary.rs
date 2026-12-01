@@ -2,8 +2,9 @@ mod common;
 
 use common::{H, T0, Tok, setup};
 use kofra_api_core::{
+    audit::{ActorType, AuditFilter, Outcome},
     http::{Request, Response},
-    ports::{Directory, PortError},
+    ports::{AuditStore, Directory, PortError},
     token_canary::{Canary, Probe},
 };
 
@@ -59,6 +60,31 @@ fn token_canary_is_read_only_scoped_and_single_use() {
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
+        let audit = h
+            .api
+            .ports
+            .audit
+            .list("ws_a", &AuditFilter::default(), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(audit.len(), 2);
+        assert!(
+            audit
+                .iter()
+                .all(|row| row.actor_type == ActorType::Agent && row.outcome == Outcome::Succeeded)
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|row| row.operation == "tokens.create" && row.status == Some(201))
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|row| row.operation == "tokens.revoke" && row.status == Some(204))
+        );
+        assert_eq!(audit[0].target, audit[1].target);
+        assert!(audit[0].target.is_some());
     });
 }
 
