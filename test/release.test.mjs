@@ -178,7 +178,9 @@ test('only the console receives the Web Analytics token', (t) => {
 		KOFRA_WEB_ANALYTICS_TOKEN: token
 	});
 	assert.equal(result.status, 0, result.stderr);
-	const secretUploads = commands().split('\n').filter((line) => line.includes('--secrets-file'));
+	const secretUploads = commands()
+		.split('\n')
+		.filter((line) => line.includes('--secrets-file'));
 	assert.equal(secretUploads.length, 1);
 	assert.match(secretUploads[0], /console\/worker\/wrangler\.release\.json$/);
 	assert.deepEqual(readUploadedSecrets(), { KOFRA_WEB_ANALYTICS_TOKEN: token });
