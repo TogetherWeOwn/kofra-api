@@ -191,21 +191,24 @@ export function sellerSettings(env, configDir) {
 	};
 }
 
-export function legalConfig(env) {
-	const value = (name, valid) => {
-		const text = env[name]?.trim() ?? '';
-		if (!valid(text)) throw new Error(`Billing requires a valid ${name}.`);
-		return text;
-	};
-	const textField =
-		(max, multiline = false) =>
-		(text) =>
-			text.length > 0 &&
-			Buffer.byteLength(text) <= max &&
-			[...text].every((character) => {
-				const code = character.codePointAt(0);
-				return (multiline && code === 10) || (code >= 32 && !(code >= 127 && code <= 159));
-			});
+function legalValue(env, name, valid) {
+	const text = typeof env?.[name] === 'string' ? env[name].trim() : '';
+	if (!valid(text)) throw new Error(`Billing requires a valid ${name}.`);
+	return text;
+}
+
+const textField =
+	(max, multiline = false) =>
+	(text) =>
+		text.length > 0 &&
+		Buffer.byteLength(text) <= max &&
+		[...text].every((character) => {
+			const code = character.codePointAt(0);
+			return (multiline && code === 10) || (code >= 32 && !(code >= 127 && code <= 159));
+		});
+
+function sellerContact(env) {
+	const value = (name, valid) => legalValue(env, name, valid);
 	return {
 		SELLER_LEGAL_NAME: value('SELLER_LEGAL_NAME', textField(200)),
 		SELLER_ADDRESS: value('SELLER_ADDRESS', textField(500, true)),
@@ -226,8 +229,27 @@ export function legalConfig(env) {
 				/^[A-Za-z]{2,63}$/u.test(labels.at(-1)) &&
 				labels.every((label) => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/u.test(label))
 			);
-		}),
-		BACKUP_PURGE_DAYS: value('BACKUP_PURGE_DAYS', (text) => /^[1-9][0-9]{0,3}$/u.test(text))
+		})
+	};
+}
+
+export function legalConfig(env) {
+	return {
+		...sellerContact(env),
+		BACKUP_PURGE_DAYS: legalValue(env, 'BACKUP_PURGE_DAYS', (text) =>
+			/^[1-9][0-9]{0,3}$/u.test(text)
+		)
+	};
+}
+
+export function releaseSeller(configDir = 'release-bundle/billing-policy') {
+	const source = parseSetting(
+		readFileSync(resolve(configDir, 'seller-defaults.json'), 'utf8'),
+		'seller-defaults.json'
+	);
+	return {
+		...sellerContact(source),
+		SELLER_JURISDICTION: legalValue(source, 'SELLER_JURISDICTION', textField(100))
 	};
 }
 

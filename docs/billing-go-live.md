@@ -13,7 +13,9 @@ approved for the service in `STRIPE_PRODUCT_TAX_CODE`. The catalog supplies
 A Founders product can declare its locked price directly and set `FOUNDERS_LIMIT`.
 All terms on that product draw from the same cap.
 
-Run `node tools/release/stripe-provision.mjs --plan` to see the intervals and
+Set `KOFRA_SELLER_CONFIG_DIR` to `packages/billing-policy` in the exact Kofra Web
+checkout used for the release. The product statement descriptor comes from that
+seller legal name. Run `node tools/release/stripe-provision.mjs --plan` to see the intervals and
 Stripe billing units without calling Stripe. Compare the output to the approved
 PAYG, fixed-term, Founders and overage prices, including any first-term amount,
 before provisioning.
@@ -91,7 +93,9 @@ isolated test account.
 
 ## Human inputs
 
-- `SELLER_LEGAL_NAME`, `SELLER_ADDRESS` and `SELLER_JURISDICTION` for the seller. The copied web billing policy supplies the public support address unless `SUPPORT_EMAIL` is set.
+- The Kofra Web release bundle supplies the seller details for the terms, invoice footer
+  and transactional emails. Stripe's public business profile supplies the branding and
+  contact details for Stripe receipts.
 - For Stripe activation, the legal entity and business information Stripe requests
   for its country and business type. This includes the entity name, business address,
   entity type, tax or registration number where required, and website or description

@@ -36,7 +36,8 @@ const catalog = {
 };
 const env = {
 	KOFRA_BILLING_CATALOG: JSON.stringify(catalog),
-	STRIPE_PRODUCT_TAX_CODE: 'txcd_10000000'
+	STRIPE_PRODUCT_TAX_CODE: 'txcd_10000000',
+	SELLER_LEGAL_NAME: 'Fixture Seller LLC'
 };
 
 test('requires a separate HTTPS origin for the Stripe webhook', () => {
@@ -55,6 +56,7 @@ test('requires a separate HTTPS origin for the Stripe webhook', () => {
 
 test('converts configured rates into the quantities and intervals used by Checkout', () => {
 	const plan = provisioningPlan(env);
+	assert.equal(plan.statementDescriptor, 'FIXTURE SELLER LLC');
 	assert.equal(plan.downloadMultiple, 2);
 	assert.deepEqual(
 		plan.prices
@@ -87,6 +89,7 @@ test('converts configured rates into the quantities and intervals used by Checko
 		() => provisioningPlan({ ...env, STRIPE_PRODUCT_TAX_CODE: '' }),
 		/STRIPE_PRODUCT_TAX_CODE/
 	);
+	assert.throws(() => provisioningPlan({ ...env, SELLER_LEGAL_NAME: '' }), /SELLER_LEGAL_NAME/);
 });
 
 test('reuses matched Stripe objects and requires the saved secret when Stripe omits it on readback', async () => {
@@ -96,7 +99,13 @@ test('reuses matched Stripe objects and requires the saved secret when Stripe om
 	const endpoint = 'https://console.example.com/webhooks/stripe';
 	const signingFixture = `whsec_${'a'.repeat(16)}`;
 	const make = {
-		'/products': (p) => ({ id: p.id, name: p.name, tax_code: p.tax_code, active: true }),
+		'/products': (p) => ({
+			id: p.id,
+			name: p.name,
+			tax_code: p.tax_code,
+			statement_descriptor: p.statement_descriptor,
+			active: true
+		}),
 		'/billing/meters': (p, id) => ({
 			id: `mtr_${id}`,
 			status: 'active',
@@ -184,6 +193,10 @@ test('reuses matched Stripe objects and requires the saved secret when Stripe om
 	assert.deepEqual(receipt, prior);
 	await assert.rejects(provision(plan, options), /Recover the existing signing secret/);
 	assert.equal(writes, 22);
+	const product = records.get('/products')[0];
+	product.statement_descriptor = null;
+	await assert.rejects(provision(plan, { ...options, prior }), /product statement descriptor/);
+	product.statement_descriptor = plan.statementDescriptor;
 
 	records.get('/prices')[0].unit_amount_decimal = '0.002';
 	await assert.rejects(provision(plan, { ...options, prior }), /STRIPE_PRICE_DOWNLOAD_OVERAGE/);

@@ -56,6 +56,18 @@ struct Customer {
 }
 
 #[derive(Deserialize)]
+struct CustomerInvoiceSettings {
+    #[serde(flatten)]
+    customer: Customer,
+    invoice_settings: InvoiceSettings,
+}
+
+#[derive(Deserialize)]
+struct InvoiceSettings {
+    footer: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct Link {
     url: String,
     livemode: bool,
@@ -313,6 +325,7 @@ async fn checkout_locked(
         )?;
         if session.status == "open" && row.text("plan")? == plan.id {
             require_consent(lease.db, &row.text("attempt_id")?, selection).await?;
+            set_invoice_footer(stripe, &session.customer, disclosures.terms).await?;
             // A session whose create answer was lost is counted here.
             count_checkout(lease, env, &session.id, &plan.id).await;
             return checkout_link(session);
@@ -419,6 +432,7 @@ async fn checkout_locked(
     let attempt = row.text("attempt_id")?;
     record_consent(lease, &attempt, selection, disclosures).await?;
     let customer = customer(lease, stripe, &row).await?;
+    set_invoice_footer(stripe, &customer, disclosures.terms).await?;
     let plan_id = plan.id.clone();
     let session = create_checkout(
         stripe,
@@ -652,6 +666,34 @@ async fn create_checkout(
             Some(&format!("checkout-{attempt}")),
         )
         .await
+}
+
+async fn set_invoice_footer(
+    stripe: &stripe::Stripe,
+    customer: &str,
+    terms: &Terms,
+) -> BillingResult<()> {
+    if !stripe::object_id(customer, "cus_") {
+        return Err(Fault::Unavailable);
+    }
+    let footer = terms.invoice_footer();
+    // Set Stripe's default before creating Checkout, which finalizes the first
+    // invoice itself. A separate set also covers customers created by older builds
+    // and leaves the existing customer and Checkout create keys reusable.
+    let updated: CustomerInvoiceSettings = stripe
+        .post(
+            &format!("/customers/{customer}"),
+            &[("invoice_settings[footer]", &footer)],
+            None,
+        )
+        .await?;
+    if updated.customer.id != customer
+        || updated.customer.livemode != stripe.live
+        || updated.invoice_settings.footer.as_deref() != Some(&footer)
+    {
+        return Err(Fault::Unavailable);
+    }
+    Ok(())
 }
 
 pub(super) async fn get_checkout(stripe: &stripe::Stripe, id: &str) -> BillingResult<Checkout> {

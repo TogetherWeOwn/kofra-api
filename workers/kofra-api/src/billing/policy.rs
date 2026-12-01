@@ -1,3 +1,4 @@
+use crate::config::valid_support_email;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use worker::Env;
@@ -99,45 +100,17 @@ fn nonempty(env: &Env, name: &'static str, max: usize) -> BillingResult<String> 
         .ok_or(Fault::BadConfig(name))
 }
 
-fn valid_support_email(value: &str) -> bool {
-    let Some((local, domain)) = value.split_once('@') else {
-        return false;
-    };
-    let Some((_, top)) = domain.rsplit_once('.') else {
-        return false;
-    };
-    local.len() <= 64
-        && local.split('.').all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+' | b'-'))
-        })
-        && (2..=63).contains(&top.len())
-        && top.bytes().all(|byte| byte.is_ascii_alphabetic())
-        && domain.split('.').all(|label| {
-            label.len() <= 63
-                && label
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_alphanumeric)
-                && label
-                    .as_bytes()
-                    .last()
-                    .is_some_and(u8::is_ascii_alphanumeric)
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
-}
-
 impl Terms {
+    pub(super) fn invoice_footer(&self) -> String {
+        format!(
+            "{}\n{}\n{}",
+            self.seller_legal_name, self.seller_address, self.support_email
+        )
+    }
+
     pub fn plain_text(&self) -> String {
         use std::fmt::Write;
-        let mut text = format!(
-            "{}\n{}\n{}\n\n",
-            self.seller_legal_name, self.seller_address, self.support_email
-        );
+        let mut text = format!("{}\n\n", self.invoice_footer());
         for (index, clause) in self.clauses.iter().enumerate() {
             let _ = writeln!(text, "{}. {} {}\n", index + 1, clause.title, clause.text);
         }

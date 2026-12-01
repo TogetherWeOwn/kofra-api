@@ -56,6 +56,13 @@ const enableTelemetry = {
 	COST_TELEMETRY_ANALYTICS_TOKEN: telemetryToken
 };
 
+const sellerFixture = {
+	SELLER_LEGAL_NAME: 'Fixture Seller',
+	SELLER_ADDRESS: 'Fixture address',
+	SUPPORT_EMAIL: `team${'@'}example.com`,
+	SELLER_JURISDICTION: 'Fixture jurisdiction'
+};
+
 function release(
 	t,
 	target,
@@ -70,7 +77,8 @@ function release(
 		auditIndexNames = [
 			'api_audit_client_data_by_time',
 			'account_security_events_client_data_by_time'
-		]
+		],
+		seller = sellerFixture
 	} = {}
 ) {
 	const dir = mkdtempSync(join(tmpdir(), 'kofra-release-'));
@@ -90,6 +98,11 @@ function release(
 	);
 
 	mkdirSync(join(dir, 'release-bundle/api'), { recursive: true });
+	mkdirSync(join(dir, 'release-bundle/billing-policy'), { recursive: true });
+	writeFileSync(
+		join(dir, 'release-bundle/billing-policy/seller-defaults.json'),
+		JSON.stringify(seller)
+	);
 	mkdirSync(join(dir, 'release-bundle/console/worker'), { recursive: true });
 	mkdirSync(join(dir, 'workers/kofra-api/node_modules/.bin'), { recursive: true });
 	writeFileSync(join(dir, 'migrations/0001_fixture.sql'), '-- fixture\n');
@@ -229,17 +242,35 @@ test('only the console receives the Web Analytics token', (t) => {
 	const secretUploads = commands()
 		.split('\n')
 		.filter((line) => line.includes('--secrets-file'));
-	// The API's upload carries only its own secrets (the operator hash, `off`
-	// here); the console's, written last, only the analytics token.
+	// The API's upload carries its own settings. The console's, written last,
+	// carries only the analytics token.
 	assert.equal(secretUploads.length, 2);
 	assert.match(secretUploads[0], /api\/wrangler\.release\.json$/);
 	assert.match(secretUploads[1], /console\/worker\/wrangler\.release\.json$/);
 	assert.deepEqual(readEachUpload(), [
-		{ OPERATOR_TOKEN_SHA256: 'off' },
+		{ ...sellerFixture, OPERATOR_TOKEN_SHA256: 'off' },
 		{ KOFRA_WEB_ANALYTICS_TOKEN: token }
 	]);
 	assert.ok(!result.stdout.includes(token));
 	assert.ok(!result.stderr.includes(token));
+});
+
+test('the release requires seller identity and supplies it to the API even with billing off', (t) => {
+	const valid = release(t, 'production', existingSchema, {
+		KOFRA_WEB_ANALYTICS_TOKEN: 'a'.repeat(32)
+	});
+	assert.equal(valid.result.status, 0, valid.result.stderr);
+	assert.equal(valid.api.vars.BILLING_ENABLED, 'false');
+	const [apiSecrets, consoleSecrets] = valid.readEachUpload();
+	for (const [key, value] of Object.entries(sellerFixture)) {
+		assert.equal(apiSecrets[key], value);
+		assert.equal(consoleSecrets[key], undefined);
+	}
+	const rejected = release(t, 'production', existingSchema, {}, false, {
+		seller: { ...sellerFixture, SELLER_LEGAL_NAME: '' }
+	});
+	assert.equal(rejected.result.status, 1);
+	assert.match(rejected.result.stderr, /SELLER_LEGAL_NAME/);
 });
 
 test('production snapshots an empty database before migrating and deploys private bindings', (t) => {
@@ -434,6 +465,7 @@ test('the console smoke workspace stays protected when the token canary is off',
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(api.vars.TOKEN_CANARY_ENABLED, 'false');
 	assert.deepEqual(readUploadedSecrets(), {
+		...sellerFixture,
 		CONSOLE_SMOKE_WORKSPACE: smokeWorkspace,
 		OPERATOR_TOKEN_SHA256: 'off'
 	});
@@ -551,6 +583,7 @@ for (const target of ['staging', 'production']) {
 		assert.equal(api.vars.COST_TELEMETRY_ENABLED, 'true');
 		assert.equal(console.vars.COST_TELEMETRY_ENABLED, undefined);
 		assert.deepEqual(readUploadedSecrets(), {
+			...sellerFixture,
 			COST_TELEMETRY_SCOPE: enableTelemetry.COST_TELEMETRY_SCOPE,
 			COST_TELEMETRY_ANALYTICS_TOKEN: telemetryToken,
 			OPERATOR_TOKEN_SHA256: 'off'
@@ -567,13 +600,13 @@ test('the operator token hash is uploaded as a secret and checked', (t) => {
 	// Unset, the release overwrites any earlier hash: the interface turns off.
 	const off = release(t, 'production', []);
 	assert.equal(off.result.status, 0, off.result.stderr);
-	assert.deepEqual(off.readUploadedSecrets(), { OPERATOR_TOKEN_SHA256: 'off' });
+	assert.deepEqual(off.readUploadedSecrets(), { ...sellerFixture, OPERATOR_TOKEN_SHA256: 'off' });
 	const hash = 'e'.repeat(64);
 	const { result, api, console, commands, readUploadedSecrets } = release(t, 'production', [], {
 		OPERATOR_TOKEN_SHA256: hash
 	});
 	assert.equal(result.status, 0, result.stderr);
-	assert.deepEqual(readUploadedSecrets(), { OPERATOR_TOKEN_SHA256: hash });
+	assert.deepEqual(readUploadedSecrets(), { ...sellerFixture, OPERATOR_TOKEN_SHA256: hash });
 	for (const output of [result.stdout, result.stderr, commands(), JSON.stringify({ api, console })])
 		assert.equal(output.includes(hash), false);
 	for (const bad of ['E'.repeat(64), 'e'.repeat(63), 'not a hash']) {

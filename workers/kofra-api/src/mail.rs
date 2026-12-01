@@ -49,6 +49,19 @@ pub fn capture_body(mail: &Mail) -> String {
     .to_string()
 }
 
+fn add_footer(mail: &mut Mail, footer: &str) {
+    mail.text.push_str("\n\n");
+    mail.text.push_str(footer);
+    mail.html.push_str("<p>");
+    mail.html.push_str(
+        &footer
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;"),
+    );
+    mail.html.push_str("</p>");
+}
+
 /// Mail on the Worker: the `EMAIL` binding, the log, the outbox table, or
 /// a loopback capture sink, per recipient (`MailSettings::mode_for`).
 pub struct WorkerMailer {
@@ -135,6 +148,12 @@ async fn deliver(
     if kofra_account::email::is_fixture(&mail.to) {
         return Ok(());
     }
+    let formatted = settings.operator_footer.as_deref().map(|footer| {
+        let mut mail = mail.clone();
+        add_footer(&mut mail, footer);
+        mail
+    });
+    let mail = formatted.as_ref().unwrap_or(mail);
     match mode {
         MailMode::Log => Ok(()),
         MailMode::Send => {
@@ -218,5 +237,27 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&capture_body(&m)).unwrap();
         assert_eq!(v["to"], "a@example.com");
         assert!(v.get("html").is_none());
+    }
+
+    #[test]
+    fn operator_footer_is_present_in_plain_text_and_escaped_in_html() {
+        let mut mail = Mail {
+            to: "a@example.com".into(),
+            subject: "Confirm your email address".into(),
+            text: "link".into(),
+            html: "<p>link</p>".into(),
+        };
+        add_footer(
+            &mut mail,
+            "Kofra is operated by Fiction & Co · help@example.com",
+        );
+        assert_eq!(
+            mail.text,
+            "link\n\nKofra is operated by Fiction & Co · help@example.com"
+        );
+        assert_eq!(
+            mail.html,
+            "<p>link</p><p>Kofra is operated by Fiction &amp; Co · help@example.com</p>"
+        );
     }
 }
