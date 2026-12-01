@@ -56,10 +56,11 @@ rollout does not register member principals.
 
 ## Public API hostname
 
-Set the GitHub environment variable `PUBLIC_API_HOST` to a custom hostname in
-the Worker's Cloudflare account that accepts requests without Cloudflare Access.
-The protected release attaches it to the API's default entry point and verifies
-the API's Bearer challenge. Use different hostnames for staging and production.
+Set the GitHub environment variable `PUBLIC_API_HOST` to
+`api-staging.kofra.app` for staging or `api.kofra.app` for production. The
+protected release accepts only the hostname assigned to its environment,
+attaches it to the API's default entry point, and verifies the API's Bearer
+challenge. The API hostname must accept requests without Cloudflare Access.
 
 To disable public ingress, clear `PUBLIC_API_HOST` and redeploy the approved
 artifact through the protected workflow. If the custom domain still resolves,

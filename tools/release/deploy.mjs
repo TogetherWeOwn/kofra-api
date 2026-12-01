@@ -28,7 +28,7 @@ const workerName = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const hexKey = /^[a-f0-9]{64}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const origin = /^https:\/\/[a-z0-9.-]+$/;
-const host = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+const publicApiHosts = { production: 'api.kofra.app', staging: 'api-staging.kofra.app' };
 const mailAddress = /^[^\s<>,@]+@[^\s<>,@]+$/;
 const telemetryMigration = '0007_cost_telemetry.sql';
 const telemetryMigrations = resolve('migrations/pending/cost-telemetry');
@@ -50,13 +50,13 @@ async function main() {
 	const dbId = setting('D1_DATABASE_ID', uuid);
 	const consoleOrigin = setting('CONSOLE_ORIGIN', origin);
 	const endpoint = setting('S3_ENDPOINT', origin);
-	const apiHost = process.env.PUBLIC_API_HOST || '';
+	const apiHost = process.env.PUBLIC_API_HOST ?? '';
+	if (apiHost && apiHost !== publicApiHosts[target]) {
+		throw new ReleaseError('PUBLIC_API_HOST must match the release environment');
+	}
 	if (
 		apiHost &&
-		(apiHost.length > 253 ||
-			!host.test(apiHost) ||
-			apiHost === new URL(consoleOrigin).hostname ||
-			apiHost === new URL(endpoint).hostname)
+		(apiHost === new URL(consoleOrigin).hostname || apiHost === new URL(endpoint).hostname)
 	) {
 		throw new ReleaseError('PUBLIC_API_HOST must be a dedicated hostname');
 	}
