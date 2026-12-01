@@ -32,7 +32,7 @@
 //!    hold too: a workspace with another member or billing records cannot be
 //!    deleted. The user is deleted only once no membership names it.
 
-use kofra_api_core::ports::{Acting, Env, Storage};
+use kofra_api_core::ports::{Acting, Env, Storage, StorageError};
 
 use crate::{
     Db, DbError, Stmt, Value,
@@ -176,7 +176,8 @@ impl Fixture {
     }
 
     /// `?1` user, `?2` address key, `?3` address as stored, `?4` workspace
-    /// IDs, `?5` rate-limit keys, `?6` `[workspace, tenant or null]` pairs.
+    /// IDs, `?5` rate-limit keys, `?6` `[workspace, tenant or null]` pairs,
+    /// `?7` API token IDs.
     fn params(&self) -> Vec<Value> {
         let tenants: Vec<(&str, Option<&str>)> = self
             .workspaces
@@ -190,6 +191,7 @@ impl Fixture {
             json_list(self.workspaces.iter().map(|w| w.id.clone())),
             json_list(self.rate_keys()),
             serde_json::to_string(&tenants).unwrap_or_else(|_| "[]".into()),
+            json_list(self.tokens.iter().cloned()),
         ]
     }
 
@@ -343,14 +345,15 @@ pub async fn counts<D: Db>(db: &D, f: &Fixture) -> Result<Vec<(&'static str, u64
             "(SELECT COUNT(*) FROM api_members WHERE workspace_id IN {ws} OR user_id = ?1) \
              AS api_members"
         ),
-        by_ws("api_tokens"),
+        format!(
+            "(SELECT COUNT(*) FROM api_tokens WHERE id IN {}) AS api_tokens",
+            each(7)
+        ),
         by_ws("api_audit"),
         by_ws("api_idempotency"),
         by_ws("api_deletion_requests"),
         format!(
-            "(SELECT COUNT(*) FROM api_rate_limits WHERE key IN {} OR key IN \
-               (SELECT 'cred:' || id FROM api_tokens WHERE workspace_id IN {ws})) \
-             AS api_rate_limits",
+            "(SELECT COUNT(*) FROM api_rate_limits WHERE key IN {}) AS api_rate_limits",
             each(5)
         ),
     ];
@@ -479,6 +482,56 @@ pub async fn revoked<D: Db>(db: &D, workspace: &str, key: &str) -> Result<(), Db
     .map(drop)
 }
 
+/// The API operations whose audit rows name an access key (their target).
+const KEY_OPERATIONS: [&str; 3] = ["keys.create", "keys.update", "keys.revoke"];
+
+/// The access keys the fixture workspaces' own audit logs name, with those
+/// already recorded for revocation by an erase. Storage lists only active
+/// keys; the log also names a disabled key and one whose revoke stopped
+/// half-way, which a repeated revoke finishes.
+pub async fn logged_keys<D: Db>(
+    db: &D,
+    f: &Fixture,
+) -> Result<(Vec<(String, String)>, Vec<(String, String)>), DbError> {
+    let list = json_list(f.workspaces.iter().map(|w| w.id.clone()));
+    let ws = each(1);
+    let pairs = |done: &crate::Done| -> Result<Vec<(String, String)>, DbError> {
+        done.rows
+            .iter()
+            .map(|r| Ok((r.text("workspace_id")?, r.text("target")?)))
+            .collect()
+    };
+    let done = db
+        .batch(&[
+            Stmt::new(
+                format!(
+                    "SELECT DISTINCT workspace_id, target FROM api_audit \
+                     WHERE workspace_id IN {ws} AND operation IN (?2, ?3, ?4) \
+                       AND target IS NOT NULL ORDER BY workspace_id, target LIMIT ?5"
+                ),
+                params![
+                    &list,
+                    KEY_OPERATIONS[0],
+                    KEY_OPERATIONS[1],
+                    KEY_OPERATIONS[2],
+                    i64::try_from(2 * MAX_KEYS + 1).unwrap_or(i64::MAX)
+                ],
+            ),
+            Stmt::new(
+                format!(
+                    "SELECT DISTINCT workspace_id, target FROM api_audit \
+                     WHERE workspace_id IN {ws} AND operation = ?2 AND target IS NOT NULL"
+                ),
+                params![&list, REVOKE_KEY],
+            ),
+        ])
+        .await?;
+    let (Some(logged), Some(recorded)) = (done.first(), done.get(1)) else {
+        return Err(DbError::Other);
+    };
+    Ok((pairs(logged)?, pairs(recorded)?))
+}
+
 /// The erase behind the guard, in foreign-key order, then its audit row;
 /// one transaction.
 pub fn statements(f: &Fixture, audit: &AuditRow) -> Vec<Stmt> {
@@ -487,13 +540,11 @@ pub fn statements(f: &Fixture, audit: &AuditRow) -> Vec<Stmt> {
     let mut out: Vec<Stmt> = vec![f.guard()];
     out.extend(
         [
-            // The keys found, and those of any token the workspaces hold now.
-            format!(
-                "DELETE FROM api_rate_limits WHERE key IN {} OR key IN \
-                 (SELECT 'cred:' || id FROM api_tokens WHERE workspace_id IN {ws})",
-                each(5)
-            ),
-            format!("DELETE FROM api_tokens WHERE workspace_id IN {ws}"),
+            format!("DELETE FROM api_rate_limits WHERE key IN {}", each(5)),
+            // By primary key. A token the lookup did not see still names
+            // the fixture's membership, so the membership delete below
+            // fails on its foreign key and the whole batch with it.
+            format!("DELETE FROM api_tokens WHERE id IN {}", each(7)),
             format!("DELETE FROM api_idempotency WHERE workspace_id IN {ws}"),
             format!("DELETE FROM api_audit WHERE workspace_id IN {ws}"),
             format!("DELETE FROM api_deletion_requests WHERE workspace_id IN {ws}"),
@@ -591,7 +642,9 @@ fn tenants(f: &Fixture) -> impl Iterator<Item = (&str, &str)> {
         .filter_map(|w| Some((w.id.as_str(), w.tenant_id.as_deref()?)))
 }
 
-/// Revokes `key`, once more on a failure: a revoke is safe to repeat.
+/// Revokes `key`, once more on a failure: a revoke is safe to repeat, and
+/// a repeat finishes one that stopped half-way. A key the tenant does not
+/// have (`KeyNotFound`) needs nothing more.
 async fn revoke<S: Storage>(storage: &S, tenant: &str, user: &str, key: &str) -> bool {
     for _ in 0..2 {
         let acting = Acting {
@@ -600,8 +653,9 @@ async fn revoke<S: Storage>(storage: &S, tenant: &str, user: &str, key: &str) ->
             idempotency_key: None,
             confirmation: None,
         };
-        if storage.revoke_key(acting, key).await.is_ok() {
-            return true;
+        match storage.revoke_key(acting, key).await {
+            Ok(()) | Err(StorageError::KeyNotFound) => return true,
+            Err(_) => {}
         }
     }
     false
@@ -799,10 +853,23 @@ pub async fn run<D: Db, S: Storage, E: Env>(
         Err(Some(r)) => return refuse(Some(user), r).await,
         Err(None) => return unavailable(),
     };
-    let rows: Vec<AuditRow> = found
+    let Ok((logged, recorded)) = logged_keys(db, &f).await else {
+        return unavailable();
+    };
+    if logged.len() > 2 * MAX_KEYS {
+        return refuse(Some(user), Refused(409, "fixture_too_large")).await;
+    }
+    let recorded: std::collections::BTreeSet<_> = recorded.into_iter().collect();
+    let candidates: std::collections::BTreeSet<(String, String)> = found
         .keys
         .iter()
-        .map(|(ws, _, key)| row(ws, REVOKE_KEY, Some(key), "pending", None, None))
+        .map(|(ws, _, key)| (ws.clone(), key.clone()))
+        .chain(logged)
+        .filter(|pair| !recorded.contains(pair))
+        .collect();
+    let rows: Vec<AuditRow> = candidates
+        .iter()
+        .map(|(ws, key)| row(ws, REVOKE_KEY, Some(key), "pending", None, None))
         .collect();
     let Ok(pending) = pending_keys(db, &f, &rows).await else {
         return unavailable();

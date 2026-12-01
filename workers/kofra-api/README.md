@@ -113,23 +113,24 @@ answers `202 draining` with `retry_after`, longer than any request already
 under way can run, and the counts at that moment. A workspace made after the
 stop starts the drain again. After the drain, a tenant with a bucket refuses
 the erase (`409 fixture_storage_not_empty`): this path never deletes stored
-data. Otherwise each access key revocation is recorded in the workspace's own
-log and then sent, at most 100 per request (`202 revoking` while more are
-left). Storage is listed again, and anything left refuses the erase. Then one
-transaction deletes the account with its links, second factors, passkeys and
-security events; its invites and captured mail; and each workspace with its
-membership, API tokens, audit rows, idempotency records, deletion request,
-provisioning clock and rate-limit rows. Every transaction starts with a guard:
-if the fixture changed after the lookup (its address, its workspaces or their
-tenants, another member) or a workspace has billing records, it rolls back
-(`409 fixture_not_erasable`), and a repeat looks the fixture up again. The
-answer gives each table's rows naming the fixture before and after; the script
-succeeds only on `200` with every after count, key and bucket at zero. The
-stop, the erase and each refusal write an audit row (workspace `_operator`, no
-address); the operator's invite and erase records stay. Not erased: throttle
-rows, which name no one and expire within a day, and the empty storage tenant,
-until the storage plane serves tenant deletion. Customer deletion stays a
-request (`account.delete`).
+data. Otherwise each access key storage lists, and each key the workspace's
+own audit log names (a disabled key, or one whose revoke stopped half-way), is
+recorded for revocation in the workspace's own log, then sent, at most 100 per
+request (`202 revoking` while more are left). Storage is listed again, and
+anything left refuses the erase. Then one transaction deletes the account with
+its links, second factors, passkeys and security events; its invites and
+captured mail; and each workspace with its membership, API tokens, audit rows,
+idempotency records, deletion request, provisioning clock and rate-limit rows.
+Every transaction starts with a guard: if the fixture changed after the lookup
+(its address, its workspaces or their tenants, another member) or a workspace
+has billing records, it rolls back (`409 fixture_not_erasable`), and a repeat
+looks the fixture up again. The answer gives each table's rows naming the
+fixture before and after; the script succeeds only on `200` with every after
+count, key and bucket at zero. The stop, the erase and each refusal write an
+audit row (workspace `_operator`, no address); the operator's invite and erase
+records stay. Not erased: throttle rows, which name no one and expire within a
+day, and the empty storage tenant, until the storage plane serves tenant
+deletion. Customer deletion stays a request (`account.delete`).
 
 Deploying: give the Worker its own configuration with the database ID and
 the settings, apply `migrations/` with `wrangler d1 migrations apply`, and set

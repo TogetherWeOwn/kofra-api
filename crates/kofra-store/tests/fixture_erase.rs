@@ -677,6 +677,39 @@ mod operator_request {
     }
 
     #[test]
+    fn keys_the_workspace_log_names_are_revoked_again() {
+        let (db, m) = setup();
+        let (usr, ws) = account(&db, 2, &fixture_address());
+        let acting = Acting {
+            tenant: TENANT,
+            principal: &usr,
+            idempotency_key: None,
+            confirmation: None,
+        };
+        // A key whose revoke the customer started: storage lists it no more.
+        let half = block_on(m.storage.create_key(acting, Some("half"), &[]))
+            .unwrap()
+            .id
+            .to_string();
+        block_on(m.storage.revoke_key(acting, &half)).unwrap();
+        for (n, (op, target)) in [("keys.create", half.as_str()), ("keys.revoke", "AKgone")]
+            .into_iter()
+            .enumerate()
+        {
+            db.exec(
+                "INSERT INTO api_audit (id, workspace_id, created_at, actor_type, operation, \
+                   target, dry_run, outcome, request_id) \
+                 VALUES (?1, ?2, 1, 'user', ?3, ?4, 0, 'failed', 'req_x')",
+                &[t(&format!("aud_key{n}")), t(&ws), t(op), t(target)],
+            );
+        }
+        let r = erase(&db, &m, &fixture_address());
+        assert_eq!(r.status, 200, "{}", r.body);
+        // Both are sent again; the unknown one needs nothing more.
+        assert_eq!(r.body["storage"]["keys_revoked"], json!(2));
+    }
+
+    #[test]
     fn a_failed_revoke_is_tried_again() {
         let (db, m) = setup();
         let (usr, _) = account(&db, 2, &fixture_address());
@@ -906,7 +939,7 @@ fn a_revocation_recorded_by_an_earlier_attempt_is_found_again() {
 }
 
 #[test]
-fn rate_limit_rows_of_a_token_made_after_the_lookup_go_too() {
+fn a_token_made_after_the_lookup_stops_the_erase_until_a_repeat() {
     let db = SqliteDb::new();
     let (usr, ws) = account(&db, 2, &fixture_address());
     let f = the_fixture(&db);
@@ -919,12 +952,18 @@ fn rate_limit_rows_of_a_token_made_after_the_lookup_go_too() {
         "INSERT INTO api_rate_limits (key, policy, tat) VALUES ('cred:tok_late', 'p', 1)",
         &[],
     );
-    let before = block_on(fixture::counts(&db, &f)).unwrap();
-    assert!(before.contains(&("api_rate_limits", 4)), "{before:?}");
-    block_on(fixture::reserve(&db, &f, 1, None)).unwrap();
-    block_on(fixture::erase(&db, &f, &audit(None))).unwrap();
-    let left = db.rows("SELECT COUNT(*) AS n FROM api_rate_limits", &[])[0]
-        .u64("n")
-        .unwrap();
-    assert_eq!(left, 0);
+    let before = whole(&db);
+    assert!(block_on(fixture::erase(&db, &f, &audit(None))).is_err());
+    assert_eq!(whole(&db), before);
+    // The repeat sees the token, and its rate-limit rows go with it.
+    let again = the_fixture(&db);
+    assert_eq!(again.tokens.len(), 2);
+    block_on(fixture::reserve(&db, &again, 1, None)).unwrap();
+    block_on(fixture::erase(&db, &again, &audit(None))).unwrap();
+    for table in ["api_tokens", "api_rate_limits"] {
+        let n = db.rows(&format!("SELECT COUNT(*) AS n FROM {table}"), &[])[0]
+            .u64("n")
+            .unwrap();
+        assert_eq!(n, 0, "{table}");
+    }
 }
