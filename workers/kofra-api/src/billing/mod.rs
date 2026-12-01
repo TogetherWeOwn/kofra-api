@@ -410,7 +410,7 @@ pub(super) async fn scheduled(env: &Env, db: &D1Db, settings: &Settings) -> Bill
 mod tests {
     pub(super) fn test_policy() -> super::policy::Policy {
         serde_json::from_value(serde_json::json!({
-            "MARGIN_FLOOR_PCT":50, "COST_FIXED_MONTHLY_USD":0.10, "COST_PORTFOLIO_TB":0.1,
+            "MARGIN_FLOOR_PCT":50, "COST_STRIPE_FEE_PCT":0, "COST_STRIPE_FEE_PER_PAYMENT_USD":0,
             "COST_VAR_PER_TB_MONTH_USD":0.001, "COST_INGEST_PER_TB_USD":0.002,
             "COST_DOWNLOAD_PER_GB_USD":0.000001, "COST_WORKER_GET_PER_GB_USD":0.000001,
             "PRICE_EXTRA_PER_GB": 0.01, "DOWNLOAD_MULTIPLE": 3, "FOUNDING_DEFAULT_YEARS": 1,
