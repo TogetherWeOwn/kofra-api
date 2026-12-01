@@ -627,6 +627,19 @@ pub async fn erase_invites<D: Db>(
     }
     let exists_user = "EXISTS (SELECT 1 FROM account_users WHERE email_key = ?1)";
     let count = "SELECT COUNT(*) AS n FROM account_invites WHERE email_key = ?1";
+    // One read first, for the usual answer (no invite): `account_invites`
+    // has no index on `email_key` until the next migration release, so the
+    // transaction below reads the table four times and runs only when there
+    // is something to erase. The transaction still decides on its own state.
+    let any = db
+        .run(&Stmt::new(
+            "SELECT EXISTS (SELECT 1 FROM account_invites WHERE email_key = ?1) AS any",
+            params![email_key],
+        ))
+        .await?;
+    if !any.rows.first().ok_or(DbError::Other)?.bool("any")? {
+        return Ok(InviteErase::None);
+    }
     let done = db
         .batch(&[
             Stmt::new(
