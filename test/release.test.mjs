@@ -16,6 +16,7 @@ test('private deployment settings use masked GitHub secret values', () => {
 	for (const setting of [
 		'API_WORKER',
 		'CONSOLE_WORKER',
+		'KOFRA_WEB_ANALYTICS_TOKEN',
 		'D1_DATABASE_NAME',
 		'D1_DATABASE_ID',
 		'STORAGE_SERVICE',
@@ -178,6 +179,22 @@ if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '{"bookmark":"tes
 		readUploadedSecrets: () => JSON.parse(readFileSync(join(dir, 'uploaded-secrets'), 'utf8'))
 	};
 }
+
+test('only the console receives the Web Analytics token', (t) => {
+	const token = 'f'.repeat(32);
+	const { result, commands, readUploadedSecrets } = release(t, 'staging', [], {
+		KOFRA_WEB_ANALYTICS_TOKEN: token
+	});
+	assert.equal(result.status, 0, result.stderr);
+	const secretUploads = commands()
+		.split('\n')
+		.filter((line) => line.includes('--secrets-file'));
+	assert.equal(secretUploads.length, 1);
+	assert.match(secretUploads[0], /console\/worker\/wrangler\.release\.json$/);
+	assert.deepEqual(readUploadedSecrets(), { KOFRA_WEB_ANALYTICS_TOKEN: token });
+	assert.ok(!result.stdout.includes(token));
+	assert.ok(!result.stderr.includes(token));
+});
 
 test('production snapshots an empty database before migrating and deploys private bindings', (t) => {
 	const { result, commands, api, console } = release(t, 'production', []);

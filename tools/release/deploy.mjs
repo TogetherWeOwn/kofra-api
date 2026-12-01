@@ -65,6 +65,7 @@ async function main() {
 
 	const apiName = setting('API_WORKER', workerName);
 	const consoleName = setting('CONSOLE_WORKER', workerName);
+	const rumToken = setting('KOFRA_WEB_ANALYTICS_TOKEN', /^(?:[a-f0-9]{32})?$/);
 	if (apiName === consoleName) throw new ReleaseError('The two Workers need different names');
 	const account = setting('CLOUDFLARE_ACCOUNT_ID', /^[a-f0-9]{32}$/);
 	const token = setting('CLOUDFLARE_API_TOKEN', /^[\x21-\x7e]+$/);
@@ -381,7 +382,11 @@ async function main() {
 	const canaryReadAt = Date.now() + canaryGraceMs;
 	for (const [name, value] of Object.entries(apiSecrets))
 		run(`Set API secret ${name}`, apiConfig, ['secret', 'put', name], value);
-	deploy('Deploy console', consoleConfig);
+	deploy(
+		'Deploy console',
+		consoleConfig,
+		rumToken ? JSON.stringify({ KOFRA_WEB_ANALYTICS_TOKEN: rumToken }) : undefined
+	);
 	run(
 		'Set console assertion key',
 		consoleConfig,
