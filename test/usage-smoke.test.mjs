@@ -12,7 +12,7 @@ const settings = {
 	CONSOLE_SMOKE_ACCESS_SECRET: 'example-secret'
 };
 
-function fixture(usageStatus, usageBody = '<p>Stored now</p>', signOutStatus = 303) {
+function fixture(usageStatus, usageBody = '<p>Stored now</p>', signOutStatus = 303, extra = {}) {
 	const paths = [];
 	const cookie = '__Host-kofra_session=example-session';
 	const fetch = async (url, request) => {
@@ -41,6 +41,11 @@ function fixture(usageStatus, usageBody = '<p>Stored now</p>', signOutStatus = 3
 		}
 		assert.equal(request.headers.get('Cookie'), cookie);
 		if (url.pathname === '/usage') return new Response(usageBody, { status: usageStatus });
+		if (Object.hasOwn(extra, url.pathname)) {
+			assert.equal(request.method, 'GET');
+			return new Response(extra[url.pathname]);
+		}
+		assert.equal(url.pathname, '/sign-out');
 		if (request.method === 'GET') {
 			return new Response('<input type="hidden" name="_csrf" value="example-token">');
 		}
@@ -83,6 +88,50 @@ test('the usage smoke refuses to send credentials to an invalid origin', async (
 	);
 });
 
+test('one session reads each configured page and then signs out', async () => {
+	const { fetch, paths } = fixture(200, '<p>Stored now</p>', 303, {
+		'/': '<p>Stored</p>',
+		'/buckets': '<h2>All buckets</h2>'
+	});
+	assert.deepEqual(
+		await checkSignedInUsage(settings, fetch, [
+			{ path: '/', marker: '>Stored<' },
+			{ path: '/buckets', marker: '>All buckets<' }
+		]),
+		['/usage', '/', '/buckets']
+	);
+	assert.deepEqual(paths, [
+		'POST /sign-in',
+		'GET /usage',
+		'GET /',
+		'GET /buckets',
+		'GET /sign-out',
+		'POST /sign-out'
+	]);
+});
+
+test('an additional page must render its marker and a failed check still signs out', async () => {
+	const { fetch, paths } = fixture(200, '<p>Stored now</p>', 303, {
+		'/buckets': '<h1>Sign in</h1>'
+	});
+	await assert.rejects(
+		checkSignedInUsage(settings, fetch, [{ path: '/buckets', marker: '>All buckets<' }]),
+		/Signed-in \/buckets did not render the expected page content/
+	);
+	assert.deepEqual(paths.slice(-2), ['GET /sign-out', 'POST /sign-out']);
+});
+
+test('the page manifest cannot override usage or send credentials to another origin', async () => {
+	for (const path of ['/usage', '//other.example.com', '/\\other.example.com']) {
+		await assert.rejects(
+			checkSignedInUsage(settings, () => assert.fail('manifest must be validated first'), [
+				{ path, marker: 'anything' }
+			]),
+			/page list is invalid/
+		);
+	}
+});
+
 test('the CLI announces an absent fixture and fails a partially configured one', () => {
 	const script = fileURLToPath(new URL('../tools/release/usage-smoke.mjs', import.meta.url));
 	const absent = spawnSync(process.execPath, [script], { env: {}, encoding: 'utf8' });
@@ -94,4 +143,14 @@ test('the CLI announces an absent fixture and fails a partially configured one',
 	});
 	assert.equal(partial.status, 1);
 	assert.match(partial.stderr, /only partially configured/);
+});
+
+test('the release preflight refuses a missing required fixture', () => {
+	const script = fileURLToPath(new URL('../tools/release/usage-smoke.mjs', import.meta.url));
+	const result = spawnSync(process.execPath, [script, '--check-config'], {
+		env: { CONSOLE_SMOKE_REQUIRED: 'true' },
+		encoding: 'utf8'
+	});
+	assert.equal(result.status, 1);
+	assert.match(result.stderr, /required console smoke fixture is not configured/);
 });
