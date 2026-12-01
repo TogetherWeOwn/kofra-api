@@ -16,6 +16,7 @@ test('private deployment settings use masked GitHub secret values', () => {
 	for (const setting of [
 		'API_WORKER',
 		'CONSOLE_WORKER',
+		'KOFRA_WEB_ANALYTICS_TOKEN',
 		'D1_DATABASE_NAME',
 		'D1_DATABASE_ID',
 		'STORAGE_SERVICE',
@@ -60,7 +61,11 @@ function release(
 	schema,
 	settings = {},
 	telemetryApplied = false,
-	{ previousCanaryRows = [], canaryRows = [{ state: 'done', status: 204, body_size: 0 }] } = {}
+	{
+		previousCanaryRows = [],
+		canaryRows = [{ state: 'done', status: 204, body_size: 0 }],
+		consoleObservability
+	} = {}
 ) {
 	const dir = mkdtempSync(join(tmpdir(), 'kofra-release-'));
 	t.after(() => rmSync(dir, { recursive: true }));
@@ -79,7 +84,11 @@ function release(
 	);
 	writeFileSync(
 		join(dir, 'release-bundle/console/worker/wrangler.json'),
-		JSON.stringify({ main: 'index.js', routes: [{ pattern: 'untrusted.example.com' }] })
+		JSON.stringify({
+			main: 'index.js',
+			routes: [{ pattern: 'untrusted.example.com' }],
+			observability: consoleObservability
+		})
 	);
 	writeFileSync(
 		join(dir, 'mock-fetch.mjs'),
@@ -172,6 +181,22 @@ if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '{"bookmark":"tes
 	};
 }
 
+test('only the console receives the Web Analytics token', (t) => {
+	const token = 'f'.repeat(32);
+	const { result, commands, readUploadedSecrets } = release(t, 'staging', [], {
+		KOFRA_WEB_ANALYTICS_TOKEN: token
+	});
+	assert.equal(result.status, 0, result.stderr);
+	const secretUploads = commands()
+		.split('\n')
+		.filter((line) => line.includes('--secrets-file'));
+	assert.equal(secretUploads.length, 1);
+	assert.match(secretUploads[0], /console\/worker\/wrangler\.release\.json$/);
+	assert.deepEqual(readUploadedSecrets(), { KOFRA_WEB_ANALYTICS_TOKEN: token });
+	assert.ok(!result.stdout.includes(token));
+	assert.ok(!result.stderr.includes(token));
+});
+
 test('production snapshots an empty database before migrating and deploys private bindings', (t) => {
 	const { result, commands, api, console } = release(t, 'production', []);
 	assert.equal(result.status, 0, result.stderr);
@@ -183,6 +208,7 @@ test('production snapshots an empty database before migrating and deploys privat
 	assert.equal(api.vars.TOKEN_CANARY_ENABLED, 'false');
 	assert.equal(console.workers_dev, false);
 	assert.equal(console.preview_urls, false);
+	assert.deepEqual(console.observability, { enabled: false });
 	assert.equal('routes' in console, false);
 	assert.deepEqual(api.services, [
 		{ binding: 'STORAGE_MGMT', service: 'test-storage', entrypoint: 'Management' }
@@ -206,6 +232,27 @@ test('production snapshots an empty database before migrating and deploys privat
 		assert.equal(JSON.stringify(api).includes(value), false);
 		assert.equal(JSON.stringify(console).includes(value), false);
 	}
+});
+
+test('release keeps API error logs unsampled and uses the bundled console observability settings', (t) => {
+	const consoleObservability = {
+		enabled: true,
+		head_sampling_rate: 1,
+		redact_query_string: true,
+		logs: { enabled: true, invocation_logs: true },
+		traces: { enabled: true }
+	};
+	const { result, api, console } = release(t, 'production', [], {}, false, {
+		consoleObservability
+	});
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(api.observability, {
+		enabled: true,
+		redact_query_string: true,
+		logs: { enabled: true, invocation_logs: true, head_sampling_rate: 1 },
+		traces: { enabled: true, head_sampling_rate: 0.25 }
+	});
+	assert.deepEqual(console.observability, consoleObservability);
 });
 
 test('a configured token canary is armed only on the API with a masked subject', (t) => {

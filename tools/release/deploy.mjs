@@ -65,6 +65,7 @@ async function main() {
 
 	const apiName = setting('API_WORKER', workerName);
 	const consoleName = setting('CONSOLE_WORKER', workerName);
+	const rumToken = setting('KOFRA_WEB_ANALYTICS_TOKEN', /^(?:[a-f0-9]{32})?$/);
 	if (apiName === consoleName) throw new ReleaseError('The two Workers need different names');
 	const account = setting('CLOUDFLARE_ACCOUNT_ID', /^[a-f0-9]{32}$/);
 	const token = setting('CLOUDFLARE_API_TOKEN', /^[\x21-\x7e]+$/);
@@ -165,8 +166,7 @@ async function main() {
 	const consoleConfig = resolve('release-bundle/console/worker/wrangler.release.json');
 	const options = {
 		workers_dev: false,
-		preview_urls: false,
-		observability: { enabled: false }
+		preview_urls: false
 	};
 	const database = { binding: 'DB', database_name: dbName, database_id: dbId };
 	writeConfig(apiConfig, {
@@ -193,6 +193,13 @@ async function main() {
 			STORAGE_PLANE: services.length ? 'mgmt' : 'stub',
 			...(telemetryEnabled && { COST_TELEMETRY_ENABLED: 'true' }),
 			...billing.api
+		},
+		observability: {
+			enabled: true,
+			redact_query_string: true,
+			// Preserve failed invocations and exceptions even when the trace is sampled out.
+			logs: { enabled: true, invocation_logs: true, head_sampling_rate: 1 },
+			traces: { enabled: true, head_sampling_rate: 0.25 }
 		}
 	});
 	const console = JSON.parse(
@@ -211,6 +218,7 @@ async function main() {
 		...console,
 		...options,
 		name: consoleName,
+		observability: console.observability ?? { enabled: false },
 		services: ['ACCOUNT', 'API'].map((binding) => ({
 			binding,
 			service: apiName,
@@ -383,7 +391,11 @@ async function main() {
 	const canaryReadAt = Date.now() + canaryGraceMs;
 	for (const [name, value] of Object.entries(apiSecrets))
 		run(`Set API secret ${name}`, apiConfig, ['secret', 'put', name], value);
-	deploy('Deploy console', consoleConfig);
+	deploy(
+		'Deploy console',
+		consoleConfig,
+		rumToken ? JSON.stringify({ KOFRA_WEB_ANALYTICS_TOKEN: rumToken }) : undefined
+	);
 	run(
 		'Set console assertion key',
 		consoleConfig,

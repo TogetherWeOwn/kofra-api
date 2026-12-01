@@ -163,6 +163,7 @@ jobs:
           # GitHub logs step env values unless they come from secrets.
           API_WORKER: ${{ secrets.API_WORKER }}
           CONSOLE_WORKER: ${{ secrets.CONSOLE_WORKER }}
+          KOFRA_WEB_ANALYTICS_TOKEN: ${{ secrets.KOFRA_WEB_ANALYTICS_TOKEN }}
           CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
           PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
           TOKEN_CANARY_CONFIG: ${{ secrets.TOKEN_CANARY_CONFIG }}
