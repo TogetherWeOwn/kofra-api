@@ -2314,3 +2314,79 @@ fn a_session_touch_goes_through_the_time_only_write() {
         .restamp_before_next_session_update
         .set(false);
 }
+
+/// A release smoke fixture's address, in the reserved domain.
+fn fixture_addr(local: &str) -> String {
+    format!(
+        "{local}{}{}",
+        '@',
+        kofra_account::email::FIXTURE_DOMAIN
+    )
+}
+
+#[test]
+fn a_smoke_fixture_needs_its_invite_in_every_mode_is_verified_and_gets_no_mail() {
+    for mode in [SignupMode::Invite, SignupMode::Open] {
+        let h = Harness::new(mode);
+        let email = fixture_addr("smoke-1");
+        let body = |invite: Option<&str>, to: &str| {
+            let mut b = json!({"email": to, "name": "Release smoke", "password": PW});
+            if let Some(i) = invite {
+                b["invite"] = json!(i);
+            }
+            Some(b)
+        };
+        let none = h.call("POST", "signup", None, body(None, &email));
+        assert_eq!(none.code(), "invite_invalid", "{mode:?}: no invite");
+        let other = h.invite(&fixture_addr("smoke-2"));
+        let wrong = h.call("POST", "signup", None, body(Some(&other), &email));
+        assert_eq!(wrong.code(), "invite_invalid", "{mode:?}: another address");
+        let inv = h.invite(&email);
+        let ok = h.call("POST", "signup", None, body(Some(&inv), &email));
+        assert_eq!(ok.status, 202, "{}", ok.body);
+        let again = h.call("POST", "signup", None, body(Some(&inv), &email));
+        assert_eq!(again.code(), "invite_invalid", "{mode:?}: an invite works once");
+        // Verified at creation: it signs in and makes a workspace at once.
+        let s = h.login(&email);
+        let w = h.call("POST", "workspaces", Some(&s), Some(json!({"name": "Smoke"})));
+        assert_eq!(w.status, 201, "{}", w.body);
+        // Mail that would go to the fixture is dropped.
+        let forgot = h.call("POST", "password/forgot", None, Some(json!({"email": email})));
+        assert_eq!(forgot.status, 202, "{}", forgot.body);
+        assert!(
+            h.ports().mailer.sent.borrow().is_empty(),
+            "{mode:?}: no mail at all"
+        );
+        // The mark cannot be gained or lost by changing the address.
+        let out = h.call(
+            "POST",
+            "email/change",
+            Some(&s),
+            Some(json!({"email": addr("smoke")})),
+        );
+        assert_eq!(out.code(), "invalid_email");
+        let real = h.signed_up("ada");
+        let into = h.call(
+            "POST",
+            "email/change",
+            Some(&real),
+            Some(json!({"email": fixture_addr("ada")})),
+        );
+        assert_eq!(into.code(), "invalid_email");
+    }
+}
+
+#[test]
+fn a_smoke_fixture_invite_expires() {
+    let h = Harness::new(SignupMode::Invite);
+    let email = fixture_addr("smoke-late");
+    let inv = h.invite(&email);
+    h.advance(7 * 24 * 60 * MINUTE);
+    let late = h.call(
+        "POST",
+        "signup",
+        None,
+        Some(json!({"invite": inv, "email": email, "name": "Late", "password": PW})),
+    );
+    assert_eq!(late.code(), "invite_invalid");
+}

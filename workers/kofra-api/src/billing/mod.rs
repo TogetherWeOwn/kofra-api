@@ -206,6 +206,7 @@ pub(super) async fn handle(
         rate: kofra_store::api::SqlRate::new(Rc::clone(db)),
         billing: None,
         smoke_workspace: settings.smoke_workspace.clone(),
+        db: Rc::clone(db),
         storage,
         env: WorkerEnv,
     };
@@ -248,6 +249,14 @@ pub(super) async fn handle(
         {
             Ok(decision) if decision.allowed => {}
             Ok(decision) => return problem("rate_limited", Some(decision.retry_after_secs)),
+            Err(_) => return problem("service_unavailable", Some(5)),
+        }
+    }
+    // A release smoke fixture is never billed.
+    if req.path == CHECKOUT {
+        match kofra_store::operator::has_fixture_member(&**db, &workspace).await {
+            Ok(false) => {}
+            Ok(true) => return problem("account_read_only", None),
             Err(_) => return problem("service_unavailable", Some(5)),
         }
     }

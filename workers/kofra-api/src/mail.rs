@@ -128,6 +128,11 @@ async fn deliver(
     db: &D1Db,
     mail: &Mail,
 ) -> Result<(), &'static str> {
+    // Release smoke fixtures never receive mail, whatever the mode: not
+    // sent, not kept in the outbox, not captured.
+    if kofra_account::email::is_fixture(&mail.to) {
+        return Ok(());
+    }
     match mode {
         MailMode::Log => Ok(()),
         MailMode::Send => {

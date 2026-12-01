@@ -20,6 +20,9 @@ pub enum Target {
     Account,
     /// Private billing interface, gated by the shell before configuration or body reads.
     Billing,
+    /// The operator interface (`crate::operator`), gated by the shell before
+    /// configuration or body reads.
+    Operator,
     /// `404`
     NotFound,
 }
@@ -34,6 +37,9 @@ pub fn target(ingress: Ingress, path: &str) -> Target {
     }
     if ingress == Ingress::Console && crate::billing::routed(path) {
         return Target::Billing;
+    }
+    if ingress == Ingress::Public && crate::operator::routed(path) {
+        return Target::Operator;
     }
     Target::NotFound
 }
@@ -88,6 +94,19 @@ mod tests {
             target(Ingress::Console, "/billing/v1/other"),
             Target::NotFound
         );
+    }
+
+    #[test]
+    fn the_operator_interface_exists_only_on_the_public_entry_point() {
+        assert_eq!(
+            target(Ingress::Public, "/operator/v1/invites"),
+            Target::Operator
+        );
+        assert_eq!(
+            target(Ingress::Console, "/operator/v1/invites"),
+            Target::NotFound
+        );
+        assert_eq!(target(Ingress::Public, "/operator/v1"), Target::NotFound);
     }
 
     #[test]
