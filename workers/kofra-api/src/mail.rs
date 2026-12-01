@@ -52,14 +52,12 @@ pub fn capture_body(mail: &Mail) -> String {
 fn add_footer(mail: &mut Mail, footer: &str) {
     mail.text.push_str("\n\n");
     mail.text.push_str(footer);
-    mail.html.push_str("<p>");
-    mail.html.push_str(
-        &footer
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;"),
-    );
-    mail.html.push_str("</p>");
+    let escaped = footer
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let end = mail.html.rfind("</body>").unwrap_or(mail.html.len());
+    mail.html.insert_str(end, &format!("<p>{escaped}</p>"));
 }
 
 /// Mail on the Worker: the `EMAIL` binding, the log, the outbox table, or
@@ -259,5 +257,21 @@ mod tests {
             mail.html,
             "<p>link</p><p>Kofra is operated by Fiction &amp; Co · help@example.com</p>"
         );
+    }
+
+    #[test]
+    fn operator_footer_stays_inside_the_verification_email_body() {
+        let mut mail = kofra_account::mail::verify(
+            "a@example.com",
+            "Fixture Member",
+            "https://console.example.com/verify?token=sample",
+        );
+        add_footer(
+            &mut mail,
+            "Kofra is operated by Fiction & Co · help@example.com",
+        );
+        assert!(mail.html.ends_with(
+            "<p>Kofra is operated by Fiction &amp; Co · help@example.com</p></body></html>"
+        ));
     }
 }

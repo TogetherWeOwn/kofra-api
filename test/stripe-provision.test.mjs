@@ -115,6 +115,12 @@ test('converts configured rates into the quantities and intervals used by Checko
 		/STRIPE_PRODUCT_TAX_CODE/
 	);
 	assert.throws(() => provisioningPlan({ ...env, SELLER_LEGAL_NAME: '' }), /SELLER_LEGAL_NAME/);
+	for (const placeholder of ['ACME LLC', 'KOFRA INC']) {
+		assert.throws(
+			() => provisioningPlan({ ...env, SELLER_LEGAL_NAME: placeholder }),
+			/SELLER_LEGAL_NAME/
+		);
+	}
 });
 
 test('reuses matched Stripe objects and requires the saved secret when Stripe omits it on readback', async () => {

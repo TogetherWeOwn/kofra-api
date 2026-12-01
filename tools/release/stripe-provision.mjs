@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants, openSync, closeSync, readFileSync, fstatSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { approvedCatalog, sellerDefaults } from './billing.mjs';
+import { approvedCatalog, sellerDefaults, sellerLegalName } from './billing.mjs';
 import { termPrices } from './pricing.mjs';
 
 const version = '2026-11-18.endive';
@@ -28,7 +28,7 @@ export function provisioningPlan(env) {
 	const taxCode = env.STRIPE_PRODUCT_TAX_CODE;
 	if (!/^txcd_[0-9]{8}$/u.test(taxCode ?? ''))
 		throw new Error('Set STRIPE_PRODUCT_TAX_CODE to the reviewed Stripe Tax classification.');
-	const statementDescriptor = env.SELLER_LEGAL_NAME?.toUpperCase();
+	const statementDescriptor = sellerLegalName(env).toUpperCase();
 	if (
 		!/^[A-Z0-9 .&-]{5,22}$/u.test(statementDescriptor ?? '') ||
 		!/[A-Z]/u.test(statementDescriptor)

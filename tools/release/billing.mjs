@@ -199,7 +199,8 @@ function legalValue(env, name, valid) {
 
 const sellerPlaceholder =
 	/[{}[\]<>]|\b(?:Kofra,?\s+(?:Inc\.?|LLC)|Your\s+Company|ACME|TBD|TODO\s+company|123\s+Main|lorem)\b/iu;
-const exampleContact = /@(?:[a-z\d-]+\.)*example\.(?:com|org|net|test)(?![a-z\d-]|\.[a-z\d-])/iu;
+const placeholderContact =
+	/@(?:[a-z\d-]+\.)*(?:example\.[a-z\d-]+|example|invalid|test|localhost|local)(?![a-z\d-]|\.[a-z\d-])/iu;
 
 const textField =
 	(max, multiline = false) =>
@@ -230,9 +231,13 @@ function emailField(text) {
 	);
 }
 
+export function sellerLegalName(env) {
+	return legalValue(env, 'SELLER_LEGAL_NAME', textField(200));
+}
+
 function sellerContact(env) {
 	return {
-		SELLER_LEGAL_NAME: legalValue(env, 'SELLER_LEGAL_NAME', textField(200)),
+		SELLER_LEGAL_NAME: sellerLegalName(env),
 		SELLER_ADDRESS: legalValue(env, 'SELLER_ADDRESS', textField(500, true)),
 		SELLER_JURISDICTION: legalValue(env, 'SELLER_JURISDICTION', textField(200)),
 		SUPPORT_EMAIL: legalValue(env, 'SUPPORT_EMAIL', emailField)
@@ -257,10 +262,10 @@ export function sellerDefaults(configDir = 'release-bundle/billing-policy') {
 
 export function releaseSeller(env) {
 	if (env.PRIVACY_EMAIL) {
-		legalValue(env, 'PRIVACY_EMAIL', (text) => emailField(text) && !exampleContact.test(text));
+		legalValue(env, 'PRIVACY_EMAIL', (text) => emailField(text) && !placeholderContact.test(text));
 	}
 	if (env.DMCA_AGENT) {
-		legalValue(env, 'DMCA_AGENT', (text) => textField(900)(text) && !exampleContact.test(text));
+		legalValue(env, 'DMCA_AGENT', (text) => textField(900)(text) && !placeholderContact.test(text));
 	}
 	const source = sellerDefaults();
 	const seller = {
@@ -274,7 +279,7 @@ export function releaseSeller(env) {
 			throw new Error(`Protected ${key} differs from the bundled seller identity.`);
 		}
 	}
-	if (exampleContact.test(seller.SUPPORT_EMAIL ?? '')) {
+	if (placeholderContact.test(seller.SUPPORT_EMAIL ?? '')) {
 		throw new Error('Billing requires a valid SUPPORT_EMAIL.');
 	}
 	return {

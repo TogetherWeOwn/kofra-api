@@ -63,7 +63,7 @@ const enableTelemetry = {
 const sellerFixture = {
 	SELLER_LEGAL_NAME: 'Fixture Seller',
 	SELLER_ADDRESS: 'Fixture address',
-	SUPPORT_EMAIL: `team${'@'}seller.invalid`,
+	SUPPORT_EMAIL: `team${'@'}release-fixture.kofra.app`,
 	SELLER_JURISDICTION: 'Fixture jurisdiction'
 };
 
@@ -303,11 +303,30 @@ test('protected seller and legal contact fields reject placeholders or malformed
 		assert.equal(rejected.result.status, 1);
 		assert.match(rejected.result.stderr, new RegExp(key));
 	}
-	const contact = release(t, 'production', existingSchema, {}, false, {
-		seller: { ...sellerFixture, SUPPORT_EMAIL: 'team@example.com' }
-	});
-	assert.equal(contact.result.status, 1);
-	assert.match(contact.result.stderr, /SUPPORT_EMAIL/);
+	for (const domain of [
+		'example.com',
+		'example.io',
+		'seller.invalid',
+		'company.example',
+		'kofra.test',
+		'x.localhost',
+		'mail.local'
+	]) {
+		const email = `team@${domain}`;
+		const reported = release(t, 'production', existingSchema, {}, false, {
+			seller: { ...sellerFixture, SUPPORT_EMAIL: email }
+		});
+		assert.equal(reported.result.status, 1);
+		assert.match(reported.result.stderr, /SUPPORT_EMAIL/);
+		for (const [key, value] of [
+			['PRIVACY_EMAIL', email],
+			['DMCA_AGENT', `Fixture Seller, Fixture address, ${email}`]
+		]) {
+			const rejected = release(t, 'production', existingSchema, { [key]: value });
+			assert.equal(rejected.result.status, 1);
+			assert.match(rejected.result.stderr, new RegExp(key));
+		}
+	}
 });
 
 test('production snapshots an empty database before migrating and deploys private bindings', (t) => {
