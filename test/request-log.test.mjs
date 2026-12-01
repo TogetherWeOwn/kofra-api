@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import {
 	INTERNAL_ERROR,
 	OPERATION_HEADER,
+	PROBLEM_HEADER,
 	REQUEST_ID_HEADER,
 	requestId,
 	served
@@ -33,9 +34,10 @@ async function serve(req, handle, entry = 'public') {
 		log: (line) => lines.push(line)
 	});
 	assert.equal(lines.length, 1, 'one line per request');
+	const text = JSON.stringify(lines[0]);
 	for (const secret of ['secret', 'member-photos', 'Bearer'])
-		assert.ok(!lines[0].includes(secret), `the line holds no ${secret}: ${lines[0]}`);
-	return { response, line: JSON.parse(lines[0]) };
+		assert.ok(!text.includes(secret), `the line holds no ${secret}: ${text}`);
+	return { response, line: lines[0] };
 }
 
 function problem(code, status, id = 'req_01m8sm127aj2a4f4pehy6e45q5') {
@@ -44,7 +46,8 @@ function problem(code, status, id = 'req_01m8sm127aj2a4f4pehy6e45q5') {
 		headers: {
 			'Content-Type': 'application/problem+json',
 			[REQUEST_ID_HEADER]: id,
-			[OPERATION_HEADER]: 'buckets.get'
+			[OPERATION_HEADER]: 'buckets.get',
+			[PROBLEM_HEADER]: code
 		}
 	});
 }
@@ -97,6 +100,7 @@ test('a problem answer is logged under its problem code', async () => {
 	assert.equal(response.status, 401);
 	assert.equal(line.errorClass, 'unauthenticated');
 	assert.equal(line.op, 'buckets.get');
+	assert.equal(response.headers.get(PROBLEM_HEADER), null, 'the problem header never leaves');
 	assert.equal(line.requestId, response.headers.get(REQUEST_ID_HEADER));
 	assert.equal((await response.json()).code, 'unauthenticated', 'the body is still readable');
 });
@@ -129,8 +133,53 @@ test('a throw is answered 500 internal_error with an ID, logging only the error 
 	assert.deepEqual(await response.json(), { ...INTERNAL_ERROR, request_id: id });
 	assert.equal(line.requestId, id);
 	assert.equal(line.entry, 'console');
-	assert.equal(line.errorClass, 'TypeError');
+	assert.equal(line.errorClass, 'thrown');
 	assert.equal(line.status, 500);
+});
+
+test('a ray ID is logged without its data center suffix', async () => {
+	const { line } = await serve(request(undefined, { 'cf-ray': `${RAY}-CDG` }), async () =>
+		problem('not_found', 404)
+	);
+	assert.equal(line.cfRay, RAY);
+});
+
+test('a throw is never read, even one with a hostile name', async () => {
+	const { response, line } = await serve(request(), async () => {
+		throw {
+			get name() {
+				throw new Error('read');
+			},
+			message: 'secret'
+		};
+	});
+	assert.equal(response.status, 500);
+	assert.equal(line.errorClass, 'thrown');
+});
+
+test('a problem body is passed on unread', async () => {
+	let pulled = 0;
+	const body = new ReadableStream({
+		pull(controller) {
+			pulled++;
+			controller.enqueue(new TextEncoder().encode('{"code":"validation_failed"}'));
+			controller.close();
+		}
+	});
+	const { response, line } = await serve(
+		request(),
+		async () =>
+			new Response(body, {
+				status: 422,
+				headers: {
+					'Content-Type': 'application/problem+json',
+					[PROBLEM_HEADER]: 'validation_failed'
+				}
+			})
+	);
+	assert.equal(line.errorClass, 'validation_failed');
+	assert.ok(pulled <= 1, 'at most the first chunk is buffered by the stream itself');
+	assert.equal(await response.text(), '{"code":"validation_failed"}');
 });
 
 test('values that are not what they claim to be are not logged', async () => {
@@ -139,7 +188,11 @@ test('values that are not what they claim to be are not logged', async () => {
 		async () =>
 			new Response(null, {
 				status: 204,
-				headers: { [REQUEST_ID_HEADER]: 'req_x', [OPERATION_HEADER]: '/v1/buckets/member-photos' }
+				headers: {
+					[REQUEST_ID_HEADER]: 'req_x',
+					[OPERATION_HEADER]: '/v1/buckets/member-photos',
+					[PROBLEM_HEADER]: 'member photos'
+				}
 			})
 	);
 	assert.equal(line.cfRay, null);
@@ -195,7 +248,7 @@ test('both HTTP entry points log through served()', async () => {
 	}
 	const lines = [];
 	const original = console.log;
-	console.log = (line) => lines.push(JSON.parse(line));
+	console.log = (line) => lines.push(line);
 	try {
 		const env = { KOFRA_ENV: 'production', PUBLIC_API_HOST: 'api.example.test' };
 		const closed = await new entry.default({}, env).fetch(request('https://other.example.test/v1'));
@@ -212,8 +265,8 @@ test('both HTTP entry points log through served()', async () => {
 		lines.map((l) => [l.entry, l.status, l.errorClass]),
 		[
 			['public', 404, 'http_404'],
-			['public', 500, 'Error'],
-			['console', 500, 'Error']
+			['public', 500, 'thrown'],
+			['console', 500, 'thrown']
 		]
 	);
 });

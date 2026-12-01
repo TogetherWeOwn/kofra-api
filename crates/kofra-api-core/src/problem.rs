@@ -13,6 +13,11 @@ use serde_json::{Value, json};
 
 use crate::http::Response;
 
+/// Internal response header with the problem's catalogue code, for the
+/// Worker's request log line. The Worker's `entry.mjs` removes it before
+/// the answer leaves, so it is not part of the contract.
+pub const PROBLEM_HEADER: &str = "Kofra-Problem";
+
 /// One entry of the error catalogue.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Entry {
@@ -144,7 +149,8 @@ impl Problem {
         catalogue().get(self.code).map_or(500, |e| e.status)
     }
 
-    /// The problem as a response carrying `request_id`.
+    /// The problem as a response carrying `request_id`, with its code in
+    /// [`PROBLEM_HEADER`].
     pub fn render(&self, request_id: &str) -> Response {
         let cat = catalogue();
         let (entry, detail) = match cat.get(self.code) {
@@ -184,6 +190,8 @@ impl Problem {
         }
         let mut resp = Response::json(entry.status, &body);
         resp.set_header("Content-Type", "application/problem+json");
+        // For the request log line only: `entry.mjs` reads and removes it.
+        resp.set_header(PROBLEM_HEADER, entry.code.as_str());
         if entry.retryable {
             resp.set_header("Retry-After", self.retry_after.unwrap_or(1).to_string());
         }
@@ -228,6 +236,10 @@ mod tests {
         assert_eq!(r.status, 500);
         assert_eq!(body["code"], "internal_error");
         assert!(!String::from_utf8_lossy(&r.body).contains("raw upstream text"));
+        // The log line's error class is the code the client got.
+        assert_eq!(r.header(PROBLEM_HEADER), Some("internal_error"));
+        let r = Problem::new("not_found").render("req_x");
+        assert_eq!(r.header(PROBLEM_HEADER), Some("not_found"));
     }
 
     #[test]

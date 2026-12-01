@@ -8,13 +8,14 @@
 // (docs/request-lookup.md).
 //
 // The line holds fixed names and numbers only: never a path, query,
-// header value or body. Paths hold bucket names and IDs, headers hold
-// credentials.
+// header value, body or error message. Paths hold bucket names and IDs,
+// headers hold credentials.
 
 export const REQUEST_ID_HEADER = 'Kofra-Request-Id';
-// Set by the Rust handler (src/route.rs); removed here before the answer
-// leaves.
+// Set by the Rust handlers (src/route.rs and the problem renderers);
+// removed here before the answer leaves.
 export const OPERATION_HEADER = 'Kofra-Operation';
+export const PROBLEM_HEADER = 'Kofra-Problem';
 
 // The `internal_error` problem from errors/catalogue.yaml
 // (test/request-log.test.mjs holds the two equal).
@@ -31,11 +32,8 @@ export const INTERNAL_ERROR = Object.freeze({
 
 const ALPHABET = '0123456789abcdefghjkmnpqrstvwxyz';
 const OPERATION = /^[a-z][a-z0-9_.]{0,63}$/;
-const RAY = /^[0-9a-f]{16}(-[A-Z]{3})?$/;
+const RAY = /^([0-9a-f]{16})(-[A-Z]{3})?$/;
 const PROBLEM_CODE = /^[a-z][a-z0-9_]{0,63}$/;
-const ERROR_NAME = /^[A-Za-z][A-Za-z0-9]{0,63}$/;
-// Problem documents are small; a larger body is not read for its code.
-const MAX_PROBLEM_BYTES = 16 * 1024;
 
 /** A request ID of the Rust IDs' shape (`kofra_api_core::ids::make`). */
 export function requestId(nowMs = Date.now(), random = crypto.getRandomValues(new Uint8Array(10))) {
@@ -51,26 +49,6 @@ function length(headers) {
 	return value !== null && /^\d{1,15}$/.test(value) ? Number(value) : null;
 }
 
-function errorName(error) {
-	const name = error?.name;
-	return typeof name === 'string' && ERROR_NAME.test(name) ? name : 'Error';
-}
-
-async function problemCode(response) {
-	const type = response.headers.get('content-type') ?? '';
-	const size = length(response.headers);
-	if (!type.startsWith('application/problem+json') || (size !== null && size > MAX_PROBLEM_BYTES))
-		return null;
-	try {
-		const text = await response.clone().text();
-		if (text.length > MAX_PROBLEM_BYTES) return null;
-		const { code } = JSON.parse(text);
-		return typeof code === 'string' && PROBLEM_CODE.test(code) ? code : null;
-	} catch {
-		return null;
-	}
-}
-
 function internalError(id) {
 	return new Response(JSON.stringify({ ...INTERNAL_ERROR, request_id: id }), {
 		status: 500,
@@ -84,44 +62,46 @@ function internalError(id) {
 
 /**
  * Answers `request` with `handle()` and writes its line. A throw is answered
- * `500 internal_error`; the line names the error's class, never its message.
+ * `500 internal_error`; the line says `thrown` and reads nothing of the error.
  */
 export async function served(request, entry, handle, { now = Date.now, log = console.log } = {}) {
 	const started = now();
 	let response;
-	let thrown = null;
+	let thrown = false;
 	try {
 		response = await handle();
-	} catch (error) {
-		thrown = errorName(error);
+	} catch {
+		thrown = true;
 	}
-	const id = response?.headers.get(REQUEST_ID_HEADER) || requestId(started);
-	if (thrown !== null) response = internalError(id);
-	const rawOperation = response.headers.get(OPERATION_HEADER);
-	// The Rust Response is the Worker's own and its headers can change; a
-	// copy keeps the body stream as it is.
+	const id = (!thrown && response.headers.get(REQUEST_ID_HEADER)) || requestId(started);
+	if (thrown) response = internalError(id);
+	const operation = response.headers.get(OPERATION_HEADER);
+	const problem = response.headers.get(PROBLEM_HEADER);
+	// A copy, so the headers can change whatever made the answer; the body
+	// stream is passed on as it is and never read here.
 	response = new Response(response.body, response);
 	response.headers.delete(OPERATION_HEADER);
+	response.headers.delete(PROBLEM_HEADER);
 	response.headers.set(REQUEST_ID_HEADER, id);
-	const ray = request.headers.get('cf-ray');
 	const status = response.status;
-	let errorClass = thrown;
-	if (errorClass === null && status >= 400)
-		errorClass = (await problemCode(response)) ?? `http_${status}`;
-	log(
-		JSON.stringify({
-			msg: 'request',
-			requestId: id,
-			cfRay: ray !== null && RAY.test(ray) ? ray : null,
-			entry,
-			method: /^[A-Z]{1,16}$/.test(request.method) ? request.method : 'OTHER',
-			op: rawOperation !== null && OPERATION.test(rawOperation) ? rawOperation : 'unrouted',
-			status,
-			durationMs: Math.max(0, now() - started),
-			bytesIn: length(request.headers),
-			bytesOut: length(response.headers),
-			errorClass
-		})
-	);
+	let errorClass = null;
+	if (thrown) errorClass = 'thrown';
+	else if (status >= 400)
+		errorClass = problem !== null && PROBLEM_CODE.test(problem) ? problem : `http_${status}`;
+	// An object, so Workers Logs indexes its fields. The ray ID without the
+	// data center suffix, as the S3 endpoint's request IDs have it.
+	log({
+		msg: 'request',
+		requestId: id,
+		cfRay: RAY.exec(request.headers.get('cf-ray') ?? '')?.[1] ?? null,
+		entry,
+		method: /^[A-Z]{1,16}$/.test(request.method) ? request.method : 'OTHER',
+		op: operation !== null && OPERATION.test(operation) ? operation : 'unrouted',
+		status,
+		durationMs: Math.max(0, now() - started),
+		bytesIn: length(request.headers),
+		bytesOut: length(response.headers),
+		errorClass
+	});
 	return response;
 }
