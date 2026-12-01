@@ -15,7 +15,8 @@ export default {
 			return row ? Response.json({ text: row.text_body }) : new Response('none', { status: 404 });
 		}
 		if (url.pathname === '/__test/audit') {
-			// The operator's audit row for one record (no address in it).
+			// The operator's audit row for one record (no address in it). Clean-up
+			// leaves these rows: the audit trail outlives the records it names.
 			const row = await env.DB.prepare(
 				`SELECT workspace_id, actor_type, actor_id, credential_id, operation, outcome, status,
 				        request_id, ip, user_agent
@@ -92,7 +93,6 @@ async function cleanup(env, like) {
 			`DELETE FROM api_members WHERE workspace_id ${inWs}`,
 			`DELETE FROM api_workspaces WHERE id ${inWs}`,
 			`DELETE FROM account_users WHERE id IN (${mine})`,
-			"DELETE FROM api_audit WHERE workspace_id = '_operator' AND target IN (SELECT id FROM account_invites WHERE email_key LIKE ?1)",
 			'DELETE FROM account_invites WHERE email_key LIKE ?1',
 			'DELETE FROM account_mail_outbox WHERE to_addr LIKE ?1'
 		].map((sql) =>

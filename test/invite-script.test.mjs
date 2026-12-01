@@ -78,6 +78,14 @@ test('a smoke invite is minted through the operator interface into an owner-only
 				assert.ok(!r.stdout.includes(LINK), 'the link is not printed');
 				assert.ok(!r.stdout.includes(TOKEN) && !r.stderr.includes(TOKEN));
 				assert.match(r.stdout, /fixture smoke-1/);
+				// A link to another console than the one expected is not used.
+				const elsewhere = path.join(dir, 'elsewhere');
+				const other = await run(
+					['--api', api, '--smoke', '--console', 'https://console.example.org', '--out', elsewhere],
+					{ KOFRA_OPERATOR_TOKEN: TOKEN }
+				);
+				assert.equal(other.code, 1);
+				assert.equal(existsSync(elsewhere), false);
 			}
 		);
 	} finally {

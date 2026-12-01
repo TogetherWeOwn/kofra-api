@@ -4,7 +4,7 @@
 //
 //   KOFRA_OPERATOR_TOKEN=... node tools/invite.mjs --api https://api.example.com \
 //     (--email <address> | --smoke [--email <fixture address>]) --out <file> \
-//     [--ttl-minutes <n>]
+//     [--ttl-minutes <n>] [--console <console origin the link must use>]
 //
 // The operator token comes from the environment (or `--token-file`, a file
 // readable by its owner only), never from the command line. The link is
@@ -28,8 +28,10 @@ const smoke = args.includes('--smoke');
 const out = opt('--out');
 const ttl = opt('--ttl-minutes');
 const tokenFile = opt('--token-file');
+// The console origin the link must point at, when given.
+const consoleOrigin = opt('--console')?.replace(/\/$/, '');
 const usage =
-	'usage: --api <url> (--email <address> | --smoke [--email <address>]) --out <file> [--ttl-minutes n] [--token-file file]';
+	'usage: --api <url> (--email <address> | --smoke [--email <address>]) --out <file> [--ttl-minutes n] [--token-file file] [--console <origin>]';
 if (!api || !out || (!smoke && !email) || (ttl !== undefined && !/^[1-9][0-9]{0,5}$/.test(ttl))) {
 	console.error(usage);
 	process.exit(2);
@@ -100,6 +102,7 @@ try {
 		!Number.isSafeInteger(body.expires_at_ms) ||
 		typeof body.url !== 'string' ||
 		!/^https?:\/\/[^/?#@\s]+\/signup\?invite=[A-Za-z0-9_-]{43}$/.test(body.url) ||
+		(consoleOrigin && !body.url.startsWith(`${consoleOrigin}/signup?invite=`)) ||
 		(smoke && !/^smoke[A-Za-z0-9.+-]{0,57}@fixtures\.kofra\.invalid$/.test(body.email))
 	) {
 		throw new Error('invite refused: the answer was not a well-formed invite');

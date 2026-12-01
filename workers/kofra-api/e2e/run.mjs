@@ -44,6 +44,13 @@ const OPERATOR_TOKEN =
 // local runtime; for a deployed copy, as KOFRA_E2E_OPERATOR says (`on` or
 // `off`, default `on`), independent of whether this run holds the token.
 const OPERATOR_ON = !EXTERNAL || process.env.KOFRA_E2E_OPERATOR !== 'off';
+// Where operator requests go: the local public entry point, or for a
+// deployed copy its HTTPS API origin (KOFRA_E2E_API) directly, so the
+// operator's token never passes through the stand-in console.
+const OPERATOR_BASE = EXTERNAL ? process.env.KOFRA_E2E_API : `${BASE}/public`;
+if (EXTERNAL && OPERATOR_TOKEN && !/^https:\/\/[^/?#@]+$/.test(OPERATOR_BASE ?? '')) {
+	throw new Error('KOFRA_E2E_OPERATOR_TOKEN needs KOFRA_E2E_API, the HTTPS API origin');
+}
 const keys = {
 	ACCOUNT_SECRET_KEY: randomBytes(32).toString('hex'),
 	ASSERTION_KEY: process.env.KOFRA_E2E_ASSERTION_KEY ?? randomBytes(32).toString('hex'),
@@ -141,12 +148,17 @@ async function neutralText(response) {
 	return text;
 }
 
-async function call(method, p, { session, body, token } = {}) {
+/** An operator request, straight to the API's public entry point. */
+function operatorCall(method, { body, token } = {}) {
+	return call(method, '/operator/v1/invites', { body, token, base: OPERATOR_BASE });
+}
+
+async function call(method, p, { session, body, token, base = BASE } = {}) {
 	const headers = { 'Kofra-Client-IP': '203.0.113.9', 'Kofra-User-Agent': 'e2e' };
 	if (session) headers['Kofra-Session'] = session;
 	if (token) headers.Authorization = `Bearer ${token}`;
 	if (body !== undefined) headers['Content-Type'] = 'application/json';
-	const r = await fetch(`${BASE}${p}`, {
+	const r = await fetch(`${base}${p}`, {
 		method,
 		headers,
 		body: body === undefined ? undefined : JSON.stringify(body)
@@ -258,33 +270,37 @@ test('the account interface does not exist on the public entry point', async () 
 	assert.equal(forged.status, 401);
 });
 
-test('the operator interface needs its token and exists only on the public entry point', async () => {
-	const path = '/public/operator/v1/invites';
-	// With the interface off every caller gets 404; with it on, every caller
-	// without the token gets 401.
-	const refused = OPERATOR_ON ? 401 : 404;
-	const none = await call('POST', path, { body: { smoke: true } });
-	assert.equal(none.status, refused);
-	assert.equal(none.headers.get('Cache-Control'), 'no-store');
-	const wrong = await call('POST', path, {
-		token: randomBytes(32).toString('base64url'),
-		body: { smoke: true }
-	});
-	assert.equal(wrong.status, refused);
-	// A console session assertion is not the operator's token.
-	const forged = await call('POST', path, {
-		token: assertion('ws_x', 'usr_x', 'ses_x'),
-		body: { smoke: true }
-	});
-	assert.equal(forged.status, refused);
-	if (OPERATOR_ON) assert.equal(none.json.code, 'unauthenticated');
-	// The console binding has no operator interface at all.
-	const console = await call('POST', '/operator/v1/invites', {
-		token: OPERATOR_TOKEN ?? randomBytes(32).toString('base64url'),
-		body: { smoke: true }
-	});
-	assert.equal(console.status, 404);
-});
+test(
+	'the operator interface needs its token and exists only on the public entry point',
+	{ skip: !OPERATOR_BASE },
+	async () => {
+		// With the interface off every caller gets 404; with it on, every caller
+		// without the token gets 401.
+		const refused = OPERATOR_ON ? 401 : 404;
+		const none = await operatorCall('POST', { body: { smoke: true } });
+		assert.equal(none.status, refused);
+		assert.equal(none.headers.get('Cache-Control'), 'no-store');
+		const wrong = await operatorCall('POST', {
+			token: randomBytes(32).toString('base64url'),
+			body: { smoke: true }
+		});
+		assert.equal(wrong.status, refused);
+		// A console session assertion is not the operator's token.
+		const forged = await operatorCall('POST', {
+			token: assertion('ws_x', 'usr_x', 'ses_x'),
+			body: { smoke: true }
+		});
+		assert.equal(forged.status, refused);
+		if (OPERATOR_ON) assert.equal(none.json.code, 'unauthenticated');
+		// The console binding has no operator interface at all.
+		const console = await call('POST', '/operator/v1/invites', {
+			// A synthetic token: the operator's own never goes to the console.
+			token: randomBytes(32).toString('base64url'),
+			body: { smoke: true }
+		});
+		assert.equal(console.status, 404);
+	}
+);
 
 test(
 	'an operator smoke invite signs up one verified, mail-less, zero-quota fixture',
@@ -296,16 +312,16 @@ test(
 		let me;
 
 		await t.test('the operator mints a single-use, short-lived, audited invite', async () => {
-			const get = await call('GET', '/public/operator/v1/invites', { token: OPERATOR_TOKEN });
+			const get = await operatorCall('GET', { token: OPERATOR_TOKEN });
 			assert.equal(get.status, 405);
-			const real = await call('POST', '/public/operator/v1/invites', {
+			const real = await operatorCall('POST', {
 				token: OPERATOR_TOKEN,
 				body: { smoke: true, email: at('person') }
 			});
 			assert.equal(real.status, 400);
 			assert.equal(real.json.code, 'validation_failed');
 			const before = Date.now();
-			const r = await call('POST', '/public/operator/v1/invites', {
+			const r = await operatorCall('POST', {
 				token: OPERATOR_TOKEN,
 				body: { smoke: true, email, ttl_minutes: 30 }
 			});
