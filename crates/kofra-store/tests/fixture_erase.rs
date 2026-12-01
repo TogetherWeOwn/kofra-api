@@ -341,7 +341,7 @@ fn a_member_added_after_the_lookup_rolls_the_whole_erase_back() {
 }
 
 #[test]
-fn a_workspace_made_after_the_lookup_keeps_the_user_for_a_repeat() {
+fn a_workspace_made_after_the_lookup_stops_the_erase_until_a_repeat() {
     let db = SqliteDb::new();
     let (usr, _) = account(&db, 2, &fixture_address());
     let f = the_fixture(&db);
@@ -355,17 +355,76 @@ fn a_workspace_made_after_the_lookup_keeps_the_user_for_a_repeat() {
          VALUES (?1, ?2, 'owner', 'active', ?3)",
         &[t(late), t(&usr), Value::Int(T0)],
     );
-    block_on(fixture::erase(&db, &f, &audit(None))).unwrap();
-    let after = block_on(fixture::counts(&db, &f)).unwrap();
-    assert!(after.contains(&("account_users", 1)), "{after:?}");
-    // The repeat finds the user and the late workspace, and finishes.
+    let before = whole(&db);
+    assert!(block_on(fixture::reserve(&db, &f, 1)).is_err());
+    assert!(block_on(fixture::erase(&db, &f, &audit(None))).is_err());
+    assert_eq!(whole(&db), before);
+    // The repeat finds both workspaces, and finishes.
     let again = the_fixture(&db);
-    assert_eq!(again.workspaces.len(), 1);
-    assert_eq!(again.workspaces[0].id, late);
-    let mut second = audit(None);
-    second.id = "aud_erase2".into();
-    block_on(fixture::erase(&db, &again, &second)).unwrap();
+    assert_eq!(again.workspaces.len(), 2);
+    block_on(fixture::reserve(&db, &again, 1)).unwrap();
+    block_on(fixture::erase(&db, &again, &audit(None))).unwrap();
     assert_eq!(found(&db, &fixture_address()), Found::Missing);
+}
+
+#[test]
+fn an_address_that_left_the_domain_after_the_lookup_stops_both_batches() {
+    let db = SqliteDb::new();
+    let (usr, _) = account(&db, 2, &fixture_address());
+    let f = the_fixture(&db);
+    db.exec(
+        "UPDATE account_users SET email = ?2, email_key = ?2 WHERE id = ?1",
+        &[t(&usr), t(&at("moved", "example.com"))],
+    );
+    let before = whole(&db);
+    assert!(block_on(fixture::reserve(&db, &f, 1)).is_err());
+    assert!(block_on(fixture::erase(&db, &f, &audit(None))).is_err());
+    assert_eq!(whole(&db), before);
+}
+
+#[test]
+fn a_tenant_set_after_the_lookup_stops_both_batches() {
+    let db = SqliteDb::new();
+    let (_, ws) = account(&db, 2, &fixture_address());
+    db.exec(
+        "UPDATE api_workspaces SET tenant_id = NULL, state = 'setting_up' WHERE id = ?1",
+        &[t(&ws)],
+    );
+    let f = the_fixture(&db);
+    db.exec(
+        "UPDATE api_workspaces SET tenant_id = 't_late000000000000', state = 'active' WHERE id = ?1",
+        &[t(&ws)],
+    );
+    let before = whole(&db);
+    assert!(block_on(fixture::reserve(&db, &f, 1)).is_err());
+    assert!(block_on(fixture::erase(&db, &f, &audit(None))).is_err());
+    assert_eq!(whole(&db), before);
+}
+
+#[test]
+fn reserving_stops_the_fixture_and_nothing_else() {
+    let db = SqliteDb::new();
+    let (person, person_ws) = account(&db, 1, &person_address());
+    let (usr, ws) = account(&db, 2, &fixture_address());
+    let f = the_fixture(&db);
+    block_on(fixture::reserve(&db, &f, 7)).unwrap();
+    let r = &db.rows(
+        "SELECT (SELECT COUNT(*) FROM account_sessions WHERE user_id = ?1) AS fs, \
+           (SELECT revoked_at FROM api_tokens WHERE workspace_id = ?2) AS ft, \
+           (SELECT state FROM api_workspaces WHERE id = ?2) AS fw, \
+           (SELECT COUNT(*) FROM account_sessions WHERE user_id = ?3) AS ps, \
+           (SELECT revoked_at FROM api_tokens WHERE workspace_id = ?4) AS pt, \
+           (SELECT state FROM api_workspaces WHERE id = ?4) AS pw",
+        &[t(&usr), t(&ws), t(&person), t(&person_ws)],
+    )[0];
+    assert_eq!(r.u64("fs").unwrap(), 0);
+    assert_eq!(r.opt_u64("ft").unwrap(), Some(7));
+    assert_eq!(r.text("fw").unwrap(), "closed");
+    assert_eq!(r.u64("ps").unwrap(), 1);
+    assert_eq!(r.opt_u64("pt").unwrap(), None);
+    assert_eq!(r.text("pw").unwrap(), "active");
+    // Repeatable.
+    block_on(fixture::reserve(&db, &f, 8)).unwrap();
 }
 
 #[test]
@@ -405,9 +464,15 @@ fn a_workspace_with_billing_records_rolls_the_whole_erase_back() {
         &[t(&ws)],
     );
     let f = the_fixture(&db);
+    assert!(f.billing);
     let before = whole(&db);
+    assert!(block_on(fixture::reserve(&db, &f, 1)).is_err());
     assert!(block_on(fixture::erase(&db, &f, &audit(None))).is_err());
     assert_eq!(whole(&db), before);
+    // Without billing records, the same schema erases.
+    db.exec("DELETE FROM billing_accounts", &[]);
+    block_on(fixture::reserve(&db, &f, 1)).unwrap();
+    block_on(fixture::erase(&db, &f, &audit(None))).unwrap();
 }
 
 mod operator_request {
@@ -577,6 +642,46 @@ mod operator_request {
     }
 
     #[test]
+    fn a_refused_erase_revokes_no_key() {
+        let (db, m) = setup();
+        db.conn
+            .borrow()
+            .execute_batch(
+                &std::fs::read_to_string(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../migrations/pending/0006_billing.sql"
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        let (usr, ws) = account(&db, 2, &fixture_address());
+        db.exec(
+            "INSERT INTO billing_accounts (workspace_id) VALUES (?1)",
+            &[t(&ws)],
+        );
+        let acting = Acting {
+            tenant: TENANT,
+            principal: &usr,
+            idempotency_key: None,
+            confirmation: None,
+        };
+        block_on(m.storage.create_key(acting, Some("kept"), &[])).unwrap();
+        let r = erase(&db, &m, &fixture_address());
+        assert_eq!(r.status, 409);
+        assert_eq!(r.body, json!({ "error": "fixture_not_erasable" }));
+        assert_eq!(
+            block_on(m.storage.keys(TENANT, None, 10))
+                .unwrap()
+                .items
+                .len(),
+            1,
+            "the key is still live"
+        );
+        let state = &db.rows("SELECT state FROM api_workspaces WHERE id = ?1", &[t(&ws)])[0];
+        assert_eq!(state.text("state").unwrap(), "active");
+    }
+
+    #[test]
     fn storage_that_cannot_answer_leaves_every_row() {
         let (db, m) = setup();
         account(&db, 2, &fixture_address());
@@ -614,4 +719,39 @@ mod operator_request {
         }
         assert_eq!(now, before);
     }
+}
+
+#[test]
+fn a_request_under_way_cannot_give_an_erased_fixture_a_workspace() {
+    use kofra_account::{
+        model::{MemberRecord, Role, WorkspaceRecord, WorkspaceState},
+        ports::Store,
+    };
+    let db = std::rc::Rc::new(SqliteDb::new());
+    let (usr, _) = account(&db, 2, &fixture_address());
+    let f = the_fixture(&db);
+    block_on(fixture::reserve(&*db, &f, 1)).unwrap();
+    block_on(fixture::erase(&*db, &f, &audit(None))).unwrap();
+    let store = kofra_store::account::SqlStore::new(std::rc::Rc::clone(&db));
+    let id = "ws_late00000000000000000000000";
+    let ws = WorkspaceRecord {
+        id: id.into(),
+        name: "W".into(),
+        tenant_id: None,
+        state: WorkspaceState::SettingUp,
+        provision_tried_at: Some(1),
+        created_at: 1,
+    };
+    let owner = MemberRecord {
+        workspace_id: id.into(),
+        user_id: usr,
+        role: Role::Owner,
+        active: true,
+        created_at: 1,
+    };
+    assert!(!block_on(store.insert_workspace(&ws, &owner, 5)).unwrap());
+    let n = db.rows("SELECT COUNT(*) AS n FROM api_workspaces", &[])[0]
+        .u64("n")
+        .unwrap();
+    assert_eq!(n, 0);
 }

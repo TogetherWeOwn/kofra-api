@@ -38,16 +38,29 @@ if (
 	);
 	process.exit(2);
 }
+// Printable ASCII only: a header value with a line break or other control
+// character makes fetch throw an error that quotes the header.
+if (!/^[\x21-\x7e]{1,512}$/.test(token)) {
+	console.error('the operator token is not a printable ASCII token of at most 512 characters');
+	process.exit(2);
+}
 if (!/@fixtures\.kofra\.invalid$/i.test(email)) {
 	console.error('--email must be a release smoke fixture address (fixtures.kofra.invalid)');
 	process.exit(2);
 }
 
-const res = await fetch(`${api}/operator/v1/fixtures/erase`, {
-	method: 'POST',
-	headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-	body: JSON.stringify({ email })
-});
+let res;
+try {
+	res = await fetch(`${api}/operator/v1/fixtures/erase`, {
+		method: 'POST',
+		headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+		body: JSON.stringify({ email })
+	});
+} catch {
+	// Never the exception: its text can quote the request's headers.
+	console.error('erase not sent: the API could not be reached');
+	process.exit(1);
+}
 const body = await res.json().catch(() => null);
 const request = res.headers.get('Kofra-Request-Id') ?? '-';
 if (!body?.tables) {

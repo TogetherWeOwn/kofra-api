@@ -18,10 +18,19 @@
 //! Throttle rows (`account_throttle`) are not erased. They are keyed by an
 //! HMAC that names no one and expire within a day.
 //!
-//! The erase is one D1 batch, so one transaction. Foreign keys keep it
-//! whole: a workspace that gained another member, or that has billing
-//! records, cannot be deleted, and the whole batch rolls back. The user is
-//! deleted only once no membership names it.
+//! The erase runs in two D1 batches, each one transaction, around the
+//! storage calls ([`run`]). Each batch starts with a guard that fails the
+//! whole batch when the fixture is no longer what the lookup found: its
+//! address changed, a workspace gained another member, its workspaces or
+//! their tenants changed, or a workspace has billing records.
+//!
+//! 1. [`reserve`] ends the fixture's sessions, revokes its API tokens and
+//!    closes its workspaces, so no new request of the fixture can change
+//!    them, and the provisioning retry leaves them alone.
+//! 2. Storage: access keys are revoked; a bucket refuses the erase.
+//! 3. [`erase`] deletes the rows, with the erase's audit row. Foreign keys
+//!    hold too: a workspace with another member or billing records cannot be
+//!    deleted. The user is deleted only once no membership names it.
 
 use kofra_api_core::ports::{Acting, Env, Storage};
 
@@ -63,6 +72,8 @@ pub struct Fixture {
     pub workspaces: Vec<Workspace>,
     /// The IDs of every API token of those workspaces.
     pub tokens: Vec<String>,
+    /// Whether the database has billing records (`billing_accounts`).
+    pub billing: bool,
 }
 
 /// What a lookup found.
@@ -146,17 +157,64 @@ impl Fixture {
     }
 
     /// `?1` user, `?2` address key, `?3` address as stored, `?4` workspace
-    /// IDs, `?5` rate-limit keys.
+    /// IDs, `?5` rate-limit keys, `?6` `[workspace, tenant or null]` pairs.
     fn params(&self) -> Vec<Value> {
+        let tenants: Vec<(&str, Option<&str>)> = self
+            .workspaces
+            .iter()
+            .map(|w| (w.id.as_str(), w.tenant_id.as_deref()))
+            .collect();
         params![
             &self.user_id,
             &self.email_key,
             &self.email,
             json_list(self.workspaces.iter().map(|w| w.id.clone())),
             json_list(self.rate_keys()),
+            serde_json::to_string(&tenants).unwrap_or_else(|_| "[]".into()),
         ]
     }
+
+    /// The guard that starts each batch: a statement that fails (a `CHECK`
+    /// on `api_audit.id`, which no row here can pass) when the fixture is no
+    /// longer what [`find`] found, so the batch rolls back whole.
+    fn guard(&self) -> Stmt {
+        let ws = each(4);
+        let mut changed = vec![
+            // Its address left the fixture domain, or the user is gone.
+            "NOT EXISTS (SELECT 1 FROM account_users WHERE id = ?1 AND email_key = ?2)".to_owned(),
+            // A workspace gained another member.
+            format!(
+                "EXISTS (SELECT 1 FROM api_members WHERE workspace_id IN {ws} AND user_id <> ?1)"
+            ),
+            // It joined a workspace the lookup did not see.
+            format!(
+                "EXISTS (SELECT 1 FROM api_members WHERE user_id = ?1 AND workspace_id NOT IN {ws})"
+            ),
+            // A workspace went away or its tenant changed.
+            "EXISTS (SELECT 1 FROM json_each(?6) j \
+               LEFT JOIN api_workspaces w ON w.id = json_extract(j.value, '$[0]') \
+               WHERE w.id IS NULL OR w.tenant_id IS NOT json_extract(j.value, '$[1]'))"
+                .to_owned(),
+        ];
+        if self.billing {
+            changed.push(format!(
+                "EXISTS (SELECT 1 FROM billing_accounts WHERE workspace_id IN {ws})"
+            ));
+        }
+        Stmt::new(
+            format!(
+                "INSERT INTO api_audit (id, workspace_id, created_at, actor_type, operation, \
+                   dry_run, outcome, request_id) \
+                 SELECT '{GUARD_ID}', '', 0, 'token', '', 0, 'refused', '' WHERE {}",
+                changed.join(" OR ")
+            ),
+            self.params(),
+        )
+    }
 }
+
+/// The ID the guard writes: it fails `api_audit`'s `CHECK (id GLOB 'aud_?*')`.
+const GUARD_ID: &str = "fixture_changed";
 
 /// Finds the fixture with the address key `email_key`.
 pub async fn find<D: Db>(db: &D, email_key: &str) -> Result<Found, DbError> {
@@ -196,12 +254,23 @@ pub async fn find<D: Db>(db: &D, email_key: &str) -> Result<Found, DbError> {
                  ORDER BY t.id LIMIT ?2",
                 params![&user_id, i64::try_from(MAX_TOKENS + 1).unwrap_or(i64::MAX)],
             ),
+            // Billing's tables exist only once its migration is applied.
+            Stmt::new(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+                   WHERE type = 'table' AND name = 'billing_accounts') AS billing",
+                vec![],
+            ),
         ])
         .await?
         .into_iter();
-    let (Some(ws), Some(toks)) = (found.next(), found.next()) else {
+    let (Some(ws), Some(toks), Some(billing)) = (found.next(), found.next(), found.next()) else {
         return Err(DbError::Other);
     };
+    let billing = billing
+        .rows
+        .first()
+        .ok_or(DbError::Other)?
+        .bool("billing")?;
     if ws.rows.len() > MAX_WORKSPACES || toks.rows.len() > MAX_TOKENS {
         return Ok(Found::TooLarge);
     }
@@ -226,6 +295,7 @@ pub async fn find<D: Db>(db: &D, email_key: &str) -> Result<Found, DbError> {
         email_key: stored_key,
         workspaces,
         tokens,
+        billing,
     }))
 }
 
@@ -294,32 +364,66 @@ fn audit_stmt(a: &AuditRow) -> Stmt {
     )
 }
 
-/// The erase, in foreign-key order, then its audit row; one transaction.
+/// Stops the fixture before its storage is touched, in one transaction
+/// behind the guard: ends its sessions, revokes its API tokens at `now_ms`
+/// and closes its workspaces. Safe to repeat.
+pub async fn reserve<D: Db>(db: &D, f: &Fixture, now_ms: u64) -> Result<(), DbError> {
+    if !kofra_account::email::is_fixture(&f.email_key) {
+        return Err(DbError::Other);
+    }
+    let ws = each(1);
+    let list = json_list(f.workspaces.iter().map(|w| w.id.clone()));
+    db.batch(&[
+        f.guard(),
+        Stmt::new(
+            "DELETE FROM account_sessions WHERE user_id = ?1",
+            params![&f.user_id],
+        ),
+        Stmt::new(
+            format!(
+                "UPDATE api_tokens SET revoked_at = ?2 \
+                 WHERE workspace_id IN {ws} AND revoked_at IS NULL"
+            ),
+            params![&list, now_ms],
+        ),
+        Stmt::new(
+            format!("UPDATE api_workspaces SET state = 'closed' WHERE id IN {ws}"),
+            params![&list],
+        ),
+    ])
+    .await
+    .map(drop)
+}
+
+/// The erase behind the guard, in foreign-key order, then its audit row;
+/// one transaction.
 pub fn statements(f: &Fixture, audit: &AuditRow) -> Vec<Stmt> {
     let p = f.params();
     let ws = each(4);
-    let mut out: Vec<Stmt> = [
-        format!("DELETE FROM api_rate_limits WHERE key IN {}", each(5)),
-        format!("DELETE FROM api_tokens WHERE workspace_id IN {ws}"),
-        format!("DELETE FROM api_idempotency WHERE workspace_id IN {ws}"),
-        format!("DELETE FROM api_audit WHERE workspace_id IN {ws}"),
-        format!("DELETE FROM api_deletion_requests WHERE workspace_id IN {ws}"),
-        format!("DELETE FROM account_provisioning WHERE workspace_id IN {ws}"),
-        // Only the fixture's own membership: another member left behind
-        // makes the next delete fail, and the whole batch with it.
-        format!("DELETE FROM api_members WHERE workspace_id IN {ws} AND user_id = ?1"),
-        format!("DELETE FROM api_workspaces WHERE id IN {ws}"),
-        "DELETE FROM account_invites WHERE email_key = ?2".to_owned(),
-        "DELETE FROM account_mail_outbox WHERE to_addr IN (?2, ?3)".to_owned(),
-        // A membership made after the lookup keeps the user, so a repeat
-        // finds it and its new workspace.
-        "DELETE FROM account_users WHERE id = ?1 AND email_key = ?2 \
+    let mut out: Vec<Stmt> = vec![f.guard()];
+    out.extend(
+        [
+            format!("DELETE FROM api_rate_limits WHERE key IN {}", each(5)),
+            format!("DELETE FROM api_tokens WHERE workspace_id IN {ws}"),
+            format!("DELETE FROM api_idempotency WHERE workspace_id IN {ws}"),
+            format!("DELETE FROM api_audit WHERE workspace_id IN {ws}"),
+            format!("DELETE FROM api_deletion_requests WHERE workspace_id IN {ws}"),
+            format!("DELETE FROM account_provisioning WHERE workspace_id IN {ws}"),
+            // Only the fixture's own membership: another member left behind
+            // makes the next delete fail, and the whole batch with it.
+            format!("DELETE FROM api_members WHERE workspace_id IN {ws} AND user_id = ?1"),
+            format!("DELETE FROM api_workspaces WHERE id IN {ws}"),
+            "DELETE FROM account_invites WHERE email_key = ?2".to_owned(),
+            "DELETE FROM account_mail_outbox WHERE to_addr IN (?2, ?3)".to_owned(),
+            // A membership made after the lookup keeps the user, so a repeat
+            // finds it and its new workspace.
+            "DELETE FROM account_users WHERE id = ?1 AND email_key = ?2 \
            AND NOT EXISTS (SELECT 1 FROM api_members WHERE user_id = ?1)"
-            .to_owned(),
-    ]
-    .into_iter()
-    .map(|sql| Stmt::new(sql, p.clone()))
-    .collect();
+                .to_owned(),
+        ]
+        .into_iter()
+        .map(|sql| Stmt::new(sql, p.clone())),
+    );
     out.push(audit_stmt(audit));
     out
 }
@@ -367,53 +471,81 @@ struct Body {
 /// A refusal: its status and code.
 struct Refused(u16, &'static str);
 
-/// Clears the storage of each workspace with a tenant: refuses a tenant
-/// with a bucket (this path never deletes stored data), then revokes every
-/// access key. `Ok` with the keys revoked and the tenants left in place
-/// (the storage plane does not serve tenant deletion yet). `Err(None)`:
-/// storage unavailable.
-async fn clear_storage<S: Storage>(
-    storage: &S,
-    f: &Fixture,
-) -> Result<(usize, usize), Option<Refused>> {
-    let mut revoked = 0;
-    let mut tenants = 0;
-    for tenant in f.workspaces.iter().filter_map(|w| w.tenant_id.as_deref()) {
+/// Every access key ID of `tenant`. A listing longer than [`MAX_KEYS`] is
+/// refused; one whose position does not advance, or that takes more pages
+/// than [`MAX_KEYS`] allows, is a storage fault (`Err(None)`).
+async fn list_keys<S: Storage>(storage: &S, tenant: &str) -> Result<Vec<String>, Option<Refused>> {
+    let mut keys = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..=MAX_KEYS / KEY_PAGE + 1 {
+        let page = storage
+            .keys(tenant, after.as_deref(), KEY_PAGE)
+            .await
+            .map_err(|_| None)?;
+        keys.extend(page.items.into_iter().map(|k| k.id.to_string()));
+        if keys.len() > MAX_KEYS {
+            return Err(Some(Refused(409, "fixture_too_large")));
+        }
+        match page.next {
+            None => return Ok(keys),
+            Some(next) if after.as_deref() == Some(next.as_str()) => return Err(None),
+            Some(next) => after = Some(next),
+        }
+    }
+    Err(None)
+}
+
+/// The fixture's tenants.
+fn tenants(f: &Fixture) -> impl Iterator<Item = &str> {
+    f.workspaces.iter().filter_map(|w| w.tenant_id.as_deref())
+}
+
+/// Refuses a fixture whose tenant has a bucket: this path never deletes
+/// stored data. Reads only.
+async fn check_buckets<S: Storage>(storage: &S, f: &Fixture) -> Result<(), Option<Refused>> {
+    for tenant in tenants(f) {
         let buckets = storage.buckets(tenant, None, 1).await.map_err(|_| None)?;
         if !buckets.items.is_empty() {
             return Err(Some(Refused(409, "fixture_storage_not_empty")));
         }
+    }
+    Ok(())
+}
+
+/// Revokes every access key of each of the fixture's tenants; the number
+/// revoked. The tenants stay: the storage plane does not serve tenant
+/// deletion yet.
+async fn revoke_keys<S: Storage>(storage: &S, f: &Fixture) -> Result<usize, Option<Refused>> {
+    let mut revoked = 0;
+    for tenant in tenants(f) {
         // Every page first, then the revokes: revoking while paging could
         // move the listing's position.
-        let mut keys = Vec::new();
-        let mut after: Option<String> = None;
-        loop {
-            let page = storage
-                .keys(tenant, after.as_deref(), KEY_PAGE)
-                .await
-                .map_err(|_| None)?;
-            keys.extend(page.items.into_iter().map(|k| k.id.to_string()));
-            if keys.len() > MAX_KEYS {
-                return Err(Some(Refused(409, "fixture_too_large")));
-            }
-            match page.next {
-                Some(next) => after = Some(next),
-                None => break,
-            }
-        }
-        for key in &keys {
+        for key in list_keys(storage, tenant).await? {
             let acting = Acting {
                 tenant,
                 principal: &f.user_id,
                 idempotency_key: None,
                 confirmation: None,
             };
-            storage.revoke_key(acting, key).await.map_err(|_| None)?;
+            storage.revoke_key(acting, &key).await.map_err(|_| None)?;
             revoked += 1;
         }
-        tenants += 1;
     }
-    Ok((revoked, tenants))
+    Ok(revoked)
+}
+
+/// The buckets the fixture's tenants hold (at most one counted per tenant).
+async fn count_buckets<S: Storage>(storage: &S, f: &Fixture) -> Result<usize, Option<Refused>> {
+    let mut n = 0;
+    for tenant in tenants(f) {
+        n += storage
+            .buckets(tenant, None, 1)
+            .await
+            .map_err(|_| None)?
+            .items
+            .len();
+    }
+    Ok(n)
 }
 
 fn new_id<E: Env>(env: &E, prefix: &str) -> String {
@@ -428,15 +560,18 @@ fn new_id<E: Env>(env: &E, prefix: &str) -> String {
 ///
 /// 1. The fixture is found by its address ([`find`]). Any other address is
 ///    refused (`403 fixture_required`) before anything is read.
-/// 2. Its storage is cleared ([`clear_storage`]).
-/// 3. Its rows are counted, erased in one transaction with the audit row,
-///    and counted again.
+/// 2. Its rows are counted, and a tenant with a bucket refuses the erase.
+/// 3. [`reserve`] stops the fixture; then its access keys are revoked.
+/// 4. [`erase`] deletes its rows with the audit row; they are counted again.
+/// 5. Its tenants are swept once more: a key that a request already under
+///    way made is revoked, and a bucket is reported.
 ///
-/// `200` with each table's before and after count when every after count is
-/// zero; `409 fixture_erase_incomplete` with the counts when a row was added
-/// while the erase ran (a repeat finishes it). Every refusal after the body
-/// is read is recorded in the audit log too; a refusal that cannot be
-/// recorded is answered `503`.
+/// `200` with each table's before and after count when every after count and
+/// the swept bucket count are zero; otherwise `409 fixture_erase_incomplete`
+/// with the counts. A guard that finds the fixture changed answers `409
+/// fixture_not_erasable`, and a repeat looks it up again. Every refusal after
+/// the body is read is recorded in the audit log too; a refusal that cannot
+/// be recorded is answered `503`.
 pub async fn run<D: Db, S: Storage, E: Env>(
     db: &D,
     storage: &S,
@@ -466,6 +601,7 @@ pub async fn run<D: Db, S: Storage, E: Env>(
         Ok(()) => reply(status, code),
         Err(_) => reply(503, "service_unavailable"),
     };
+    let unavailable = || reply(503, "service_unavailable");
     let Ok(Body { email }) = serde_json::from_slice::<Body>(body) else {
         return reply(400, "invalid_request");
     };
@@ -480,29 +616,50 @@ pub async fn run<D: Db, S: Storage, E: Env>(
             return refuse(None, Refused(409, "fixture_workspace_shared")).await;
         }
         Ok(Found::TooLarge) => return refuse(None, Refused(409, "fixture_too_large")).await,
-        Err(_) => return reply(503, "service_unavailable"),
+        Err(_) => return unavailable(),
     };
-    let (keys_revoked, tenants_retained) = match clear_storage(storage, &f).await {
-        Ok(done) => done,
-        Err(Some(r)) => return refuse(Some(&f.user_id), r).await,
-        Err(None) => return reply(503, "service_unavailable"),
-    };
+    let target = Some(f.user_id.as_str());
     let Ok(before) = counts(db, &f).await else {
-        return reply(503, "service_unavailable");
+        return unavailable();
     };
-    match erase(db, &f, &audit(Some(&f.user_id), 200, None)).await {
+    match check_buckets(storage, &f).await {
         Ok(()) => {}
-        // A foreign key held: a workspace gained a member, or has billing
-        // records. Nothing was erased.
+        Err(Some(r)) => return refuse(target, r).await,
+        Err(None) => return unavailable(),
+    }
+    match reserve(db, &f, env.now_ms()).await {
+        Ok(()) => {}
         Err(DbError::Constraint(_)) => {
-            return refuse(Some(&f.user_id), Refused(409, "fixture_not_erasable")).await;
+            return refuse(target, Refused(409, "fixture_not_erasable")).await;
         }
-        Err(_) => return reply(503, "service_unavailable"),
+        Err(_) => return unavailable(),
+    }
+    let mut keys_revoked = match revoke_keys(storage, &f).await {
+        Ok(n) => n,
+        Err(Some(r)) => return refuse(target, r).await,
+        Err(None) => return unavailable(),
+    };
+    match erase(db, &f, &audit(target, 200, None)).await {
+        Ok(()) => {}
+        Err(DbError::Constraint(_)) => {
+            return refuse(target, Refused(409, "fixture_not_erasable")).await;
+        }
+        Err(_) => return unavailable(),
     }
     let Ok(after) = counts(db, &f).await else {
-        return reply(503, "service_unavailable");
+        return unavailable();
     };
-    let complete = after.iter().all(|(_, n)| *n == 0);
+    // The sweep: requests of the fixture already under way when it was
+    // stopped may still have reached storage.
+    let swept = match revoke_keys(storage, &f).await {
+        Ok(n) => n,
+        Err(_) => return unavailable(),
+    };
+    keys_revoked += swept;
+    let Ok(buckets) = count_buckets(storage, &f).await else {
+        return unavailable();
+    };
+    let complete = buckets == 0 && after.iter().all(|(_, n)| *n == 0);
     let tables: Vec<_> = before
         .iter()
         .zip(&after)
@@ -513,8 +670,8 @@ pub async fn run<D: Db, S: Storage, E: Env>(
         "workspaces": f.workspaces.iter().map(|w| &w.id).collect::<Vec<_>>(),
         "storage": {
             "keys_revoked": keys_revoked,
-            "buckets": 0,
-            "tenants_retained": tenants_retained,
+            "buckets": buckets,
+            "tenants_retained": tenants(&f).count(),
         },
         "tables": tables,
         "complete": complete,

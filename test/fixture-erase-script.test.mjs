@@ -121,3 +121,17 @@ test('a refusal fails the run with its code', async () => {
 		}
 	);
 });
+
+test('a malformed token or an unreachable API never prints the token', async () => {
+	const bad = await run(['--api', 'http://127.0.0.1:9', '--email', FIXTURE], {
+		KOFRA_OPERATOR_TOKEN: `${TOKEN}\nX-Injected: 1`
+	});
+	assert.equal(bad.code, 2);
+	assert.ok(!bad.stdout.includes(TOKEN) && !bad.stderr.includes(TOKEN));
+	const down = await run(['--api', 'http://127.0.0.1:9', '--email', FIXTURE], {
+		KOFRA_OPERATOR_TOKEN: TOKEN
+	});
+	assert.equal(down.code, 1);
+	assert.match(down.stderr, /could not be reached/);
+	assert.ok(!down.stdout.includes(TOKEN) && !down.stderr.includes(TOKEN));
+});

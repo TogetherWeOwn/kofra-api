@@ -1038,16 +1038,18 @@ impl<D: Db> Store for SqlStore<D> {
         owner: &MemberRecord,
         max_owned: u32,
     ) -> PortResult<bool> {
-        // The workspace first (only under the cap); then, only for a workspace
-        // this batch just created (it has no member yet), its provisioning
-        // clock and its first member.
+        // The workspace first (only under the cap, and only for an owner who
+        // still exists: an erased fixture's request already under way makes
+        // nothing); then, only for a workspace this batch just created (it
+        // has no member yet), its provisioning clock and its first member.
         let fresh = "EXISTS (SELECT 1 FROM api_workspaces WHERE id = ?1) \
                      AND NOT EXISTS (SELECT 1 FROM api_members WHERE workspace_id = ?1)";
         let mut stmts = vec![Stmt::new(
             "INSERT INTO api_workspaces (id, name, tenant_id, state, created_at) \
              SELECT ?1, ?2, ?3, ?4, ?5 WHERE (SELECT count(*) FROM api_members m \
              JOIN api_workspaces x ON x.id = m.workspace_id WHERE m.user_id = ?6 \
-             AND m.role = 'owner' AND m.status = 'active' AND x.state <> 'closed') < ?7",
+             AND m.role = 'owner' AND m.status = 'active' AND x.state <> 'closed') < ?7 \
+             AND EXISTS (SELECT 1 FROM account_users WHERE id = ?6)",
             params![
                 &w.id,
                 &w.name,
