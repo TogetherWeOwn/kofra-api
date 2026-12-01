@@ -140,6 +140,23 @@ mod tests {
     }
 
     #[test]
+    fn parses_release_json_costs_exactly_at_the_overage_floor() {
+        // The release validator accepts these rates: they meet a 50% floor on $0.0007/GB.
+        let parsed: UnitCosts = serde_json::from_str(
+            r#"{"MARGIN_FLOOR_PCT":50,"COST_FIXED_MONTHLY_USD":0,"COST_PORTFOLIO_TB":1,
+                "COST_VAR_PER_TB_MONTH_USD":0,"COST_INGEST_PER_TB_USD":0,
+                "COST_DOWNLOAD_PER_GB_USD":0.00012273670913144386,
+                "COST_WORKER_GET_PER_GB_USD":0.00022726329086855614}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.cost_worker_get_per_gb_usd,
+            0.000_227_263_290_868_556_14
+        );
+        assert!(parsed.permits(&[], 3, 0.0007));
+    }
+
+    #[test]
     fn worker_get_cost_counts_toward_included_downloads() {
         // $36 a month for 10 TB with 30 TB of included downloads each month.
         let plans = plans(1000, 3600);
