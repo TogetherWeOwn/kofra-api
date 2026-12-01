@@ -19,6 +19,10 @@ on:
         description: Apply only the reviewed production sign-up acceptance migration
         type: boolean
         default: false
+      audit_retention_schema:
+        description: Apply only the reviewed production audit retention migration
+        type: boolean
+        default: false
 
 permissions:
   contents: read # Check out the two source trees.
@@ -45,6 +49,7 @@ jobs:
           STAGING_RUN: ${{ inputs.staging_run }}
           TELEMETRY_SCHEMA: ${{ inputs.telemetry_schema }}
           SIGNUP_LEGAL_SCHEMA: ${{ inputs.signup_legal_schema }}
+          AUDIT_RETENTION_SCHEMA: ${{ inputs.audit_retention_schema }}
         run: |
           set -euo pipefail
           if [[ "$TARGET" == production ]]; then
@@ -60,7 +65,7 @@ jobs:
             printf 'artifact_run=%s\n' "$STAGING_RUN" >> "$GITHUB_OUTPUT"
           else
             [[ -z "$STAGING_RUN" ]]
-            [[ "$TELEMETRY_SCHEMA" == false && "$SIGNUP_LEGAL_SCHEMA" == false ]]
+            [[ "$TELEMETRY_SCHEMA" == false && "$SIGNUP_LEGAL_SCHEMA" == false && "$AUDIT_RETENTION_SCHEMA" == false ]]
             console_commit="$(gh api repos/TogetherWeOwn/kofra-web/git/ref/heads/main --jq .object.sha)"
             [[ "$console_commit" =~ ^[a-f0-9]{40}$ ]]
             for source in "$GITHUB_REPOSITORY:$GITHUB_SHA" "TogetherWeOwn/kofra-web:$console_commit"; do
@@ -164,6 +169,7 @@ jobs:
           TARGET: ${{ inputs.target }}
           TELEMETRY_SCHEMA: ${{ inputs.telemetry_schema }}
           SIGNUP_LEGAL_SCHEMA: ${{ inputs.signup_legal_schema }}
+          AUDIT_RETENTION_SCHEMA: ${{ inputs.audit_retention_schema }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           # GitHub logs step env values unless they come from secrets.
@@ -217,7 +223,7 @@ jobs:
           STRIPE_PORTAL_CONFIGURATION: ${{ secrets.STRIPE_PORTAL_CONFIGURATION }}
         run: node tools/release/deploy.mjs
       - name: Check that the public API requires a bearer token
-        if: inputs.telemetry_schema == false && inputs.signup_legal_schema == false && vars.PUBLIC_API_HOST != ''
+        if: inputs.telemetry_schema == false && inputs.signup_legal_schema == false && inputs.audit_retention_schema == false && vars.PUBLIC_API_HOST != ''
         env:
           PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
         run: |

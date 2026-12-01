@@ -603,13 +603,17 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         worker::console_error!("cron: billing work failed");
     }
     if scheduled_at % 3_600_000 < 60_000 {
-        match kofra_store::purge::run(&*db, now).await {
-            Ok(counts) => worker::console_log!(
+        let clear_client_data = env
+            .var("AUDIT_CLIENT_DATA_RETENTION_ENABLED")
+            .is_ok_and(|value| value.to_string() == "true");
+        match kofra_store::purge::run(&*db, now, clear_client_data).await {
+            Ok(counts) if clear_client_data => worker::console_log!(
                 "cron: purge deleted {:?}, redacted api_audit={} account_security_events={}",
                 counts.deleted,
                 counts.api_audit_redacted,
                 counts.account_security_events_redacted
             ),
+            Ok(counts) => worker::console_log!("cron: purge deleted {:?}", counts.deleted),
             Err(_) => worker::console_error!("cron: purge failed"),
         }
     }

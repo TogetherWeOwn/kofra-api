@@ -478,7 +478,7 @@ fn the_purge_deletes_only_what_has_expired() {
         db.exec(insert, &[format!("{table}-old").into(), Value::from(old)]);
         db.exec(insert, &[format!("{table}-new").into(), Value::from(new)]);
     }
-    let counts = block_on(kofra_store::purge::run(&*db, T0)).unwrap();
+    let counts = block_on(kofra_store::purge::run(&*db, T0, false)).unwrap();
     assert_eq!(counts.deleted, vec![1; 8]);
     // The row left is the live one: its time column holds the newer value.
     let times = [
@@ -498,10 +498,21 @@ fn the_purge_deletes_only_what_has_expired() {
     }
 }
 
+fn db_with_audit_retention() -> Rc<SqliteDb> {
+    let db = db();
+    db.conn
+        .borrow()
+        .execute_batch(include_str!(
+            "../../../migrations/pending/audit-retention/0009_audit_client_data_retention.sql"
+        ))
+        .unwrap();
+    db
+}
+
 #[test]
 fn the_purge_clears_old_ip_and_user_agent() {
     const DAY: u64 = 86_400_000;
-    let db = db();
+    let db = db_with_audit_retention();
     db.exec(
         "INSERT INTO account_users (id, email, email_key, name, password_hash, epoch, created_at, \
          updated_at) VALUES ('usr_p', 'p@example.com', 'p@example.com', 'P', 'h', 0, 1, 1)",
@@ -539,7 +550,7 @@ fn the_purge_clears_old_ip_and_user_agent() {
         );
     }
 
-    let counts = block_on(kofra_store::purge::run(&*db, T0)).unwrap();
+    let counts = block_on(kofra_store::purge::run(&*db, T0, true)).unwrap();
     assert_eq!(counts.api_audit_redacted, 4);
     assert_eq!(counts.account_security_events_redacted, 3);
     for (sql, blank_agent, days) in [
@@ -568,7 +579,7 @@ fn the_purge_clears_old_ip_and_user_agent() {
         }
     }
 
-    let repeated = block_on(kofra_store::purge::run(&*db, T0)).unwrap();
+    let repeated = block_on(kofra_store::purge::run(&*db, T0, true)).unwrap();
     assert_eq!(repeated.deleted, vec![0; 8]);
     assert_eq!(repeated.api_audit_redacted, 0);
     assert_eq!(repeated.account_security_events_redacted, 0);
@@ -576,7 +587,7 @@ fn the_purge_clears_old_ip_and_user_agent() {
 
 #[test]
 fn the_purge_clears_the_oldest_audit_rows_in_bounded_batches() {
-    let db = db();
+    let db = db_with_audit_retention();
     let old = T0 - 366 * 86_400_000;
     db.exec(
         "WITH RECURSIVE items(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM items WHERE n < 1000) \
@@ -599,7 +610,7 @@ fn the_purge_clears_the_oldest_audit_rows_in_bounded_batches() {
     assert_eq!(remaining[0].text("id").unwrap(), "aud_0");
 
     db.exec("UPDATE api_audit SET ip = '192.0.2.1'", &[]);
-    let counts = block_on(kofra_store::purge::run(&*db, T0)).unwrap();
+    let counts = block_on(kofra_store::purge::run(&*db, T0, true)).unwrap();
     assert_eq!(counts.api_audit_redacted, 1_001);
     assert!(
         db.rows("SELECT id FROM api_audit WHERE ip IS NOT NULL", &[])
@@ -757,7 +768,7 @@ fn last_use_never_moves_back() {
 
 #[test]
 fn every_purge_statement_searches_an_index() {
-    let db = db();
+    let db = db_with_audit_retention();
     for s in kofra_store::purge::statements(T0) {
         let p = plan(&db, &s);
         assert!(!p.contains("SCAN"), "{}: {p}", s.sql);
