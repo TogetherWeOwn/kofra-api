@@ -174,6 +174,15 @@ fn settings(env: &Env) -> std::result::Result<Settings, BadSetting> {
     })
 }
 
+/// The operator interface's token hash: read here, with the other settings,
+/// and before them, so a request without the token is refused before the
+/// settings, the body or the database are read.
+fn operator_setting(env: &Env) -> Option<String> {
+    Reflect::get(env, &JsValue::from_str(operator::TOKEN_SETTING))
+        .ok()?
+        .as_string()
+}
+
 fn token_canary_settings(env: &Env) -> Option<(&'static str, String)> {
     if !env
         .var("TOKEN_CANARY_ENABLED")
@@ -418,7 +427,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         return problem("not_found", None);
     }
     if target == Target::Operator
-        && let Some(refused) = operator::gate(&req, &env)
+        && let Some(refused) = operator::gate(&req, operator_setting(&env).as_deref())
     {
         return refused;
     }

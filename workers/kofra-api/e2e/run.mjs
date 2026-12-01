@@ -37,9 +37,13 @@ const apiConfig = path.join(root, `.e2e-${RUN}.toml`);
 const fixtureAt = (local) => `${local}-${RUN}${'@'}fixtures.kofra.invalid`;
 // The operator's bearer token: random per local run; a deployed copy's comes
 // in KOFRA_E2E_OPERATOR_TOKEN (its operator tests skip without it).
-const OPERATOR_TOKEN =
-	process.env.KOFRA_E2E_OPERATOR_TOKEN ??
-	(EXTERNAL ? undefined : randomBytes(32).toString('base64url'));
+const OPERATOR_TOKEN = EXTERNAL
+	? process.env.KOFRA_E2E_OPERATOR_TOKEN
+	: randomBytes(32).toString('base64url');
+// Checked before it goes into a header, whose error messages quote it.
+if (OPERATOR_TOKEN !== undefined && !/^[A-Za-z0-9._~+/=-]{1,512}$/.test(OPERATOR_TOKEN)) {
+	throw new Error('KOFRA_E2E_OPERATOR_TOKEN is malformed');
+}
 // Whether the Worker under test has the operator interface on: always for the
 // local runtime; for a deployed copy, as KOFRA_E2E_OPERATOR says (`on` or
 // `off`, default `on`), independent of whether this run holds the token.
@@ -48,12 +52,10 @@ const OPERATOR_ON = !EXTERNAL || process.env.KOFRA_E2E_OPERATOR !== 'off';
 // deployed copy its HTTPS API origin (KOFRA_E2E_API) directly, so the
 // operator's token never passes through the stand-in console.
 const OPERATOR_BASE = EXTERNAL ? process.env.KOFRA_E2E_API : `${BASE}/public`;
-if (
-	EXTERNAL &&
-	(OPERATOR_TOKEN || OPERATOR_BASE) &&
-	!/^https:\/\/[^/?#@]+$/.test(OPERATOR_BASE ?? '')
-) {
-	throw new Error('KOFRA_E2E_API must be the HTTPS API origin');
+// Only the staging API: this run mints invites and cannot clean up anywhere else.
+const STAGING_API = 'https://api-staging.kofra.app';
+if (EXTERNAL && (OPERATOR_TOKEN || OPERATOR_BASE) && OPERATOR_BASE !== STAGING_API) {
+	throw new Error(`KOFRA_E2E_API must be ${STAGING_API}`);
 }
 const keys = {
 	ACCOUNT_SECRET_KEY: randomBytes(32).toString('hex'),
@@ -153,8 +155,14 @@ async function neutralText(response) {
 }
 
 /** An operator request, straight to the API's public entry point. */
-function operatorCall(method, { body, token } = {}) {
-	return call(method, '/operator/v1/invites', { body, token, base: OPERATOR_BASE });
+async function operatorCall(method, { body, token } = {}) {
+	try {
+		return await call(method, '/operator/v1/invites', { body, token, base: OPERATOR_BASE });
+	} catch (e) {
+		// A fixed message: a failed request's error can quote its headers.
+		if (e instanceof assert.AssertionError) throw e;
+		throw new Error('operator request failed');
+	}
 }
 
 async function call(method, p, { session, body, token, base = BASE } = {}) {
@@ -163,6 +171,7 @@ async function call(method, p, { session, body, token, base = BASE } = {}) {
 	if (token) headers.Authorization = `Bearer ${token}`;
 	if (body !== undefined) headers['Content-Type'] = 'application/json';
 	const r = await fetch(`${base}${p}`, {
+		redirect: 'error',
 		method,
 		headers,
 		body: body === undefined ? undefined : JSON.stringify(body)

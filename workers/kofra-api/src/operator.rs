@@ -20,9 +20,7 @@ use kofra_account::{codec, crypto, email, model::InviteRecord};
 use kofra_api_core::{ports::Env as _, problem::Problem};
 use kofra_store::DbError;
 use serde::Deserialize;
-use worker::js_sys::Reflect;
-use worker::wasm_bindgen::JsValue;
-use worker::{Env, Request, Response, Result};
+use worker::{Request, Response, Result};
 
 use crate::{Plain, config::Settings, d1::D1Db, env::WorkerEnv, respond};
 
@@ -69,12 +67,6 @@ pub fn bearer_ok(authorization: Option<&str>, expected: &[u8; 32]) -> bool {
         && crypto::ct_eq(&crypto::sha256(token.as_bytes()), expected)
 }
 
-fn configured(env: &Env) -> Option<String> {
-    Reflect::get(env, &JsValue::from_str(TOKEN_SETTING))
-        .ok()?
-        .as_string()
-}
-
 fn new_id(prefix: &str) -> String {
     let mut random = [0_u8; 10];
     WorkerEnv.fill_random(&mut random);
@@ -91,9 +83,11 @@ fn answer(problem: &Problem, request_id: &str) -> Result<Response> {
 /// Refuses a request the operator did not send, before the body is read:
 /// `404` while the interface is off, `401` without the token. `None` lets
 /// the request through.
-pub fn gate(req: &Request, env: &Env) -> Option<Result<Response>> {
+/// `setting` is the value of [`TOKEN_SETTING`], read by the shell's single
+/// environment reader.
+pub fn gate(req: &Request, setting: Option<&str>) -> Option<Result<Response>> {
     let request_id = new_id("req");
-    let Some(expected) = token_hash(configured(env).as_deref()) else {
+    let Some(expected) = token_hash(setting) else {
         return Some(answer(&Problem::new("not_found"), &request_id));
     };
     let authorization = req.headers().get("Authorization").ok().flatten();

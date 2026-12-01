@@ -43,6 +43,10 @@ if (!origin.test(api)) {
 	console.error('--api must be the API origin');
 	process.exit(2);
 }
+if (smoke && email !== undefined && !/@fixtures\.kofra\.invalid$/i.test(email)) {
+	console.error('a smoke invite is for an address in fixtures.kofra.invalid');
+	process.exit(2);
+}
 if (consoleOrigin !== undefined && !origin.test(consoleOrigin)) {
 	console.error('--console must be the console origin');
 	process.exit(2);
@@ -152,18 +156,14 @@ function wellFormed(body) {
 		return null;
 	let address;
 	if (smoke) {
-		// The service's own address rules, in the fixture domain; the one asked
-		// for, when given.
+		// Only an address this run already knows the shape of is printed: the
+		// one asked for, or the Worker's generated `smoke-<16 hex>`.
 		address = body.email;
-		if (
-			typeof address !== 'string' ||
-			!/^[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]{1,64}@fixtures\.kofra\.invalid$/.test(address) ||
-			address.startsWith('.') ||
-			address.includes('..') ||
-			address.includes('.@') ||
-			(email !== undefined && address !== email.toLowerCase())
-		)
-			return null;
+		const expected =
+			email !== undefined
+				? address === email.toLowerCase()
+				: /^smoke-[0-9a-f]{16}@fixtures\.kofra\.invalid$/.test(address);
+		if (typeof address !== 'string' || !expected) return null;
 	}
 	return {
 		id,

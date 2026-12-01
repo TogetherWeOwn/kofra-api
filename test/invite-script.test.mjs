@@ -49,7 +49,7 @@ test('a smoke invite is minted through the operator interface into an owner-only
 	const dir = mkdtempSync(path.join(tmpdir(), 'kofra-invite-'));
 	try {
 		const out = path.join(dir, 'link');
-		const fixture = `smoke-1${'@'}fixtures.kofra.invalid`;
+		const fixture = `smoke-0123456789abcdef${'@'}fixtures.kofra.invalid`;
 		await withApi(
 			(req) =>
 				req.headers.authorization === `Bearer ${TOKEN}`
@@ -77,7 +77,7 @@ test('a smoke invite is minted through the operator interface into an owner-only
 				assert.equal(statSync(out).mode & 0o777, 0o600);
 				assert.ok(!r.stdout.includes(LINK), 'the link is not printed');
 				assert.ok(!r.stdout.includes(TOKEN) && !r.stderr.includes(TOKEN));
-				assert.match(r.stdout, /fixture smoke-1/);
+				assert.match(r.stdout, /fixture smoke-0123456789abcdef/);
 				// A link to another console than the one expected is not used.
 				const elsewhere = path.join(dir, 'elsewhere');
 				const other = await run(
@@ -111,6 +111,18 @@ test('a named fixture is minted, and malformed answers write no file', async () 
 			['far expiry', { ...good, expires_at_ms: Number.MAX_SAFE_INTEGER }, [], 1],
 			['past expiry', { ...good, expires_at_ms: 1 }, [], 1],
 			['id not a string', { ...good, id: 7 }, [], 1],
+			[
+				'link in the address',
+				{ ...good, email: `${'a'.repeat(43)}${'@'}fixtures.kofra.invalid` },
+				[],
+				1
+			],
+			[
+				'remote plain HTTP link',
+				{ ...good, url: `http://console.example.com/signup?invite=${'a'.repeat(43)}` },
+				[],
+				1
+			],
 			['extra query', { ...good, url: `${LINK}&next=x` }, [], 1]
 		]) {
 			const out = path.join(dir, label.replaceAll(' ', '-'));
