@@ -156,13 +156,15 @@ async function neutralText(response) {
 
 /** An operator request, straight to the API's public entry point. */
 async function operatorCall(method, { body, token } = {}) {
+	let answer;
 	try {
-		return await call(method, '/operator/v1/invites', { body, token, base: OPERATOR_BASE });
+		answer = await call(method, '/operator/v1/invites', { body, token, base: OPERATOR_BASE });
 	} catch (e) {
-		// A fixed message: a failed request's error can quote its headers.
 		if (e instanceof assert.AssertionError) throw e;
-		throw new Error('operator request failed');
 	}
+	// A fixed message, without the original error: it can quote the headers.
+	if (!answer) throw new Error('operator request failed');
+	return answer;
 }
 
 async function call(method, p, { session, body, token, base = BASE } = {}) {
