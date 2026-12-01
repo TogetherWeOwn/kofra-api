@@ -66,9 +66,10 @@ async function send() {
 }
 
 // Waits out a drain or a revocation batch as the API asks, a bounded number
-// of times: enough for the most revocations the API queues (1500, 100 per
-// request) and a few drain restarts.
-const ATTEMPTS = 25;
+// of times: enough for a fixture's storage keys (at most 500, 100 per
+// request), the keys its log names (100 per request) and a few drain
+// restarts.
+const ATTEMPTS = 40;
 let res;
 let body;
 let request = '-';

@@ -214,6 +214,15 @@ impl Storage for StoragePlane {
         plane!(self, p => p.keys(tenant, after, limit).await)
     }
 
+    async fn unrevoked_key_ids(
+        &self,
+        tenant: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Page<String>, StorageError> {
+        plane!(self, p => p.unrevoked_key_ids(tenant, after, limit).await)
+    }
+
     async fn key(&self, tenant: &str, id: &str) -> Result<t::AccessKey, StorageError> {
         plane!(self, p => p.key(tenant, id).await)
     }

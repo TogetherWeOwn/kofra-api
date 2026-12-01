@@ -109,22 +109,23 @@ have no other member (`409 fixture_workspace_shared`). The erase takes several
 requests, and the script makes them, waiting as each answer asks. The first
 stops the fixture in one transaction: it ends its sessions, revokes its API
 tokens and closes its workspaces, which then refuse every credential. It
-answers `202 draining` with `retry_after`, longer than any request already
-under way can run, and the counts at that moment. A workspace made after the
-stop starts the drain again. After the drain, a fixture with a tenant needs
-the storage management plane (with the stub: `409
+answers `202 draining` with `retry_after`, long enough for any request already
+under way and its storage write to finish, and the counts at that moment. A
+workspace made after the stop starts the drain again. After the drain, a
+fixture with a tenant needs the storage management plane (with the stub: `409
 fixture_storage_unreachable`), and a tenant with a bucket refuses the erase
 (`409 fixture_storage_not_empty`): this path never deletes stored data.
-Otherwise each access key storage lists, and each key the workspace's own
-audit log names (a disabled key, a rotation's source key, or one whose revoke
-stopped half-way), is recorded for revocation in the workspace's own log, then
-sent, at most 100 per request (`202 revoking` while more are left). Storage is
-listed again, and anything left refuses the erase. Then one transaction
-deletes the account with its links, second factors, passkeys and security
-events; its invites and captured mail; and each workspace with its membership,
-API tokens, audit rows, idempotency records, deletion request, provisioning
-clock and rate-limit rows. Every transaction starts with a guard: if the
-fixture changed after the lookup (its address, its workspaces or their
+Otherwise each access key storage has that is not revoked (disabled ones
+included), and each key the workspace's own audit log names (a disabled key, a
+rotation's source key, or one whose revoke stopped half-way; refused and
+dry-run requests are skipped), is recorded for revocation in the workspace's
+own log, then sent, at most 100 per request (`202 revoking` while more are
+left). Storage is listed again, and anything left refuses the erase. Then one
+transaction deletes the account with its links, second factors, passkeys and
+security events; its invites and captured mail; and each workspace with its
+membership, API tokens, audit rows, idempotency records, deletion request,
+provisioning clock and rate-limit rows. Every transaction starts with a guard:
+if the fixture changed after the lookup (its address, its workspaces or their
 tenants, another member) or a workspace has billing records, it rolls back
 (`409 fixture_not_erasable`), and a repeat looks the fixture up again. The
 answer gives each table's rows naming the fixture before and after; the script

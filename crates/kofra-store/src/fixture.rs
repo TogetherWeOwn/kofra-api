@@ -125,10 +125,10 @@ pub const RESERVE: &str = "operator.fixtures.reserve";
 /// finishes a revocation that a failure left half done.
 pub const REVOKE_KEY: &str = "operator.fixtures.revoke_key";
 
-/// How long after the fixture is stopped its erase waits: longer than any
-/// request already under way can run (the handler deadline), so none can
-/// still change it.
-pub const DRAIN_MS: u64 = kofra_api_core::idempotency::HANDLER_DEADLINE_MS + 5_000;
+/// How long after the fixture is stopped its erase waits: the handler
+/// deadline, which no request already under way outlives, and as long
+/// again for a storage write it sent to settle.
+pub const DRAIN_MS: u64 = 2 * kofra_api_core::idempotency::HANDLER_DEADLINE_MS;
 
 /// The tables counted, in the order of [`counts`]'s answer.
 pub const TABLES: [&str; 18] = [
@@ -485,6 +485,9 @@ pub async fn revoked<D: Db>(db: &D, workspace: &str, key: &str) -> Result<(), Db
     .map(drop)
 }
 
+/// Log-named keys taken per request ([`logged_keys`]).
+pub const LOGGED_PAGE: usize = 100;
+
 /// The API operations whose audit rows name an access key (their target):
 /// a rotation names its source key, which it leaves disabled.
 const KEY_OPERATIONS: [&str; 4] = ["keys.create", "keys.update", "keys.rotate", "keys.revoke"];
@@ -507,11 +510,18 @@ pub async fn logged_keys<D: Db>(
     };
     let done = db
         .batch(&[
+            // Only rows that could have changed storage: not refused, not
+            // a dry run. One page of those not yet recorded: a repeat takes
+            // the next.
             Stmt::new(
                 format!(
-                    "SELECT DISTINCT workspace_id, target FROM api_audit \
-                     WHERE workspace_id IN {ws} AND operation IN (?2, ?3, ?4, ?5) \
-                       AND target IS NOT NULL ORDER BY workspace_id, target LIMIT ?6"
+                    "SELECT DISTINCT a.workspace_id, a.target FROM api_audit a \
+                     WHERE a.workspace_id IN {ws} AND a.operation IN (?2, ?3, ?4, ?5) \
+                       AND a.target IS NOT NULL AND a.dry_run = 0 AND a.outcome <> 'refused' \
+                       AND NOT EXISTS (SELECT 1 FROM api_audit r \
+                         WHERE r.workspace_id = a.workspace_id AND r.operation = ?7 \
+                           AND r.target = a.target) \
+                     ORDER BY a.workspace_id, a.target LIMIT ?6"
                 ),
                 params![
                     &list,
@@ -519,7 +529,8 @@ pub async fn logged_keys<D: Db>(
                     KEY_OPERATIONS[1],
                     KEY_OPERATIONS[2],
                     KEY_OPERATIONS[3],
-                    i64::try_from(2 * MAX_KEYS + 1).unwrap_or(i64::MAX)
+                    i64::try_from(LOGGED_PAGE).unwrap_or(i64::MAX),
+                    REVOKE_KEY
                 ],
             ),
             Stmt::new(
@@ -624,10 +635,10 @@ async fn list_keys<S: Storage>(storage: &S, tenant: &str) -> Result<Vec<String>,
     let mut after: Option<String> = None;
     for _ in 0..=MAX_KEYS / KEY_PAGE + 1 {
         let page = storage
-            .keys(tenant, after.as_deref(), KEY_PAGE)
+            .unrevoked_key_ids(tenant, after.as_deref(), KEY_PAGE)
             .await
             .map_err(|_| None)?;
-        keys.extend(page.items.into_iter().map(|k| k.id.to_string()));
+        keys.extend(page.items);
         if keys.len() > MAX_KEYS {
             return Err(Some(Refused(409, "fixture_too_large")));
         }
@@ -841,6 +852,14 @@ pub async fn run<D: Db, S: Storage, E: Env>(
         // Not stopped yet, or a workspace was made since: stop it now and
         // start the drain from this mark.
         _ => {
+            match reserve(db, &f, now, None).await {
+                Ok(()) => {}
+                Err(DbError::Constraint(_)) => return refuse(Some(user), not_erasable).await,
+                Err(_) => return unavailable(),
+            }
+            // The mark is written after the stop has committed, with the
+            // time then, so the drain counts from the stop itself. Without
+            // the mark, a repeat stops the fixture again.
             let mark = row(
                 AUDIT_WORKSPACE,
                 RESERVE,
@@ -849,9 +868,8 @@ pub async fn run<D: Db, S: Storage, E: Env>(
                 Some(202),
                 None,
             );
-            return match reserve(db, &f, now, Some(&mark)).await {
+            return match record(db, &mark).await {
                 Ok(()) => waiting("draining", DRAIN_MS.div_ceil(1000)),
-                Err(DbError::Constraint(_)) => refuse(Some(user), not_erasable).await,
                 Err(_) => unavailable(),
             };
         }
@@ -878,9 +896,8 @@ pub async fn run<D: Db, S: Storage, E: Env>(
     let Ok((logged, recorded)) = logged_keys(db, &f).await else {
         return unavailable();
     };
-    if logged.len() > 2 * MAX_KEYS {
-        return refuse(Some(user), Refused(409, "fixture_too_large")).await;
-    }
+    // A full page: the log may name more keys, which a repeat takes.
+    let more_logged = logged.len() >= LOGGED_PAGE;
     let recorded: std::collections::BTreeSet<_> = recorded.into_iter().collect();
     let candidates: std::collections::BTreeSet<(String, String)> = found
         .keys
@@ -906,7 +923,7 @@ pub async fn run<D: Db, S: Storage, E: Env>(
         }
         keys_revoked += 1;
     }
-    if pending.len() > REVOKES_PER_REQUEST {
+    if pending.len() > REVOKES_PER_REQUEST || more_logged {
         return waiting("revoking", 0);
     }
     // Nothing may be left before the rows go: after the drain, with every

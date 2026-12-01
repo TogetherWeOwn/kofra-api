@@ -166,7 +166,7 @@ test('a fixture still waiting after the bounded attempts fails the run', async (
 		async (api, seen) => {
 			const r = await run(['--api', api, '--email', FIXTURE], { KOFRA_OPERATOR_TOKEN: TOKEN });
 			assert.equal(r.code, 1);
-			assert.equal(seen.length, 25);
+			assert.equal(seen.length, 40);
 		}
 	);
 });

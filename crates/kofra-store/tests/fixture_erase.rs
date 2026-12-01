@@ -747,6 +747,56 @@ mod operator_request {
     }
 
     #[test]
+    fn refused_or_dry_run_key_rows_are_not_revoked_and_many_are_taken_in_pages() {
+        let (db, m) = setup();
+        let (_, ws) = account(&db, 2, &fixture_address());
+        let log = |n: usize, outcome: &str, dry: i64| {
+            db.exec(
+                "INSERT INTO api_audit (id, workspace_id, created_at, actor_type, operation, \
+                   target, dry_run, outcome, request_id) \
+                 VALUES (?1, ?2, 1, 'token', 'keys.revoke', ?3, ?4, ?5, 'req_x')",
+                &[
+                    t(&format!("aud_{outcome}{dry}{n}")),
+                    t(&ws),
+                    t(&format!("AK{outcome}{dry}{n}")),
+                    Value::Int(dry),
+                    t(outcome),
+                ],
+            );
+        };
+        // A credential's refused or dry-run requests name any key it likes.
+        for n in 0..300 {
+            log(n, "refused", 0);
+            log(n, "succeeded", 1);
+        }
+        // Keys that may have changed storage: more than one page.
+        for n in 0..150 {
+            log(n, "failed", 0);
+        }
+        assert_eq!(call(&db, &m, &fixture_address()).status, 202);
+        m.env.advance(fixture::DRAIN_MS);
+        let mut revoked = 0;
+        let mut last = call(&db, &m, &fixture_address());
+        for _ in 0..5 {
+            if last.status != 202 {
+                break;
+            }
+            assert_eq!(last.body["status"], json!("revoking"), "{}", last.body);
+            last = call(&db, &m, &fixture_address());
+            revoked += 1;
+        }
+        assert_eq!(last.status, 200, "{}", last.body);
+        assert!(revoked >= 1, "the log took more than one request");
+        let sent = db.rows(
+            "SELECT COUNT(*) AS n FROM api_audit WHERE operation = ?1",
+            &[t(fixture::REVOKE_KEY)],
+        )[0]
+        .u64("n")
+        .unwrap();
+        assert_eq!(sent, 0, "erased with the workspace's log");
+    }
+
+    #[test]
     fn a_failed_revoke_is_tried_again() {
         let (db, m) = setup();
         let (usr, _) = account(&db, 2, &fixture_address());
