@@ -13,9 +13,10 @@ approved for the service in `STRIPE_PRODUCT_TAX_CODE`. The catalog supplies
 A Founders product can declare its locked price directly and set `FOUNDERS_LIMIT`.
 All terms on that product draw from the same cap.
 
-Set `KOFRA_SELLER_CONFIG_DIR` to `packages/billing-policy` in the exact Kofra Web
-checkout used for the release. The product statement descriptor comes from that
-seller legal name. Run `node tools/release/stripe-provision.mjs --plan` to see the intervals and
+From the Kofra API checkout, set `KOFRA_SELLER_CONFIG_DIR` to the absolute path of
+`packages/billing-policy` in the exact Kofra Web checkout used for the release.
+The product statement descriptor comes from that seller legal name. Run
+`node tools/release/stripe-provision.mjs --plan` to see the intervals and
 Stripe billing units without calling Stripe. Compare the output to the approved
 PAYG, fixed-term, Founders and overage prices, including any first-term amount,
 before provisioning.
@@ -89,9 +90,11 @@ isolated test account.
    Before allowing purchases, pause new Checkout links and record the Stripe cutover start.
    Inventory Kofra subscriptions and open sessions for the affected prices. Save the previous
    product descriptors and customer footers privately before the first Stripe write. Through
-   the protected release gate, set and read back the approved customer footer. Expire open
-   sessions whose customer footer cannot be verified. Account for all sessions that completed
-   and all invoices finalized during the cutover, including renewal invoices. Check the first
+   the protected release gate, set and read back the approved footer for each customer with an
+   affected subscription or open Checkout session. Expire any open session whose customer
+   footer cannot be verified. Keep purchases paused while any affected subscriber's footer
+   remains unverified. Account for all sessions that completed and all invoices finalized during
+   the cutover, including renewal invoices. Check the first
    finalized test-mode invoice, resolve any mismatch through the reviewed billing correction
    path, and record the final inventory and cutover end before resuming purchases. Restore the
    recorded Stripe settings separately if rolling back the Worker requires undoing those changes.
