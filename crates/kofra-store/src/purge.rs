@@ -85,16 +85,31 @@ pub struct PurgeCounts {
     pub account_security_events_redacted: u64,
 }
 
-/// Runs the clean-up in one transaction and returns the affected row counts.
+/// Runs the clean-up and returns the affected row counts.
 pub async fn run<D: Db>(db: &D, now_ms: u64) -> Result<PurgeCounts, DbError> {
-    let results = db.batch(&statements(now_ms)).await?;
-    let (deleted, [api_audit_redacted, account_security_events_redacted]) =
-        results.split_last_chunk().ok_or(DbError::Other)?;
-    Ok(PurgeCounts {
+    let statements = statements(now_ms);
+    let results = db.batch(&statements).await?;
+    let (deleted, [audit, security_events]) = results.split_last_chunk().ok_or(DbError::Other)?;
+    let mut counts = PurgeCounts {
         deleted: deleted.iter().map(|d| d.changes).collect(),
-        api_audit_redacted: api_audit_redacted.changes,
-        account_security_events_redacted: account_security_events_redacted.changes,
-    })
+        api_audit_redacted: audit.changes,
+        account_security_events_redacted: security_events.changes,
+    };
+
+    // A full batch can have more eligible rows behind it. Finish the backlog
+    // in separate transactions so each write holds the lock for one batch.
+    let updates = statements.last_chunk::<2>().ok_or(DbError::Other)?;
+    let mut last_batch = [audit.changes, security_events.changes];
+    while last_batch.contains(&CLIENT_DATA_BATCH_SIZE) {
+        let results = db.batch(updates).await?;
+        let [audit, security_events] = results.as_slice() else {
+            return Err(DbError::Other);
+        };
+        last_batch = [audit.changes, security_events.changes];
+        counts.api_audit_redacted += audit.changes;
+        counts.account_security_events_redacted += security_events.changes;
+    }
+    Ok(counts)
 }
 
 /// Deletes captured staging mail older than [`OUTBOX_RETENTION_MS`] only:
