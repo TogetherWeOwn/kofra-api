@@ -209,6 +209,12 @@ test('production snapshots an empty database before migrating and deploys privat
 	assert.equal(console.preview_urls, false);
 	assert.deepEqual(api.observability, { enabled: false, redact_query_string: true });
 	assert.deepEqual(console.observability, { enabled: false, redact_query_string: true });
+	assert.deepEqual(api.analytics_engine_datasets, [
+		{ binding: 'WORKER_ERRORS', dataset: 'kofra_api_errors_production' }
+	]);
+	assert.deepEqual(console.analytics_engine_datasets, [
+		{ binding: 'WORKER_ERRORS', dataset: 'kofra_console_errors_production' }
+	]);
 	assert.equal('routes' in console, false);
 	assert.deepEqual(api.services, [
 		{ binding: 'STORAGE_MGMT', service: 'test-storage', entrypoint: 'Management' }
@@ -254,8 +260,8 @@ test('release keeps API error logs unsampled and uses the bundled console observ
 	assert.deepEqual(api.observability, {
 		enabled: true,
 		redact_query_string: true,
-		logs: { enabled: true, invocation_logs: true, head_sampling_rate: 1 },
-		traces: { enabled: true, head_sampling_rate: 0.25 }
+		logs: { enabled: true, invocation_logs: false, head_sampling_rate: 1 },
+		traces: { enabled: true, head_sampling_rate: 1 }
 	});
 	assert.deepEqual(console.observability, consoleObservability);
 });

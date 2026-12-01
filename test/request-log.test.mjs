@@ -221,7 +221,7 @@ test('the release bundle ships every module entry.mjs imports', () => {
 		assert.ok(files.includes(path), `${path} is shipped`);
 });
 
-test('both HTTP entry points log through served()', async () => {
+test('both HTTP entry points log and count errors through served()', async () => {
 	const entryUrl = new URL('../workers/kofra-api/entry.mjs', import.meta.url).href;
 	const hooks = registerHooks({
 		resolve(specifier, context, nextResolve) {
@@ -247,10 +247,15 @@ test('both HTTP entry points log through served()', async () => {
 		hooks.deregister();
 	}
 	const lines = [];
+	const points = [];
 	const original = console.log;
 	console.log = (line) => lines.push(line);
 	try {
-		const env = { KOFRA_ENV: 'production', PUBLIC_API_HOST: 'api.example.test' };
+		const env = {
+			KOFRA_ENV: 'production',
+			PUBLIC_API_HOST: 'api.example.test',
+			WORKER_ERRORS: { writeDataPoint: (point) => points.push(point) }
+		};
 		const closed = await new entry.default({}, env).fetch(request('https://other.example.test/v1'));
 		assert.equal(closed.status, 404);
 		assert.match(closed.headers.get(REQUEST_ID_HEADER), ID);
@@ -269,4 +274,9 @@ test('both HTTP entry points log through served()', async () => {
 			['console', 500, 'thrown']
 		]
 	);
+	assert.deepEqual(points, [
+		{ blobs: ['public', 'unrouted', 'http_404'], doubles: [404] },
+		{ blobs: ['public', 'unrouted', 'thrown'], doubles: [500] },
+		{ blobs: ['console', 'unrouted', 'thrown'], doubles: [500] }
+	]);
 });

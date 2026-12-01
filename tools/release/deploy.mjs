@@ -10,6 +10,10 @@ class ReleaseError extends Error {}
 const { TARGET: target } = process.env;
 const production = target === 'production';
 
+function workerErrors(worker) {
+	return [{ binding: 'WORKER_ERRORS', dataset: `kofra_${worker}_errors_${target}` }];
+}
+
 function setting(name, pattern) {
 	const value = process.env[name] ?? '';
 	if (!pattern.test(value)) throw new ReleaseError(`Invalid setting ${name}`);
@@ -173,6 +177,7 @@ async function main() {
 		routes: apiHost ? [{ pattern: apiHost, custom_domain: true }] : [],
 		compatibility_date: '2026-11-19',
 		d1_databases: [{ ...database, migrations_dir: migrations }],
+		analytics_engine_datasets: workerErrors('api'),
 		services,
 		send_email: [{ name: 'EMAIL', allowed_sender_addresses: [from] }],
 		triggers: { crons: ['* * * * *'] },
@@ -195,9 +200,9 @@ async function main() {
 			? {
 					enabled: true,
 					redact_query_string: true,
-					// Preserve failed invocations and exceptions even when the trace is sampled out.
-					logs: { enabled: true, invocation_logs: true, head_sampling_rate: 1 },
-					traces: { enabled: true, head_sampling_rate: 0.25 }
+					// The API already emits one compact, redacted log for every HTTP request.
+					logs: { enabled: true, invocation_logs: false, head_sampling_rate: 1 },
+					traces: { enabled: true, head_sampling_rate: 1 }
 				}
 			: observabilityOff
 	});
@@ -217,6 +222,7 @@ async function main() {
 		...console,
 		...options,
 		name: consoleName,
+		analytics_engine_datasets: workerErrors('console'),
 		observability:
 			observabilityEnabled && console.observability?.redact_query_string === true
 				? console.observability
