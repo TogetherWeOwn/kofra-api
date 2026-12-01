@@ -1,4 +1,4 @@
-//! `keys.list`, `keys.create`, `keys.update`, `keys.revoke`.
+//! S3 access key issuance, rotation, listing, updates and revocation.
 //!
 //! The member's principal is named on every storage call; storage checks
 //! that a new key's grants are inside the principal's own (tenancy design
@@ -107,11 +107,43 @@ pub(super) async fn create<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
     for g in body.grants.as_slice() {
         ctx.principal.check_bucket(g.bucket.as_str())?;
     }
-    // A key that can write needs a person's confirmation.
-    ctx.require(confirm::create_key(body.grants.as_slice()))?;
-    if body
+    issue(
+        ctx,
+        body.name.as_ref().map(|n| n.as_str()),
+        body.grants.as_slice(),
+    )
+    .await
+}
+
+pub(super) async fn rotate<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {
+    let id = key_param(ctx)?;
+    let source = ctx.api.ports.storage().key(ctx.tenant_id()?, &id).await?;
+    check_key(&ctx.principal, &source)?;
+    if source.grants.is_empty() {
+        return Err(Problem::new("validation_failed")
+            .detail("The source key has no grants. Create a key with explicit grants."));
+    }
+    let grants = source
         .grants
-        .as_slice()
+        .iter()
+        .map(|grant| t::GrantInput {
+            bucket: grant.bucket.clone(),
+            access: match grant.access {
+                t::GrantAccess::Read => t::GrantInputAccess::Read,
+                t::GrantAccess::ReadWrite => t::GrantInputAccess::ReadWrite,
+            },
+        })
+        .collect::<Vec<_>>();
+    issue(ctx, source.name.as_ref().map(|name| name.as_str()), &grants).await
+}
+
+async fn issue<P: Ports>(
+    ctx: &Ctx<'_, P>,
+    name: Option<&str>,
+    grants: &[t::GrantInput],
+) -> Result<Reply, Problem> {
+    ctx.require(confirm::create_key(grants))?;
+    if grants
         .iter()
         .any(|grant| grant.access == t::GrantInputAccess::ReadWrite)
     {
@@ -124,11 +156,7 @@ pub(super) async fn create<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
         .api
         .ports
         .storage()
-        .create_key(
-            ctx.acting()?,
-            body.name.as_ref().map(|n| n.as_str()),
-            body.grants.as_slice(),
-        )
+        .create_key(ctx.acting()?, name, grants)
         .await?;
     let shown = to_json(&created)?;
     let mut replay = shown.clone();

@@ -576,6 +576,31 @@ fn filtered_lists_seek_the_index_of_their_filter() {
 }
 
 #[test]
+fn token_roll_copies_restrictions_and_revokes_exactly_one_source() {
+    let db = db();
+    seed_directory(&db, &MemoryDirectory::default());
+    let dir = SqlDirectory::new(db);
+    let mut old = a_token(&mut Rng(3), 4, T0);
+    old.workspace_id = "ws_a".into();
+    old.user_id = "usr_1".into();
+    old.expires_at_ms = T0 + 100;
+    old.buckets = Some(vec!["backups".into()]);
+    block_on(dir.insert_token(&old)).unwrap();
+    assert!(!block_on(dir.roll_token("ws_b", &old.id, "tok_new", &[8; 32], T0 + 1)).unwrap());
+    assert!(block_on(dir.roll_token("ws_a", &old.id, "tok_new", &[8; 32], T0 + 2)).unwrap());
+    assert!(!block_on(dir.roll_token("ws_a", &old.id, "tok_again", &[9; 32], T0 + 3)).unwrap());
+    let revoked = block_on(dir.token(&old.id)).unwrap().unwrap();
+    assert_eq!(revoked.revoked_at_ms, Some(T0 + 2));
+    let replacement = block_on(dir.token("tok_new")).unwrap().unwrap();
+    assert_eq!(replacement.secret_hash, [8; 32]);
+    assert_eq!(replacement.expires_at_ms, old.expires_at_ms);
+    assert_eq!(replacement.scopes, old.scopes);
+    assert_eq!(replacement.buckets, old.buckets);
+    assert_eq!(replacement.allowed_ips, old.allowed_ips);
+    assert!(block_on(dir.token("tok_again")).unwrap().is_none());
+}
+
+#[test]
 fn a_repeated_insert_of_the_same_keyed_token_answers_the_stored_one() {
     let db = db();
     let mem = MemoryDirectory::default();

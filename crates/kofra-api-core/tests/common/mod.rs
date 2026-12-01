@@ -258,6 +258,7 @@ fn check_schema(name: &str, v: &Value) {
         "PresignedUrl" => round_trip::<t::PresignedUrl>(name, v),
         "ApiTokenList" => round_trip::<t::ApiTokenList>(name, v),
         "ApiTokenCreated" => round_trip::<t::ApiTokenCreated>(name, v),
+        "ApiTokenVerified" => round_trip::<t::ApiTokenVerified>(name, v),
         "AuditList" => round_trip::<t::AuditList>(name, v),
         "Problem" => round_trip::<t::Problem>(name, v),
         other => panic!("no Rust type for {other}"),
@@ -273,8 +274,9 @@ fn operation(method: &str, path: &str) -> Option<&'static Value> {
             && t.iter()
                 .zip(&p)
                 .all(|(a, b)| a == b || (a.starts_with('{') && !b.is_empty()))
+            && let Some(op) = item.get(method.to_ascii_lowercase())
         {
-            return item.get(method.to_ascii_lowercase());
+            return Some(op);
         }
     }
     None

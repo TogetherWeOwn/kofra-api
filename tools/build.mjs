@@ -27,7 +27,11 @@ const BODY_ERRORS = ['unsupported_media_type', 'payload_too_large'];
 // A blocked account, or one being deleted, can only read itself and cancel the
 // deletion; every other operation can answer account_unavailable.
 const ACCOUNT_UNAVAILABLE = 'account_unavailable';
-export const ACCOUNT_UNAVAILABLE_EXEMPT = ['account.get', 'account.cancel_deletion'];
+export const ACCOUNT_UNAVAILABLE_EXEMPT = [
+	'account.get',
+	'account.cancel_deletion',
+	'tokens.verify'
+];
 const IDEMPOTENT_ERRORS = ['idempotency_key_reused', 'idempotency_key_in_use'];
 const METHODS = ['get', 'put', 'post', 'delete', 'patch'];
 export const EXAMPLE_REQUEST_ID = 'req_01jd3examplerequestid0000';
@@ -194,11 +198,19 @@ export function buildContract() {
 			if (!op) continue;
 			const id = op.operationId;
 			const scopes = op['x-kofra-scopes'];
-			if (!Array.isArray(scopes) || scopes.length === 0)
-				throw new Error(`${id}: x-kofra-scopes missing`);
+			if (!Array.isArray(scopes)) throw new Error(`${id}: x-kofra-scopes missing`);
 			if (!op['x-kofra-success']) throw new Error(`${id}: x-kofra-success missing`);
-			op.security = [{ bearerAuth: scopes }];
-			op.description = `${op.description.trimEnd()}\n\nScopes: ${scopes.map((s) => `\`${s}\``).join(', ')}.`;
+			const alternative = op['x-kofra-alternate-scopes'];
+			const options = alternative ? [scopes, alternative] : [scopes];
+			op.security = options.map((bearerAuth) => ({ bearerAuth }));
+			const scopeDescription = options
+				.map((option) =>
+					option.length
+						? option.map((s) => `\`${s}\``).join(', ')
+						: 'none beyond a valid bearer token'
+				)
+				.join(' or ');
+			op.description = `${op.description.trimEnd()}\n\nScopes: ${scopeDescription}.`;
 
 			const params = [...(op.parameters ?? [])];
 			if (op['x-kofra-paginated'])
@@ -338,7 +350,7 @@ function llmsEntries() {
 
 ## Root /llms.txt, section "API"
 
-- [API quickstart](${SITE}/docs/api/quickstart.md): create a token, call the API with curl, the SDKs and the CLI
+- [API quickstart](${SITE}/docs/api.md): create a token, call the API with the SDKs and the CLI
 - [API reference (OpenAPI 3.1)](${API}/openapi.json): every operation, schema, example and error
 - [Error catalogue](${SITE}/docs/errors/index.md): every error code with its fix
 - [MCP quickstart](${SITE}/docs/mcp/quickstart.md): connect an AI client to the documentation MCP server

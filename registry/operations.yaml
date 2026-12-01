@@ -86,6 +86,12 @@ operations:
     mcp: { tool: keys_revoke }
     console: Revoke access key
 
+  - operation_id: keys.rotate
+    sdk: { typescript: client.keys.rotate(), python: client.keys.rotate(), go: 'client.Keys.Rotate(ctx)' }
+    cli: kofra keys rotate
+    mcp: { tool: null, reason: Key rotation returns a one-time secret and requires a console reveal before it can be offered through MCP. }
+    console: Rotate access key
+
   - operation_id: usage.get
     sdk: { typescript: client.usage.get(), python: client.usage.get(), go: 'client.Usage.Get(ctx)' }
     cli: kofra usage get
@@ -128,6 +134,19 @@ operations:
     destructive: true
     mcp: { tool: null, reason: API tokens are managed in the API and the console; an agent never sees or manages them. }
     console: Revoke API token
+
+  - operation_id: tokens.roll
+    sdk: { typescript: client.tokens.roll(), python: client.tokens.roll(), go: 'client.Tokens.Roll(ctx)' }
+    cli: kofra tokens roll
+    destructive: true
+    mcp: { tool: null, reason: Rolling replaces a credential and reveals a secret. API tokens are managed in the API and console. }
+    console: Roll API token
+
+  - operation_id: tokens.verify
+    sdk: { typescript: client.tokens.verify(), python: client.tokens.verify(), go: 'client.Tokens.Verify(ctx)' }
+    cli: kofra tokens verify
+    mcp: { tool: null, reason: The client calls this to check its bearer token without exposing token management to an agent. }
+    console: Verify API token
 
   - operation_id: audit.list
     sdk: { typescript: client.audit.list(), python: client.audit.list(), go: 'client.Audit.List(ctx)' }

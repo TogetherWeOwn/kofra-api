@@ -10,6 +10,84 @@ fn create(h: &H, by: &str, body: Value) -> kofra_api_core::http::Response {
 }
 
 #[test]
+fn roll_replaces_the_token_and_verify_reports_effective_scopes() {
+    let h = setup();
+    let owner = h.owner();
+    let token = create(
+        &h,
+        &owner,
+        json!({
+            "name": "integration",
+            "scopes": ["tokens:write", "buckets:read"],
+            "buckets": ["photos"],
+        }),
+    )
+    .json_body();
+    let old = token["token"].as_str().unwrap();
+    let id = token["id"].as_str().unwrap();
+    let verify = |secret| h.call("GET", "/v1/tokens/verify", secret, None);
+    let got = verify(old);
+    assert_eq!(got.status, 200);
+    assert_eq!(
+        got.json_body()["scopes"],
+        json!(["buckets:read", "tokens:read", "tokens:write"])
+    );
+    assert_eq!(h.call("GET", "/v1/tokens", old, None).status, 200);
+    assert_eq!(
+        h.console_call("GET", "/v1/tokens/verify", "usr_owner", None)
+            .status,
+        401
+    );
+
+    let path = format!("/v1/tokens/{id}/roll");
+    let roll = || {
+        let mut req = h.req("POST", &path, Some(&owner));
+        req.headers
+            .push(("Idempotency-Key".into(), "roll-example".into()));
+        h.send(req)
+    };
+    let rolled = roll();
+    assert_eq!(rolled.status, 201);
+    let replacement = rolled.json_body();
+    assert_ne!(replacement["id"], token["id"]);
+    for field in ["scopes", "buckets", "allowed_ips", "expires_at", "name"] {
+        assert_eq!(replacement[field], token[field], "{field}");
+    }
+    let new = replacement["token"].as_str().unwrap();
+    assert_eq!(verify(new).status, 200);
+    assert_eq!(verify(old).status, 401);
+    let replay = roll();
+    assert_eq!(replay.status, 201);
+    assert_eq!(replay.header("Idempotent-Replayed"), Some("true"));
+    assert_eq!(replay.json_body()["id"], replacement["id"]);
+    assert_eq!(replay.json_body()["token"], Value::Null);
+    let path = format!("/v1/tokens/{}", replacement["id"].as_str().unwrap());
+    assert_eq!(h.call("DELETE", &path, new, None).status, 204);
+    assert_eq!(verify(new).status, 401);
+}
+
+#[test]
+fn restricted_token_cannot_roll_or_revoke_a_wider_token() {
+    let h = setup();
+    let (narrow, _) = h.token(Tok {
+        scopes: &["tokens:write"],
+        buckets: Some(&["photos"]),
+        ..Tok::default()
+    });
+    let (_, wide_id) = h.token(Tok {
+        scopes: &["buckets:read"],
+        ..Tok::default()
+    });
+    let path = format!("/v1/tokens/{wide_id}");
+    for (method, path) in [("POST", format!("{path}/roll")), ("DELETE", path)] {
+        assert_eq!(
+            code(&h.call(method, &path, &narrow, None)),
+            "token_not_found"
+        );
+    }
+}
+
+#[test]
 fn a_new_token_works_for_its_scopes_only_and_its_secret_is_shown_once() {
     let h = setup();
     let owner = h.owner();

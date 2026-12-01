@@ -15,7 +15,8 @@ test('the SDK generator reads destructive from the registry', () => {
 		'account.delete',
 		'buckets.delete',
 		'keys.revoke',
-		'tokens.revoke'
+		'tokens.revoke',
+		'tokens.roll'
 	]);
 });
 

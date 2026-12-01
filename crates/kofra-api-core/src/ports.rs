@@ -160,6 +160,16 @@ pub trait Directory {
     /// Revokes a token of the workspace. `false` when no such unrevoked token
     /// exists.
     async fn revoke_token(&self, workspace: &str, id: &str, at_ms: u64) -> Result<bool, PortError>;
+    /// Replaces an unrevoked, unexpired token and revokes its old ID in one
+    /// transaction. The new token inherits the old token's restrictions.
+    async fn roll_token(
+        &self,
+        workspace: &str,
+        id: &str,
+        new_id: &str,
+        hash: &[u8; 32],
+        at_ms: u64,
+    ) -> Result<bool, PortError>;
     /// Records that the token was used at `at_ms` (already rounded down to
     /// the hour; the shell writes at most once an hour per token). The
     /// recorded time never moves back: a late touch from an earlier hour

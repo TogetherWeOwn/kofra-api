@@ -54,6 +54,19 @@ creation sends the workspace ID to `POST /v1/tenants`; a retry uses the same
 ID and activates the workspace when the tenant ID is recorded. The initial
 rollout does not register member principals.
 
+## Public API hostname
+
+Set the GitHub environment variable `PUBLIC_API_HOST` to
+`api-staging.kofra.app` for staging or `api.kofra.app` for production. The
+protected release accepts only the hostname assigned to its environment,
+attaches it to the API's default entry point, and verifies the API's Bearer
+challenge. The API hostname must accept requests without Cloudflare Access.
+
+To disable public ingress, clear `PUBLIC_API_HOST` and redeploy the approved
+artifact through the protected workflow. If the custom domain still resolves,
+`GET /v1/tokens/verify` must return 404 on it. The console uses its named service
+binding.
+
 ## Working on it
 
 ```sh

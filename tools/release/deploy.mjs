@@ -28,6 +28,7 @@ const workerName = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const hexKey = /^[a-f0-9]{64}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const origin = /^https:\/\/[a-z0-9.-]+$/;
+const publicApiHosts = { production: 'api.kofra.app', staging: 'api-staging.kofra.app' };
 const mailAddress = /^[^\s<>,@]+@[^\s<>,@]+$/;
 const telemetryMigration = '0007_cost_telemetry.sql';
 const telemetryMigrations = resolve('migrations/pending/cost-telemetry');
@@ -49,6 +50,16 @@ async function main() {
 	const dbId = setting('D1_DATABASE_ID', uuid);
 	const consoleOrigin = setting('CONSOLE_ORIGIN', origin);
 	const endpoint = setting('S3_ENDPOINT', origin);
+	const apiHost = process.env.PUBLIC_API_HOST ?? '';
+	if (apiHost && apiHost !== publicApiHosts[target]) {
+		throw new ReleaseError('PUBLIC_API_HOST must match the release environment');
+	}
+	if (
+		apiHost &&
+		(apiHost === new URL(consoleOrigin).hostname || apiHost === new URL(endpoint).hostname)
+	) {
+		throw new ReleaseError('PUBLIC_API_HOST must be a dedicated hostname');
+	}
 	const from = setting('MAIL_FROM', mailAddress);
 	const allow = (process.env.MAIL_ALLOW ?? '').split(',');
 	if (!allow.every((email) => mailAddress.test(email)))
@@ -123,6 +134,7 @@ async function main() {
 		...options,
 		name: apiName,
 		main: 'entry.mjs',
+		routes: apiHost ? [{ pattern: apiHost, custom_domain: true }] : [],
 		compatibility_date: '2026-11-19',
 		d1_databases: [{ ...database, migrations_dir: migrations }],
 		services,
@@ -130,6 +142,7 @@ async function main() {
 		triggers: { crons: ['* * * * *'] },
 		vars: {
 			KOFRA_ENV: target,
+			PUBLIC_API_HOST: apiHost,
 			CONSOLE_ORIGIN: consoleOrigin,
 			S3_ENDPOINT: endpoint,
 			SIGNUP_MODE: 'invite',

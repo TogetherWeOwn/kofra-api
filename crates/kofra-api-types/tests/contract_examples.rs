@@ -47,6 +47,7 @@ fn check(schema: &str, value: &Value) {
         "ApiTokenList" => round_trip::<ApiTokenList>(schema, value),
         "ApiTokenCreate" => round_trip::<ApiTokenCreate>(schema, value),
         "ApiTokenCreated" => round_trip::<ApiTokenCreated>(schema, value),
+        "ApiTokenVerified" => round_trip::<ApiTokenVerified>(schema, value),
         "AuditList" => round_trip::<AuditList>(schema, value),
         other => panic!("no Rust type mapped for schema {other}; add it to this test"),
     }

@@ -277,6 +277,43 @@ impl<D: Db> Directory for SqlDirectory<D> {
         Ok(d.changes == 1)
     }
 
+    async fn roll_token(
+        &self,
+        workspace: &str,
+        id: &str,
+        new_id: &str,
+        hash: &[u8; 32],
+        at_ms: u64,
+    ) -> Res<bool> {
+        let done = self
+            .db
+            .batch(&[
+                Stmt::new(
+                    format!(
+                        "INSERT INTO api_tokens ({TOKEN_COLS}) \
+                         SELECT ?3, workspace_id, user_id, name, ?4, scopes, buckets, allowed_ips, \
+                                agent, ?5, expires_at, NULL, NULL, NULL, NULL \
+                         FROM api_tokens \
+                         WHERE workspace_id = ?1 AND id = ?2 AND revoked_at IS NULL AND expires_at > ?5"
+                    ),
+                    params![workspace, id, new_id, hash, at_ms],
+                ),
+                Stmt::new(
+                    "UPDATE api_tokens SET revoked_at = ?5 \
+                     WHERE workspace_id = ?1 AND id = ?2 AND revoked_at IS NULL AND expires_at > ?5 \
+                       AND EXISTS (SELECT 1 FROM api_tokens WHERE id = ?3 AND secret_hash = ?4)",
+                    params![workspace, id, new_id, hash, at_ms],
+                ),
+            ])
+            .await
+            .map_err(port_error)?;
+        match done.as_slice() {
+            [insert, revoke] if insert.changes == 1 && revoke.changes == 1 => Ok(true),
+            [insert, revoke] if insert.changes == 0 && revoke.changes == 0 => Ok(false),
+            _ => Err(PortError::Internal),
+        }
+    }
+
     async fn touch_token(&self, id: &str, at_ms: u64) -> Res<()> {
         run(
             &self.db,
