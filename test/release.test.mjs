@@ -64,7 +64,12 @@ function release(
 	{
 		previousCanaryRows = [],
 		canaryRows = [{ state: 'done', status: 204, body_size: 0 }],
-		consoleObservability
+		consoleObservability,
+		auditRetentionApplied = false,
+		auditIndexNames = [
+			'api_audit_client_data_by_time',
+			'account_security_events_client_data_by_time'
+		]
 	} = {}
 ) {
 	const dir = mkdtempSync(join(tmpdir(), 'kofra-release-'));
@@ -73,6 +78,11 @@ function release(
 	mkdirSync(join(dir, 'migrations'), { recursive: true });
 	mkdirSync(join(dir, 'migrations/pending/cost-telemetry'), { recursive: true });
 	mkdirSync(join(dir, 'migrations/pending/signup-legal'), { recursive: true });
+	mkdirSync(join(dir, 'migrations/pending/audit-retention'), { recursive: true });
+	writeFileSync(
+		join(dir, 'migrations/pending/audit-retention/0009_audit_client_data_retention.sql'),
+		'-- fixture\n'
+	);
 	writeFileSync(
 		join(dir, 'migrations/pending/signup-legal/0008_signup_legal_version.sql'),
 		'-- fixture\n'
@@ -117,11 +127,16 @@ function release(
       }
       if (sql.includes('pragma_table_info'))
         return Response.json({ success: true, result: [{ success: true, results: existsSync('signup-legal-applied') ? [{ name: 'legal_version' }] : [] }] });
+      const auditRetentionApplied = ${auditRetentionApplied} || existsSync('audit-retention-applied');
+      if (sql.includes('api_audit_client_data_by_time'))
+        return Response.json({ success: true, result: [{ success: true, results: auditRetentionApplied ? ${JSON.stringify(auditIndexNames.map((name) => ({ name })))} : [] }] });
       const results = sql.includes('sqlite_schema')
         ? ${JSON.stringify(schema)}
         : [{ name: '0001_fixture.sql' }];
       if (sql.includes('d1_migrations') && (${telemetryApplied} || existsSync('telemetry-applied')))
         results.push({ name: '0007_cost_telemetry.sql' });
+      if (sql.includes('d1_migrations') && auditRetentionApplied)
+        results.push({ name: '0009_audit_client_data_retention.sql' });
       return Response.json({ success: true, result: [{ success: true, results }] });
     };`
 	);
@@ -134,6 +149,9 @@ if [ "$1 $2 $3" = 'd1 migrations apply' ] && case "$*" in *wrangler.telemetry-sc
 fi
 if [ "$1 $2 $3" = 'd1 migrations apply' ] && case "$*" in *wrangler.signup-legal-schema.json*) true;; *) false;; esac; then
   touch signup-legal-applied
+fi
+if [ "$1 $2 $3" = 'd1 migrations apply' ] && case "$*" in *wrangler.audit-retention-schema.json*) true;; *) false;; esac; then
+  touch audit-retention-applied
 fi
 
 if [ "$1" = deploy ] && [ "$5" = --secrets-file ]; then
@@ -583,4 +601,46 @@ test('schema-only production release applies sign-up acceptance without deployin
 	assert.equal(prod.result.status, 0, prod.result.stderr);
 	assert.match(prod.commands(), /wrangler.signup-legal-schema/);
 	assert.doesNotMatch(prod.commands(), /^deploy /m);
+});
+
+test('audit retention is enabled only with the migration and both indexes', (t) => {
+	const stage = release(t, 'staging', []);
+	assert.equal(stage.result.status, 0, stage.result.stderr);
+	assert.equal(stage.api.vars.AUDIT_CLIENT_DATA_RETENTION_ENABLED, 'true');
+	assert.match(stage.commands(), /d1 migrations apply .*wrangler.audit-retention-schema/);
+
+	const schema = [{ name: 'account_users' }];
+	const prod = release(t, 'production', schema);
+	assert.equal(prod.result.status, 0, prod.result.stderr);
+	assert.equal(prod.api.vars.AUDIT_CLIENT_DATA_RETENTION_ENABLED, 'false');
+	assert.doesNotMatch(prod.commands(), /wrangler.audit-retention-schema/);
+
+	const ready = release(t, 'production', schema, {}, false, { auditRetentionApplied: true });
+	assert.equal(ready.result.status, 0, ready.result.stderr);
+	assert.equal(ready.api.vars.AUDIT_CLIENT_DATA_RETENTION_ENABLED, 'true');
+	assert.doesNotMatch(ready.commands(), /wrangler.audit-retention-schema/);
+
+	const partial = release(t, 'production', schema, {}, false, {
+		auditRetentionApplied: true,
+		auditIndexNames: ['api_audit_client_data_by_time']
+	});
+	assert.equal(partial.result.status, 0, partial.result.stderr);
+	assert.equal(partial.api.vars.AUDIT_CLIENT_DATA_RETENTION_ENABLED, 'false');
+});
+
+test('schema-only production release snapshots and verifies the audit indexes without deploying', (t) => {
+	const schema = [{ name: 'account_users' }];
+	const settings = { AUDIT_RETENTION_SCHEMA: 'true' };
+	const prod = release(t, 'production', schema, settings);
+	assert.equal(prod.result.status, 0, prod.result.stderr);
+	assert.match(prod.commands(), /d1 time-travel info[^\n]*\n[^\n]*wrangler.audit-retention-schema/);
+	assert.match(prod.result.stdout, /Verify audit retention schema: success/);
+	assert.doesNotMatch(prod.commands(), /^deploy /m);
+
+	const partial = release(t, 'production', schema, settings, false, {
+		auditIndexNames: ['api_audit_client_data_by_time']
+	});
+	assert.equal(partial.result.status, 1);
+	assert.match(partial.result.stderr, /The audit retention migration is incomplete/);
+	assert.doesNotMatch(partial.commands(), /^deploy /m);
 });

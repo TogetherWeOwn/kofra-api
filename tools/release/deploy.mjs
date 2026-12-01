@@ -58,6 +58,8 @@ const telemetryMigration = '0007_cost_telemetry.sql';
 const telemetryMigrations = resolve('migrations/pending/cost-telemetry');
 const signupLegalMigration = '0008_signup_legal_version.sql';
 const signupLegalMigrations = resolve('migrations/pending/signup-legal');
+const auditRetentionMigration = '0009_audit_client_data_retention.sql';
+const auditRetentionMigrations = resolve('migrations/pending/audit-retention');
 const canaryGraceMs = 150_000;
 const smokeWorkspaceId = /^ws_[0-9abcdefghjkmnpqrstvwxyz]{26}$/;
 
@@ -65,9 +67,13 @@ async function main() {
 	if (!production && target !== 'staging') throw new ReleaseError('Invalid deployment environment');
 	const telemetrySchemaOnly = setting('TELEMETRY_SCHEMA', /^(?:true|false)?$/) === 'true';
 	const signupLegalSchemaOnly = setting('SIGNUP_LEGAL_SCHEMA', /^(?:true|false)?$/) === 'true';
-	const schemaOnly = telemetrySchemaOnly || signupLegalSchemaOnly;
+	const auditRetentionSchemaOnly =
+		setting('AUDIT_RETENTION_SCHEMA', /^(?:true|false)?$/) === 'true';
+	const schemaOnly = telemetrySchemaOnly || signupLegalSchemaOnly || auditRetentionSchemaOnly;
 	if (signupLegalSchemaOnly && (!production || telemetrySchemaOnly))
 		throw new ReleaseError('The sign-up legal schema option requires its own production release');
+	if (auditRetentionSchemaOnly && (!production || telemetrySchemaOnly || signupLegalSchemaOnly))
+		throw new ReleaseError('The audit retention schema option requires its own production release');
 	const telemetryFlag = setting('COST_TELEMETRY_ENABLED', /^(?:true|false)?$/);
 	const telemetryEnabled = telemetryFlag === 'true';
 	const observabilityEnabled =
@@ -409,7 +415,50 @@ async function main() {
 	if ((!production || signupLegalSchemaOnly) && !signupLegalReady)
 		throw new ReleaseError('The sign-up legal migration is incomplete');
 	if (signupLegalReady) consoleLog('Verify sign-up legal schema');
+	if (!production || auditRetentionSchemaOnly) {
+		const files = readdirSync(auditRetentionMigrations).filter((file) => migrationName.test(file));
+		if (files.length !== 1 || files[0] !== auditRetentionMigration)
+			throw new ReleaseError('Unexpected audit retention migration files');
+		const schemaConfig = resolve('release-bundle/api/wrangler.audit-retention-schema.json');
+		writeConfig(schemaConfig, {
+			name: apiName,
+			d1_databases: [{ ...database, migrations_dir: auditRetentionMigrations }]
+		});
+		if (auditRetentionSchemaOnly) {
+			const snapshot = run('Request audit retention schema Time Travel snapshot', apiConfig, [
+				'd1',
+				'time-travel',
+				'info',
+				'DB',
+				'--json'
+			]);
+			if (!JSON.parse(snapshot).bookmark)
+				throw new ReleaseError('D1 Time Travel bookmark is missing');
+		}
+		run('Apply audit retention migration', schemaConfig, [
+			'd1',
+			'migrations',
+			'apply',
+			'DB',
+			'--remote'
+		]);
+	}
+	const auditRetentionReady =
+		(await appliedMigrations()).has(auditRetentionMigration) &&
+		(
+			await query(`SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN (
+				'api_audit_client_data_by_time', 'account_security_events_client_data_by_time'
+			)`)
+		).length === 2;
+	if ((!production || auditRetentionSchemaOnly) && !auditRetentionReady)
+		throw new ReleaseError('The audit retention migration is incomplete');
+	if (auditRetentionReady) consoleLog('Verify audit retention schema');
 	if (schemaOnly) return;
+	const apiWithRetention = JSON.parse(readFileSync(apiConfig, 'utf8'));
+	apiWithRetention.vars.AUDIT_CLIENT_DATA_RETENTION_ENABLED = auditRetentionReady
+		? 'true'
+		: 'false';
+	writeConfig(apiConfig, apiWithRetention);
 	const consoleWithLegal = JSON.parse(readFileSync(consoleConfig, 'utf8'));
 	consoleWithLegal.vars.SIGNUP_LEGAL_READY = signupLegalReady ? 'true' : 'false';
 	writeConfig(consoleConfig, consoleWithLegal);
