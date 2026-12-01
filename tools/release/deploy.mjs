@@ -134,7 +134,7 @@ async function main() {
 	let billing;
 	let seller;
 	try {
-		seller = schemaOnly ? {} : releaseSeller();
+		seller = schemaOnly ? {} : releaseSeller(process.env);
 		billing = billingConfig(target, { ...process.env, ...seller });
 	} catch (error) {
 		throw new ReleaseError(error.message);

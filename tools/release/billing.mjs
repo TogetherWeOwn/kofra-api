@@ -242,14 +242,29 @@ export function legalConfig(env) {
 	};
 }
 
-export function releaseSeller(configDir = 'release-bundle/billing-policy') {
-	const source = parseSetting(
+export function sellerDefaults(configDir = 'release-bundle/billing-policy') {
+	return parseSetting(
 		readFileSync(resolve(configDir, 'seller-defaults.json'), 'utf8'),
 		'seller-defaults.json'
 	);
+}
+
+export function releaseSeller(env) {
+	const source = sellerDefaults();
+	const seller = {
+		SELLER_LEGAL_NAME: source?.SELLER_LEGAL_NAME,
+		SUPPORT_EMAIL: source?.SUPPORT_EMAIL,
+		SELLER_ADDRESS: env.SELLER_ADDRESS,
+		SELLER_JURISDICTION: env.SELLER_JURISDICTION
+	};
+	for (const key of ['SELLER_LEGAL_NAME', 'SUPPORT_EMAIL']) {
+		if (env[key]?.trim() && env[key].trim() !== seller[key]) {
+			throw new Error(`Protected ${key} differs from the bundled seller identity.`);
+		}
+	}
 	return {
-		...sellerContact(source),
-		SELLER_JURISDICTION: legalValue(source, 'SELLER_JURISDICTION', textField(100))
+		...sellerContact(seller),
+		SELLER_JURISDICTION: legalValue(seller, 'SELLER_JURISDICTION', textField(100))
 	};
 }
 

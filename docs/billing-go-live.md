@@ -93,9 +93,9 @@ isolated test account.
 
 ## Human inputs
 
-- The Kofra Web release bundle supplies the seller details for the terms, invoice footer
-  and transactional emails. Stripe's public business profile supplies the branding and
-  contact details for Stripe receipts.
+- The Kofra Web release bundle supplies the legal name and support address. The protected
+  release environment supplies `SELLER_ADDRESS` and `SELLER_JURISDICTION`. Stripe's public
+  business profile supplies the branding and contact details for Stripe receipts.
 - For Stripe activation, the legal entity and business information Stripe requests
   for its country and business type. This includes the entity name, business address,
   entity type, tax or registration number where required, and website or description

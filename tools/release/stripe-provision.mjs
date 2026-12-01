@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants, openSync, closeSync, readFileSync, fstatSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { approvedCatalog, releaseSeller } from './billing.mjs';
+import { approvedCatalog, sellerDefaults } from './billing.mjs';
 import { termPrices } from './pricing.mjs';
 
 const version = '2026-11-18.endive';
@@ -330,7 +330,7 @@ export function webhookEndpoint(env) {
 }
 
 async function main(args, env) {
-	const plan = () => provisioningPlan({ ...env, ...releaseSeller(env.KOFRA_SELLER_CONFIG_DIR) });
+	const plan = () => provisioningPlan({ ...env, ...sellerDefaults(env.KOFRA_SELLER_CONFIG_DIR) });
 	if (args.length === 0 || (args.length === 1 && args[0] === '--plan')) {
 		process.stdout.write(`${JSON.stringify(plan(), null, 2)}\n`);
 		return;

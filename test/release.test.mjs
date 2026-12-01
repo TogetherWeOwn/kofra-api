@@ -23,6 +23,8 @@ test('private deployment settings use masked GitHub secret values', () => {
 		'STORAGE_SERVICE',
 		'STORAGE_ENTRYPOINT',
 		'MAIL_FROM',
+		'SELLER_ADDRESS',
+		'SELLER_JURISDICTION',
 		'COST_TELEMETRY_SCOPE',
 		'COST_TELEMETRY_ANALYTICS_TOKEN',
 		'TOKEN_CANARY_CONFIG',
@@ -101,7 +103,10 @@ function release(
 	mkdirSync(join(dir, 'release-bundle/billing-policy'), { recursive: true });
 	writeFileSync(
 		join(dir, 'release-bundle/billing-policy/seller-defaults.json'),
-		JSON.stringify(seller)
+		JSON.stringify({
+			SELLER_LEGAL_NAME: seller.SELLER_LEGAL_NAME,
+			SUPPORT_EMAIL: seller.SUPPORT_EMAIL
+		})
 	);
 	mkdirSync(join(dir, 'release-bundle/console/worker'), { recursive: true });
 	mkdirSync(join(dir, 'workers/kofra-api/node_modules/.bin'), { recursive: true });
@@ -199,6 +204,8 @@ if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '{"bookmark":"tes
 			S3_ENDPOINT: 'https://storage.example.com',
 			MAIL_FROM: 'noreply@example.com',
 			MAIL_ALLOW: 'operator@example.com',
+			SELLER_ADDRESS: seller.SELLER_ADDRESS,
+			SELLER_JURISDICTION: seller.SELLER_JURISDICTION,
 			ACCOUNT_SECRET_KEY: 'a'.repeat(64),
 			ASSERTION_KEY: 'b'.repeat(64),
 			CURSOR_KEY: 'c'.repeat(64),
@@ -271,6 +278,14 @@ test('the release requires seller identity and supplies it to the API even with 
 	});
 	assert.equal(rejected.result.status, 1);
 	assert.match(rejected.result.stderr, /SELLER_LEGAL_NAME/);
+	const missingAddress = release(t, 'production', existingSchema, { SELLER_ADDRESS: '' });
+	assert.equal(missingAddress.result.status, 1);
+	assert.match(missingAddress.result.stderr, /SELLER_ADDRESS/);
+	const mismatchedName = release(t, 'production', existingSchema, {
+		SELLER_LEGAL_NAME: 'Another Seller'
+	});
+	assert.equal(mismatchedName.result.status, 1);
+	assert.match(mismatchedName.result.stderr, /SELLER_LEGAL_NAME differs/);
 });
 
 test('production snapshots an empty database before migrating and deploys private bindings', (t) => {
