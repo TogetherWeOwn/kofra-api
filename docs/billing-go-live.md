@@ -15,7 +15,8 @@ All terms on that product draw from the same cap.
 
 From the Kofra API checkout, set `KOFRA_SELLER_CONFIG_DIR` to the absolute path of
 `packages/billing-policy` in the exact Kofra Web checkout used for the release.
-The product statement descriptor comes from that seller legal name. Run
+Stripe provisioning and billing-enabled releases require the seller legal name to fit the
+subscription statement descriptor. Run
 `node tools/release/stripe-provision.mjs --plan` to see the intervals and
 Stripe billing units without calling Stripe. Compare the output to the approved
 PAYG, fixed-term, Founders and overage prices, including any first-term amount,

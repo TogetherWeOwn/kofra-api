@@ -231,8 +231,15 @@ function emailField(text) {
 	);
 }
 
-export function sellerLegalName(env) {
+function sellerLegalName(env) {
 	return legalValue(env, 'SELLER_LEGAL_NAME', textField(200));
+}
+
+export function stripeStatementDescriptor(env) {
+	const descriptor = sellerLegalName(env).toUpperCase();
+	if (!/^[A-Z0-9 .&-]{5,22}$/u.test(descriptor) || !/[A-Z]/u.test(descriptor))
+		throw new Error('SELLER_LEGAL_NAME must fit the Stripe subscription statement descriptor.');
+	return descriptor;
 }
 
 function sellerContact(env) {
@@ -306,6 +313,7 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 	if (target !== 'staging') throw new Error('Billing is restricted to staging.');
 	if (!env.STORAGE_SERVICE) throw new Error('Billing requires STORAGE_SERVICE.');
 	if (meter) throw new Error('Meter delivery requires invoice hold and reconciliation.');
+	stripeStatementDescriptor(seller);
 	const catalog = approvedCatalog(env.KOFRA_BILLING_CATALOG);
 	const costs = costPolicy(env);
 	validateMargins(catalog, costs);

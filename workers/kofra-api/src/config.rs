@@ -384,10 +384,13 @@ impl Settings {
                 Some(format!("Kofra is operated by {name} · {email}"))
             }
         };
-        let reply_to = get("MAIL_REPLY_TO").or(support_email);
-        if reply_to.as_deref().is_some_and(|v| !valid_support_email(v)) {
+        let reply_to = get("MAIL_REPLY_TO");
+        if reply_to.as_deref().is_some_and(|value| {
+            kofra_account::email::parse(value).is_none_or(|mailbox| mailbox.display != value)
+        }) {
             return Err(BadSetting("MAIL_REPLY_TO"));
         }
+        let reply_to = reply_to.or(support_email);
         let breach_check = match get("BREACH_CHECK").as_deref() {
             None | Some("on") => true,
             Some("off") if local => false,
@@ -541,12 +544,13 @@ mod tests {
         for invalid in [
             "user@@example.com",
             "user\n@example.com",
+            "user@example.com\r\n",
             "user@example.com,other@example.com",
         ] {
             settings.insert("MAIL_REPLY_TO", invalid.to_owned());
             assert_eq!(parse(&settings).err(), Some(BadSetting("MAIL_REPLY_TO")));
         }
-        settings.insert("MAIL_REPLY_TO", at("reply", "example.com"));
+        settings.insert("MAIL_REPLY_TO", at("o'brien+reply", "example.com"));
         assert_eq!(
             parse(&settings).unwrap().mail.reply_to,
             settings.get("MAIL_REPLY_TO").cloned()
