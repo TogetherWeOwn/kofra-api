@@ -97,6 +97,11 @@ export class KeysApi {
 	revoke(args: operations['keys.revoke']['parameters']['path'] & NonNullable<operations['keys.revoke']['parameters']['query']>, options?: CallOptions): Promise<undefined | Plan> {
 		return this.core.call('DELETE', '/v1/keys/{key_id}', args, ["key_id"], ["dry_run"], options) as Promise<undefined | Plan>;
 	}
+
+	/** Create a replacement access key. `keys.rotate`. */
+	rotate(args: operations['keys.rotate']['parameters']['path'], options?: CallOptions): Promise<Json<operations['keys.rotate']['responses'][201]>> {
+		return this.core.call('POST', '/v1/keys/{key_id}/rotate', args, ["key_id"], [], options) as Promise<Json<operations['keys.rotate']['responses'][201]>>;
+	}
 }
 
 export class UsageApi {
@@ -149,9 +154,19 @@ export class TokensApi {
 		return this.core.call('POST', '/v1/tokens', args, [], [], options) as Promise<Json<operations['tokens.create']['responses'][201]>>;
 	}
 
+	/** Verify your API token. `tokens.verify`. */
+	verify(args: Record<string, never> = {}, options?: CallOptions): Promise<Json<operations['tokens.verify']['responses'][200]>> {
+		return this.core.call('GET', '/v1/tokens/verify', args, [], [], options) as Promise<Json<operations['tokens.verify']['responses'][200]>>;
+	}
+
 	/** Revoke an API token. `tokens.revoke`; pass `dry_run: true` to preview. */
 	revoke(args: operations['tokens.revoke']['parameters']['path'] & NonNullable<operations['tokens.revoke']['parameters']['query']>, options?: CallOptions): Promise<undefined | Plan> {
 		return this.core.call('DELETE', '/v1/tokens/{token_id}', args, ["token_id"], ["dry_run"], options) as Promise<undefined | Plan>;
+	}
+
+	/** Roll an API token. `tokens.roll`. */
+	roll(args: operations['tokens.roll']['parameters']['path'], options?: CallOptions): Promise<Json<operations['tokens.roll']['responses'][201]>> {
+		return this.core.call('POST', '/v1/tokens/{token_id}/roll', args, ["token_id"], [], options) as Promise<Json<operations['tokens.roll']['responses'][201]>>;
 	}
 }
 

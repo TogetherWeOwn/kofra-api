@@ -137,6 +137,15 @@ func (s *KeysService) Revoke(ctx context.Context, keyId api.AccessKeyId, params 
 	return resp, checkResponse(resp.HTTPResponse, resp.Body)
 }
 
+// Rotate: Create a replacement access key. Operation `keys.rotate`.
+func (s *KeysService) Rotate(ctx context.Context, keyId api.AccessKeyId, params *api.KeysRotateParams) (*api.KeysRotateResponse, error) {
+	resp, err := s.c.raw.KeysRotateWithResponse(ctx, keyId, params)
+	if err != nil {
+		return nil, err
+	}
+	return resp, checkResponse(resp.HTTPResponse, resp.Body)
+}
+
 // UsageService holds the `usage` operations.
 type UsageService struct{ c *Client }
 
@@ -200,9 +209,27 @@ func (s *TokensService) Create(ctx context.Context, params *api.TokensCreatePara
 	return resp, checkResponse(resp.HTTPResponse, resp.Body)
 }
 
+// Verify: Verify your API token. Operation `tokens.verify`.
+func (s *TokensService) Verify(ctx context.Context) (*api.TokensVerifyResponse, error) {
+	resp, err := s.c.raw.TokensVerifyWithResponse(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return resp, checkResponse(resp.HTTPResponse, resp.Body)
+}
+
 // Revoke: Revoke an API token. Operation `tokens.revoke`. Set DryRun in params to preview.
 func (s *TokensService) Revoke(ctx context.Context, tokenId api.TokenId, params *api.TokensRevokeParams) (*api.TokensRevokeResponse, error) {
 	resp, err := s.c.raw.TokensRevokeWithResponse(ctx, tokenId, params)
+	if err != nil {
+		return nil, err
+	}
+	return resp, checkResponse(resp.HTTPResponse, resp.Body)
+}
+
+// Roll: Roll an API token. Operation `tokens.roll`.
+func (s *TokensService) Roll(ctx context.Context, tokenId api.TokenId, params *api.TokensRollParams) (*api.TokensRollResponse, error) {
+	resp, err := s.c.raw.TokensRollWithResponse(ctx, tokenId, params)
 	if err != nil {
 		return nil, err
 	}

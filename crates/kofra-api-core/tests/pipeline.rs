@@ -462,6 +462,7 @@ fn every_operation_is_served_and_answers_in_its_contract_shape() {
             None,
             200,
         ),
+        ("POST", format!("/v1/keys/{key_id}/rotate"), None, 201),
         ("DELETE", format!("/v1/keys/{key_id}"), None, 204),
         ("GET", "/v1/usage".into(), None, 200),
         ("GET", "/v1/usage/days?after=2026-11-01".into(), None, 200),
@@ -482,6 +483,7 @@ fn every_operation_is_served_and_answers_in_its_contract_shape() {
             200,
         ),
         ("GET", "/v1/tokens".into(), None, 200),
+        ("GET", "/v1/tokens/verify".into(), None, 200),
         (
             "POST",
             "/v1/tokens".into(),
@@ -495,6 +497,7 @@ fn every_operation_is_served_and_answers_in_its_contract_shape() {
             200,
         ),
         ("DELETE", format!("/v1/tokens/{tok_id}"), None, 204),
+        ("POST", format!("/v1/tokens/{tok_id}/roll"), None, 404),
         ("GET", "/v1/audit".into(), None, 200),
         ("DELETE", "/v1/account".into(), None, 202),
         ("POST", "/v1/account/deletion/cancel".into(), None, 200),

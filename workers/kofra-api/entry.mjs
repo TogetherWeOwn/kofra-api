@@ -16,6 +16,15 @@ function consoleIngress() {}
 
 export default class extends WorkerEntrypoint {
 	fetch(request) {
+		const { KOFRA_ENV: stage, PUBLIC_API_HOST: host } = this.env;
+		// Wrangler leaves an existing custom domain attached when a deploy
+		// omits it. The release can still close HTTP ingress in one deployment.
+		if (
+			(stage === 'production' || stage === 'staging') &&
+			(!host || new URL(request.url).hostname !== host)
+		) {
+			return new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store' } });
+		}
 		return new Api(this.ctx, this.env).fetch(request);
 	}
 

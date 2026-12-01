@@ -2,7 +2,7 @@
 
 ## Root /llms.txt, section "API"
 
-- [API quickstart](https://kofra.app/docs/api/quickstart.md): create a token, call the API with curl, the SDKs and the CLI
+- [API quickstart](https://kofra.app/docs/api.md): create a token, call the API with the SDKs and the CLI
 - [API reference (OpenAPI 3.1)](https://api.kofra.app/openapi.json): every operation, schema, example and error
 - [Error catalogue](https://kofra.app/docs/errors/index.md): every error code with its fix
 - [MCP quickstart](https://kofra.app/docs/mcp/quickstart.md): connect an AI client to the documentation MCP server

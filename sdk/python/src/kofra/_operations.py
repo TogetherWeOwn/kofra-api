@@ -17,13 +17,16 @@ from ._generated.api.access_keys import keys_list as _keys_list
 from ._generated.api.access_keys import keys_create as _keys_create
 from ._generated.api.access_keys import keys_update as _keys_update
 from ._generated.api.access_keys import keys_revoke as _keys_revoke
+from ._generated.api.access_keys import keys_rotate as _keys_rotate
 from ._generated.api.usage import usage_get as _usage_get
 from ._generated.api.usage import usage_days as _usage_days
 from ._generated.api.usage import usage_buckets as _usage_buckets
 from ._generated.api.events import events_list as _events_list
 from ._generated.api.api_tokens import tokens_list as _tokens_list
 from ._generated.api.api_tokens import tokens_create as _tokens_create
+from ._generated.api.api_tokens import tokens_verify as _tokens_verify
 from ._generated.api.api_tokens import tokens_revoke as _tokens_revoke
+from ._generated.api.api_tokens import tokens_roll as _tokens_roll
 from ._generated.api.audit_log import audit_list as _audit_list
 from ._generated.api.objects import objects_presign as _objects_presign
 from ._core import Core
@@ -108,6 +111,10 @@ class KeysApi:
         """Revoke an access key. `keys.revoke`; pass dry_run=True to preview."""
         return self._core.call(_keys_revoke, key_id, **kwargs)
 
+    def rotate(self, key_id: str, **kwargs: Any) -> Any:
+        """Create a replacement access key. `keys.rotate`."""
+        return self._core.call(_keys_rotate, key_id, **kwargs)
+
 
 class UsageApi:
     """`usage` operations."""
@@ -153,9 +160,17 @@ class TokensApi:
         """Create an API token. `tokens.create`."""
         return self._core.call(_tokens_create, body=body, **kwargs)
 
+    def verify(self, **kwargs: Any) -> Any:
+        """Verify your API token. `tokens.verify`."""
+        return self._core.call(_tokens_verify, **kwargs)
+
     def revoke(self, token_id: str, **kwargs: Any) -> Any:
         """Revoke an API token. `tokens.revoke`; pass dry_run=True to preview."""
         return self._core.call(_tokens_revoke, token_id, **kwargs)
+
+    def roll(self, token_id: str, **kwargs: Any) -> Any:
+        """Roll an API token. `tokens.roll`."""
+        return self._core.call(_tokens_roll, token_id, **kwargs)
 
 
 class AuditApi:

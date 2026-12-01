@@ -13,6 +13,7 @@ from .api_token import ApiToken
 from .api_token_create import ApiTokenCreate
 from .api_token_created import ApiTokenCreated
 from .api_token_list import ApiTokenList
+from .api_token_verified import ApiTokenVerified
 from .audit_entry import AuditEntry
 from .audit_entry_actor_type import AuditEntryActorType
 from .audit_entry_outcome import AuditEntryOutcome
@@ -73,6 +74,7 @@ __all__ = (
     "ApiTokenCreate",
     "ApiTokenCreated",
     "ApiTokenList",
+    "ApiTokenVerified",
     "AuditEntry",
     "AuditEntryActorType",
     "AuditEntryOutcome",

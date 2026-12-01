@@ -153,6 +153,8 @@ test('production snapshots an empty database before migrating and deploys privat
 	assert.match(commands(), /^d1 time-travel info[^\n]*\nd1 migrations apply[^\n]*\ndeploy/m);
 	assert.equal(api.workers_dev, false);
 	assert.equal(api.preview_urls, false);
+	assert.deepEqual(api.routes, []);
+	assert.equal(api.vars.PUBLIC_API_HOST, '');
 	assert.equal(console.workers_dev, false);
 	assert.equal(console.preview_urls, false);
 	assert.equal('routes' in console, false);
@@ -177,6 +179,28 @@ test('production snapshots an empty database before migrating and deploys privat
 		assert.equal(commands().includes(value), false);
 		assert.equal(JSON.stringify(api).includes(value), false);
 		assert.equal(JSON.stringify(console).includes(value), false);
+	}
+});
+
+test('a configured public hostname reaches only the default API entry point', (t) => {
+	const { result, api, console } = release(t, 'staging', [], {
+		PUBLIC_API_HOST: 'api.example.com'
+	});
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(api.routes, [{ pattern: 'api.example.com', custom_domain: true }]);
+	assert.equal(api.vars.PUBLIC_API_HOST, 'api.example.com');
+	assert.equal('routes' in console, false);
+	assert.deepEqual(
+		console.services.map(({ entrypoint }) => entrypoint),
+		['Console', 'Console']
+	);
+});
+
+test('a public API hostname cannot replace the console or accept a wildcard', (t) => {
+	for (const value of ['*.example.com', 'console.example.com']) {
+		const { result } = release(t, 'staging', [], { PUBLIC_API_HOST: value });
+		assert.equal(result.status, 1);
+		assert.match(result.stderr, /must be a dedicated hostname/);
 	}
 });
 

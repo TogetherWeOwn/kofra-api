@@ -102,12 +102,19 @@ impl Principal {
     /// The scopes the request may use: the credential's scopes limited by the
     /// role. An agent token never manages API tokens.
     pub fn effective(&self) -> ScopeSet {
-        let set = self.granted.intersect(self.role.scopes());
+        let mut set = self.granted.intersect(self.role.scopes());
         if self.is_agent() {
-            set.without(Scope::TokensWrite)
-        } else {
-            set
+            set = set.without(Scope::TokensWrite);
         }
+        if self.buckets.is_some() {
+            for scope in BUCKET_LIMITED_NEVER {
+                set = set.without(scope);
+            }
+        }
+        if set.has(Scope::TokensWrite) && self.role.scopes().has(Scope::TokensRead) {
+            set = set.with(Scope::TokensRead);
+        }
+        set
     }
 
     /// Whether the credential is an agent token.
@@ -184,7 +191,8 @@ impl Principal {
             let Ok(scope) = name.parse::<Scope>() else {
                 return Err(Problem::new("internal_error"));
             };
-            if !self.granted.has(scope) {
+            let implied = scope == Scope::TokensRead && self.effective().has(scope);
+            if !self.granted.has(scope) && !implied {
                 return Err(Problem::new("insufficient_scope")
                     .detail(format!("This operation needs the scope \"{name}\".")));
             }

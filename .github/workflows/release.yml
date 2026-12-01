@@ -153,6 +153,7 @@ jobs:
           API_WORKER: ${{ secrets.API_WORKER }}
           CONSOLE_WORKER: ${{ secrets.CONSOLE_WORKER }}
           CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
+          PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
           D1_DATABASE_NAME: ${{ secrets.D1_DATABASE_NAME }}
           D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
           S3_ENDPOINT: ${{ vars.S3_ENDPOINT }}
@@ -189,6 +190,24 @@ jobs:
           STRIPE_METER_DOWNLOAD: ${{ secrets.STRIPE_METER_DOWNLOAD }}
           STRIPE_PORTAL_CONFIGURATION: ${{ secrets.STRIPE_PORTAL_CONFIGURATION }}
         run: node tools/release/deploy.mjs
+      - name: Check that the public API requires a bearer token
+        if: inputs.telemetry_schema == false && vars.PUBLIC_API_HOST != ''
+        env:
+          PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
+        run: |
+          node --input-type=module - <<'JS'
+          const response = await fetch(`https://${process.env.PUBLIC_API_HOST}/v1/tokens/verify`, {
+            redirect: 'manual',
+            signal: AbortSignal.timeout(15000)
+          });
+          const contentType = response.headers.get('Content-Type') || '';
+          const challenge = response.headers.get('WWW-Authenticate') || '';
+          if (response.status !== 401 || !contentType.startsWith('application/problem+json') ||
+              !challenge.startsWith('Bearer ') || (await response.json()).code !== 'unauthenticated') {
+            process.exit(1);
+          }
+          console.log('The public API returned its own bearer challenge.');
+          JS
       - name: Check the staging console is behind Access
         if: inputs.target == 'staging'
         env:

@@ -3,8 +3,9 @@
 The Kofra management API: its OpenAPI 3.1 contract, error catalogue, naming registry, mock server, the Rust
 types generated from the contract, and the API's request pipeline and handlers (`kofra-api-core`).
 
-The API Worker is deployed without a public route. The console reaches it through service bindings.
-The published contract and mock support SDK, CLI, MCP server and console development.
+The protected release workflow can attach a public hostname to the API Worker's default entry point
+with the `PUBLIC_API_HOST` environment variable. The console reaches a separate entry point through
+service bindings. The published contract and mock support SDK, CLI, MCP server and console development.
 
 ## Layout
 
@@ -29,12 +30,12 @@ Only operations whose storage support exists today or is fixed by the tenancy de
 - **Account**: read the account (state, limits, S3 endpoint); request deletion (a signed-in Owner confirms it
   in the console) and cancel it.
 - **Buckets**: list, create, get, delete (empty buckets only).
-- **Access keys**: list, create (secret shown once), add or widen grants, revoke. At most 20 active keys.
+- **Access keys**: list, create (secret shown once), add or widen grants, rotate, revoke. At most 20 active keys.
 - **Usage**: current totals and limits, daily series, per bucket.
 - **Events**: the workspace event feed, cursor-paged.
 - **Objects**: presigned download URLs (at most 15 minutes).
-- **API tokens**: list, create (shown once; never more scopes, buckets, addresses or lifetime than the creating
-  credential), revoke.
+- **API tokens**: verify the caller's effective access, list, create (secret shown once), roll or revoke.
+  Tokens can delegate only scopes, buckets, addresses and a lifetime within their own limits.
 - **Audit log**: every change, and every attempt refused for lack of permission, newest first.
 
 Bucket settings (versioning, lifecycle, CORS, public access, Object Lock), custom domains, share links,

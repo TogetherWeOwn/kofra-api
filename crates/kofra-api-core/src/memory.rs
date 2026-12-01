@@ -266,6 +266,40 @@ impl Directory for MemoryDirectory {
         Ok(())
     }
 
+    async fn roll_token(
+        &self,
+        workspace: &str,
+        id: &str,
+        new_id: &str,
+        hash: &[u8; 32],
+        at_ms: u64,
+    ) -> Result<bool, PortError> {
+        check_failure(&self.fail)?;
+        let mut tokens = self.tokens.borrow_mut();
+        if tokens.contains_key(new_id) {
+            return Err(PortError::Internal);
+        }
+        let Some(old) = tokens.get_mut(id).filter(|row| {
+            row.workspace_id == workspace
+                && row.revoked_at_ms.is_none()
+                && row.expires_at_ms > at_ms
+        }) else {
+            return Ok(false);
+        };
+        let replacement = TokenRecord {
+            id: new_id.to_owned(),
+            secret_hash: *hash,
+            created_at_ms: at_ms,
+            last_used_at_ms: None,
+            idempotency_key: None,
+            idempotency_fingerprint: None,
+            ..old.clone()
+        };
+        old.revoked_at_ms = Some(at_ms);
+        tokens.insert(replacement.id.clone(), replacement);
+        Ok(true)
+    }
+
     async fn deletion_request(
         &self,
         workspace: &str,

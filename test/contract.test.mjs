@@ -35,7 +35,8 @@ test('operation IDs are unique, dotted and lower case', () => {
 test('every operation names its scopes, its success status and a 4xx answer', () => {
 	for (const { op } of operations()) {
 		const scopes = op.security?.[0]?.bearerAuth;
-		assert.ok(Array.isArray(scopes) && scopes.length > 0, `${op.operationId}: scopes`);
+		assert.ok(Array.isArray(scopes), `${op.operationId}: scopes`);
+		assert.equal(scopes.length === 0, op.operationId === 'tokens.verify', op.operationId);
 		for (const s of scopes)
 			assert.match(s, /^[a-z]+:(read|write|delete)$/, `${op.operationId}: ${s}`);
 		assert.ok(op.responses[String(op['x-kofra-success'])], `${op.operationId}: success response`);
@@ -61,6 +62,13 @@ test('every write accepts Idempotency-Key and every list is cursor-paged', () =>
 			assert.ok(op.responses['200'].headers.Link, op.operationId);
 		}
 	}
+});
+
+test('either token management scope allows listing API tokens', () => {
+	assert.deepEqual(spec.paths['/v1/tokens'].get.security, [
+		{ bearerAuth: ['tokens:read'] },
+		{ bearerAuth: ['tokens:write'] }
+	]);
 });
 
 test('every destructive operation offers a dry run that answers a Plan', () => {
@@ -161,7 +169,7 @@ test('unbuilt storage features stay out of the contract', () => {
 	}
 });
 
-test('account_unavailable is declared on every operation except reading the account and cancelling its deletion', () => {
+test('only account status, deletion cancellation and token verification omit account_unavailable', () => {
 	const exempt = [];
 	for (const { op } of operations()) {
 		if (op['x-kofra-errors'].includes('account_unavailable'))
@@ -171,7 +179,7 @@ test('account_unavailable is declared on every operation except reading the acco
 			);
 		else exempt.push(op.operationId);
 	}
-	assert.deepEqual(exempt.sort(), ['account.cancel_deletion', 'account.get']);
+	assert.deepEqual(exempt.sort(), ['account.cancel_deletion', 'account.get', 'tokens.verify']);
 });
 
 test('every operation documents 400 with an unknown_field example', () => {

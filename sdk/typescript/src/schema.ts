@@ -113,9 +113,9 @@ export interface paths {
          * Delete a bucket
          * @description Deletes an empty bucket and every access key grant on it. A bucket that
          *     still holds objects is refused with `bucket_not_empty`; delete the
-         *     objects through the S3 endpoint first. Deletion is final, so it is
-         *     done in the console: a request with an API token is refused with
-         *     `confirmation_required`. A dry run needs no confirmation.
+         *     objects through the S3 endpoint first. Deletion is final and requires
+         *     confirmation in the console (`confirmation_required`). A dry run
+         *     needs only `buckets:delete`.
          *
          *     Scopes: `buckets:delete`.
          */
@@ -189,9 +189,9 @@ export interface paths {
          *     token limited to some client addresses cannot create keys
          *     (`ip_not_allowed`): access keys have no address limit yet.
          *
-         *     A key with any `read_write` grant is created in the console: a request
-         *     with an API token is refused with `confirmation_required`. A key whose
-         *     grants are all `read` needs no confirmation.
+         *     A key with any `read_write` grant requires confirmation in the
+         *     console (`confirmation_required`). A key whose grants are all
+         *     `read` needs only `keys:write`.
          *
          *     Through the MCP tool `keys_create`, the secret is not in the tool
          *     result: the result links to a console page that shows it once.
@@ -244,6 +244,42 @@ export interface paths {
          *     Scopes: `keys:write`.
          */
         patch: operations["keys.update"];
+        trace?: never;
+    };
+    "/v1/keys/{key_id}/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description The access key ID.
+                 * @example KF7Q2M8X4T7R5N0B
+                 */
+                key_id: components["parameters"]["KeyIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create a replacement access key
+         * @description Issues a new S3 access key with the source key's current grants. Update
+         *     your clients with the new key, then revoke the source key. Both keys
+         *     count toward the active key limit. The new secret is returned once;
+         *     idempotent replays return `secret_access_key: null`.
+         *
+         *     A token must cover every bucket in the source key's grants. A key
+         *     with any `read_write` grant requires confirmation in the console.
+         *     Tokens restricted by IP cannot issue replacements. If the source key
+         *     has no remaining grants, create a new key with explicit grants.
+         *
+         *     Scopes: `keys:write`.
+         */
+        post: operations["keys.rotate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/usage": {
@@ -355,9 +391,10 @@ export interface paths {
          * List API tokens
          * @description Lists API tokens that are not revoked, newest first. An Owner or Admin
          *     sees every token of the workspace; any other member sees only their
-         *     own. The token secrets are never returned.
+         *     own. The token secrets are never returned. `tokens:write` also
+         *     allows this operation on non-agent tokens.
          *
-         *     Scopes: `tokens:read`.
+         *     Scopes: `tokens:read` or `tokens:write`.
          */
         get: operations["tokens.list"];
         put?: never;
@@ -381,6 +418,30 @@ export interface paths {
          *     Scopes: `tokens:write`.
          */
         post: operations["tokens.create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/tokens/verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Verify your API token
+         * @description Returns the workspace, effective scopes and restrictions of the
+         *     bearer in this request, after normal authentication and IP checks.
+         *     Use it to check access without reading or changing workspace data.
+         *
+         *     Scopes: none beyond a valid bearer token.
+         */
+        get: operations["tokens.verify"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -413,6 +474,41 @@ export interface paths {
          *     Scopes: `tokens:write`.
          */
         delete: operations["tokens.revoke"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/tokens/{token_id}/roll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description The API token ID.
+                 * @example tok_01jd3p5d9v1n6z8r0t2v4x6y8a
+                 */
+                token_id: components["parameters"]["TokenIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Roll an API token
+         * @description Replaces one of your unexpired tokens with a token with the same
+         *     name, scopes, restrictions and expiry. The old token stops working
+         *     when the replacement is issued. Store the new secret when it is
+         *     returned. If you use a separate credential to roll, replays with
+         *     that credential return `token: null`. If you roll the bearer used
+         *     for the request, further requests with it return 401. A bearer caller
+         *     must cover all scopes, buckets, addresses and the expiry of the token
+         *     being rolled.
+         *
+         *     Scopes: `tokens:write`.
+         */
+        post: operations["tokens.roll"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -846,6 +942,16 @@ export interface components {
             expires_at: components["schemas"]["Timestamp"];
             /** @description Last accepted request, to within an hour. `null` if never used. */
             last_used_at: components["schemas"]["Timestamp"] | null;
+        };
+        ApiTokenVerified: {
+            id: components["schemas"]["TokenId"];
+            /** @description The workspace this token belongs to. */
+            workspace_id: string;
+            scopes: components["schemas"]["Scope"][];
+            buckets: components["schemas"]["BucketName"][] | null;
+            allowed_ips: components["schemas"]["IpRange"][] | null;
+            agent: boolean;
+            expires_at: components["schemas"]["Timestamp"];
         };
         /** @description An API token with its secret. The secret appears in this response only. */
         ApiTokenCreated: components["schemas"]["ApiToken"] & {
@@ -2650,6 +2756,153 @@ export interface operations {
             };
         };
     };
+    "keys.rotate": {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description Makes a retry safe: the same key and the same request within 24 hours return the first answer. The key is bound to the method, the path, the query and the body of its first request: `dry_run=true` and a request without it (or with `dry_run=false`, which is the same request) are different requests and need different keys. 1 to 255 printable ASCII characters; a UUID is a good choice.
+                 * @example 6f1c2d3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /**
+                 * @description The access key ID.
+                 * @example KF7Q2M8X4T7R5N0B
+                 */
+                key_id: components["parameters"]["KeyIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The replacement key was created. Its secret is shown once. */
+            201: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessKeyCreated"];
+                };
+            };
+            /** @description `unknown_field`, `validation_failed` */
+            400: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `token_expired`, `unauthenticated` */
+            401: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    "WWW-Authenticate": components["headers"]["WWWAuthenticate"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `account_read_only`, `account_unavailable`, `confirmation_required`, `insufficient_scope`, `ip_not_allowed`, `role_forbidden` */
+            403: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `bucket_not_found`, `key_not_found` */
+            404: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `idempotency_key_in_use`, `key_limit_reached` */
+            409: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    "Retry-After": components["headers"]["RetryAfter"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `idempotency_key_reused` */
+            422: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `rate_limited` */
+            429: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    "Retry-After": components["headers"]["RetryAfter"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `internal_error` */
+            500: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `service_unavailable` */
+            503: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    "Retry-After": components["headers"]["RetryAfter"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     "usage.get": {
         parameters: {
             query?: never;
@@ -3338,6 +3591,104 @@ export interface operations {
             };
         };
     };
+    "tokens.verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The bearer token is valid. */
+            200: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiTokenVerified"];
+                };
+            };
+            /** @description `unknown_field` */
+            400: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `token_expired`, `unauthenticated` */
+            401: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    "WWW-Authenticate": components["headers"]["WWWAuthenticate"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `insufficient_scope`, `ip_not_allowed`, `role_forbidden` */
+            403: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `rate_limited` */
+            429: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    "Retry-After": components["headers"]["RetryAfter"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `internal_error` */
+            500: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `service_unavailable` */
+            503: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    "Retry-After": components["headers"]["RetryAfter"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     "tokens.revoke": {
         parameters: {
             query?: {
@@ -3383,6 +3734,153 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description `unknown_field`, `validation_failed` */
+            400: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `token_expired`, `unauthenticated` */
+            401: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    "WWW-Authenticate": components["headers"]["WWWAuthenticate"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `account_unavailable`, `insufficient_scope`, `ip_not_allowed`, `role_forbidden` */
+            403: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `token_not_found` */
+            404: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `idempotency_key_in_use` */
+            409: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    "Retry-After": components["headers"]["RetryAfter"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `idempotency_key_reused` */
+            422: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `rate_limited` */
+            429: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    "Retry-After": components["headers"]["RetryAfter"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `internal_error` */
+            500: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `service_unavailable` */
+            503: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    "Retry-After": components["headers"]["RetryAfter"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    "tokens.roll": {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description Makes a retry safe: the same key and the same request within 24 hours return the first answer. The key is bound to the method, the path, the query and the body of its first request: `dry_run=true` and a request without it (or with `dry_run=false`, which is the same request) are different requests and need different keys. 1 to 255 printable ASCII characters; a UUID is a good choice.
+                 * @example 6f1c2d3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /**
+                 * @description The API token ID.
+                 * @example tok_01jd3p5d9v1n6z8r0t2v4x6y8a
+                 */
+                token_id: components["parameters"]["TokenIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The replacement token was issued. Its secret is shown once. */
+            201: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiTokenCreated"];
+                };
             };
             /** @description `unknown_field`, `validation_failed` */
             400: {

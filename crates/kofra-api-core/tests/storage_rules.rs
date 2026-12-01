@@ -64,6 +64,57 @@ fn grant(bucket: &str, access: t::GrantInputAccess) -> t::GrantInput {
 }
 
 #[test]
+fn key_rotation_keeps_grants_and_cannot_bypass_console_confirmation() {
+    let h = setup();
+    let owner = h.owner();
+    let write = h
+        .console_call(
+            "POST",
+            "/v1/keys",
+            "usr_owner",
+            Some(json!({"grants": [{"bucket": "photos", "access": "read_write"}]})),
+        )
+        .json_body();
+    let read = h
+        .call(
+            "POST",
+            "/v1/keys",
+            &owner,
+            Some(json!({"grants": [{"bucket": "photos", "access": "read"}]})),
+        )
+        .json_body();
+    let rotate = |key: &serde_json::Value, bearer: &str| {
+        h.call(
+            "POST",
+            &format!("/v1/keys/{}/rotate", key["id"].as_str().unwrap()),
+            bearer,
+            None,
+        )
+    };
+    assert_eq!(code(&rotate(&write, &owner)), "confirmation_required");
+    let (other_bucket, _) = h.token(Tok {
+        scopes: &["keys:write"],
+        buckets: Some(&["backups"]),
+        ..Tok::default()
+    });
+    assert_eq!(code(&rotate(&read, &other_bucket)), "key_not_found");
+    let rotated = rotate(&read, &owner);
+    assert_eq!(rotated.status, 201);
+    let replacement = rotated.json_body();
+    assert_ne!(replacement["id"], read["id"]);
+    assert_eq!(replacement["grants"], read["grants"]);
+    assert!(replacement["secret_access_key"].is_string());
+    let list = h.call("GET", "/v1/keys", &owner, None).json_body();
+    assert!(
+        list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key["id"] == read["id"])
+    );
+}
+
+#[test]
 fn new_errors_have_catalogue_codes_and_not_now_ones_pass_retry_after() {
     let cases = [
         (

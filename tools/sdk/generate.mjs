@@ -144,7 +144,7 @@ async function typescript(ops) {
 				`options`
 			].join(', ');
 			lines.push(
-				`\t/** ${o.summary}. \`${o.id}\`${o.destructive ? '; pass `dry_run: true` to preview' : ''}. */`,
+				`\t/** ${o.summary}. \`${o.id}\`${o.dryRun ? '; pass `dry_run: true` to preview' : ''}. */`,
 				`\t${camel(o.name)}(args: ${argsType}${required ? '' : ' = {}'}, options?: CallOptions): Promise<${result}> {`,
 				`\t\treturn this.core.call(${call}) as Promise<${result}>;`,
 				`\t}`,
@@ -225,7 +225,7 @@ function python(ops) {
 			}
 			lines.push(
 				`    def ${snake(o.name)}(self${args.length ? ', ' + args.join(', ') : ''}, **kwargs: Any) -> Any:`,
-				`        """${o.summary}. \`${o.id}\`${o.destructive ? '; pass dry_run=True to preview' : ''}."""`,
+				`        """${o.summary}. \`${o.id}\`${o.dryRun ? '; pass dry_run=True to preview' : ''}."""`,
 				`        return self._core.call(_${snake(o.id)}${pass.length ? ', ' + pass.join(', ') : ''}, **kwargs)`,
 				''
 			);
@@ -380,7 +380,7 @@ function go(ops) {
 				args.push('body');
 			}
 			svc.push(
-				`// ${pascal(o.name)}: ${o.summary}. Operation \`${o.id}\`.${o.destructive ? ' Set DryRun in params to preview.' : ''}`,
+				`// ${pascal(o.name)}: ${o.summary}. Operation \`${o.id}\`.${o.dryRun ? ' Set DryRun in params to preview.' : ''}`,
 				`func (s *${pascal(r)}Service) ${pascal(o.name)}(${params.join(', ')}) (*api.${opName}Response, error) {`,
 				`\tresp, err := s.c.raw.${opName}WithResponse(${args.join(', ')})`,
 				`\tif err != nil {`,

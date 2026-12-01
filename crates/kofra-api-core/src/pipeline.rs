@@ -185,7 +185,10 @@ impl Reply {
 }
 
 fn creates_credential(op_id: &str) -> bool {
-    matches!(op_id, "keys.create" | "tokens.create")
+    matches!(
+        op_id,
+        "keys.create" | "keys.rotate" | "tokens.create" | "tokens.roll"
+    )
 }
 
 fn is_write(method: &str) -> bool {
@@ -348,7 +351,7 @@ impl<P: Ports> Api<P> {
         principal: &Principal,
         op_id: &str,
     ) -> Result<Option<(String, Tenant)>, Problem> {
-        if op_id == "tokens.create" {
+        if matches!(op_id, "tokens.create" | "tokens.roll") {
             // No new credentials for a blocked or deleting account. Tokens
             // can still be listed and revoked, and the audit log read.
             if let (WorkspaceState::Active, Some(tenant_id)) = (

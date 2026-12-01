@@ -1,4 +1,4 @@
-//! `tokens.list`, `tokens.create`, `tokens.revoke`.
+//! API token verification and lifecycle.
 //!
 //! A token acts as the member who made it, and can never hold more than the
 //! credential that made it: its scopes, bucket list, address list and expiry
@@ -43,6 +43,32 @@ fn invalid(pointer: &str, detail: &str) -> Problem {
         .errors(vec![FieldError::new(pointer, "invalid_value", detail)])
 }
 
+pub(super) fn verify<P: Ports>(ctx: &Ctx<'_, P>) -> Result<Reply, Problem> {
+    let p = &ctx.principal;
+    let (Some(id), Some(expiry)) = (p.token_id(), p.expires_at_ms) else {
+        return Err(Problem::new("unauthenticated"));
+    };
+    Ok(Reply::json(
+        200,
+        json!({
+            "id": id,
+            "workspace_id": p.workspace.id,
+            "scopes": p.effective().names(),
+            "buckets": p.buckets,
+            "allowed_ips": p.allowed_ips.as_ref().map(|list| list.iter().map(ToString::to_string).collect::<Vec<_>>()),
+            "agent": p.is_agent(),
+            "expires_at": timefmt::format(expiry),
+        }),
+    ))
+}
+
+fn buckets_covered(p: &crate::auth::Principal, t: &TokenRecord) -> bool {
+    p.buckets.is_none()
+        || t.buckets
+            .as_ref()
+            .is_some_and(|list| list.iter().all(|b| p.bucket_allowed(b)))
+}
+
 pub(super) async fn list<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {
     let limit = ctx.query.limit()?;
     let mut after = match open_cursor(ctx, "")? {
@@ -54,11 +80,6 @@ pub(super) async fn list<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Proble
     // A bucket-limited caller sees only tokens limited to buckets it can see
     // itself, so no answer names a bucket hidden from it. Pages it cannot see
     // are read past, bounded like the other lists.
-    let shown = |t: &TokenRecord| match (&p.buckets, &t.buckets) {
-        (None, _) => true,
-        (Some(_), None) => false,
-        (Some(_), Some(list)) => list.iter().all(|b| p.bucket_allowed(b)),
-    };
     let mut data = Vec::new();
     let mut next = None;
     for _ in 0..super::SCAN_PAGES {
@@ -74,7 +95,7 @@ pub(super) async fn list<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Proble
         } else {
             None
         };
-        data.extend(rows.iter().filter(|t| shown(t)).map(to_json));
+        data.extend(rows.iter().filter(|t| buckets_covered(p, t)).map(to_json));
         if !data.is_empty() || next.is_none() {
             break;
         }
@@ -241,18 +262,81 @@ pub(super) async fn create<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
             no_store: false,
         });
     }
-    let mut shown = to_json(&record);
+    Ok(reveal(&record, secret))
+}
+
+fn reveal(record: &TokenRecord, secret: String) -> Reply {
+    let mut shown = to_json(record);
     let mut replay = shown.clone();
     shown["token"] = Value::String(secret);
     replay["token"] = Value::Null;
-    Ok(Reply {
+    Reply {
         status: 201,
         body: Some(shown),
         replay_body: Some(replay),
         headers: Vec::new(),
-        created: Some(record.id),
+        created: Some(record.id.clone()),
         no_store: false,
-    })
+    }
+}
+
+pub(super) async fn roll<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {
+    let id = param(ctx, "token_id")?;
+    let p = &ctx.principal;
+    let dir = ctx.api.ports.directory();
+    let not_found = || Problem::new("token_not_found");
+    let Some(mut target) = dir.token(&id).await? else {
+        return Err(not_found());
+    };
+    if target.workspace_id != p.workspace.id
+        || target.user_id != p.user_id
+        || target.revoked_at_ms.is_some()
+        || target.expires_at_ms <= ctx.now_ms
+        || !buckets_covered(p, &target)
+    {
+        return Err(not_found());
+    }
+    if !target.scopes.is_subset(p.effective()) {
+        return Err(Problem::new("insufficient_scope")
+            .detail("The caller must hold all the scopes of the token being rolled."));
+    }
+    if let Some(outer) = &p.allowed_ips
+        && !target.allowed_ips.as_ref().is_some_and(|inner| {
+            inner
+                .iter()
+                .all(|range| outer.iter().any(|o| range.within(*o)))
+        })
+    {
+        return Err(Problem::new("ip_not_allowed")
+            .detail("The replacement would accept addresses outside the caller's address limit."));
+    }
+    if p.expires_at_ms
+        .is_some_and(|limit| target.expires_at_ms > limit)
+    {
+        return Err(Problem::new("validation_failed")
+            .detail("The replacement would outlive the caller's token."));
+    }
+    let mut random = [0; 10];
+    ctx.api.ports.env().fill_random(&mut random);
+    let body_id = ids::body(ctx.now_ms, random);
+    let new_id = format!("tok_{body_id}");
+    let secret = token::mint(&body_id, |buf| ctx.api.ports.env().fill_random(buf));
+    if !dir
+        .roll_token(
+            &p.workspace.id,
+            &id,
+            &new_id,
+            &token::hash(&secret),
+            ctx.now_ms,
+        )
+        .await?
+    {
+        return Err(not_found());
+    }
+    target.id = new_id;
+    target.created_at_ms = ctx.now_ms;
+    target.last_used_at_ms = None;
+    Ok(reveal(&target, secret))
 }
 
 pub(super) async fn revoke<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {
@@ -276,6 +360,7 @@ pub(super) async fn revoke<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
     if t.workspace_id != p.workspace.id
         || t.revoked_at_ms.is_some()
         || (!p.role.manages_credentials() && t.user_id != p.user_id)
+        || !buckets_covered(p, &t)
     {
         return Err(not_found());
     }

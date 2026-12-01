@@ -122,9 +122,10 @@ def sync_detailed(
 
      Lists API tokens that are not revoked, newest first. An Owner or Admin
     sees every token of the workspace; any other member sees only their
-    own. The token secrets are never returned.
+    own. The token secrets are never returned. `tokens:write` also
+    allows this operation on non-agent tokens.
 
-    Scopes: `tokens:read`.
+    Scopes: `tokens:read` or `tokens:write`.
 
     Args:
         limit (int | Unset):  Default: 50.
@@ -162,9 +163,10 @@ def sync(
 
      Lists API tokens that are not revoked, newest first. An Owner or Admin
     sees every token of the workspace; any other member sees only their
-    own. The token secrets are never returned.
+    own. The token secrets are never returned. `tokens:write` also
+    allows this operation on non-agent tokens.
 
-    Scopes: `tokens:read`.
+    Scopes: `tokens:read` or `tokens:write`.
 
     Args:
         limit (int | Unset):  Default: 50.
@@ -197,9 +199,10 @@ async def asyncio_detailed(
 
      Lists API tokens that are not revoked, newest first. An Owner or Admin
     sees every token of the workspace; any other member sees only their
-    own. The token secrets are never returned.
+    own. The token secrets are never returned. `tokens:write` also
+    allows this operation on non-agent tokens.
 
-    Scopes: `tokens:read`.
+    Scopes: `tokens:read` or `tokens:write`.
 
     Args:
         limit (int | Unset):  Default: 50.
@@ -237,9 +240,10 @@ async def asyncio(
 
      Lists API tokens that are not revoked, newest first. An Owner or Admin
     sees every token of the workspace; any other member sees only their
-    own. The token secrets are never returned.
+    own. The token secrets are never returned. `tokens:write` also
+    allows this operation on non-agent tokens.
 
-    Scopes: `tokens:read`.
+    Scopes: `tokens:read` or `tokens:write`.
 
     Args:
         limit (int | Unset):  Default: 50.

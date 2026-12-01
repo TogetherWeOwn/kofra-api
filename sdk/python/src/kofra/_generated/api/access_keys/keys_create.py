@@ -169,9 +169,9 @@ def sync_detailed(
     token limited to some client addresses cannot create keys
     (`ip_not_allowed`): access keys have no address limit yet.
 
-    A key with any `read_write` grant is created in the console: a request
-    with an API token is refused with `confirmation_required`. A key whose
-    grants are all `read` needs no confirmation.
+    A key with any `read_write` grant requires confirmation in the
+    console (`confirmation_required`). A key whose grants are all
+    `read` needs only `keys:write`.
 
     Through the MCP tool `keys_create`, the secret is not in the tool
     result: the result links to a console page that shows it once.
@@ -226,9 +226,9 @@ def sync(
     token limited to some client addresses cannot create keys
     (`ip_not_allowed`): access keys have no address limit yet.
 
-    A key with any `read_write` grant is created in the console: a request
-    with an API token is refused with `confirmation_required`. A key whose
-    grants are all `read` needs no confirmation.
+    A key with any `read_write` grant requires confirmation in the
+    console (`confirmation_required`). A key whose grants are all
+    `read` needs only `keys:write`.
 
     Through the MCP tool `keys_create`, the secret is not in the tool
     result: the result links to a console page that shows it once.
@@ -278,9 +278,9 @@ async def asyncio_detailed(
     token limited to some client addresses cannot create keys
     (`ip_not_allowed`): access keys have no address limit yet.
 
-    A key with any `read_write` grant is created in the console: a request
-    with an API token is refused with `confirmation_required`. A key whose
-    grants are all `read` needs no confirmation.
+    A key with any `read_write` grant requires confirmation in the
+    console (`confirmation_required`). A key whose grants are all
+    `read` needs only `keys:write`.
 
     Through the MCP tool `keys_create`, the secret is not in the tool
     result: the result links to a console page that shows it once.
@@ -335,9 +335,9 @@ async def asyncio(
     token limited to some client addresses cannot create keys
     (`ip_not_allowed`): access keys have no address limit yet.
 
-    A key with any `read_write` grant is created in the console: a request
-    with an API token is refused with `confirmation_required`. A key whose
-    grants are all `read` needs no confirmation.
+    A key with any `read_write` grant requires confirmation in the
+    console (`confirmation_required`). A key whose grants are all
+    `read` needs only `keys:write`.
 
     Through the MCP tool `keys_create`, the secret is not in the tool
     result: the result links to a console page that shows it once.

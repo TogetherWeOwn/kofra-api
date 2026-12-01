@@ -64,6 +64,12 @@ impl ScopeSet {
         Self(self.0 & !bit(scope))
     }
 
+    /// The set with `scope`.
+    #[must_use]
+    pub fn with(self, scope: Scope) -> Self {
+        Self(self.0 | bit(scope))
+    }
+
     /// Whether every scope of `self` is in `other`.
     pub fn is_subset(self, other: Self) -> bool {
         self.0 & !other.0 == 0

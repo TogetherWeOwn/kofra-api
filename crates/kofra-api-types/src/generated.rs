@@ -498,6 +498,20 @@ pub struct ApiTokenList {
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub next_cursor: ::std::option::Option<Cursor>,
 }
+///`ApiTokenVerified`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct ApiTokenVerified {
+    pub agent: bool,
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub allowed_ips: ::std::option::Option<::std::vec::Vec<IpRange>>,
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub buckets: ::std::option::Option<::std::vec::Vec<BucketName>>,
+    pub expires_at: Timestamp,
+    pub id: TokenId,
+    pub scopes: ::std::vec::Vec<Scope>,
+    ///The workspace this token belongs to.
+    pub workspace_id: ::std::string::String,
+}
 ///A member's user ID (`usr_...`) or an API token ID (`tok_...`).
 #[derive(::serde::Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[serde(transparent)]

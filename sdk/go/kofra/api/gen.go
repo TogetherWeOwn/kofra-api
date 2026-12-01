@@ -605,6 +605,25 @@ type ApiTokenList struct {
 	NextCursor *Cursor    `json:"next_cursor"`
 }
 
+// ApiTokenVerified defines model for ApiTokenVerified.
+type ApiTokenVerified struct {
+	Agent      bool          `json:"agent"`
+	AllowedIps *[]IpRange    `json:"allowed_ips"`
+	Buckets    *[]BucketName `json:"buckets"`
+
+	// ExpiresAt RFC 3339 timestamp in UTC.
+	ExpiresAt Timestamp `json:"expires_at"`
+
+	// Id The API token ID. The token itself is `kofra_tok_`, this ID without `tok_`, `_` and the secret.
+	//
+	// Examples: tok_01jd3p5d9v1n6z8r0t2v4x6y8a
+	Id     TokenId `json:"id"`
+	Scopes []Scope `json:"scopes"`
+
+	// WorkspaceId The workspace this token belongs to.
+	WorkspaceId string `json:"workspace_id"`
+}
+
 // AuditActorId A member's user ID (`usr_...`) or an API token ID (`tok_...`).
 type AuditActorId = string
 
@@ -1195,6 +1214,12 @@ type KeysUpdateParams struct {
 	IdempotencyKey *IdempotencyKey `json:"Idempotency-Key,omitempty"`
 }
 
+// KeysRotateParams defines parameters for KeysRotate.
+type KeysRotateParams struct {
+	// IdempotencyKey Makes a retry safe: the same key and the same request within 24 hours return the first answer. The key is bound to the method, the path, the query and the body of its first request: `dry_run=true` and a request without it (or with `dry_run=false`, which is the same request) are different requests and need different keys. 1 to 255 printable ASCII characters; a UUID is a good choice.
+	IdempotencyKey *IdempotencyKey `json:"Idempotency-Key,omitempty"`
+}
+
 // ObjectsPresignParams defines parameters for ObjectsPresign.
 type ObjectsPresignParams struct {
 	// IdempotencyKey Makes a retry safe: the same key and the same request within 24 hours return the first answer. The key is bound to the method, the path, the query and the body of its first request: `dry_run=true` and a request without it (or with `dry_run=false`, which is the same request) are different requests and need different keys. 1 to 255 printable ASCII characters; a UUID is a good choice.
@@ -1221,6 +1246,12 @@ type TokensRevokeParams struct {
 	// DryRun When `true`, answer `200` with the plan of what would change, and change nothing.
 	DryRun *DryRun `form:"dry_run,omitempty" json:"dry_run,omitempty"`
 
+	// IdempotencyKey Makes a retry safe: the same key and the same request within 24 hours return the first answer. The key is bound to the method, the path, the query and the body of its first request: `dry_run=true` and a request without it (or with `dry_run=false`, which is the same request) are different requests and need different keys. 1 to 255 printable ASCII characters; a UUID is a good choice.
+	IdempotencyKey *IdempotencyKey `json:"Idempotency-Key,omitempty"`
+}
+
+// TokensRollParams defines parameters for TokensRoll.
+type TokensRollParams struct {
 	// IdempotencyKey Makes a retry safe: the same key and the same request within 24 hours return the first answer. The key is bound to the method, the path, the query and the body of its first request: `dry_run=true` and a request without it (or with `dry_run=false`, which is the same request) are different requests and need different keys. 1 to 255 printable ASCII characters; a UUID is a good choice.
 	IdempotencyKey *IdempotencyKey `json:"Idempotency-Key,omitempty"`
 }
@@ -1418,9 +1449,9 @@ type ClientInterface interface {
 	//
 	// Deletes an empty bucket and every access key grant on it. A bucket that
 	// still holds objects is refused with `bucket_not_empty`; delete the
-	// objects through the S3 endpoint first. Deletion is final, so it is
-	// done in the console: a request with an API token is refused with
-	// `confirmation_required`. A dry run needs no confirmation.
+	// objects through the S3 endpoint first. Deletion is final and requires
+	// confirmation in the console (`confirmation_required`). A dry run
+	// needs only `buckets:delete`.
 	//
 	// Scopes: `buckets:delete`.
 	//
@@ -1492,9 +1523,9 @@ type ClientInterface interface {
 	// token limited to some client addresses cannot create keys
 	// (`ip_not_allowed`): access keys have no address limit yet.
 	//
-	// A key with any `read_write` grant is created in the console: a request
-	// with an API token is refused with `confirmation_required`. A key whose
-	// grants are all `read` needs no confirmation.
+	// A key with any `read_write` grant requires confirmation in the
+	// console (`confirmation_required`). A key whose grants are all
+	// `read` needs only `keys:write`.
 	//
 	// Through the MCP tool `keys_create`, the secret is not in the tool
 	// result: the result links to a console page that shows it once.
@@ -1522,9 +1553,9 @@ type ClientInterface interface {
 	// token limited to some client addresses cannot create keys
 	// (`ip_not_allowed`): access keys have no address limit yet.
 	//
-	// A key with any `read_write` grant is created in the console: a request
-	// with an API token is refused with `confirmation_required`. A key whose
-	// grants are all `read` needs no confirmation.
+	// A key with any `read_write` grant requires confirmation in the
+	// console (`confirmation_required`). A key whose grants are all
+	// `read` needs only `keys:write`.
 	//
 	// Through the MCP tool `keys_create`, the secret is not in the tool
 	// result: the result links to a console page that shows it once.
@@ -1579,6 +1610,23 @@ type ClientInterface interface {
 	// Corresponds with PATCH /v1/keys/{key_id} (the `KeysUpdate` operationId).
 	KeysUpdate(ctx context.Context, keyId KeyIdPath, params *KeysUpdateParams, body KeysUpdateJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// KeysRotate Create a replacement access key
+	//
+	// Issues a new S3 access key with the source key's current grants. Update
+	// your clients with the new key, then revoke the source key. Both keys
+	// count toward the active key limit. The new secret is returned once;
+	// idempotent replays return `secret_access_key: null`.
+	//
+	// A token must cover every bucket in the source key's grants. A key
+	// with any `read_write` grant requires confirmation in the console.
+	// Tokens restricted by IP cannot issue replacements. If the source key
+	// has no remaining grants, create a new key with explicit grants.
+	//
+	// Scopes: `keys:write`.
+	//
+	// Corresponds with POST /v1/keys/{key_id}/rotate (the `KeysRotate` operationId).
+	KeysRotate(ctx context.Context, keyId KeyIdPath, params *KeysRotateParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// ObjectsPresignWithBody Create a presigned URL
 	//
 	// Returns a URL on the S3 endpoint that downloads one object without
@@ -1609,9 +1657,10 @@ type ClientInterface interface {
 	//
 	// Lists API tokens that are not revoked, newest first. An Owner or Admin
 	// sees every token of the workspace; any other member sees only their
-	// own. The token secrets are never returned.
+	// own. The token secrets are never returned. `tokens:write` also
+	// allows this operation on non-agent tokens.
 	//
-	// Scopes: `tokens:read`.
+	// Scopes: `tokens:read` or `tokens:write`.
 	//
 	// Corresponds with GET /v1/tokens (the `TokensList` operationId).
 	TokensList(ctx context.Context, params *TokensListParams, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -1664,6 +1713,17 @@ type ClientInterface interface {
 	// Corresponds with POST /v1/tokens (the `TokensCreate` operationId).
 	TokensCreate(ctx context.Context, params *TokensCreateParams, body TokensCreateJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// TokensVerify Verify your API token
+	//
+	// Returns the workspace, effective scopes and restrictions of the
+	// bearer in this request, after normal authentication and IP checks.
+	// Use it to check access without reading or changing workspace data.
+	//
+	// Scopes: none beyond a valid bearer token.
+	//
+	// Corresponds with GET /v1/tokens/verify (the `TokensVerify` operationId).
+	TokensVerify(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// TokensRevoke Revoke an API token
 	//
 	// Revokes the token at once; requests made with it are refused from then
@@ -1675,6 +1735,22 @@ type ClientInterface interface {
 	//
 	// Corresponds with DELETE /v1/tokens/{token_id} (the `TokensRevoke` operationId).
 	TokensRevoke(ctx context.Context, tokenId TokenIdPath, params *TokensRevokeParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// TokensRoll Roll an API token
+	//
+	// Replaces one of your unexpired tokens with a token with the same
+	// name, scopes, restrictions and expiry. The old token stops working
+	// when the replacement is issued. Store the new secret when it is
+	// returned. If you use a separate credential to roll, replays with
+	// that credential return `token: null`. If you roll the bearer used
+	// for the request, further requests with it return 401. A bearer caller
+	// must cover all scopes, buckets, addresses and the expiry of the token
+	// being rolled.
+	//
+	// Scopes: `tokens:write`.
+	//
+	// Corresponds with POST /v1/tokens/{token_id}/roll (the `TokensRoll` operationId).
+	TokensRoll(ctx context.Context, tokenId TokenIdPath, params *TokensRollParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// UsageGet Get current usage
 	//
@@ -1859,9 +1935,9 @@ func (c *Client) BucketsCreate(ctx context.Context, params *BucketsCreateParams,
 //
 // Deletes an empty bucket and every access key grant on it. A bucket that
 // still holds objects is refused with `bucket_not_empty`; delete the
-// objects through the S3 endpoint first. Deletion is final, so it is
-// done in the console: a request with an API token is refused with
-// `confirmation_required`. A dry run needs no confirmation.
+// objects through the S3 endpoint first. Deletion is final and requires
+// confirmation in the console (`confirmation_required`). A dry run
+// needs only `buckets:delete`.
 //
 // Scopes: `buckets:delete`.
 //
@@ -1983,9 +2059,9 @@ func (c *Client) KeysList(ctx context.Context, params *KeysListParams, reqEditor
 // token limited to some client addresses cannot create keys
 // (`ip_not_allowed`): access keys have no address limit yet.
 //
-// A key with any `read_write` grant is created in the console: a request
-// with an API token is refused with `confirmation_required`. A key whose
-// grants are all `read` needs no confirmation.
+// A key with any `read_write` grant requires confirmation in the
+// console (`confirmation_required`). A key whose grants are all
+// `read` needs only `keys:write`.
 //
 // Through the MCP tool `keys_create`, the secret is not in the tool
 // result: the result links to a console page that shows it once.
@@ -2023,9 +2099,9 @@ func (c *Client) KeysCreateWithBody(ctx context.Context, params *KeysCreateParam
 // token limited to some client addresses cannot create keys
 // (`ip_not_allowed`): access keys have no address limit yet.
 //
-// A key with any `read_write` grant is created in the console: a request
-// with an API token is refused with `confirmation_required`. A key whose
-// grants are all `read` needs no confirmation.
+// A key with any `read_write` grant requires confirmation in the
+// console (`confirmation_required`). A key whose grants are all
+// `read` needs only `keys:write`.
 //
 // Through the MCP tool `keys_create`, the secret is not in the tool
 // result: the result links to a console page that shows it once.
@@ -2120,6 +2196,33 @@ func (c *Client) KeysUpdate(ctx context.Context, keyId KeyIdPath, params *KeysUp
 	return c.Client.Do(req)
 }
 
+// KeysRotate Create a replacement access key
+//
+// Issues a new S3 access key with the source key's current grants. Update
+// your clients with the new key, then revoke the source key. Both keys
+// count toward the active key limit. The new secret is returned once;
+// idempotent replays return `secret_access_key: null`.
+//
+// A token must cover every bucket in the source key's grants. A key
+// with any `read_write` grant requires confirmation in the console.
+// Tokens restricted by IP cannot issue replacements. If the source key
+// has no remaining grants, create a new key with explicit grants.
+//
+// Scopes: `keys:write`.
+//
+// Corresponds with POST /v1/keys/{key_id}/rotate (the `KeysRotate` operationId).
+func (c *Client) KeysRotate(ctx context.Context, keyId KeyIdPath, params *KeysRotateParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewKeysRotateRequest(c.Server, keyId, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
 // ObjectsPresignWithBody Create a presigned URL
 //
 // Returns a URL on the S3 endpoint that downloads one object without
@@ -2170,9 +2273,10 @@ func (c *Client) ObjectsPresign(ctx context.Context, params *ObjectsPresignParam
 //
 // Lists API tokens that are not revoked, newest first. An Owner or Admin
 // sees every token of the workspace; any other member sees only their
-// own. The token secrets are never returned.
+// own. The token secrets are never returned. `tokens:write` also
+// allows this operation on non-agent tokens.
 //
-// Scopes: `tokens:read`.
+// Scopes: `tokens:read` or `tokens:write`.
 //
 // Corresponds with GET /v1/tokens (the `TokensList` operationId).
 func (c *Client) TokensList(ctx context.Context, params *TokensListParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
@@ -2255,6 +2359,27 @@ func (c *Client) TokensCreate(ctx context.Context, params *TokensCreateParams, b
 	return c.Client.Do(req)
 }
 
+// TokensVerify Verify your API token
+//
+// Returns the workspace, effective scopes and restrictions of the
+// bearer in this request, after normal authentication and IP checks.
+// Use it to check access without reading or changing workspace data.
+//
+// Scopes: none beyond a valid bearer token.
+//
+// Corresponds with GET /v1/tokens/verify (the `TokensVerify` operationId).
+func (c *Client) TokensVerify(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewTokensVerifyRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
 // TokensRevoke Revoke an API token
 //
 // Revokes the token at once; requests made with it are refused from then
@@ -2267,6 +2392,32 @@ func (c *Client) TokensCreate(ctx context.Context, params *TokensCreateParams, b
 // Corresponds with DELETE /v1/tokens/{token_id} (the `TokensRevoke` operationId).
 func (c *Client) TokensRevoke(ctx context.Context, tokenId TokenIdPath, params *TokensRevokeParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewTokensRevokeRequest(c.Server, tokenId, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// TokensRoll Roll an API token
+//
+// Replaces one of your unexpired tokens with a token with the same
+// name, scopes, restrictions and expiry. The old token stops working
+// when the replacement is issued. Store the new secret when it is
+// returned. If you use a separate credential to roll, replays with
+// that credential return `token: null`. If you roll the bearer used
+// for the request, further requests with it return 401. A bearer caller
+// must cover all scopes, buckets, addresses and the expiry of the token
+// being rolled.
+//
+// Scopes: `tokens:write`.
+//
+// Corresponds with POST /v1/tokens/{token_id}/roll (the `TokensRoll` operationId).
+func (c *Client) TokensRoll(ctx context.Context, tokenId TokenIdPath, params *TokensRollParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewTokensRollRequest(c.Server, tokenId, params)
 	if err != nil {
 		return nil, err
 	}
@@ -3241,6 +3392,55 @@ func NewKeysUpdateRequestWithBody(server string, keyId KeyIdPath, params *KeysUp
 	return req, nil
 }
 
+// NewKeysRotateRequest constructs an http.Request for the KeysRotate method
+func NewKeysRotateRequest(server string, keyId KeyIdPath, params *KeysRotateParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "key_id", keyId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v1/keys/%s/rotate", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+
+		if params.IdempotencyKey != nil {
+			var headerParam0 string
+
+			headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", *params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+			if err != nil {
+				return nil, err
+			}
+
+			req.Header.Set("Idempotency-Key", headerParam0)
+		}
+
+	}
+
+	return req, nil
+}
+
 // NewObjectsPresignRequest calls the generic ObjectsPresign builder with application/json body
 func NewObjectsPresignRequest(server string, params *ObjectsPresignParams, body ObjectsPresignJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
@@ -3417,6 +3617,33 @@ func NewTokensCreateRequestWithBody(server string, params *TokensCreateParams, c
 	return req, nil
 }
 
+// NewTokensVerifyRequest constructs an http.Request for the TokensVerify method
+func NewTokensVerifyRequest(server string) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v1/tokens/verify")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
 // NewTokensRevokeRequest constructs an http.Request for the TokensRevoke method
 func NewTokensRevokeRequest(server string, tokenId TokenIdPath, params *TokensRevokeParams) (*http.Request, error) {
 	var err error
@@ -3471,6 +3698,55 @@ func NewTokensRevokeRequest(server string, tokenId TokenIdPath, params *TokensRe
 	}
 
 	req, err := http.NewRequest(http.MethodDelete, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+
+		if params.IdempotencyKey != nil {
+			var headerParam0 string
+
+			headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", *params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+			if err != nil {
+				return nil, err
+			}
+
+			req.Header.Set("Idempotency-Key", headerParam0)
+		}
+
+	}
+
+	return req, nil
+}
+
+// NewTokensRollRequest constructs an http.Request for the TokensRoll method
+func NewTokensRollRequest(server string, tokenId TokenIdPath, params *TokensRollParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "token_id", tokenId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v1/tokens/%s/roll", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -3801,9 +4077,9 @@ type ClientWithResponsesInterface interface {
 	//
 	// Deletes an empty bucket and every access key grant on it. A bucket that
 	// still holds objects is refused with `bucket_not_empty`; delete the
-	// objects through the S3 endpoint first. Deletion is final, so it is
-	// done in the console: a request with an API token is refused with
-	// `confirmation_required`. A dry run needs no confirmation.
+	// objects through the S3 endpoint first. Deletion is final and requires
+	// confirmation in the console (`confirmation_required`). A dry run
+	// needs only `buckets:delete`.
 	//
 	// Scopes: `buckets:delete`.
 	//
@@ -3885,9 +4161,9 @@ type ClientWithResponsesInterface interface {
 	// token limited to some client addresses cannot create keys
 	// (`ip_not_allowed`): access keys have no address limit yet.
 	//
-	// A key with any `read_write` grant is created in the console: a request
-	// with an API token is refused with `confirmation_required`. A key whose
-	// grants are all `read` needs no confirmation.
+	// A key with any `read_write` grant requires confirmation in the
+	// console (`confirmation_required`). A key whose grants are all
+	// `read` needs only `keys:write`.
 	//
 	// Through the MCP tool `keys_create`, the secret is not in the tool
 	// result: the result links to a console page that shows it once.
@@ -3915,9 +4191,9 @@ type ClientWithResponsesInterface interface {
 	// token limited to some client addresses cannot create keys
 	// (`ip_not_allowed`): access keys have no address limit yet.
 	//
-	// A key with any `read_write` grant is created in the console: a request
-	// with an API token is refused with `confirmation_required`. A key whose
-	// grants are all `read` needs no confirmation.
+	// A key with any `read_write` grant requires confirmation in the
+	// console (`confirmation_required`). A key whose grants are all
+	// `read` needs only `keys:write`.
 	//
 	// Through the MCP tool `keys_create`, the secret is not in the tool
 	// result: the result links to a console page that shows it once.
@@ -3974,6 +4250,25 @@ type ClientWithResponsesInterface interface {
 	// Corresponds with PATCH /v1/keys/{key_id} (the `KeysUpdate` operationId).
 	KeysUpdateWithResponse(ctx context.Context, keyId KeyIdPath, params *KeysUpdateParams, body KeysUpdateJSONRequestBody, reqEditors ...RequestEditorFn) (*KeysUpdateResponse, error)
 
+	// KeysRotateWithResponse Create a replacement access key
+	//
+	// Issues a new S3 access key with the source key's current grants. Update
+	// your clients with the new key, then revoke the source key. Both keys
+	// count toward the active key limit. The new secret is returned once;
+	// idempotent replays return `secret_access_key: null`.
+	//
+	// A token must cover every bucket in the source key's grants. A key
+	// with any `read_write` grant requires confirmation in the console.
+	// Tokens restricted by IP cannot issue replacements. If the source key
+	// has no remaining grants, create a new key with explicit grants.
+	//
+	// Scopes: `keys:write`.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/keys/{key_id}/rotate (the `KeysRotate` operationId).
+	KeysRotateWithResponse(ctx context.Context, keyId KeyIdPath, params *KeysRotateParams, reqEditors ...RequestEditorFn) (*KeysRotateResponse, error)
+
 	// ObjectsPresignWithBodyWithResponse Create a presigned URL
 	//
 	// Returns a URL on the S3 endpoint that downloads one object without
@@ -4004,9 +4299,10 @@ type ClientWithResponsesInterface interface {
 	//
 	// Lists API tokens that are not revoked, newest first. An Owner or Admin
 	// sees every token of the workspace; any other member sees only their
-	// own. The token secrets are never returned.
+	// own. The token secrets are never returned. `tokens:write` also
+	// allows this operation on non-agent tokens.
 	//
-	// Scopes: `tokens:read`.
+	// Scopes: `tokens:read` or `tokens:write`.
 	//
 	// Returns a wrapper object for the known response body format(s).
 	//
@@ -4061,6 +4357,19 @@ type ClientWithResponsesInterface interface {
 	// Corresponds with POST /v1/tokens (the `TokensCreate` operationId).
 	TokensCreateWithResponse(ctx context.Context, params *TokensCreateParams, body TokensCreateJSONRequestBody, reqEditors ...RequestEditorFn) (*TokensCreateResponse, error)
 
+	// TokensVerifyWithResponse Verify your API token
+	//
+	// Returns the workspace, effective scopes and restrictions of the
+	// bearer in this request, after normal authentication and IP checks.
+	// Use it to check access without reading or changing workspace data.
+	//
+	// Scopes: none beyond a valid bearer token.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /v1/tokens/verify (the `TokensVerify` operationId).
+	TokensVerifyWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*TokensVerifyResponse, error)
+
 	// TokensRevokeWithResponse Revoke an API token
 	//
 	// Revokes the token at once; requests made with it are refused from then
@@ -4074,6 +4383,24 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with DELETE /v1/tokens/{token_id} (the `TokensRevoke` operationId).
 	TokensRevokeWithResponse(ctx context.Context, tokenId TokenIdPath, params *TokensRevokeParams, reqEditors ...RequestEditorFn) (*TokensRevokeResponse, error)
+
+	// TokensRollWithResponse Roll an API token
+	//
+	// Replaces one of your unexpired tokens with a token with the same
+	// name, scopes, restrictions and expiry. The old token stops working
+	// when the replacement is issued. Store the new secret when it is
+	// returned. If you use a separate credential to roll, replays with
+	// that credential return `token: null`. If you roll the bearer used
+	// for the request, further requests with it return 401. A bearer caller
+	// must cover all scopes, buckets, addresses and the expiry of the token
+	// being rolled.
+	//
+	// Scopes: `tokens:write`.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/tokens/{token_id}/roll (the `TokensRoll` operationId).
+	TokensRollWithResponse(ctx context.Context, tokenId TokenIdPath, params *TokensRollParams, reqEditors ...RequestEditorFn) (*TokensRollResponse, error)
 
 	// UsageGetWithResponse Get current usage
 	//
@@ -6675,6 +7002,204 @@ func (r KeysUpdateResponse) ContentType() string {
 	return ""
 }
 
+// KeysRotateResponse201Headers the declared response headers of an HTTP 201 response for KeysRotate
+type KeysRotateResponse201Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// KeysRotateResponse400Headers the declared response headers of an HTTP 400 response for KeysRotate
+type KeysRotateResponse400Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// KeysRotateResponse401Headers the declared response headers of an HTTP 401 response for KeysRotate
+type KeysRotateResponse401Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+	WWWAuthenticate *string
+}
+
+// KeysRotateResponse403Headers the declared response headers of an HTTP 403 response for KeysRotate
+type KeysRotateResponse403Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// KeysRotateResponse404Headers the declared response headers of an HTTP 404 response for KeysRotate
+type KeysRotateResponse404Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// KeysRotateResponse409Headers the declared response headers of an HTTP 409 response for KeysRotate
+type KeysRotateResponse409Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+	RetryAfter      *int
+}
+
+// KeysRotateResponse422Headers the declared response headers of an HTTP 422 response for KeysRotate
+type KeysRotateResponse422Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// KeysRotateResponse429Headers the declared response headers of an HTTP 429 response for KeysRotate
+type KeysRotateResponse429Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+	RetryAfter      *int
+}
+
+// KeysRotateResponse500Headers the declared response headers of an HTTP 500 response for KeysRotate
+type KeysRotateResponse500Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// KeysRotateResponse503Headers the declared response headers of an HTTP 503 response for KeysRotate
+type KeysRotateResponse503Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+	RetryAfter      *int
+}
+
+type KeysRotateResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON201 the response for an HTTP 201 `application/json` response
+	JSON201 *AccessKeyCreated
+	// ApplicationproblemJSON400 the response for an HTTP 400 `application/problem+json` response
+	ApplicationproblemJSON400 *Problem
+	// ApplicationproblemJSON401 the response for an HTTP 401 `application/problem+json` response
+	ApplicationproblemJSON401 *Problem
+	// ApplicationproblemJSON403 the response for an HTTP 403 `application/problem+json` response
+	ApplicationproblemJSON403 *Problem
+	// ApplicationproblemJSON404 the response for an HTTP 404 `application/problem+json` response
+	ApplicationproblemJSON404 *Problem
+	// ApplicationproblemJSON409 the response for an HTTP 409 `application/problem+json` response
+	ApplicationproblemJSON409 *Problem
+	// ApplicationproblemJSON422 the response for an HTTP 422 `application/problem+json` response
+	ApplicationproblemJSON422 *Problem
+	// ApplicationproblemJSON429 the response for an HTTP 429 `application/problem+json` response
+	ApplicationproblemJSON429 *Problem
+	// ApplicationproblemJSON500 the response for an HTTP 500 `application/problem+json` response
+	ApplicationproblemJSON500 *Problem
+	// ApplicationproblemJSON503 the response for an HTTP 503 `application/problem+json` response
+	ApplicationproblemJSON503 *Problem
+	// Headers201 the parsed response headers for an HTTP 201 response
+	Headers201 *KeysRotateResponse201Headers
+	// Headers400 the parsed response headers for an HTTP 400 response
+	Headers400 *KeysRotateResponse400Headers
+	// Headers401 the parsed response headers for an HTTP 401 response
+	Headers401 *KeysRotateResponse401Headers
+	// Headers403 the parsed response headers for an HTTP 403 response
+	Headers403 *KeysRotateResponse403Headers
+	// Headers404 the parsed response headers for an HTTP 404 response
+	Headers404 *KeysRotateResponse404Headers
+	// Headers409 the parsed response headers for an HTTP 409 response
+	Headers409 *KeysRotateResponse409Headers
+	// Headers422 the parsed response headers for an HTTP 422 response
+	Headers422 *KeysRotateResponse422Headers
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *KeysRotateResponse429Headers
+	// Headers500 the parsed response headers for an HTTP 500 response
+	Headers500 *KeysRotateResponse500Headers
+	// Headers503 the parsed response headers for an HTTP 503 response
+	Headers503 *KeysRotateResponse503Headers
+}
+
+// GetJSON201 returns the response for an HTTP 201 `application/json` response
+func (r KeysRotateResponse) GetJSON201() *AccessKeyCreated {
+	return r.JSON201
+}
+
+// GetApplicationproblemJSON400 returns the response for an HTTP 400 `application/problem+json` response
+func (r KeysRotateResponse) GetApplicationproblemJSON400() *Problem {
+	return r.ApplicationproblemJSON400
+}
+
+// GetApplicationproblemJSON401 returns the response for an HTTP 401 `application/problem+json` response
+func (r KeysRotateResponse) GetApplicationproblemJSON401() *Problem {
+	return r.ApplicationproblemJSON401
+}
+
+// GetApplicationproblemJSON403 returns the response for an HTTP 403 `application/problem+json` response
+func (r KeysRotateResponse) GetApplicationproblemJSON403() *Problem {
+	return r.ApplicationproblemJSON403
+}
+
+// GetApplicationproblemJSON404 returns the response for an HTTP 404 `application/problem+json` response
+func (r KeysRotateResponse) GetApplicationproblemJSON404() *Problem {
+	return r.ApplicationproblemJSON404
+}
+
+// GetApplicationproblemJSON409 returns the response for an HTTP 409 `application/problem+json` response
+func (r KeysRotateResponse) GetApplicationproblemJSON409() *Problem {
+	return r.ApplicationproblemJSON409
+}
+
+// GetApplicationproblemJSON422 returns the response for an HTTP 422 `application/problem+json` response
+func (r KeysRotateResponse) GetApplicationproblemJSON422() *Problem {
+	return r.ApplicationproblemJSON422
+}
+
+// GetApplicationproblemJSON429 returns the response for an HTTP 429 `application/problem+json` response
+func (r KeysRotateResponse) GetApplicationproblemJSON429() *Problem {
+	return r.ApplicationproblemJSON429
+}
+
+// GetApplicationproblemJSON500 returns the response for an HTTP 500 `application/problem+json` response
+func (r KeysRotateResponse) GetApplicationproblemJSON500() *Problem {
+	return r.ApplicationproblemJSON500
+}
+
+// GetApplicationproblemJSON503 returns the response for an HTTP 503 `application/problem+json` response
+func (r KeysRotateResponse) GetApplicationproblemJSON503() *Problem {
+	return r.ApplicationproblemJSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r KeysRotateResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r KeysRotateResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r KeysRotateResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r KeysRotateResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 // ObjectsPresignResponse200Headers the declared response headers of an HTTP 200 response for ObjectsPresign
 type ObjectsPresignResponse200Headers struct {
 	KofraRequestId  *string
@@ -7269,6 +7794,155 @@ func (r TokensCreateResponse) ContentType() string {
 	return ""
 }
 
+// TokensVerifyResponse200Headers the declared response headers of an HTTP 200 response for TokensVerify
+type TokensVerifyResponse200Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// TokensVerifyResponse400Headers the declared response headers of an HTTP 400 response for TokensVerify
+type TokensVerifyResponse400Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// TokensVerifyResponse401Headers the declared response headers of an HTTP 401 response for TokensVerify
+type TokensVerifyResponse401Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+	WWWAuthenticate *string
+}
+
+// TokensVerifyResponse403Headers the declared response headers of an HTTP 403 response for TokensVerify
+type TokensVerifyResponse403Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// TokensVerifyResponse429Headers the declared response headers of an HTTP 429 response for TokensVerify
+type TokensVerifyResponse429Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+	RetryAfter      *int
+}
+
+// TokensVerifyResponse500Headers the declared response headers of an HTTP 500 response for TokensVerify
+type TokensVerifyResponse500Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// TokensVerifyResponse503Headers the declared response headers of an HTTP 503 response for TokensVerify
+type TokensVerifyResponse503Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+	RetryAfter      *int
+}
+
+type TokensVerifyResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *ApiTokenVerified
+	// ApplicationproblemJSON400 the response for an HTTP 400 `application/problem+json` response
+	ApplicationproblemJSON400 *Problem
+	// ApplicationproblemJSON401 the response for an HTTP 401 `application/problem+json` response
+	ApplicationproblemJSON401 *Problem
+	// ApplicationproblemJSON403 the response for an HTTP 403 `application/problem+json` response
+	ApplicationproblemJSON403 *Problem
+	// ApplicationproblemJSON429 the response for an HTTP 429 `application/problem+json` response
+	ApplicationproblemJSON429 *Problem
+	// ApplicationproblemJSON500 the response for an HTTP 500 `application/problem+json` response
+	ApplicationproblemJSON500 *Problem
+	// ApplicationproblemJSON503 the response for an HTTP 503 `application/problem+json` response
+	ApplicationproblemJSON503 *Problem
+	// Headers200 the parsed response headers for an HTTP 200 response
+	Headers200 *TokensVerifyResponse200Headers
+	// Headers400 the parsed response headers for an HTTP 400 response
+	Headers400 *TokensVerifyResponse400Headers
+	// Headers401 the parsed response headers for an HTTP 401 response
+	Headers401 *TokensVerifyResponse401Headers
+	// Headers403 the parsed response headers for an HTTP 403 response
+	Headers403 *TokensVerifyResponse403Headers
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *TokensVerifyResponse429Headers
+	// Headers500 the parsed response headers for an HTTP 500 response
+	Headers500 *TokensVerifyResponse500Headers
+	// Headers503 the parsed response headers for an HTTP 503 response
+	Headers503 *TokensVerifyResponse503Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r TokensVerifyResponse) GetJSON200() *ApiTokenVerified {
+	return r.JSON200
+}
+
+// GetApplicationproblemJSON400 returns the response for an HTTP 400 `application/problem+json` response
+func (r TokensVerifyResponse) GetApplicationproblemJSON400() *Problem {
+	return r.ApplicationproblemJSON400
+}
+
+// GetApplicationproblemJSON401 returns the response for an HTTP 401 `application/problem+json` response
+func (r TokensVerifyResponse) GetApplicationproblemJSON401() *Problem {
+	return r.ApplicationproblemJSON401
+}
+
+// GetApplicationproblemJSON403 returns the response for an HTTP 403 `application/problem+json` response
+func (r TokensVerifyResponse) GetApplicationproblemJSON403() *Problem {
+	return r.ApplicationproblemJSON403
+}
+
+// GetApplicationproblemJSON429 returns the response for an HTTP 429 `application/problem+json` response
+func (r TokensVerifyResponse) GetApplicationproblemJSON429() *Problem {
+	return r.ApplicationproblemJSON429
+}
+
+// GetApplicationproblemJSON500 returns the response for an HTTP 500 `application/problem+json` response
+func (r TokensVerifyResponse) GetApplicationproblemJSON500() *Problem {
+	return r.ApplicationproblemJSON500
+}
+
+// GetApplicationproblemJSON503 returns the response for an HTTP 503 `application/problem+json` response
+func (r TokensVerifyResponse) GetApplicationproblemJSON503() *Problem {
+	return r.ApplicationproblemJSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r TokensVerifyResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r TokensVerifyResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r TokensVerifyResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r TokensVerifyResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 // TokensRevokeResponse200Headers the declared response headers of an HTTP 200 response for TokensRevoke
 type TokensRevokeResponse200Headers struct {
 	KofraRequestId  *string
@@ -7470,6 +8144,204 @@ func (r TokensRevokeResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r TokensRevokeResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// TokensRollResponse201Headers the declared response headers of an HTTP 201 response for TokensRoll
+type TokensRollResponse201Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// TokensRollResponse400Headers the declared response headers of an HTTP 400 response for TokensRoll
+type TokensRollResponse400Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// TokensRollResponse401Headers the declared response headers of an HTTP 401 response for TokensRoll
+type TokensRollResponse401Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+	WWWAuthenticate *string
+}
+
+// TokensRollResponse403Headers the declared response headers of an HTTP 403 response for TokensRoll
+type TokensRollResponse403Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// TokensRollResponse404Headers the declared response headers of an HTTP 404 response for TokensRoll
+type TokensRollResponse404Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// TokensRollResponse409Headers the declared response headers of an HTTP 409 response for TokensRoll
+type TokensRollResponse409Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+	RetryAfter      *int
+}
+
+// TokensRollResponse422Headers the declared response headers of an HTTP 422 response for TokensRoll
+type TokensRollResponse422Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// TokensRollResponse429Headers the declared response headers of an HTTP 429 response for TokensRoll
+type TokensRollResponse429Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+	RetryAfter      *int
+}
+
+// TokensRollResponse500Headers the declared response headers of an HTTP 500 response for TokensRoll
+type TokensRollResponse500Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// TokensRollResponse503Headers the declared response headers of an HTTP 503 response for TokensRoll
+type TokensRollResponse503Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+	RetryAfter      *int
+}
+
+type TokensRollResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON201 the response for an HTTP 201 `application/json` response
+	JSON201 *ApiTokenCreated
+	// ApplicationproblemJSON400 the response for an HTTP 400 `application/problem+json` response
+	ApplicationproblemJSON400 *Problem
+	// ApplicationproblemJSON401 the response for an HTTP 401 `application/problem+json` response
+	ApplicationproblemJSON401 *Problem
+	// ApplicationproblemJSON403 the response for an HTTP 403 `application/problem+json` response
+	ApplicationproblemJSON403 *Problem
+	// ApplicationproblemJSON404 the response for an HTTP 404 `application/problem+json` response
+	ApplicationproblemJSON404 *Problem
+	// ApplicationproblemJSON409 the response for an HTTP 409 `application/problem+json` response
+	ApplicationproblemJSON409 *Problem
+	// ApplicationproblemJSON422 the response for an HTTP 422 `application/problem+json` response
+	ApplicationproblemJSON422 *Problem
+	// ApplicationproblemJSON429 the response for an HTTP 429 `application/problem+json` response
+	ApplicationproblemJSON429 *Problem
+	// ApplicationproblemJSON500 the response for an HTTP 500 `application/problem+json` response
+	ApplicationproblemJSON500 *Problem
+	// ApplicationproblemJSON503 the response for an HTTP 503 `application/problem+json` response
+	ApplicationproblemJSON503 *Problem
+	// Headers201 the parsed response headers for an HTTP 201 response
+	Headers201 *TokensRollResponse201Headers
+	// Headers400 the parsed response headers for an HTTP 400 response
+	Headers400 *TokensRollResponse400Headers
+	// Headers401 the parsed response headers for an HTTP 401 response
+	Headers401 *TokensRollResponse401Headers
+	// Headers403 the parsed response headers for an HTTP 403 response
+	Headers403 *TokensRollResponse403Headers
+	// Headers404 the parsed response headers for an HTTP 404 response
+	Headers404 *TokensRollResponse404Headers
+	// Headers409 the parsed response headers for an HTTP 409 response
+	Headers409 *TokensRollResponse409Headers
+	// Headers422 the parsed response headers for an HTTP 422 response
+	Headers422 *TokensRollResponse422Headers
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *TokensRollResponse429Headers
+	// Headers500 the parsed response headers for an HTTP 500 response
+	Headers500 *TokensRollResponse500Headers
+	// Headers503 the parsed response headers for an HTTP 503 response
+	Headers503 *TokensRollResponse503Headers
+}
+
+// GetJSON201 returns the response for an HTTP 201 `application/json` response
+func (r TokensRollResponse) GetJSON201() *ApiTokenCreated {
+	return r.JSON201
+}
+
+// GetApplicationproblemJSON400 returns the response for an HTTP 400 `application/problem+json` response
+func (r TokensRollResponse) GetApplicationproblemJSON400() *Problem {
+	return r.ApplicationproblemJSON400
+}
+
+// GetApplicationproblemJSON401 returns the response for an HTTP 401 `application/problem+json` response
+func (r TokensRollResponse) GetApplicationproblemJSON401() *Problem {
+	return r.ApplicationproblemJSON401
+}
+
+// GetApplicationproblemJSON403 returns the response for an HTTP 403 `application/problem+json` response
+func (r TokensRollResponse) GetApplicationproblemJSON403() *Problem {
+	return r.ApplicationproblemJSON403
+}
+
+// GetApplicationproblemJSON404 returns the response for an HTTP 404 `application/problem+json` response
+func (r TokensRollResponse) GetApplicationproblemJSON404() *Problem {
+	return r.ApplicationproblemJSON404
+}
+
+// GetApplicationproblemJSON409 returns the response for an HTTP 409 `application/problem+json` response
+func (r TokensRollResponse) GetApplicationproblemJSON409() *Problem {
+	return r.ApplicationproblemJSON409
+}
+
+// GetApplicationproblemJSON422 returns the response for an HTTP 422 `application/problem+json` response
+func (r TokensRollResponse) GetApplicationproblemJSON422() *Problem {
+	return r.ApplicationproblemJSON422
+}
+
+// GetApplicationproblemJSON429 returns the response for an HTTP 429 `application/problem+json` response
+func (r TokensRollResponse) GetApplicationproblemJSON429() *Problem {
+	return r.ApplicationproblemJSON429
+}
+
+// GetApplicationproblemJSON500 returns the response for an HTTP 500 `application/problem+json` response
+func (r TokensRollResponse) GetApplicationproblemJSON500() *Problem {
+	return r.ApplicationproblemJSON500
+}
+
+// GetApplicationproblemJSON503 returns the response for an HTTP 503 `application/problem+json` response
+func (r TokensRollResponse) GetApplicationproblemJSON503() *Problem {
+	return r.ApplicationproblemJSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r TokensRollResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r TokensRollResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r TokensRollResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r TokensRollResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -8060,9 +8932,9 @@ func (c *ClientWithResponses) BucketsCreateWithResponse(ctx context.Context, par
 //
 // Deletes an empty bucket and every access key grant on it. A bucket that
 // still holds objects is refused with `bucket_not_empty`; delete the
-// objects through the S3 endpoint first. Deletion is final, so it is
-// done in the console: a request with an API token is refused with
-// `confirmation_required`. A dry run needs no confirmation.
+// objects through the S3 endpoint first. Deletion is final and requires
+// confirmation in the console (`confirmation_required`). A dry run
+// needs only `buckets:delete`.
 //
 // Scopes: `buckets:delete`.
 //
@@ -8174,9 +9046,9 @@ func (c *ClientWithResponses) KeysListWithResponse(ctx context.Context, params *
 // token limited to some client addresses cannot create keys
 // (`ip_not_allowed`): access keys have no address limit yet.
 //
-// A key with any `read_write` grant is created in the console: a request
-// with an API token is refused with `confirmation_required`. A key whose
-// grants are all `read` needs no confirmation.
+// A key with any `read_write` grant requires confirmation in the
+// console (`confirmation_required`). A key whose grants are all
+// `read` needs only `keys:write`.
 //
 // Through the MCP tool `keys_create`, the secret is not in the tool
 // result: the result links to a console page that shows it once.
@@ -8210,9 +9082,9 @@ func (c *ClientWithResponses) KeysCreateWithBodyWithResponse(ctx context.Context
 // token limited to some client addresses cannot create keys
 // (`ip_not_allowed`): access keys have no address limit yet.
 //
-// A key with any `read_write` grant is created in the console: a request
-// with an API token is refused with `confirmation_required`. A key whose
-// grants are all `read` needs no confirmation.
+// A key with any `read_write` grant requires confirmation in the
+// console (`confirmation_required`). A key whose grants are all
+// `read` needs only `keys:write`.
 //
 // Through the MCP tool `keys_create`, the secret is not in the tool
 // result: the result links to a console page that shows it once.
@@ -8293,6 +9165,31 @@ func (c *ClientWithResponses) KeysUpdateWithResponse(ctx context.Context, keyId 
 	return ParseKeysUpdateResponse(rsp)
 }
 
+// KeysRotateWithResponse Create a replacement access key
+//
+// Issues a new S3 access key with the source key's current grants. Update
+// your clients with the new key, then revoke the source key. Both keys
+// count toward the active key limit. The new secret is returned once;
+// idempotent replays return `secret_access_key: null`.
+//
+// A token must cover every bucket in the source key's grants. A key
+// with any `read_write` grant requires confirmation in the console.
+// Tokens restricted by IP cannot issue replacements. If the source key
+// has no remaining grants, create a new key with explicit grants.
+//
+// Scopes: `keys:write`.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/keys/{key_id}/rotate (the `KeysRotate` operationId).
+func (c *ClientWithResponses) KeysRotateWithResponse(ctx context.Context, keyId KeyIdPath, params *KeysRotateParams, reqEditors ...RequestEditorFn) (*KeysRotateResponse, error) {
+	rsp, err := c.KeysRotate(ctx, keyId, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseKeysRotateResponse(rsp)
+}
+
 // ObjectsPresignWithBodyWithResponse Create a presigned URL
 //
 // Returns a URL on the S3 endpoint that downloads one object without
@@ -8335,9 +9232,10 @@ func (c *ClientWithResponses) ObjectsPresignWithResponse(ctx context.Context, pa
 //
 // Lists API tokens that are not revoked, newest first. An Owner or Admin
 // sees every token of the workspace; any other member sees only their
-// own. The token secrets are never returned.
+// own. The token secrets are never returned. `tokens:write` also
+// allows this operation on non-agent tokens.
 //
-// Scopes: `tokens:read`.
+// Scopes: `tokens:read` or `tokens:write`.
 //
 // Returns a wrapper object for the known response body format(s).
 //
@@ -8410,6 +9308,25 @@ func (c *ClientWithResponses) TokensCreateWithResponse(ctx context.Context, para
 	return ParseTokensCreateResponse(rsp)
 }
 
+// TokensVerifyWithResponse Verify your API token
+//
+// Returns the workspace, effective scopes and restrictions of the
+// bearer in this request, after normal authentication and IP checks.
+// Use it to check access without reading or changing workspace data.
+//
+// Scopes: none beyond a valid bearer token.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /v1/tokens/verify (the `TokensVerify` operationId).
+func (c *ClientWithResponses) TokensVerifyWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*TokensVerifyResponse, error) {
+	rsp, err := c.TokensVerify(ctx, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseTokensVerifyResponse(rsp)
+}
+
 // TokensRevokeWithResponse Revoke an API token
 //
 // Revokes the token at once; requests made with it are refused from then
@@ -8428,6 +9345,30 @@ func (c *ClientWithResponses) TokensRevokeWithResponse(ctx context.Context, toke
 		return nil, err
 	}
 	return ParseTokensRevokeResponse(rsp)
+}
+
+// TokensRollWithResponse Roll an API token
+//
+// Replaces one of your unexpired tokens with a token with the same
+// name, scopes, restrictions and expiry. The old token stops working
+// when the replacement is issued. Store the new secret when it is
+// returned. If you use a separate credential to roll, replays with
+// that credential return `token: null`. If you roll the bearer used
+// for the request, further requests with it return 401. A bearer caller
+// must cover all scopes, buckets, addresses and the expiry of the token
+// being rolled.
+//
+// Scopes: `tokens:write`.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/tokens/{token_id}/roll (the `TokensRoll` operationId).
+func (c *ClientWithResponses) TokensRollWithResponse(ctx context.Context, tokenId TokenIdPath, params *TokensRollParams, reqEditors ...RequestEditorFn) (*TokensRollResponse, error) {
+	rsp, err := c.TokensRoll(ctx, tokenId, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseTokensRollResponse(rsp)
 }
 
 // UsageGetWithResponse Get current usage
@@ -13129,6 +14070,366 @@ func ParseKeysUpdateResponse(rsp *http.Response) (*KeysUpdateResponse, error) {
 	return response, nil
 }
 
+// ParseKeysRotateResponse parses an HTTP response from a KeysRotateWithResponse call
+func ParseKeysRotateResponse(rsp *http.Response) (*KeysRotateResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &KeysRotateResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 201:
+		var dest AccessKeyCreated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON201 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON422 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON503 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 201:
+		var headers KeysRotateResponse201Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers201 = &headers
+	case rsp.StatusCode == 400:
+		var headers KeysRotateResponse400Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers400 = &headers
+	case rsp.StatusCode == 401:
+		var headers KeysRotateResponse401Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		if values := rsp.Header.Values("WWW-Authenticate"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "WWW-Authenticate", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.WWWAuthenticate = &value
+		}
+		response.Headers401 = &headers
+	case rsp.StatusCode == 403:
+		var headers KeysRotateResponse403Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers403 = &headers
+	case rsp.StatusCode == 404:
+		var headers KeysRotateResponse404Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers404 = &headers
+	case rsp.StatusCode == 409:
+		var headers KeysRotateResponse409Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		response.Headers409 = &headers
+	case rsp.StatusCode == 422:
+		var headers KeysRotateResponse422Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers422 = &headers
+	case rsp.StatusCode == 429:
+		var headers KeysRotateResponse429Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		response.Headers429 = &headers
+	case rsp.StatusCode == 500:
+		var headers KeysRotateResponse500Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers500 = &headers
+	case rsp.StatusCode == 503:
+		var headers KeysRotateResponse503Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		response.Headers503 = &headers
+	}
+
+	return response, nil
+}
+
 // ParseObjectsPresignResponse parses an HTTP response from a ObjectsPresignWithResponse call
 func ParseObjectsPresignResponse(rsp *http.Response) (*ObjectsPresignResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
@@ -14209,6 +15510,266 @@ func ParseTokensCreateResponse(rsp *http.Response) (*TokensCreateResponse, error
 	return response, nil
 }
 
+// ParseTokensVerifyResponse parses an HTTP response from a TokensVerifyWithResponse call
+func ParseTokensVerifyResponse(rsp *http.Response) (*TokensVerifyResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &TokensVerifyResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest ApiTokenVerified
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON503 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 200:
+		var headers TokensVerifyResponse200Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers200 = &headers
+	case rsp.StatusCode == 400:
+		var headers TokensVerifyResponse400Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers400 = &headers
+	case rsp.StatusCode == 401:
+		var headers TokensVerifyResponse401Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		if values := rsp.Header.Values("WWW-Authenticate"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "WWW-Authenticate", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.WWWAuthenticate = &value
+		}
+		response.Headers401 = &headers
+	case rsp.StatusCode == 403:
+		var headers TokensVerifyResponse403Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers403 = &headers
+	case rsp.StatusCode == 429:
+		var headers TokensVerifyResponse429Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		response.Headers429 = &headers
+	case rsp.StatusCode == 500:
+		var headers TokensVerifyResponse500Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers500 = &headers
+	case rsp.StatusCode == 503:
+		var headers TokensVerifyResponse503Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		response.Headers503 = &headers
+	}
+
+	return response, nil
+}
+
 // ParseTokensRevokeResponse parses an HTTP response from a TokensRevokeWithResponse call
 func ParseTokensRevokeResponse(rsp *http.Response) (*TokensRevokeResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
@@ -14562,6 +16123,366 @@ func ParseTokensRevokeResponse(rsp *http.Response) (*TokensRevokeResponse, error
 		response.Headers500 = &headers
 	case rsp.StatusCode == 503:
 		var headers TokensRevokeResponse503Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		response.Headers503 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseTokensRollResponse parses an HTTP response from a TokensRollWithResponse call
+func ParseTokensRollResponse(rsp *http.Response) (*TokensRollResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &TokensRollResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 201:
+		var dest ApiTokenCreated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON201 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON422 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON503 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 201:
+		var headers TokensRollResponse201Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers201 = &headers
+	case rsp.StatusCode == 400:
+		var headers TokensRollResponse400Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers400 = &headers
+	case rsp.StatusCode == 401:
+		var headers TokensRollResponse401Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		if values := rsp.Header.Values("WWW-Authenticate"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "WWW-Authenticate", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.WWWAuthenticate = &value
+		}
+		response.Headers401 = &headers
+	case rsp.StatusCode == 403:
+		var headers TokensRollResponse403Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers403 = &headers
+	case rsp.StatusCode == 404:
+		var headers TokensRollResponse404Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers404 = &headers
+	case rsp.StatusCode == 409:
+		var headers TokensRollResponse409Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		response.Headers409 = &headers
+	case rsp.StatusCode == 422:
+		var headers TokensRollResponse422Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers422 = &headers
+	case rsp.StatusCode == 429:
+		var headers TokensRollResponse429Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		response.Headers429 = &headers
+	case rsp.StatusCode == 500:
+		var headers TokensRollResponse500Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers500 = &headers
+	case rsp.StatusCode == 503:
+		var headers TokensRollResponse503Headers
 		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
 			var value string
 			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {

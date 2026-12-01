@@ -118,20 +118,31 @@ fn bucket_name_problem(p: Problem) -> Problem {
 pub fn needs_tenant(op_id: &str) -> bool {
     !matches!(
         op_id,
-        "tokens.list" | "tokens.create" | "tokens.revoke" | "audit.list"
+        "tokens.list"
+            | "tokens.create"
+            | "tokens.revoke"
+            | "tokens.roll"
+            | "tokens.verify"
+            | "audit.list"
     )
 }
 
 /// Operations a blocked or deleting account can still use (contract:
 /// every other operation can answer `account_unavailable`).
 pub fn works_when_unavailable(op_id: &str) -> bool {
-    matches!(op_id, "account.get" | "account.cancel_deletion")
+    matches!(
+        op_id,
+        "account.get" | "account.cancel_deletion" | "tokens.verify"
+    )
 }
 
 /// Operations that a read-only account refuses (those that declare
 /// `account_read_only` in the contract; a test compares the two).
 pub fn refused_when_read_only(op_id: &str) -> bool {
-    matches!(op_id, "buckets.create" | "keys.create" | "keys.update")
+    matches!(
+        op_id,
+        "buckets.create" | "keys.create" | "keys.update" | "keys.rotate"
+    )
 }
 
 /// The path parameter that does not fit the contract, if any.
@@ -196,7 +207,7 @@ pub fn input_target(input: &Input) -> Option<String> {
 /// come from inside the handler, run before the creation allowance is taken
 /// (so a credential that can never create does not spend it).
 pub fn precheck(op_id: &str, p: &crate::auth::Principal) -> Result<(), Problem> {
-    if op_id == "keys.create" {
+    if matches!(op_id, "keys.create" | "keys.rotate") {
         keys::address_rule(p)?;
     }
     Ok(())
@@ -216,6 +227,7 @@ pub async fn dispatch<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> 
         "keys.create" => keys::create(ctx).await,
         "keys.update" => keys::update(ctx).await,
         "keys.revoke" => keys::revoke(ctx).await,
+        "keys.rotate" => keys::rotate(ctx).await,
         "usage.get" => usage::get(ctx).await,
         "usage.days" => usage::days(ctx).await,
         "usage.buckets" => usage::buckets(ctx).await,
@@ -225,6 +237,8 @@ pub async fn dispatch<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> 
         "tokens.list" => tokens::list(ctx).await,
         "tokens.create" => tokens::create(ctx).await,
         "tokens.revoke" => tokens::revoke(ctx).await,
+        "tokens.roll" => tokens::roll(ctx).await,
+        "tokens.verify" => tokens::verify(ctx),
         "audit.list" => audit::list(ctx).await,
         _ => Err(Problem::new("not_found")),
     }

@@ -395,7 +395,7 @@ test('invite, sign-up, verification, workspace, API, two-step and recovery', asy
 		}
 		const tok = await call('POST', '/v1/tokens', {
 			token: cs,
-			body: { name: 'ci', scopes: ['buckets:read'], expires_in_days: 30 }
+			body: { name: 'ci', scopes: ['buckets:read', 'tokens:write'], expires_in_days: 30 }
 		});
 		// Messages carry codes only: an answer may hold a secret, and this file
 		// can run against a deployed copy.
@@ -412,6 +412,20 @@ test('invite, sign-up, verification, workspace, API, two-step and recovery', asy
 		assert.equal(write.status, 403);
 		const list = await call('GET', '/v1/tokens', { token: cs });
 		assert.equal(list.json.data.length, 1);
+		const verify = (token) => call('GET', '/public/v1/tokens/verify', { token });
+		const verified = await verify(bearer);
+		assert.equal(verified.status, 200);
+		assert.deepEqual(verified.json.scopes, ['buckets:read', 'tokens:read', 'tokens:write']);
+		const roll = await call('POST', `/public/v1/tokens/${tok.json.id}/roll`, { token: bearer });
+		assert.equal(roll.status, 201, roll.json?.code);
+		assert.ok(roll.json.id !== tok.json.id, 'rolling issues a new ID');
+		assert.equal((await verify(bearer)).status, 401);
+		assert.equal((await verify(roll.json.token)).status, 200);
+		const revoke = await call('DELETE', `/public/v1/tokens/${roll.json.id}`, {
+			token: roll.json.token
+		});
+		assert.equal(revoke.status, 204, revoke.json?.code);
+		assert.equal((await verify(roll.json.token)).status, 401);
 		const audit = await call('GET', '/v1/audit', { token: cs });
 		assert.equal(audit.status, 200);
 		assert.ok(
@@ -432,6 +446,8 @@ test('invite, sign-up, verification, workspace, API, two-step and recovery', asy
 		const [a, b] = await Promise.all(
 			[first, second].map(async (r) => JSON.parse(await neutralText(r)))
 		);
+		assert.equal(first.status, 201, a.code);
+		assert.equal(second.status, 201, b.code);
 		assert.ok(a.id === b.id, 'the replay answers the same token');
 		assert.ok(b.token === null, 'the replay carries no secret');
 	});
