@@ -18,6 +18,17 @@ use crate::http::Response;
 /// the answer leaves, so it is not part of the contract.
 pub const PROBLEM_HEADER: &str = "Kofra-Problem";
 
+/// The catalogue code of a stored problem answer (an idempotent replay),
+/// for [`PROBLEM_HEADER`]; `None` unless the body names a catalogue code.
+pub fn stored_code(status: u16, body: &[u8]) -> Option<&'static str> {
+    if status < 400 {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let code = value.get("code")?.as_str()?;
+    catalogue().get(code).map(|e| e.code.as_str())
+}
+
 /// One entry of the error catalogue.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Entry {

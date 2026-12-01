@@ -403,7 +403,9 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let answered = answer(req, env, ctx, &mut operation).await;
     let mut resp = match answered {
         Ok(resp) => resp,
-        Err(_) => problem("internal_error", None)?,
+        // A fixed text if even that fails: the macro logs what it gets.
+        Err(_) => problem("internal_error", None)
+            .map_err(|_| worker::Error::RustError("internal_error answer failed".into()))?,
     };
     // Only the log line misses it if this fails; the answer stands.
     let _ = resp.headers_mut().set(route::OPERATION_HEADER, operation);

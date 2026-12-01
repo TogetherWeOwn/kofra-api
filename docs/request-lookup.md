@@ -2,8 +2,10 @@
 
 Every answer from the API carries a `Kofra-Request-Id` header, such as
 `req_01m8sm127aj2a4f4pehy6e45q5`. Problem documents from `/v1` and the Worker's
-own `internal_error` repeat it as `request_id`. Cloudflare also adds a `cf-ray`
-header, such as `a634c5475fe2fe80-CDG`. A member can quote either value.
+own `internal_error` repeat it as `request_id`. An idempotent replay keeps the
+first request's `request_id` in its body but has a new header ID, and its log line
+has the header ID. Cloudflare also adds a `cf-ray` header, such as
+`a634c5475fe2fe80-CDG`. A member can quote any of these values.
 
 The S3 endpoint uses the ray ID as its request ID. Its `x-amz-request-id` and
 `x-amz-id-2` headers, and the `<RequestId>` and `<HostId>` elements of an XML
@@ -56,8 +58,9 @@ but no query string. The `request` line never holds the path.
 3. Choose a time range that includes the request. Add a filter on `requestId`
    for a `req_` value or `cfRay` for a ray ID, with the operator `equals`.
 4. The `request` line gives the operation, status, duration and error class.
-   Other log lines from the same invocation share its ray ID. A ray ID with no
-   `request` line points to the panic case above.
+   Other log lines from the same invocation share its ray ID. If a ray ID has
+   no `request` line, check the invocation's outcome and exception. A panic is
+   one cause. A request served before this logging shipped is another.
 
 For an S3 request, run the same steps on the S3 Worker with the filter
 `requestId equals <ray ID>`.

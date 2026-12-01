@@ -192,6 +192,21 @@ fn a_server_error_releases_the_key_and_a_refusal_keeps_it() {
         json!({ "name": "backups" }),
     );
     assert_eq!(code(&r), "bucket_already_exists");
+    assert_eq!(r.header("Kofra-Problem"), Some("bucket_already_exists"));
+    // The internal header is never stored: a Worker that does not remove it
+    // (a rollback) would send it on a replay.
+    let names = h
+        .api
+        .ports
+        .idempotency
+        .stored_header_names("ws_a", "k5")
+        .expect("the answer is stored");
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case("Kofra-Problem")),
+        "{names:?}"
+    );
     let again = keyed(
         &h,
         "POST",
@@ -202,6 +217,8 @@ fn a_server_error_releases_the_key_and_a_refusal_keeps_it() {
     );
     assert_eq!(again.body, r.body);
     assert_eq!(again.header("Idempotent-Replayed"), Some("true"));
+    // The replay's log line still has the code, from the stored body.
+    assert_eq!(again.header("Kofra-Problem"), Some("bucket_already_exists"));
 }
 
 #[test]
