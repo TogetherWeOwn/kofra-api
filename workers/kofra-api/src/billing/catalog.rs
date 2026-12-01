@@ -110,7 +110,7 @@ impl Product {
         };
         if !(1..=(1 << 53) - 1).contains(&tb)
             || self.minimum_monthly_cents.is_some()
-            || self.founders_cap.is_some() != self.founders_discount_pct.is_some()
+            || (self.founders_cap.is_none() && self.founders_discount_pct.is_some())
             || self.founders_cap == Some(0)
             || self
                 .founders_discount_pct
@@ -142,7 +142,7 @@ impl Product {
         );
         let plan = self.quote(term);
         plan.cents > 0
-            && (self.founders_cap.is_none() || plan.cents < list)
+            && (self.founders_discount_pct.is_none() || plan.cents < list)
             && plan
                 .first_term
                 .is_none_or(|first| first.cents > 0 && first.cents < plan.cents)
@@ -261,6 +261,24 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn founders_cap_can_use_a_fixed_rate_without_a_discount() {
+        let product: Product = serde_json::from_value(serde_json::json!({
+            "id": "founders",
+            "label": "Test Founders block",
+            "monthly_cents": 5700,
+            "capacity_tb": 10,
+            "FOUNDERS_LIMIT": 4,
+            "terms": [{"months": 12}]
+        }))
+        .unwrap();
+        assert!(product.valid());
+        let plan = product.quote(&product.terms[0]);
+        assert_eq!(plan.cents, 68_400);
+        assert_eq!(plan.founder_group(), Some("founders"));
+        assert_eq!(plan.founders_cap, Some(4));
+    }
 
     #[test]
     fn three_year_discount_compounds_and_renews_at_the_term_price() {

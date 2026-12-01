@@ -54,8 +54,8 @@ export function approvedCatalog(value) {
 		)
 			throw new Error('Invalid plan in KOFRA_BILLING_CATALOG');
 		if (
-			(plan.FOUNDERS_LIMIT === undefined) !== (plan.FOUNDERS_DISCOUNT_PCT === undefined) ||
-			(plan.FOUNDERS_DISCOUNT_PCT !== undefined && discountBps(plan.FOUNDERS_DISCOUNT_PCT) === 0)
+			plan.FOUNDERS_DISCOUNT_PCT !== undefined &&
+			(plan.FOUNDERS_LIMIT === undefined || discountBps(plan.FOUNDERS_DISCOUNT_PCT) === 0)
 		)
 			throw new Error('Founders pricing requires a cap and a positive discount.');
 		if (ids.has(plan.id)) throw new Error('Duplicate plan in KOFRA_BILLING_CATALOG');
@@ -100,7 +100,7 @@ export function approvedCatalog(value) {
 				renewal <= 0 ||
 				firstPrice <= 0 ||
 				(term.first_term && firstPrice === renewal) ||
-				(plan.FOUNDERS_LIMIT && renewal === termPrice)
+				(plan.FOUNDERS_DISCOUNT_PCT !== undefined && renewal === termPrice)
 			)
 				throw new Error('Discounted prices must be positive and reflect the discount.');
 		}
@@ -189,7 +189,7 @@ export function legalConfig(env) {
 		(max, multiline = false) =>
 		(text) =>
 			text.length > 0 &&
-			text.length <= max &&
+			Buffer.byteLength(text) <= max &&
 			[...text].every((character) => {
 				const code = character.codePointAt(0);
 				return (multiline && code === 10) || (code >= 32 && !(code >= 127 && code <= 159));
@@ -197,10 +197,23 @@ export function legalConfig(env) {
 	return {
 		SELLER_LEGAL_NAME: value('SELLER_LEGAL_NAME', textField(200)),
 		SELLER_ADDRESS: value('SELLER_ADDRESS', textField(500, true)),
-		SUPPORT_EMAIL: value(
-			'SUPPORT_EMAIL',
-			(text) => text.length <= 254 && /^[a-zA-Z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/u.test(text)
-		),
+		SUPPORT_EMAIL: value('SUPPORT_EMAIL', (text) => {
+			const [local, domain, extra] = text.split('@');
+			if (
+				text.length > 254 ||
+				!domain ||
+				extra !== undefined ||
+				local.length > 64 ||
+				!/^[A-Za-z0-9_+-]+(?:\.[A-Za-z0-9_+-]+)*$/u.test(local)
+			)
+				return false;
+			const labels = domain.split('.');
+			return (
+				labels.length >= 2 &&
+				/^[A-Za-z]{2,63}$/u.test(labels.at(-1)) &&
+				labels.every((label) => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/u.test(label))
+			);
+		}),
 		BACKUP_PURGE_DAYS: value('BACKUP_PURGE_DAYS', (text) => /^[1-9][0-9]{0,3}$/u.test(text))
 	};
 }
