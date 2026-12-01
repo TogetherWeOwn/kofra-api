@@ -1070,3 +1070,27 @@ fn every_write_takes_the_token_class_its_confirmation_allows() {
         }
     }
 }
+
+#[test]
+fn the_fixture_erase_lists_disabled_keys_but_not_revoked_ones() {
+    let (fake, _env) = plane();
+    let s = with(&fake);
+    let ids: Vec<String> = (0..3).map(|_| new_key(&s, "read")).collect();
+    {
+        let mut state = fake.state.borrow_mut();
+        let disabled = state.keys.iter_mut().find(|k| k.id == ids[1]).unwrap();
+        disabled.status = mgmt_types::wire::KeyStatus::Disabled;
+    }
+    let a = acting(TENANT, OWNER, None, CONSOLE);
+    block_on(s.revoke_key(a, &ids[2])).unwrap();
+    let shown: Vec<String> = block_on(s.keys(TENANT, None, 10))
+        .unwrap()
+        .items
+        .iter()
+        .map(|k| k.id.to_string())
+        .collect();
+    assert_eq!(shown, [ids[0].clone()]);
+    let all = block_on(s.unrevoked_key_ids(TENANT, None, 10)).unwrap();
+    assert_eq!(all.items, [ids[0].clone(), ids[1].clone()]);
+    assert_eq!(all.next, None);
+}

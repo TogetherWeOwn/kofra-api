@@ -101,6 +101,41 @@ workspaces cannot issue or widen upload keys and cannot start a checkout. An
 invite for a person is valid 1 hour to 30 days (default 7 days) and is never
 for that domain.
 
+`node tools/fixture-erase.mjs --api <origin> --email <fixture address>` erases
+a release smoke fixture right after its check, through `POST
+/operator/v1/fixtures/erase` (same token). It acts only on an address in
+`fixtures.kofra.invalid` (any other: `403 fixture_required`) whose workspaces
+have no other member (`409 fixture_workspace_shared`). The erase takes several
+requests, and the script makes them, waiting as each answer asks. The first
+stops the fixture in one transaction: it ends its sessions, revokes its API
+tokens and closes its workspaces, which then refuse every credential. It
+answers `202 draining` with `retry_after`, long enough for any request already
+under way and its storage write to finish, and the counts at that moment. A
+workspace made after the stop starts the drain again. After the drain, a
+fixture with a tenant needs the storage management plane (with the stub: `409
+fixture_storage_unreachable`), and a tenant with a bucket refuses the erase
+(`409 fixture_storage_not_empty`): this path never deletes stored data.
+Otherwise each access key storage has that is not revoked (disabled ones
+included), and each key the workspace's own audit log names (a disabled key, a
+rotation's source key, or one whose revoke stopped half-way; refused and
+dry-run requests are skipped), is recorded for revocation in the workspace's
+own log, then sent, at most 100 per request (`202 revoking` while more are
+left). Storage is listed again, and anything left refuses the erase. Then one
+transaction deletes the account with its links, second factors, passkeys and
+security events; its invites and captured mail; and each workspace with its
+membership, API tokens, audit rows, idempotency records, deletion request,
+provisioning clock and rate-limit rows. Every transaction starts with a guard:
+if the fixture changed after the lookup (its address, its workspaces or their
+tenants, another member) or a workspace has billing records, it rolls back
+(`409 fixture_not_erasable`), and a repeat looks the fixture up again. The
+answer gives each table's rows naming the fixture before and after; the script
+succeeds only on `200` with every after count, key and bucket at zero. The
+stop, the erase and each refusal write an audit row (workspace `_operator`, no
+address); the operator's invite and erase records stay. Not erased: throttle
+rows, which name no one and expire within a day, and the empty storage tenant,
+until the storage plane serves tenant deletion. Customer deletion stays a
+request (`account.delete`).
+
 Deploying: give the Worker its own configuration with the database ID and
 the settings, apply `migrations/` with `wrangler d1 migrations apply`, and set
 each secret with `wrangler secret put` from standard input.

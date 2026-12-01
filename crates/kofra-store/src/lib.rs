@@ -14,6 +14,7 @@
 //!   [`api::SqlRate`] implement the API's `Directory`, `IdempotencyStore`,
 //!   `AuditStore` and `RateLimiter` (`kofra-api-core`).
 //! - [`purge`] holds the periodic clean-up of expired rows.
+//! - [`fixture`] erases one release smoke fixture (operator only).
 //!
 //! The schema is the repository's `migrations/`.
 //!
@@ -25,6 +26,7 @@
 
 pub mod account;
 pub mod api;
+pub mod fixture;
 pub mod operator;
 pub mod purge;
 mod row;

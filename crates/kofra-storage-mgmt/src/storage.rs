@@ -411,6 +411,30 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
         page(&p, shape::key)
     }
 
+    async fn unrevoked_key_ids(
+        &self,
+        tenant: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Page<String>, StorageError> {
+        let q = KeyQuery {
+            kind: Some(w::KeyKind::S3),
+            list: list(after, limit),
+        };
+        let p: w::Page<w::Key> = self
+            .answer(&Call::read(paths::with_query(
+                path(paths::keys(tenant))?,
+                &q.to_query(),
+            )))
+            .await?;
+        page(&p, |k| {
+            Ok(
+                (k.kind == w::KeyKind::S3 && k.status != w::KeyStatus::Revoked)
+                    .then(|| k.id.clone()),
+            )
+        })
+    }
+
     async fn key(&self, tenant: &str, id: &str) -> Result<t::AccessKey, StorageError> {
         let k = self.read_key(tenant, id).await?;
         shape::key(&k)?.ok_or(StorageError::KeyNotFound)

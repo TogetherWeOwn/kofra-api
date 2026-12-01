@@ -155,10 +155,10 @@ async function neutralText(response) {
 }
 
 /** An operator request, straight to the API's public entry point. */
-async function operatorCall(method, { body, token } = {}) {
+async function operatorCall(method, { body, token, path = '/operator/v1/invites' } = {}) {
 	let answer;
 	try {
-		answer = await call(method, '/operator/v1/invites', { body, token, base: OPERATOR_BASE });
+		answer = await call(method, path, { body, token, base: OPERATOR_BASE });
 	} catch (e) {
 		if (e instanceof assert.AssertionError) throw e;
 	}
@@ -408,6 +408,118 @@ test(
 			});
 			assert.equal(upload.status, 403);
 			assert.equal(upload.json.code, 'account_read_only');
+		});
+	}
+);
+
+test(
+	'the operator erases a smoke fixture and nothing that names it is left',
+	{ skip: !OPERATOR_TOKEN, timeout: 120_000 },
+	async (t) => {
+		const email = fixtureAt('erase');
+		const path = '/operator/v1/fixtures/erase';
+		const erase = (method, opts = {}) => operatorCall(method, { path, ...opts });
+		let me;
+
+		await t.test('a fixture with a workspace, a session and an API token', async () => {
+			const r = await operatorCall('POST', { token: OPERATOR_TOKEN, body: { smoke: true, email } });
+			assert.equal(r.status, 201, r.json?.code);
+			const invite = /invite=([A-Za-z0-9_-]{43})$/.exec(r.json.url)[1];
+			const body = { email, name: 'Release smoke', password: PW, invite };
+			assert.equal((await call('POST', '/account/v1/signup', { body })).status, 202);
+			const login = await call('POST', '/account/v1/login/password', {
+				body: { email, password: PW }
+			});
+			const session = login.json.session.token;
+			const ws = await call('POST', '/account/v1/workspaces', {
+				session,
+				body: { name: 'Release smoke' }
+			});
+			assert.equal(ws.status, 201);
+			me = (await call('POST', '/account/v1/session/resolve', { session })).json;
+			const cs = assertion(me.workspaces[0].id, me.user.id, me.session.id);
+			const tok = await call('POST', '/v1/tokens', {
+				token: cs,
+				body: { name: 'smoke', scopes: ['buckets:read'], expires_in_days: 1 }
+			});
+			assert.equal(tok.status, 201, tok.json?.code);
+		});
+
+		await t.test('only the operator can erase, and only a fixture', async () => {
+			const none = await erase('POST', { body: { email } });
+			assert.equal(none.status, 401);
+			const wrong = await erase('POST', { token: 'not-the-operator', body: { email } });
+			assert.equal(wrong.status, 401);
+			const cs = assertion(me.workspaces[0].id, me.user.id, me.session.id);
+			const session = await erase('POST', { token: cs, body: { email } });
+			assert.equal(session.status, 401, 'a console assertion is not the operator');
+			const console = await call('POST', '/operator/v1/fixtures/erase', {
+				token: OPERATOR_TOKEN,
+				body: { email }
+			});
+			assert.equal(console.status, 404, 'no operator interface on the console binding');
+			const get = await erase('GET', { token: OPERATOR_TOKEN });
+			assert.equal(get.status, 405);
+			const person = await erase('POST', {
+				token: OPERATOR_TOKEN,
+				body: { email: at('owner') }
+			});
+			assert.equal(person.status, 403);
+			assert.equal(person.json.error, 'fixture_required');
+		});
+
+		await t.test(
+			'the first request stops the fixture, the second after the drain erases',
+			async () => {
+				const first = await erase('POST', { token: OPERATOR_TOKEN, body: { email } });
+				assert.equal(first.status, 202, first.json?.error);
+				assert.equal(first.json.status, 'draining');
+				assert.ok(first.json.retry_after >= 30, 'longer than a request can run');
+				const stopped = Object.fromEntries(first.json.tables.map((x) => [x.table, x.before]));
+				assert.ok(stopped.account_sessions >= 1);
+				// Stopped: its session and its workspace refuse at once.
+				const cs = assertion(me.workspaces[0].id, me.user.id, me.session.id);
+				assert.equal((await call('GET', '/v1/account', { token: cs })).status, 401);
+				const early = await erase('POST', { token: OPERATOR_TOKEN, body: { email } });
+				assert.equal(early.status, 202, 'nothing is erased during the drain');
+				await new Promise((r) => setTimeout(r, first.json.retry_after * 1000 + 500));
+				const r = await erase('POST', { token: OPERATOR_TOKEN, body: { email } });
+				assert.equal(r.status, 200, r.json?.error);
+				assert.equal(r.headers.get('Cache-Control'), 'no-store');
+				assert.equal(r.json.complete, true);
+				assert.equal(r.json.user_id, me.user.id);
+				assert.deepEqual(r.json.workspaces, [me.workspaces[0].id]);
+				assert.equal(r.json.storage.buckets, 0);
+				assert.equal(r.json.storage.keys_left, 0);
+				const counts = Object.fromEntries(r.json.tables.map((x) => [x.table, x]));
+				for (const table of [
+					'account_users',
+					'account_invites',
+					'api_workspaces',
+					'api_members',
+					'api_tokens',
+					'api_audit'
+				])
+					assert.ok(counts[table].before >= 1, table);
+				for (const { table, after } of r.json.tables) assert.equal(after, 0, table);
+				const audit = await fetch(`${BASE}/__test/audit?target=${me.user.id}`);
+				const row = await audit.json();
+				assert.equal(row.workspace_id, '_operator');
+				assert.equal(row.credential_id, 'operator');
+				assert.equal(row.actor_id, null);
+				assert.equal(row.ip, null);
+				assert.equal(row.user_agent, null);
+			}
+		);
+
+		await t.test('the fixture is gone', async () => {
+			const login = await call('POST', '/account/v1/login/password', {
+				body: { email, password: PW }
+			});
+			assert.notEqual(login.status, 200);
+			const again = await erase('POST', { token: OPERATOR_TOKEN, body: { email } });
+			assert.equal(again.status, 404);
+			assert.equal(again.json.error, 'fixture_not_found');
 		});
 	}
 );

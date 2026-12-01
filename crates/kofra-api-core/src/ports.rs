@@ -590,6 +590,22 @@ pub trait Storage {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Page<t::AccessKey>, StorageError>;
+    /// The IDs of the tenant's S3 keys that are not revoked, disabled ones
+    /// included, in creation order: what the operator's release fixture
+    /// erase revokes ([`Self::keys`] lists active keys only). The default
+    /// is the IDs of [`Self::keys`], for a storage without disabled keys.
+    async fn unrevoked_key_ids(
+        &self,
+        tenant: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Page<String>, StorageError> {
+        let p = self.keys(tenant, after, limit).await?;
+        Ok(Page {
+            items: p.items.into_iter().map(|k| k.id.to_string()).collect(),
+            next: p.next,
+        })
+    }
     /// One access key.
     async fn key(&self, tenant: &str, id: &str) -> Result<t::AccessKey, StorageError>;
     /// Creates an access key; the answer holds the secret.
