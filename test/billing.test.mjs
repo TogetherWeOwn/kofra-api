@@ -83,8 +83,8 @@ test('billing uses the shared public support address while keeping the seller fa
 	);
 	assert.equal(sellerSettings({ SUPPORT_EMAIL: '' }, dir).SUPPORT_EMAIL, legal.SUPPORT_EMAIL);
 	assert.equal(
-		sellerSettings({ SUPPORT_EMAIL: 'help@example.test' }, dir).SUPPORT_EMAIL,
-		'help@example.test'
+		sellerSettings({ SUPPORT_EMAIL: 'help@example.com' }, dir).SUPPORT_EMAIL,
+		'help@example.com'
 	);
 	assert.throws(
 		() => billingConfig('staging', { ...legal, BILLING_ENABLED: 'true' }, dir),
