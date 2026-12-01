@@ -190,8 +190,11 @@ test('only the console receives the Web Analytics token', (t) => {
 	const secretUploads = commands()
 		.split('\n')
 		.filter((line) => line.includes('--secrets-file'));
-	assert.equal(secretUploads.length, 1);
-	assert.match(secretUploads[0], /console\/worker\/wrangler\.release\.json$/);
+	// The API's upload carries only its own secrets (the operator hash, `off`
+	// here); the console's, written last, only the analytics token.
+	assert.equal(secretUploads.length, 2);
+	assert.match(secretUploads[0], /api\/wrangler\.release\.json$/);
+	assert.match(secretUploads[1], /console\/worker\/wrangler\.release\.json$/);
 	assert.deepEqual(readUploadedSecrets(), { KOFRA_WEB_ANALYTICS_TOKEN: token });
 	assert.ok(!result.stdout.includes(token));
 	assert.ok(!result.stderr.includes(token));
