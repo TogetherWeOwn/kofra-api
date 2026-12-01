@@ -646,6 +646,37 @@ mod operator_request {
     }
 
     #[test]
+    fn a_workspace_made_after_the_stop_starts_the_drain_again() {
+        let (db, m) = setup();
+        let (usr, _) = account(&db, 2, &fixture_address());
+        assert_eq!(call(&db, &m, &fixture_address()).status, 202);
+        m.env.advance(fixture::DRAIN_MS);
+        let late = "ws_late00000000000000000000000";
+        db.exec(
+            "INSERT INTO api_workspaces (id, state, created_at) VALUES (?1, 'setting_up', ?2)",
+            &[t(late), Value::Int(T0)],
+        );
+        db.exec(
+            "INSERT INTO api_members (workspace_id, user_id, role, status, created_at) \
+             VALUES (?1, ?2, 'owner', 'active', ?3)",
+            &[t(late), t(&usr), Value::Int(T0)],
+        );
+        let r = call(&db, &m, &fixture_address());
+        assert_eq!(r.status, 202, "{}", r.body);
+        assert_eq!(
+            r.body["retry_after"],
+            json!(fixture::DRAIN_MS.div_ceil(1000))
+        );
+        let state = &db.rows("SELECT state FROM api_workspaces WHERE id = ?1", &[t(late)])[0];
+        assert_eq!(state.text("state").unwrap(), "closed");
+        assert_eq!(call(&db, &m, &fixture_address()).status, 202);
+        m.env.advance(fixture::DRAIN_MS);
+        let done = call(&db, &m, &fixture_address());
+        assert_eq!(done.status, 200, "{}", done.body);
+        assert_eq!(done.body["workspaces"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
     fn a_failed_revoke_is_tried_again() {
         let (db, m) = setup();
         let (usr, _) = account(&db, 2, &fixture_address());
@@ -679,8 +710,10 @@ mod operator_request {
         let (db, m) = setup();
         account(&db, 2, &fixture_address());
         m.storage.add_bucket(TENANT, "kept", 0, 0);
-        let before = whole(&db);
-        let r = erase(&db, &m, &fixture_address());
+        assert_eq!(call(&db, &m, &fixture_address()).status, 202);
+        m.env.advance(fixture::DRAIN_MS);
+        let stopped = whole(&db);
+        let r = call(&db, &m, &fixture_address());
         assert_eq!(r.status, 409);
         assert_eq!(r.body, json!({ "error": "fixture_storage_not_empty" }));
         let mut now = whole(&db);
@@ -689,7 +722,7 @@ mod operator_request {
                 *n -= 1;
             }
         }
-        assert_eq!(now, before);
+        assert_eq!(now, stopped);
         let page = block_on(m.storage.buckets(TENANT, None, 10)).unwrap();
         assert_eq!(page.items.len(), 1);
     }
@@ -765,16 +798,19 @@ mod operator_request {
     fn storage_that_cannot_answer_leaves_every_row() {
         let (db, m) = setup();
         account(&db, 2, &fixture_address());
+        // The first request reads no storage.
+        assert_eq!(call(&db, &m, &fixture_address()).status, 202);
+        m.env.advance(fixture::DRAIN_MS);
+        let stopped = whole(&db);
         m.storage
             .fail_next
             .set(Some(StorageError::Unavailable { retry_after: 1 }));
-        let before = whole(&db);
-        let r = erase(&db, &m, &fixture_address());
+        let r = call(&db, &m, &fixture_address());
         assert_eq!(r.status, 503);
         assert_eq!(r.body, json!({ "error": "service_unavailable" }));
-        assert_eq!(whole(&db), before);
+        assert_eq!(whole(&db), stopped);
         // The repeat, with storage back, erases.
-        assert_eq!(erase(&db, &m, &fixture_address()).status, 200);
+        assert_eq!(call(&db, &m, &fixture_address()).status, 200);
     }
 
     #[test]
@@ -852,6 +888,13 @@ fn a_revocation_recorded_by_an_earlier_attempt_is_found_again() {
     // still finds the key to finish.
     let again = block_on(fixture::pending_keys(&db, &f, &[])).unwrap();
     assert_eq!(again, first);
+    // An acknowledged revocation is not sent again.
+    block_on(fixture::revoked(&db, &ws, "key-1")).unwrap();
+    assert!(
+        block_on(fixture::pending_keys(&db, &f, &[]))
+            .unwrap()
+            .is_empty()
+    );
     // The erase removes the records with the workspace's log.
     block_on(fixture::reserve(&db, &f, 1, None)).unwrap();
     block_on(fixture::erase(&db, &f, &audit(None))).unwrap();

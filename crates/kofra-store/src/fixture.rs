@@ -57,6 +57,8 @@ pub struct Workspace {
     pub id: String,
     /// Its storage tenant, once provisioned.
     pub tenant_id: Option<String>,
+    /// Whether it is closed (a stopped fixture's workspaces are).
+    pub closed: bool,
 }
 
 /// A fixture found by its address, with the rows it owns.
@@ -258,7 +260,7 @@ pub async fn find<D: Db>(db: &D, email_key: &str) -> Result<Found, DbError> {
     let mut found = db
         .batch(&[
             Stmt::new(
-                "SELECT w.id, w.tenant_id, \
+                "SELECT w.id, w.tenant_id, w.state, \
                    (SELECT COUNT(*) FROM api_members o \
                      WHERE o.workspace_id = w.id AND o.user_id <> ?1) AS others \
                  FROM api_members m JOIN api_workspaces w ON w.id = m.workspace_id \
@@ -299,6 +301,7 @@ pub async fn find<D: Db>(db: &D, email_key: &str) -> Result<Found, DbError> {
         workspaces.push(Workspace {
             id: r.text("id")?,
             tenant_id: r.opt_text("tenant_id")?,
+            closed: r.text("state")? == "closed",
         });
     }
     let tokens = toks
@@ -445,7 +448,8 @@ pub async fn pending_keys<D: Db>(
     stmts.push(Stmt::new(
         format!(
             "SELECT DISTINCT workspace_id, target FROM api_audit \
-             WHERE workspace_id IN {} AND operation = ?2 AND target IS NOT NULL \
+             WHERE workspace_id IN {} AND operation = ?2 AND outcome = 'pending' \
+               AND target IS NOT NULL \
              ORDER BY workspace_id, target",
             each(1)
         ),
@@ -461,6 +465,18 @@ pub async fn pending_keys<D: Db>(
         .iter()
         .map(|r| Ok((r.text("workspace_id")?, r.text("target")?)))
         .collect()
+}
+
+/// Records that the revocation of `key` in `workspace` was acknowledged,
+/// so a repeat does not send it again.
+pub async fn revoked<D: Db>(db: &D, workspace: &str, key: &str) -> Result<(), DbError> {
+    db.run(&Stmt::new(
+        "UPDATE api_audit SET outcome = 'succeeded', status = 204 \
+         WHERE workspace_id = ?1 AND operation = ?2 AND target = ?3 AND outcome = 'pending'",
+        params![workspace, REVOKE_KEY, key],
+    ))
+    .await
+    .map(drop)
 }
 
 /// The erase behind the guard, in foreign-key order, then its audit row;
@@ -641,28 +657,35 @@ fn table_counts(
         .collect()
 }
 
+/// The most key revocations one request sends; the rest wait for a repeat.
+pub const REVOKES_PER_REQUEST: usize = 100;
+
 /// Answers `POST /operator/v1/fixtures/erase` with body `body`, for a
 /// caller already authenticated as the operator. `request_id` is the
-/// request's `req_...` ID. The erase takes two requests:
+/// request's `req_...` ID. The erase takes at least two requests:
 ///
 /// 1. The fixture is found by its address ([`find`]). Any other address is
-///    refused (`403 fixture_required`) before anything is read. A tenant
-///    with a bucket refuses the erase (`409 fixture_storage_not_empty`):
-///    this path never deletes stored data.
-/// 2. The first request stops the fixture ([`reserve`], with its mark) and
-///    answers `202` with `retry_after` and the counts so far.
-/// 3. A request made [`DRAIN_MS`] after that, when no request of the
-///    fixture can still be under way, stops it again, lists its storage,
-///    records and revokes its access keys ([`pending_keys`]), deletes its
-///    rows with the audit row ([`erase`]) and counts them again. Storage is
-///    listed once more: it should hold nothing.
+///    refused (`403 fixture_required`) before anything is read.
+/// 2. Until the fixture is stopped with every workspace closed, a request
+///    stops it ([`reserve`], with its mark) and answers `202 draining` with
+///    `retry_after`, before storage is read. So does a request that finds a
+///    workspace made since: the drain starts again.
+/// 3. During the drain ([`DRAIN_MS`] from the latest mark), `202 draining`.
+/// 4. After it, no request of the fixture can still be under way. A request
+///    stops it again, lists its storage (a bucket refuses the erase: this
+///    path never deletes stored data), records each key revocation in the
+///    workspace's own log and sends at most [`REVOKES_PER_REQUEST`] of
+///    them, each acknowledged one recorded (`202 revoking` while some are
+///    left). Then it lists storage once more; anything left answers `409
+///    fixture_erase_incomplete` and erases nothing. Last, [`erase`] deletes
+///    the rows with the audit row in one transaction, and they are counted
+///    again.
 ///
-/// `200` with each table's before and after count when every after count,
-/// key and bucket left is zero; otherwise `409 fixture_erase_incomplete`
-/// with the counts, recorded as failed. A guard that finds the fixture
-/// changed answers `409 fixture_not_erasable`; a repeat looks it up again.
-/// Every refusal after the body is read is recorded in the audit log too; a
-/// refusal that cannot be recorded is answered `503`.
+/// `200` with each table's count before and after when every after count is
+/// zero. A guard that finds the fixture changed answers `409
+/// fixture_not_erasable`; a repeat looks it up again. Every refusal after the
+/// body is read is recorded in the audit log too; a refusal that cannot be
+/// recorded is answered `503`.
 pub async fn run<D: Db, S: Storage, E: Env>(
     db: &D,
     storage: &S,
@@ -724,35 +747,29 @@ pub async fn run<D: Db, S: Storage, E: Env>(
     let (Ok(before), Ok(reserved)) = (counts(db, &f).await, reserved_at(db, &f).await) else {
         return unavailable();
     };
-    let found = match held(storage, &f).await {
-        Ok(h) if h.buckets > 0 => {
-            return refuse(Some(user), Refused(409, "fixture_storage_not_empty")).await;
-        }
-        Ok(h) => h,
-        Err(Some(r)) => return refuse(Some(user), r).await,
-        Err(None) => return unavailable(),
-    };
     let now = env.now_ms();
-    let draining = |at: u64| {
-        serde_json::json!({
-            "status": "draining",
-            "retry_after": (at + DRAIN_MS).saturating_sub(now).div_ceil(1000),
+    let workspaces = f.workspaces.iter().map(|w| &w.id).collect::<Vec<_>>();
+    let waiting = |status: &str, retry_after: u64| Reply {
+        status: 202,
+        body: serde_json::json!({
+            "status": status,
+            "retry_after": retry_after,
             "user_id": f.user_id,
-            "workspaces": f.workspaces.iter().map(|w| &w.id).collect::<Vec<_>>(),
+            "workspaces": workspaces,
             "tables": table_counts(&before, None),
-        })
+        }),
     };
+    let all_closed = f.workspaces.iter().all(|w| w.closed);
     match reserved {
-        // Stopped, and drained: the erase goes on.
-        Some(at) if now >= at + DRAIN_MS => {}
+        // Stopped with every workspace closed, and drained: go on.
+        Some(at) if all_closed && now >= at + DRAIN_MS => {}
         // Stopped; the drain is still running.
-        Some(at) => {
-            return Reply {
-                status: 202,
-                body: draining(at),
-            };
+        Some(at) if all_closed => {
+            return waiting("draining", (at + DRAIN_MS - now).div_ceil(1000));
         }
-        None => {
+        // Not stopped yet, or a workspace was made since: stop it now and
+        // start the drain from this mark.
+        _ => {
             let mark = row(
                 AUDIT_WORKSPACE,
                 RESERVE,
@@ -762,10 +779,7 @@ pub async fn run<D: Db, S: Storage, E: Env>(
                 None,
             );
             return match reserve(db, &f, now, Some(&mark)).await {
-                Ok(()) => Reply {
-                    status: 202,
-                    body: draining(now),
-                },
+                Ok(()) => waiting("draining", DRAIN_MS.div_ceil(1000)),
                 Err(DbError::Constraint(_)) => refuse(Some(user), not_erasable).await,
                 Err(_) => unavailable(),
             };
@@ -777,6 +791,14 @@ pub async fn run<D: Db, S: Storage, E: Env>(
         Err(DbError::Constraint(_)) => return refuse(Some(user), not_erasable).await,
         Err(_) => return unavailable(),
     }
+    let found = match held(storage, &f).await {
+        Ok(h) if h.buckets > 0 => {
+            return refuse(Some(user), Refused(409, "fixture_storage_not_empty")).await;
+        }
+        Ok(h) => h,
+        Err(Some(r)) => return refuse(Some(user), r).await,
+        Err(None) => return unavailable(),
+    };
     let rows: Vec<AuditRow> = found
         .keys
         .iter()
@@ -786,14 +808,27 @@ pub async fn run<D: Db, S: Storage, E: Env>(
         return unavailable();
     };
     let mut keys_revoked = 0;
-    for (ws, key) in &pending {
+    for (ws, key) in pending.iter().take(REVOKES_PER_REQUEST) {
         let Some(tenant) = tenants(&f).find(|(w, _)| w == ws).map(|(_, t)| t) else {
             continue;
         };
-        if !revoke(storage, tenant, user, key).await {
+        if !revoke(storage, tenant, user, key).await || revoked(db, ws, key).await.is_err() {
             return unavailable();
         }
         keys_revoked += 1;
+    }
+    if pending.len() > REVOKES_PER_REQUEST {
+        return waiting("revoking", 0);
+    }
+    // Nothing may be left before the rows go: after the drain, with every
+    // workspace closed, storage can no longer change.
+    let left = match held(storage, &f).await {
+        Ok(h) => h,
+        Err(_) => return unavailable(),
+    };
+    if left.buckets > 0 || !left.keys.is_empty() {
+        let incomplete = Refused(409, "fixture_erase_incomplete");
+        return refuse(Some(user), incomplete).await;
     }
     match erase(
         db,
@@ -813,26 +848,19 @@ pub async fn run<D: Db, S: Storage, E: Env>(
         Err(DbError::Constraint(_)) => return refuse(Some(user), not_erasable).await,
         Err(_) => return unavailable(),
     }
+    // The rows went in one transaction; a recount that cannot run is
+    // answered as such, and a repeat answers `404 fixture_not_found`.
     let Ok(after) = counts(db, &f).await else {
-        return unavailable();
+        return reply(503, "fixture_erased_recount_unavailable");
     };
-    // Nothing should be left: list once more, and revoke a key if one is.
-    let Ok(left) = held(storage, &f).await else {
-        return unavailable();
-    };
-    for (_, tenant, key) in &left.keys {
-        if revoke(storage, tenant, user, key).await {
-            keys_revoked += 1;
-        }
-    }
-    let complete = left.buckets == 0 && left.keys.is_empty() && after.iter().all(|(_, n)| *n == 0);
+    let complete = after.iter().all(|(_, n)| *n == 0);
     let mut body = serde_json::json!({
         "user_id": f.user_id,
-        "workspaces": f.workspaces.iter().map(|w| &w.id).collect::<Vec<_>>(),
+        "workspaces": workspaces,
         "storage": {
             "keys_revoked": keys_revoked,
-            "keys_left": left.keys.len(),
-            "buckets": left.buckets,
+            "keys_left": 0,
+            "buckets": 0,
             "tenants_retained": tenants(&f).count(),
         },
         "tables": table_counts(&before, Some(&after)),

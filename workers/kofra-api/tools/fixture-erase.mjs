@@ -65,18 +65,22 @@ async function send() {
 	}
 }
 
-let res = await send();
-let body = await res.json().catch(() => null);
-let request = res.headers.get('Kofra-Request-Id') ?? '-';
-if (res.status === 202 && body?.status === 'draining') {
-	for (const { table, before } of body.tables ?? [])
-		console.log(`${table.padEnd(26)} at stop ${String(before).padStart(4)}`);
-	const wait = Math.min(Math.max(Number(body.retry_after) || 0, 0), 120);
-	console.log(`fixture stopped (request ${request}); erasing in ${wait} s`);
-	await new Promise((r) => setTimeout(r, wait * 1000 + 500));
+// Waits out a drain or a revocation batch as the API asks, a bounded number
+// of times.
+let res;
+let body;
+let request = '-';
+for (let attempt = 0; attempt < 10; attempt++) {
 	res = await send();
 	body = await res.json().catch(() => null);
 	request = res.headers.get('Kofra-Request-Id') ?? '-';
+	if (res.status !== 202) break;
+	if (attempt === 0)
+		for (const { table, before } of body?.tables ?? [])
+			console.log(`${table.padEnd(26)} at stop ${String(before).padStart(4)}`);
+	const wait = Math.min(Math.max(Number(body?.retry_after) || 0, 0), 120);
+	console.log(`${body?.status ?? 'waiting'} (request ${request}); next request in ${wait} s`);
+	await new Promise((r) => setTimeout(r, wait * 1000 + 500));
 }
 if (!body?.tables || res.status === 202) {
 	console.error(
@@ -86,9 +90,17 @@ if (!body?.tables || res.status === 202) {
 }
 for (const { table, before, after } of body.tables)
 	console.log(`${table.padEnd(26)} before ${String(before).padStart(4)}  after ${after}`);
-const s = body.storage;
+const s = body.storage ?? {};
 console.log(
 	`storage: ${s.keys_revoked} key(s) revoked, ${s.keys_left} key(s) and ${s.buckets} bucket(s) left, ${s.tenants_retained} empty tenant(s) kept`
 );
-console.log(`HTTP ${res.status}, complete ${body.complete} (request ${request})`);
-process.exit(res.status === 200 && body.complete === true ? 0 : 1);
+// Success is checked on the counts themselves, not only on the status.
+const clean =
+	res.status === 200 &&
+	body.complete === true &&
+	body.tables.length > 0 &&
+	body.tables.every(({ after }) => after === 0) &&
+	s.keys_left === 0 &&
+	s.buckets === 0;
+console.log(`HTTP ${res.status}, complete ${body.complete}, clean ${clean} (request ${request})`);
+process.exit(clean ? 0 : 1);

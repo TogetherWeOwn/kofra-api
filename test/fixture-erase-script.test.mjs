@@ -154,19 +154,30 @@ test('a stopped fixture is erased after the drain the API asks for', async () =>
 			const r = await run(['--api', api, '--email', FIXTURE], { KOFRA_OPERATOR_TOKEN: TOKEN });
 			assert.equal(r.code, 0, r.stderr);
 			assert.match(r.stdout, /account_sessions\s+at stop\s+1/);
-			assert.match(r.stdout, /erasing in 1 s/);
+			assert.match(r.stdout, /draining .*next request in 1 s/);
 			assert.equal(seen.length, 2);
 		}
 	);
 });
 
-test('a fixture still draining after the wait fails the run', async () => {
+test('a fixture still waiting after the bounded attempts fails the run', async () => {
 	await withApi(
 		() => [202, { status: 'draining', retry_after: 0, tables: [] }],
 		async (api, seen) => {
 			const r = await run(['--api', api, '--email', FIXTURE], { KOFRA_OPERATOR_TOKEN: TOKEN });
 			assert.equal(r.code, 1);
-			assert.equal(seen.length, 2);
+			assert.equal(seen.length, 10);
+		}
+	);
+});
+
+test('a 200 that still shows a row fails the run', async () => {
+	await withApi(
+		() => [200, { ...erased(1), complete: true }],
+		async (api) => {
+			const r = await run(['--api', api, '--email', FIXTURE], { KOFRA_OPERATOR_TOKEN: TOKEN });
+			assert.equal(r.code, 1);
+			assert.match(r.stdout, /clean false/);
 		}
 	);
 });
