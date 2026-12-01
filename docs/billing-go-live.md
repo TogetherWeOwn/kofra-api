@@ -86,13 +86,15 @@ isolated test account.
    terms, and complete hosted Checkout. Check the signed webhook, paid capacity,
    the Customer Portal and a declined payment. Exercise PAYG first-payment admission,
    full-day meter reconciliation and tax-inclusive and exclusive invoices.
-   Before allowing purchases, inventory existing Kofra customers with subscriptions and open
-   Checkout sessions for the affected prices. Record counts in the release evidence. If any
-   exist, set and read back the approved invoice footer on those customers through the same
-   protected release gate. Expire any open sessions whose customer footer cannot be verified.
-   Verify the first finalized test-mode invoice and any existing test subscription's renewal
-   invoice. Save previous Stripe settings for rollback. Rolling back the Worker does not revert
-   Stripe product descriptors or customer invoice footers.
+   Before allowing purchases, pause new Checkout links and record the Stripe cutover start.
+   Inventory Kofra subscriptions and open sessions for the affected prices. Save the previous
+   product descriptors and customer footers privately before the first Stripe write. Through
+   the protected release gate, set and read back the approved customer footer. Expire open
+   sessions whose customer footer cannot be verified. Account for all sessions that completed
+   and all invoices finalized during the cutover, including renewal invoices. Check the first
+   finalized test-mode invoice, resolve any mismatch through the reviewed billing correction
+   path, and record the final inventory and cutover end before resuming purchases. Restore the
+   recorded Stripe settings separately if rolling back the Worker requires undoing those changes.
 3. Verify that a failed payment retries for 14 days. Confirm read-only access on day
    14, subscription end on day 44, warnings on days 67 and 73, and scoped erasure on
    day 74. Verify that recovery restores writes and cancels pending deletion. The
