@@ -582,6 +582,97 @@ mod operator_request {
     }
 
     #[test]
+    fn an_invite_whose_sign_up_never_happened_is_erased() {
+        let (db, m) = setup();
+        // A person's invite for another address stays.
+        account(&db, 1, &person_address());
+        for (n, key) in [(1, fixture_address()), (2, fixture_address())] {
+            db.exec(
+                "INSERT INTO account_invites (id, token_hash, email_key, created_at, expires_at) \
+                 VALUES (?1, ?2, ?3, 1, 2)",
+                &[
+                    t(&format!("inv_smoke_{n}")),
+                    Value::Blob(vec![40 + n; 32]),
+                    t(&key),
+                ],
+            );
+        }
+        let before = whole(&db);
+        let r = call(&db, &m, &fixture_address());
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(r.body["complete"], json!(true));
+        assert_eq!(
+            r.body["tables"],
+            json!([{ "table": "account_invites", "before": 2, "after": 0 }])
+        );
+        let mut now = whole(&db);
+        for (table, n) in &mut now {
+            match table.as_str() {
+                "account_invites" => *n += 2,
+                "api_audit" => *n -= 1,
+                _ => {}
+            }
+        }
+        assert_eq!(now, before, "only the fixture's invites went");
+        assert_eq!(audit_codes(&db), vec![("succeeded".to_owned(), None)]);
+        // Nothing is left: a repeat is not found.
+        assert_eq!(call(&db, &m, &fixture_address()).status, 404);
+    }
+
+    #[test]
+    fn an_invite_is_kept_and_the_refusal_recorded_once_its_account_exists() {
+        // The account was made after the request's lookup found none: the
+        // transaction sees it, keeps the invite and records a refusal.
+        let db = SqliteDb::new();
+        account(&db, 2, &fixture_address());
+        let a = audit(None);
+        let r = block_on(fixture::erase_invites(&db, &fixture_address(), &a)).unwrap();
+        assert_eq!(r, fixture::InviteErase::AccountExists { invites: 1 });
+        let row = &db.rows(
+            "SELECT outcome, status, code FROM api_audit WHERE id = ?1",
+            &[t(&a.id)],
+        )[0];
+        assert_eq!(row.text("outcome").unwrap(), "refused");
+        assert_eq!(row.u64("status").unwrap(), 409);
+        assert_eq!(row.text("code").unwrap(), "fixture_changed");
+        let left = db.rows(
+            "SELECT COUNT(*) AS n FROM account_invites WHERE email_key = ?1",
+            &[t(&fixture_address())],
+        )[0]
+        .u64("n")
+        .unwrap();
+        assert_eq!(left, 1);
+        assert!(block_on(fixture::erase_invites(&db, &person_address(), &a)).is_err());
+    }
+
+    #[test]
+    fn a_second_overlapping_invite_erase_finds_nothing() {
+        let db = SqliteDb::new();
+        db.exec(
+            "INSERT INTO account_invites (id, token_hash, email_key, created_at, expires_at) \
+             VALUES ('inv_smoke_1', ?1, ?2, 1, 2)",
+            &[Value::Blob(vec![41; 32]), t(&fixture_address())],
+        );
+        let mut a = audit(None);
+        let first = block_on(fixture::erase_invites(&db, &fixture_address(), &a)).unwrap();
+        assert_eq!(
+            first,
+            fixture::InviteErase::Erased {
+                before: 1,
+                after: 0
+            }
+        );
+        a.id = "aud_second".into();
+        let second = block_on(fixture::erase_invites(&db, &fixture_address(), &a)).unwrap();
+        assert_eq!(second, fixture::InviteErase::None);
+        // Only the first wrote an audit row.
+        let n = db.rows("SELECT COUNT(*) AS n FROM api_audit", &[])[0]
+            .u64("n")
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
     fn the_answer_counts_every_table_before_and_after() {
         let (db, m) = setup();
         let (usr, ws) = account(&db, 2, &fixture_address());

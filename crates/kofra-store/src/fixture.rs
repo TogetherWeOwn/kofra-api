@@ -592,6 +592,106 @@ pub async fn erase<D: Db>(db: &D, f: &Fixture, audit: &AuditRow) -> Result<(), D
     db.batch(&statements(f, audit)).await.map(|_| ())
 }
 
+/// What [`erase_invites`] found, in one transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InviteErase {
+    /// No invite for the address.
+    None,
+    /// An account exists for the address now: nothing was deleted, and the
+    /// audit row records the refusal (`409`). A repeat erases the account.
+    AccountExists {
+        /// Invites for the address.
+        invites: u64,
+    },
+    /// The invites were deleted, and the audit row records it (`200`).
+    Erased {
+        /// Invites before.
+        before: u64,
+        /// Invites after.
+        after: u64,
+    },
+}
+
+/// Deletes the invites for a fixture address that has no account. One
+/// transaction counts them, writes the audit row (`audit.id` and
+/// `audit.request_id`, classified from the same state: `succeeded` 200, or
+/// `refused` 409 `fixture_changed` when an account exists), deletes them
+/// unless an account exists, and counts again.
+pub async fn erase_invites<D: Db>(
+    db: &D,
+    email_key: &str,
+    audit: &AuditRow,
+) -> Result<InviteErase, DbError> {
+    if !kofra_account::email::is_fixture(email_key) {
+        return Err(DbError::Other);
+    }
+    let exists_user = "EXISTS (SELECT 1 FROM account_users WHERE email_key = ?1)";
+    let count = "SELECT COUNT(*) AS n FROM account_invites WHERE email_key = ?1";
+    // One read first, for the usual answer (no invite): `account_invites`
+    // has no index on `email_key` until the next migration release, so the
+    // transaction below reads the table four times and runs only when there
+    // is something to erase. The transaction still decides on its own state.
+    let any = db
+        .run(&Stmt::new(
+            "SELECT EXISTS (SELECT 1 FROM account_invites WHERE email_key = ?1) AS any",
+            params![email_key],
+        ))
+        .await?;
+    if !any.rows.first().ok_or(DbError::Other)?.bool("any")? {
+        return Ok(InviteErase::None);
+    }
+    let done = db
+        .batch(&[
+            Stmt::new(
+                format!("SELECT ({count}) AS n, {exists_user} AS account"),
+                params![email_key],
+            ),
+            // The audit row first, only when there is an invite, classified
+            // from the state this transaction sees.
+            Stmt::new(
+                format!(
+                    "INSERT INTO api_audit (id, workspace_id, created_at, actor_type, actor_id, \
+                       credential_id, operation, target, dry_run, outcome, status, code, \
+                       request_id, ip, user_agent) \
+                     SELECT ?2, ?3, ?4, 'token', NULL, ?5, ?6, NULL, 0, \
+                       CASE WHEN {exists_user} THEN 'refused' ELSE 'succeeded' END, \
+                       CASE WHEN {exists_user} THEN 409 ELSE 200 END, \
+                       CASE WHEN {exists_user} THEN 'fixture_changed' ELSE NULL END, \
+                       ?7, NULL, NULL \
+                     WHERE EXISTS (SELECT 1 FROM account_invites WHERE email_key = ?1)"
+                ),
+                params![
+                    email_key,
+                    &audit.id,
+                    AUDIT_WORKSPACE,
+                    audit.at_ms,
+                    AUDIT_CREDENTIAL,
+                    OPERATION,
+                    &audit.request_id
+                ],
+            ),
+            Stmt::new(
+                format!("DELETE FROM account_invites WHERE email_key = ?1 AND NOT {exists_user}"),
+                params![email_key],
+            ),
+            Stmt::new(count, params![email_key]),
+        ])
+        .await?;
+    let (Some(first), Some(last)) = (done.first(), done.last()) else {
+        return Err(DbError::Other);
+    };
+    let first = first.rows.first().ok_or(DbError::Other)?;
+    let before = first.u64("n")?;
+    let after = last.rows.first().ok_or(DbError::Other)?.u64("n")?;
+    Ok(if before == 0 {
+        InviteErase::None
+    } else if first.bool("account")? {
+        InviteErase::AccountExists { invites: before }
+    } else {
+        InviteErase::Erased { before, after }
+    })
+}
+
 /// Records a refusal or a failure.
 pub async fn record<D: Db>(db: &D, audit: &AuditRow) -> Result<(), DbError> {
     db.run(&audit_stmt(audit)).await.map(|_| ())
@@ -817,7 +917,39 @@ pub async fn run<D: Db, S: Storage, E: Env>(
     let f = match find(db, &address.key).await {
         Ok(Found::Fixture(f)) => f,
         Ok(Found::NotFixture) => return refuse(None, Refused(403, "fixture_required")).await,
-        Ok(Found::Missing) => return refuse(None, Refused(404, "fixture_not_found")).await,
+        // No account: an invite minted for the address may still be there (a
+        // sign-up that never happened). It goes, with the audit row.
+        Ok(Found::Missing) => {
+            let audit = row(
+                AUDIT_WORKSPACE,
+                OPERATION,
+                None,
+                "succeeded",
+                Some(200),
+                None,
+            );
+            return match erase_invites(db, &address.key, &audit).await {
+                Ok(InviteErase::Erased { before, after }) => Reply {
+                    status: 200,
+                    body: serde_json::json!({
+                        "user_id": null,
+                        "workspaces": [],
+                        "storage": {
+                            "keys_revoked": 0,
+                            "keys_left": 0,
+                            "buckets": 0,
+                            "tenants_retained": 0,
+                        },
+                        "tables": [{ "table": "account_invites", "before": before, "after": after }],
+                        "complete": after == 0,
+                    }),
+                },
+                // Recorded in the same transaction; a repeat erases the account.
+                Ok(InviteErase::AccountExists { .. }) => reply(409, "fixture_changed"),
+                Ok(InviteErase::None) => refuse(None, Refused(404, "fixture_not_found")).await,
+                Err(_) => reply(503, "service_unavailable"),
+            };
+        }
         Ok(Found::Shared) => {
             return refuse(None, Refused(409, "fixture_workspace_shared")).await;
         }
