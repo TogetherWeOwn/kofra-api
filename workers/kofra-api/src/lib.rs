@@ -393,6 +393,8 @@ where
     }
 }
 
+/// Every answer names its operation for the log line `entry.mjs` writes
+/// ([`route::OPERATION_HEADER`]).
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let ingress = if is_console(&env) {
@@ -402,6 +404,20 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     };
     let path = req.url()?.path().to_owned();
     let target = route::target(ingress, &path);
+    let operation = route::operation(target, &req.inner().method().to_ascii_uppercase(), &path);
+    let mut resp = answer(req, env, ctx, ingress, target).await?;
+    // Only the log line misses it if this fails; the answer stands.
+    let _ = resp.headers_mut().set(route::OPERATION_HEADER, operation);
+    Ok(resp)
+}
+
+async fn answer(
+    req: Request,
+    env: Env,
+    ctx: Context,
+    ingress: Ingress,
+    target: Target,
+) -> Result<Response> {
     if target == Target::NotFound || (target == Target::Billing && !billing::enabled(&env)) {
         return problem("not_found", None);
     }

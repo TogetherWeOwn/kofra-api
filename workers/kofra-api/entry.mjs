@@ -10,6 +10,7 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import Api from './build/index.js';
 import { collect, serveCostReport } from './cost-telemetry/runtime.mjs';
+import { served } from './request-log.mjs';
 
 const MARK = 'KOFRA_CONSOLE_INGRESS';
 function consoleIngress() {}
@@ -17,15 +18,17 @@ function consoleIngress() {}
 export default class extends WorkerEntrypoint {
 	fetch(request) {
 		const { KOFRA_ENV: stage, PUBLIC_API_HOST: host } = this.env;
-		// Wrangler leaves an existing custom domain attached when a deploy
-		// omits it. The release can still close HTTP ingress in one deployment.
-		if (
-			(stage === 'production' || stage === 'staging') &&
-			(!host || new URL(request.url).hostname !== host)
-		) {
-			return new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store' } });
-		}
-		return new Api(this.ctx, this.env).fetch(request);
+		return served(request, 'public', () => {
+			// Wrangler leaves an existing custom domain attached when a deploy
+			// omits it. The release can still close HTTP ingress in one deployment.
+			if (
+				(stage === 'production' || stage === 'staging') &&
+				(!host || new URL(request.url).hostname !== host)
+			) {
+				return new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store' } });
+			}
+			return new Api(this.ctx, this.env).fetch(request);
+		});
 	}
 
 	async scheduled(event) {
@@ -50,7 +53,7 @@ export class Console extends WorkerEntrypoint {
 		// Constructed through the build's class wrapper, so a module that
 		// must be re-instantiated after a fatal error is, as for the default
 		// entry point.
-		return new Api(this.ctx, env).fetch(request);
+		return served(request, 'console', () => new Api(this.ctx, env).fetch(request));
 	}
 }
 
