@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
 	provision,
 	provisioningPlan,
@@ -52,6 +57,26 @@ test('requires a separate HTTPS origin for the Stripe webhook', () => {
 		() => webhookEndpoint({ STRIPE_WEBHOOK_ORIGIN: `${origin}/billing` }),
 		/STRIPE_WEBHOOK_ORIGIN/
 	);
+});
+
+test('the seller bundle cannot override the reviewed Stripe tax code or catalog', (t) => {
+	const dir = mkdtempSync(join(tmpdir(), 'kofra-stripe-plan-'));
+	t.after(() => rmSync(dir, { recursive: true }));
+	writeFileSync(
+		join(dir, 'seller-defaults.json'),
+		JSON.stringify({
+			SELLER_LEGAL_NAME: env.SELLER_LEGAL_NAME,
+			STRIPE_PRODUCT_TAX_CODE: 'txcd_99999999',
+			KOFRA_BILLING_CATALOG: 'invalid'
+		})
+	);
+	const cli = fileURLToPath(new URL('../tools/release/stripe-provision.mjs', import.meta.url));
+	const result = spawnSync(process.execPath, [cli, '--plan'], {
+		encoding: 'utf8',
+		env: { ...env, KOFRA_SELLER_CONFIG_DIR: dir }
+	});
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(JSON.parse(result.stdout), provisioningPlan(env));
 });
 
 test('converts configured rates into the quantities and intervals used by Checkout', () => {

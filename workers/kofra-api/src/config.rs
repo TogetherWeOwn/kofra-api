@@ -59,7 +59,8 @@ pub(crate) fn valid_support_email(value: &str) -> bool {
     let Some((_, top)) = domain.rsplit_once('.') else {
         return false;
     };
-    local.len() <= 64
+    value.len() <= 254
+        && local.len() <= 64
         && local.split('.').all(|part| {
             !part.is_empty()
                 && part
@@ -378,16 +379,13 @@ impl Settings {
                     .ok_or(BadSetting("SELLER_LEGAL_NAME"))?;
                 let email = email
                     .as_deref()
-                    .filter(|value| value.len() <= 254 && valid_support_email(value))
+                    .filter(|value| valid_support_email(value))
                     .ok_or(BadSetting("SUPPORT_EMAIL"))?;
                 Some(format!("Kofra is operated by {name} · {email}"))
             }
         };
         let reply_to = get("MAIL_REPLY_TO").or(support_email);
-        if reply_to
-            .as_deref()
-            .is_some_and(|v| !v.contains('@') || v.contains(['<', '>', ',', ' ']))
-        {
+        if reply_to.as_deref().is_some_and(|v| !valid_support_email(v)) {
             return Err(BadSetting("MAIL_REPLY_TO"));
         }
         let breach_check = match get("BREACH_CHECK").as_deref() {
@@ -531,6 +529,28 @@ mod tests {
         assert_eq!(s.api().console_key, Some([0x22; 32]));
         // Debug never shows a key.
         assert!(!format!("{s:?}").contains("11111111"));
+    }
+
+    #[test]
+    fn reply_to_requires_one_bounded_mailbox() {
+        let mut settings = base();
+        assert_eq!(
+            parse(&settings).unwrap().mail.reply_to,
+            settings.get("SUPPORT_EMAIL").cloned()
+        );
+        for invalid in [
+            "user@@example.com",
+            "user\n@example.com",
+            "user@example.com,other@example.com",
+        ] {
+            settings.insert("MAIL_REPLY_TO", invalid.to_owned());
+            assert_eq!(parse(&settings).err(), Some(BadSetting("MAIL_REPLY_TO")));
+        }
+        settings.insert("MAIL_REPLY_TO", at("reply", "example.com"));
+        assert_eq!(
+            parse(&settings).unwrap().mail.reply_to,
+            settings.get("MAIL_REPLY_TO").cloned()
+        );
     }
 
     #[test]

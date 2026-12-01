@@ -25,6 +25,8 @@ test('private deployment settings use masked GitHub secret values', () => {
 		'MAIL_FROM',
 		'SELLER_ADDRESS',
 		'SELLER_JURISDICTION',
+		'PRIVACY_EMAIL',
+		'DMCA_AGENT',
 		'COST_TELEMETRY_SCOPE',
 		'COST_TELEMETRY_ANALYTICS_TOKEN',
 		'TOKEN_CANARY_CONFIG',
@@ -286,6 +288,19 @@ test('the release requires seller identity and supplies it to the API even with 
 	});
 	assert.equal(mismatchedName.result.status, 1);
 	assert.match(mismatchedName.result.stderr, /SELLER_LEGAL_NAME differs/);
+});
+
+test('protected seller and legal contact fields reject placeholders or malformed input', (t) => {
+	for (const [key, value] of [
+		['SELLER_ADDRESS', '[SELLER ADDRESS]'],
+		['SELLER_JURISDICTION', 'TBD'],
+		['PRIVACY_EMAIL', 'two@@example.com'],
+		['DMCA_AGENT', '{COMPANY_ADDRESS}']
+	]) {
+		const rejected = release(t, 'production', existingSchema, { [key]: value });
+		assert.equal(rejected.result.status, 1);
+		assert.match(rejected.result.stderr, new RegExp(key));
+	}
 });
 
 test('production snapshots an empty database before migrating and deploys private bindings', (t) => {

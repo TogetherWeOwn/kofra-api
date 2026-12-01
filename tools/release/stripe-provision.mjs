@@ -330,7 +330,10 @@ export function webhookEndpoint(env) {
 }
 
 async function main(args, env) {
-	const plan = () => provisioningPlan({ ...env, ...sellerDefaults(env.KOFRA_SELLER_CONFIG_DIR) });
+	const plan = () => {
+		const { SELLER_LEGAL_NAME } = sellerDefaults(env.KOFRA_SELLER_CONFIG_DIR);
+		return provisioningPlan({ ...env, SELLER_LEGAL_NAME });
+	};
 	if (args.length === 0 || (args.length === 1 && args[0] === '--plan')) {
 		process.stdout.write(`${JSON.stringify(plan(), null, 2)}\n`);
 		return;

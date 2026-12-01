@@ -40,6 +40,11 @@ signing secret in Stripe Workbench. Set `STRIPE_WEBHOOK_ID` and
 `STRIPE_WEBHOOK_SECRET` in the process and rerun with a fresh receipt path. The
 provisioner writes the receipt with owner-only permissions.
 
+If an existing product predates the descriptor, review its ID and current descriptor in the
+matching Stripe mode. Through the protected release gate, update only `statement_descriptor`
+on the existing product to the value shown by `--plan`. Rerun verification with the original
+receipt. Keep the existing product, price and subscription IDs.
+
 For any approved first-term discount, provision the product and price first.
 Create the coupon with the catalog's `coupon_id`, a duration of `once`, and
 eligibility limited to the exact product shown in the plan. Set the USD amount
@@ -81,6 +86,13 @@ isolated test account.
    terms, and complete hosted Checkout. Check the signed webhook, paid capacity,
    the Customer Portal and a declined payment. Exercise PAYG first-payment admission,
    full-day meter reconciliation and tax-inclusive and exclusive invoices.
+   Before allowing purchases, inventory existing Kofra customers with subscriptions and open
+   Checkout sessions for the affected prices. Record counts in the release evidence. If any
+   exist, set and read back the approved invoice footer on those customers through the same
+   protected release gate. Expire any open sessions whose customer footer cannot be verified.
+   Verify the first finalized test-mode invoice and any existing test subscription's renewal
+   invoice. Save previous Stripe settings for rollback. Rolling back the Worker does not revert
+   Stripe product descriptors or customer invoice footers.
 3. Verify that a failed payment retries for 14 days. Confirm read-only access on day
    14, subscription end on day 44, warnings on days 67 and 73, and scoped erasure on
    day 74. Verify that recovery restores writes and cancels pending deletion. The
@@ -96,6 +108,8 @@ isolated test account.
 - The Kofra Web release bundle supplies the legal name and support address. The protected
   release environment supplies `SELLER_ADDRESS` and `SELLER_JURISDICTION`. Stripe's public
   business profile supplies the branding and contact details for Stripe receipts.
+- The release validates `PRIVACY_EMAIL` and `DMCA_AGENT` from protected settings when supplied.
+  The legal site uses the corresponding values in its protected configuration.
 - For Stripe activation, the legal entity and business information Stripe requests
   for its country and business type. This includes the entity name, business address,
   entity type, tax or registration number where required, and website or description

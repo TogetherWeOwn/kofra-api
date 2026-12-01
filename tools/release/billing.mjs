@@ -197,39 +197,44 @@ function legalValue(env, name, valid) {
 	return text;
 }
 
+const sellerPlaceholder =
+	/[{}[\]<>]|\b(?:Kofra,?\s+(?:Inc\.?|LLC)|Your\s+Company|ACME|TBD|TODO\s+company|123\s+Main|lorem)\b/iu;
+
 const textField =
 	(max, multiline = false) =>
 	(text) =>
 		text.length > 0 &&
 		Buffer.byteLength(text) <= max &&
+		!sellerPlaceholder.test(text) &&
 		[...text].every((character) => {
 			const code = character.codePointAt(0);
 			return (multiline && code === 10) || (code >= 32 && !(code >= 127 && code <= 159));
 		});
 
+function emailField(text) {
+	const [local, domain, extra] = text.split('@');
+	if (
+		text.length > 254 ||
+		!domain ||
+		extra !== undefined ||
+		local.length > 64 ||
+		!/^[A-Za-z0-9_+-]+(?:\.[A-Za-z0-9_+-]+)*$/u.test(local)
+	)
+		return false;
+	const labels = domain.split('.');
+	return (
+		labels.length >= 2 &&
+		/^[A-Za-z]{2,63}$/u.test(labels.at(-1)) &&
+		labels.every((label) => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/u.test(label))
+	);
+}
+
 function sellerContact(env) {
-	const value = (name, valid) => legalValue(env, name, valid);
 	return {
-		SELLER_LEGAL_NAME: value('SELLER_LEGAL_NAME', textField(200)),
-		SELLER_ADDRESS: value('SELLER_ADDRESS', textField(500, true)),
-		SELLER_JURISDICTION: value('SELLER_JURISDICTION', textField(200)),
-		SUPPORT_EMAIL: value('SUPPORT_EMAIL', (text) => {
-			const [local, domain, extra] = text.split('@');
-			if (
-				text.length > 254 ||
-				!domain ||
-				extra !== undefined ||
-				local.length > 64 ||
-				!/^[A-Za-z0-9_+-]+(?:\.[A-Za-z0-9_+-]+)*$/u.test(local)
-			)
-				return false;
-			const labels = domain.split('.');
-			return (
-				labels.length >= 2 &&
-				/^[A-Za-z]{2,63}$/u.test(labels.at(-1)) &&
-				labels.every((label) => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/u.test(label))
-			);
-		})
+		SELLER_LEGAL_NAME: legalValue(env, 'SELLER_LEGAL_NAME', textField(200)),
+		SELLER_ADDRESS: legalValue(env, 'SELLER_ADDRESS', textField(500, true)),
+		SELLER_JURISDICTION: legalValue(env, 'SELLER_JURISDICTION', textField(200)),
+		SUPPORT_EMAIL: legalValue(env, 'SUPPORT_EMAIL', emailField)
 	};
 }
 
@@ -250,6 +255,8 @@ export function sellerDefaults(configDir = 'release-bundle/billing-policy') {
 }
 
 export function releaseSeller(env) {
+	if (env.PRIVACY_EMAIL) legalValue(env, 'PRIVACY_EMAIL', emailField);
+	if (env.DMCA_AGENT) legalValue(env, 'DMCA_AGENT', textField(900));
 	const source = sellerDefaults();
 	const seller = {
 		SELLER_LEGAL_NAME: source?.SELLER_LEGAL_NAME,
