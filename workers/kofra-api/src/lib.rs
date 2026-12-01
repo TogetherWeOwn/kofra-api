@@ -35,6 +35,7 @@ pub mod env;
 pub mod mail;
 pub mod route;
 pub mod storage;
+mod token_canary;
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -155,6 +156,24 @@ fn settings(env: &Env) -> std::result::Result<Settings, BadSetting> {
         let v = Reflect::get(env, &JsValue::from_str(name)).ok()?;
         v.as_string()
     })
+}
+
+fn token_canary_settings(env: &Env) -> Option<(&'static str, String)> {
+    if !env
+        .var("TOKEN_CANARY_ENABLED")
+        .is_ok_and(|v| v.to_string() == "true")
+    {
+        return None;
+    }
+    let host = match env.var("KOFRA_ENV").ok()?.to_string().as_str() {
+        "production" => "api.kofra.app",
+        "staging" => "api-staging.kofra.app",
+        _ => return None,
+    };
+    if env.var("PUBLIC_API_HOST").ok()?.to_string() != host {
+        return None;
+    }
+    Some((host, env.secret("TOKEN_CANARY_CONFIG").ok()?.to_string()))
 }
 
 /// The billing module can ask only for bindings in its own configuration.
@@ -513,5 +532,10 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
             .is_err()
     {
         worker::console_error!("cost telemetry: workspace samples unavailable");
+    }
+    if let Some((host, config)) = token_canary_settings(&env)
+        && let Some(storage) = storage_plane(&s, &env)
+    {
+        token_canary::scheduled(&api(&db, &s, storage, &env), host, &config).await;
     }
 }

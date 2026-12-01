@@ -165,6 +165,7 @@ jobs:
           CONSOLE_WORKER: ${{ secrets.CONSOLE_WORKER }}
           CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
           PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
+          TOKEN_CANARY_CONFIG: ${{ secrets.TOKEN_CANARY_CONFIG }}
           D1_DATABASE_NAME: ${{ secrets.D1_DATABASE_NAME }}
           D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
           S3_ENDPOINT: ${{ vars.S3_ENDPOINT }}
