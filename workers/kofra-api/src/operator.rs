@@ -13,6 +13,9 @@
 //!   once, gets no mail, cannot issue upload keys and is never billed.
 //!   Otherwise it is for a person's address and never for that domain. The
 //!   invite and its audit row ([`kofra_store::operator`]) are one write.
+//! - `POST /operator/v1/fixtures/erase` erases one release smoke fixture
+//!   and answers each table's row counts before and after
+//!   ([`crate::fixture_erase`]). The shell routes it before [`handle`].
 
 use std::rc::Rc;
 

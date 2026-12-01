@@ -32,6 +32,7 @@ pub mod config;
 mod cost_samples;
 pub mod d1;
 pub mod env;
+mod fixture_erase;
 pub mod mail;
 mod operator;
 pub mod route;
@@ -529,6 +530,16 @@ async fn answer(
             Some(result) => result,
             None => problem("service_unavailable", Some(5)),
         },
+        Target::Operator if p.path == fixture_erase::PATH => {
+            let Some(storage) = storage_plane(&s, &env) else {
+                worker::console_error!("config: no STORAGE_MGMT binding");
+                return problem("internal_error", None);
+            };
+            match with_deadline(fixture_erase::handle(&db, &storage, &p.method, &p.body)).await {
+                Some(result) => result,
+                None => problem("service_unavailable", Some(5)),
+            }
+        }
         Target::Operator => match with_deadline(operator::handle(&db, &s, p)).await {
             Some(result) => result,
             None => problem("service_unavailable", Some(5)),
