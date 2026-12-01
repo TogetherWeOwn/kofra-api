@@ -420,7 +420,7 @@ fn sign_up_with_an_invite_is_all_or_nothing() {
     s.db.conn
         .borrow()
         .execute_batch(include_str!(
-            "../../../migrations/pending/signup-legal/0001_signup_legal_version.sql"
+            "../../../migrations/pending/signup-legal/0008_signup_legal_version.sql"
         ))
         .unwrap();
     let version = Some("2026-01-01");

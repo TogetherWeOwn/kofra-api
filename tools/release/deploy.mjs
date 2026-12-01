@@ -56,18 +56,24 @@ const publicApiHosts = { production: 'api.kofra.app', staging: 'api-staging.kofr
 const mailAddress = /^[^\s<>,@]+@[^\s<>,@]+$/;
 const telemetryMigration = '0007_cost_telemetry.sql';
 const telemetryMigrations = resolve('migrations/pending/cost-telemetry');
+const signupLegalMigration = '0008_signup_legal_version.sql';
+const signupLegalMigrations = resolve('migrations/pending/signup-legal');
 const canaryGraceMs = 150_000;
 const smokeWorkspaceId = /^ws_[0-9abcdefghjkmnpqrstvwxyz]{26}$/;
 
 async function main() {
 	if (!production && target !== 'staging') throw new ReleaseError('Invalid deployment environment');
-	const schemaOnly = setting('TELEMETRY_SCHEMA', /^(?:true|false)?$/) === 'true';
+	const telemetrySchemaOnly = setting('TELEMETRY_SCHEMA', /^(?:true|false)?$/) === 'true';
+	const signupLegalSchemaOnly = setting('SIGNUP_LEGAL_SCHEMA', /^(?:true|false)?$/) === 'true';
+	const schemaOnly = telemetrySchemaOnly || signupLegalSchemaOnly;
+	if (signupLegalSchemaOnly && (!production || telemetrySchemaOnly))
+		throw new ReleaseError('The sign-up legal schema option requires its own production release');
 	const telemetryFlag = setting('COST_TELEMETRY_ENABLED', /^(?:true|false)?$/);
 	const telemetryEnabled = telemetryFlag === 'true';
 	const observabilityEnabled =
 		setting('WORKERS_OBSERVABILITY_ENABLED', /^(?:true|false)?$/) === 'true';
 	const observabilityOff = { enabled: false, redact_query_string: true };
-	if (schemaOnly && (!production || telemetryEnabled))
+	if (telemetrySchemaOnly && (!production || telemetryEnabled))
 		throw new ReleaseError('The telemetry schema release requires production with telemetry off');
 
 	const apiName = setting('API_WORKER', workerName);
@@ -233,11 +239,14 @@ async function main() {
 			observabilityEnabled && console.observability?.redact_query_string === true
 				? console.observability
 				: observabilityOff,
-		services: ['ACCOUNT', 'API'].map((binding) => ({
-			binding,
-			service: apiName,
-			entrypoint: 'Console'
-		})),
+		services: [
+			...['ACCOUNT', 'API'].map((binding) => ({
+				binding,
+				service: apiName,
+				entrypoint: 'Console'
+			})),
+			{ binding: 'LEGAL_SITE', service: production ? 'kofra-site' : 'kofra-site-staging' }
+		],
 		vars: {
 			CONSOLE_DATA: 'live',
 			BILLING: 'off',
@@ -322,7 +331,7 @@ async function main() {
 				'Existing production D1 requires a separate reviewed migration release'
 			);
 	} else if (production && (telemetryEnabled || schemaOnly)) {
-		throw new ReleaseError('The telemetry release requires the existing API schema');
+		throw new ReleaseError('The schema release requires the existing API schema');
 	} else {
 		if (production) {
 			const snapshot = run('Request D1 Time Travel snapshot', apiConfig, [
@@ -342,7 +351,7 @@ async function main() {
 		consoleLog('Verify D1 migrations');
 	}
 
-	if (schemaOnly || (telemetryEnabled && !production)) {
+	if (telemetrySchemaOnly || (telemetryEnabled && !production)) {
 		const files = readdirSync(telemetryMigrations).filter((file) => migrationName.test(file));
 		if (files.length !== 1 || files[0] !== telemetryMigration)
 			throw new ReleaseError('Unexpected cost telemetry migration files');
@@ -359,11 +368,51 @@ async function main() {
 			'--remote'
 		]);
 	}
-	if (telemetryEnabled || schemaOnly) {
+	if (telemetryEnabled || telemetrySchemaOnly) {
 		await verifyTelemetrySchema();
 		consoleLog('Verify cost telemetry schema');
 	}
+	if (!production || signupLegalSchemaOnly) {
+		const files = readdirSync(signupLegalMigrations).filter((file) => migrationName.test(file));
+		if (files.length !== 1 || files[0] !== signupLegalMigration)
+			throw new ReleaseError('Unexpected sign-up legal migration files');
+		const schemaConfig = resolve('release-bundle/api/wrangler.signup-legal-schema.json');
+		writeConfig(schemaConfig, {
+			name: apiName,
+			d1_databases: [{ ...database, migrations_dir: signupLegalMigrations }]
+		});
+		if (signupLegalSchemaOnly) {
+			const snapshot = run('Request sign-up schema Time Travel snapshot', apiConfig, [
+				'd1',
+				'time-travel',
+				'info',
+				'DB',
+				'--json'
+			]);
+			if (!JSON.parse(snapshot).bookmark)
+				throw new ReleaseError('D1 Time Travel bookmark is missing');
+		}
+		run('Apply sign-up legal migration', schemaConfig, [
+			'd1',
+			'migrations',
+			'apply',
+			'DB',
+			'--remote'
+		]);
+	}
+	const signupLegalReady =
+		(
+			await query(
+				"SELECT name FROM pragma_table_info('account_users') WHERE name = 'legal_version'"
+			)
+		).length === 1;
+	if ((!production || signupLegalSchemaOnly) && !signupLegalReady)
+		throw new ReleaseError('The sign-up legal migration is incomplete');
+	if (signupLegalReady) consoleLog('Verify sign-up legal schema');
 	if (schemaOnly) return;
+	const consoleWithLegal = JSON.parse(readFileSync(consoleConfig, 'utf8'));
+	consoleWithLegal.vars.SIGNUP_LEGAL_READY = signupLegalReady ? 'true' : 'false';
+	writeConfig(consoleConfig, consoleWithLegal);
 	const canaryKey = canary && `release-token-canary:${canary.run}`;
 	if (canary) {
 		const previous = await query(

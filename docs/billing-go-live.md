@@ -90,7 +90,7 @@ isolated test account.
 
 ## Human inputs
 
-- `SELLER_LEGAL_NAME`, `SELLER_ADDRESS` and `SUPPORT_EMAIL` for the published terms.
+- `SELLER_LEGAL_NAME`, `SELLER_ADDRESS` and `SELLER_JURISDICTION` for the seller. The copied web billing policy supplies the public support address unless `SUPPORT_EMAIL` is set.
 - For Stripe activation, the legal entity and business information Stripe requests
   for its country and business type. This includes the entity name, business address,
   entity type, tax or registration number where required, and website or description

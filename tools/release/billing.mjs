@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, copyFileSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { costPolicy, discountBps, termPrices, validateMargins } from './pricing.mjs';
 import { resolve } from 'node:path';
 
@@ -179,6 +179,16 @@ function approvedPolicy(env, configDir) {
 	return policy;
 }
 
+export function sellerSettings(env, configDir) {
+	const file = resolve(configDir, 'seller-defaults.json');
+	const defaults = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
+	const fields = ['SELLER_LEGAL_NAME', 'SELLER_ADDRESS', 'SELLER_JURISDICTION', 'SUPPORT_EMAIL'];
+	return {
+		...Object.fromEntries(fields.map((key) => [key, env[key]?.trim() || defaults[key]])),
+		BACKUP_PURGE_DAYS: env.BACKUP_PURGE_DAYS
+	};
+}
+
 export function legalConfig(env) {
 	const value = (name, valid) => {
 		const text = env[name]?.trim() ?? '';
@@ -232,7 +242,9 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 	const secrets = {};
 	if (!enabled) return { enabled, api, console, secrets };
 
-	Object.assign(secrets, legalConfig(env));
+	const seller = sellerSettings(env, configDir);
+	Object.assign(secrets, legalConfig(seller));
+	if (!seller.SELLER_JURISDICTION?.trim()) throw new Error('Billing requires SELLER_JURISDICTION.');
 	if (target !== 'staging') throw new Error('Billing is restricted to staging.');
 	if (!env.STORAGE_SERVICE) throw new Error('Billing requires STORAGE_SERVICE.');
 	if (meter) throw new Error('Meter delivery requires invoice hold and reconciliation.');

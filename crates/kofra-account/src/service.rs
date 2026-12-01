@@ -658,13 +658,9 @@ impl<P: Ports> Accounts<P> {
         if self.config.signup == SignupMode::Closed {
             return Err(Code::SignupClosed.into());
         }
+        let date_format = time::macros::format_description!("[year]-[month]-[day]");
         if legal_version.is_some_and(|version| {
-            let bytes = version.as_bytes();
-            bytes.len() != 10
-                || !bytes.iter().enumerate().all(|(index, byte)| match index {
-                    4 | 7 => *byte == b'-',
-                    _ => byte.is_ascii_digit(),
-                })
+            version.len() != 10 || time::Date::parse(version, date_format).is_err()
         }) {
             return Err(AccountError::new(Code::InvalidRequest)
                 .detail("The legal document version is not valid."));

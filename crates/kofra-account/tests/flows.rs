@@ -21,10 +21,9 @@ fn signup_records_the_legal_version_once() {
             })),
         )
     };
-    assert_eq!(
-        (signup("old").status, signup("2026-01-01").status),
-        (400, 202)
-    );
+    assert_eq!(signup("old").status, 400);
+    assert_eq!(signup("2026-02-31").status, 400);
+    assert_eq!(signup("2026-01-01").status, 202);
     assert_eq!(signup("2026-02-01").status, 202);
     let store = &h.ports().store;
     let user = pollster::block_on(store.user_by_email(&email))
