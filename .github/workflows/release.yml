@@ -205,3 +205,11 @@ jobs:
           if (login.protocol !== 'https:' || !login.hostname.endsWith('.cloudflareaccess.com')) process.exit(1);
           console.log('The staging console redirects unsigned requests to Access.');
           JS
+      - name: Check signed-in workspace usage
+        env:
+          CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
+          CONSOLE_SMOKE_EMAIL: ${{ secrets.CONSOLE_SMOKE_EMAIL }}
+          CONSOLE_SMOKE_PASSWORD: ${{ secrets.CONSOLE_SMOKE_PASSWORD }}
+          CONSOLE_SMOKE_ACCESS_ID: ${{ secrets.CONSOLE_SMOKE_ACCESS_ID }}
+          CONSOLE_SMOKE_ACCESS_SECRET: ${{ secrets.CONSOLE_SMOKE_ACCESS_SECRET }}
+        run: node tools/release/usage-smoke.mjs
