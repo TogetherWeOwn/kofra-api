@@ -40,6 +40,10 @@ const fixtureAt = (local) => `${local}-${RUN}${'@'}fixtures.kofra.invalid`;
 const OPERATOR_TOKEN =
 	process.env.KOFRA_E2E_OPERATOR_TOKEN ??
 	(EXTERNAL ? undefined : randomBytes(32).toString('base64url'));
+// Whether the Worker under test has the operator interface on: always for the
+// local runtime; for a deployed copy, as KOFRA_E2E_OPERATOR says (`on` or
+// `off`, default `on`), independent of whether this run holds the token.
+const OPERATOR_ON = !EXTERNAL || process.env.KOFRA_E2E_OPERATOR !== 'off';
 const keys = {
 	ACCOUNT_SECRET_KEY: randomBytes(32).toString('hex'),
 	ASSERTION_KEY: process.env.KOFRA_E2E_ASSERTION_KEY ?? randomBytes(32).toString('hex'),
@@ -256,9 +260,9 @@ test('the account interface does not exist on the public entry point', async () 
 
 test('the operator interface needs its token and exists only on the public entry point', async () => {
 	const path = '/public/operator/v1/invites';
-	// Without a configured token (a deployed copy with the interface off)
-	// every caller gets 404; with one, every caller without it gets 401.
-	const refused = OPERATOR_TOKEN ? 401 : 404;
+	// With the interface off every caller gets 404; with it on, every caller
+	// without the token gets 401.
+	const refused = OPERATOR_ON ? 401 : 404;
 	const none = await call('POST', path, { body: { smoke: true } });
 	assert.equal(none.status, refused);
 	assert.equal(none.headers.get('Cache-Control'), 'no-store');
@@ -273,7 +277,7 @@ test('the operator interface needs its token and exists only on the public entry
 		body: { smoke: true }
 	});
 	assert.equal(forged.status, refused);
-	if (OPERATOR_TOKEN) assert.equal(none.json.code, 'unauthenticated');
+	if (OPERATOR_ON) assert.equal(none.json.code, 'unauthenticated');
 	// The console binding has no operator interface at all.
 	const console = await call('POST', '/operator/v1/invites', {
 		token: OPERATOR_TOKEN ?? randomBytes(32).toString('base64url'),
@@ -284,7 +288,7 @@ test('the operator interface needs its token and exists only on the public entry
 
 test(
 	'an operator smoke invite signs up one verified, mail-less, zero-quota fixture',
-	{ skip: !OPERATOR_TOKEN },
+	{ skip: !OPERATOR_ON || !OPERATOR_TOKEN },
 	async (t) => {
 		const email = fixtureAt('smoke');
 		let invite;

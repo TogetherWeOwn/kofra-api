@@ -87,9 +87,22 @@ try {
 		signal: AbortSignal.timeout(20_000)
 	});
 	const body = await response.json().catch(() => ({}));
-	if (response.status !== 201 || typeof body.url !== 'string') {
+	if (response.status !== 201) {
 		const code = knownCodes.has(body.code) ? ` ${body.code}` : '';
 		throw new Error(`invite refused: HTTP ${response.status}${code}`);
+	}
+	// Only a well-formed answer is used, so nothing unexpected (a link or a
+	// token in another field) reaches the terminal.
+	const prefix = body.smoke === true ? 'inv_smoke_' : 'inv_';
+	if (
+		!new RegExp(`^${prefix}[0-9a-hjkmnp-tv-z]{26}$`).test(body.id) ||
+		body.smoke !== smoke ||
+		!Number.isSafeInteger(body.expires_at_ms) ||
+		typeof body.url !== 'string' ||
+		!/^https?:\/\/[^/?#@\s]+\/signup\?invite=[A-Za-z0-9_-]{43}$/.test(body.url) ||
+		(smoke && !/^smoke[A-Za-z0-9.+-]{0,57}@fixtures\.kofra\.invalid$/.test(body.email))
+	) {
+		throw new Error('invite refused: the answer was not a well-formed invite');
 	}
 	minted = body;
 } catch (e) {

@@ -56,7 +56,7 @@ test('a smoke invite is minted through the operator interface into an owner-only
 					? [
 							201,
 							{
-								id: 'inv_0000000000000000000000000a',
+								id: 'inv_smoke_0000000000000000000000000a',
 								email: fixture,
 								smoke: true,
 								url: LINK,
@@ -78,6 +78,38 @@ test('a smoke invite is minted through the operator interface into an owner-only
 				assert.ok(!r.stdout.includes(LINK), 'the link is not printed');
 				assert.ok(!r.stdout.includes(TOKEN) && !r.stderr.includes(TOKEN));
 				assert.match(r.stdout, /fixture smoke-1/);
+			}
+		);
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});
+
+test('a malformed success answer is not used or echoed', async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), 'kofra-invite-'));
+	try {
+		const out = path.join(dir, 'link');
+		await withApi(
+			() => [
+				201,
+				{
+					id: LINK,
+					email: TOKEN,
+					smoke: true,
+					url: LINK,
+					expires_at_ms: 1_800_000_000_000
+				}
+			],
+			async (api) => {
+				const r = await run(['--api', api, '--smoke', '--out', out], {
+					KOFRA_OPERATOR_TOKEN: TOKEN
+				});
+				assert.equal(r.code, 1);
+				assert.match(r.stderr, /not a well-formed invite/);
+				for (const output of [r.stdout, r.stderr]) {
+					assert.ok(!output.includes(TOKEN) && !output.includes(LINK));
+				}
+				assert.equal(existsSync(out), false);
 			}
 		);
 	} finally {
