@@ -42,18 +42,10 @@ no request ID, and no `request` line is written.
 
 ## Workers Logs settings
 
-The release keeps Workers Logs off (`observability: { enabled: false }` in
-`tools/release/deploy.mjs`), so until it is turned on the line reaches only
-`wrangler tail`. Turn it on with invocation logs off:
-
-```toml
-[observability.logs]
-enabled = true
-invocation_logs = false
-```
-
-Invocation logs record the request URL, which can hold bucket names and IDs.
-They also add a second event per request.
+The release turns Workers Logs on for every invocation
+(`tools/release/deploy.mjs`, `head_sampling_rate: 1`) and redacts query strings.
+Its invocation logs keep the request path, which can hold bucket names and IDs,
+but no query string. The `request` line never holds the path.
 
 ## How to find a request
 
