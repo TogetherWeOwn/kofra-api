@@ -1,6 +1,8 @@
+import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
 const SESSION_COOKIE = '__Host-kofra_session';
+const USAGE = { path: '/usage', marker: '>Stored now<' };
 
 class SmokeError extends Error {}
 
@@ -10,11 +12,39 @@ function expectStatus(response, expected, step) {
 	}
 }
 
-export async function checkSignedInUsage(settings, fetch = globalThis.fetch) {
-	const origin = new URL(settings.CONSOLE_ORIGIN).origin;
-	if (!origin.startsWith('https://') || settings.CONSOLE_ORIGIN.replace(/\/$/, '') !== origin) {
+function smokePages(additionalPages) {
+	const paths = new Set([USAGE.path]);
+	if (!Array.isArray(additionalPages) || additionalPages.length > 10) {
+		throw new SmokeError('The console smoke page list is invalid');
+	}
+	for (const page of additionalPages) {
+		if (
+			!page ||
+			typeof page.path !== 'string' ||
+			!/^\/(?:[a-z][a-z-]*(?:\/[a-z][a-z-]*)*)?$/.test(page.path) ||
+			paths.has(page.path) ||
+			typeof page.marker !== 'string' ||
+			!page.marker.trim() ||
+			page.marker.length > 200
+		) {
+			throw new SmokeError('The console smoke page list is invalid');
+		}
+		paths.add(page.path);
+	}
+	return [USAGE, ...additionalPages];
+}
+
+function consoleOrigin(value) {
+	const origin = URL.parse(value ?? '')?.origin;
+	if (!origin?.startsWith('https://') || value.replace(/\/$/, '') !== origin) {
 		throw new SmokeError('The console smoke requires an HTTPS origin');
 	}
+	return origin;
+}
+
+export async function checkSignedInUsage(settings, fetch = globalThis.fetch, additionalPages = []) {
+	const pages = smokePages(additionalPages);
+	const origin = consoleOrigin(settings.CONSOLE_ORIGIN);
 	const headers = new Headers({
 		'CF-Access-Client-Id': settings.CONSOLE_SMOKE_ACCESS_ID,
 		'CF-Access-Client-Secret': settings.CONSOLE_SMOKE_ACCESS_SECRET,
@@ -51,20 +81,30 @@ export async function checkSignedInUsage(settings, fetch = globalThis.fetch) {
 		if (!session || signIn.headers.get('location') !== '/usage') {
 			throw new SmokeError('The console smoke account did not complete sign-in');
 		}
-		const usage = await request('/usage');
-		expectStatus(usage, 200, 'Signed-in /usage');
-		if (!(await usage.text()).includes('>Stored now<')) {
-			throw new SmokeError('Signed-in /usage did not render workspace usage');
+		for (const { path, marker } of pages) {
+			const response = await request(path);
+			expectStatus(response, 200, `Signed-in ${path}`);
+			if (!(await response.text()).includes(marker)) {
+				const content = path === USAGE.path ? 'workspace usage' : 'the expected page content';
+				throw new SmokeError(`Signed-in ${path} did not render ${content}`);
+			}
 		}
 	} catch (error) {
 		if (session) await endSession().catch(() => undefined);
 		throw error;
 	}
 	await endSession();
+	return pages.map(({ path }) => path);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-	const settings = process.env;
+async function main(settings, checkConfig) {
+	const pages = settings.CONSOLE_SMOKE_PAGES_FILE
+		? JSON.parse(await readFile(settings.CONSOLE_SMOKE_PAGES_FILE, 'utf8'))
+		: [];
+	if (settings.CONSOLE_SMOKE_PAGES_FILE && !pages?.length) {
+		throw new SmokeError('The console smoke page list is empty');
+	}
+	smokePages(pages);
 	const credentials = [
 		settings.CONSOLE_SMOKE_EMAIL,
 		settings.CONSOLE_SMOKE_PASSWORD,
@@ -72,18 +112,34 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		settings.CONSOLE_SMOKE_ACCESS_SECRET
 	];
 	if (credentials.every((value) => !value)) {
-		console.warn('::warning::Signed-in /usage smoke skipped because its fixture is not configured');
-	} else if (credentials.some((value) => !value)) {
-		console.error('The console smoke fixture is only partially configured');
-		process.exitCode = 1;
-	} else {
-		try {
-			await checkSignedInUsage(settings);
-			console.log('Signed-in /usage returned HTTP 200 and rendered workspace usage.');
-		} catch (error) {
-			// Network and URL errors can contain private addresses and request details.
-			console.error(error instanceof SmokeError ? error.message : 'Console usage smoke failed');
-			process.exitCode = 1;
+		if (settings.CONSOLE_SMOKE_REQUIRED === 'true') {
+			throw new SmokeError('The required console smoke fixture is not configured');
 		}
+		if (!checkConfig) {
+			console.warn(
+				'::warning::Signed-in /usage smoke skipped because its fixture is not configured'
+			);
+		}
+		return;
+	}
+	if (credentials.some((value) => !value)) {
+		throw new SmokeError('The console smoke fixture is only partially configured');
+	}
+	if (checkConfig) {
+		consoleOrigin(settings.CONSOLE_ORIGIN);
+		return;
+	}
+	for (const path of await checkSignedInUsage(settings, globalThis.fetch, pages)) {
+		console.log(`Signed-in ${path} returned HTTP 200 and rendered the expected content.`);
+	}
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+	try {
+		await main(process.env, process.argv[2] === '--check-config');
+	} catch (error) {
+		// Network and URL errors can contain private addresses and request details.
+		console.error(error instanceof SmokeError ? error.message : 'Console usage smoke failed');
+		process.exitCode = 1;
 	}
 }

@@ -109,6 +109,7 @@ jobs:
           mkdir -p release-bundle/api release-bundle/console
           cp -a workers/kofra-api/{entry.mjs,build,cost-telemetry} release-bundle/api/
           cp -a console-source/apps/console/.svelte-kit/cloudflare/. release-bundle/console/
+          cp console-source/apps/console/release-smoke-pages.json release-bundle/console-smoke-pages.json
           if test -d console-source/packages/billing-policy; then
             cp -a console-source/packages/billing-policy release-bundle/billing-policy
           fi
@@ -143,6 +144,16 @@ jobs:
           node-version-file: .node-version
           package-manager-cache: false
       - run: pnpm install --frozen-lockfile
+      - name: Check signed-in smoke configuration
+        env:
+          CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
+          CONSOLE_SMOKE_REQUIRED: ${{ vars.CONSOLE_SMOKE_REQUIRED }}
+          CONSOLE_SMOKE_PAGES_FILE: release-bundle/console-smoke-pages.json
+          CONSOLE_SMOKE_EMAIL: ${{ secrets.CONSOLE_SMOKE_EMAIL }}
+          CONSOLE_SMOKE_PASSWORD: ${{ secrets.CONSOLE_SMOKE_PASSWORD }}
+          CONSOLE_SMOKE_ACCESS_ID: ${{ secrets.CONSOLE_SMOKE_ACCESS_ID }}
+          CONSOLE_SMOKE_ACCESS_SECRET: ${{ secrets.CONSOLE_SMOKE_ACCESS_SECRET }}
+        run: node tools/release/usage-smoke.mjs --check-config
       - name: Apply the database schema and deploy
         env:
           TARGET: ${{ inputs.target }}
@@ -205,9 +216,11 @@ jobs:
           if (login.protocol !== 'https:' || !login.hostname.endsWith('.cloudflareaccess.com')) process.exit(1);
           console.log('The staging console redirects unsigned requests to Access.');
           JS
-      - name: Check signed-in workspace usage
+      - name: Check signed-in console pages
         env:
           CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
+          CONSOLE_SMOKE_REQUIRED: ${{ vars.CONSOLE_SMOKE_REQUIRED }}
+          CONSOLE_SMOKE_PAGES_FILE: release-bundle/console-smoke-pages.json
           CONSOLE_SMOKE_EMAIL: ${{ secrets.CONSOLE_SMOKE_EMAIL }}
           CONSOLE_SMOKE_PASSWORD: ${{ secrets.CONSOLE_SMOKE_PASSWORD }}
           CONSOLE_SMOKE_ACCESS_ID: ${{ secrets.CONSOLE_SMOKE_ACCESS_ID }}
