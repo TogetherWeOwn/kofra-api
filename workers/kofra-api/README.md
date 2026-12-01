@@ -30,6 +30,7 @@ console one. The account interface does not exist on the public entry point
 | `MAIL_FROM`, `MAIL_FROM_NAME`, `MAIL_REPLY_TO`      | var    | sender address (must be allowed by the binding), name (default `Kofra`), reply address                                                                                                      |
 | `BREACH_CHECK`                                      | var    | `on` (default); `off` only with `KOFRA_ENV=local`                                                                                                                                           |
 | `ACCOUNT_SECRET_KEY`, `ASSERTION_KEY`, `CURSOR_KEY` | secret | 32 random bytes each, as 64 hex digits, all different. `ASSERTION_KEY` is shared with the console                                                                                           |
+| `OPERATOR_TOKEN_SHA256`                             | secret | optional: the SHA-256 (64 lowercase hex digits) of the operator's bearer token; turns on the operator interface (below)                                                                     |
 
 Bindings: `DB` (D1, the repository's `migrations/`) and, for `MAIL_MODE=send`,
 `EMAIL` (a `send_email` binding). A missing or malformed setting refuses every
@@ -80,8 +81,24 @@ node --test e2e/run.mjs           # local runtime, fresh local D1, a stand-in co
 `e2e/caller.mjs` stands in for the console in the local tests only. It is
 never deployed.
 
-Invites (`SIGNUP_MODE=invite`): `node tools/invite.mjs` (it prints its usage).
-The link goes to a new file with mode 0600, never to the terminal.
+Invites (`SIGNUP_MODE=invite`): `node tools/invite.mjs` (it prints its usage)
+calls the operator interface, `POST /operator/v1/invites` on the public
+hostname. That interface exists only while the secret `OPERATOR_TOKEN_SHA256`
+holds the SHA-256 (64 lowercase hex digits) of the operator's bearer token,
+which the script reads from `KOFRA_OPERATOR_TOKEN` or an owner-only
+`--token-file`. Without the token it answers `401`; while the secret is unset,
+`404`. Each invite works once, and the invite and its audit row (workspace
+`_operator`, target the invite ID, no address) are written together. The link
+goes to a new file with mode 0600, never to the terminal.
+
+`--smoke` mints an invite for a release smoke fixture: an address in the
+reserved domain `fixtures.kofra.invalid`, generated when none is given, valid
+5 to 1440 minutes (default 60). Only such an invite can create an account in
+that domain, in every sign-up mode, and no address can be changed into or
+out of it. The account is verified at sign-up and never receives mail. Its
+workspaces cannot issue or widen upload keys and cannot start a checkout. An
+invite for a person is valid 1 hour to 30 days (default 7 days) and is never
+for that domain.
 
 Deploying: give the Worker its own configuration with the database ID and
 the settings, apply `migrations/` with `wrangler d1 migrations apply`, and set

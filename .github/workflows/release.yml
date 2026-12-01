@@ -167,6 +167,7 @@ jobs:
           PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
           TOKEN_CANARY_CONFIG: ${{ secrets.TOKEN_CANARY_CONFIG }}
           CONSOLE_SMOKE_WORKSPACE: ${{ secrets.CONSOLE_SMOKE_WORKSPACE }}
+          OPERATOR_TOKEN_SHA256: ${{ secrets.OPERATOR_TOKEN_SHA256 }}
           CONSOLE_SMOKE_REQUIRED: ${{ vars.CONSOLE_SMOKE_REQUIRED }}
           D1_DATABASE_NAME: ${{ secrets.D1_DATABASE_NAME }}
           D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}

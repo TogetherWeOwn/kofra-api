@@ -84,6 +84,12 @@ async function main() {
 	}
 	const canary = tokenCanary(process.env.TOKEN_CANARY_CONFIG, apiHost, schemaOnly);
 	const smokeWorkspace = process.env.CONSOLE_SMOKE_WORKSPACE;
+	// The operator interface (`/operator/v1/*`) exists only with this hash of
+	// the operator's bearer token. The token itself never reaches the release.
+	const operatorTokenHash = process.env.OPERATOR_TOKEN_SHA256;
+	if (operatorTokenHash && !/^[0-9a-f]{64}$/.test(operatorTokenHash)) {
+		throw new ReleaseError('Invalid setting OPERATOR_TOKEN_SHA256');
+	}
 	if (smokeWorkspace && !smokeWorkspaceId.test(smokeWorkspace)) {
 		throw new ReleaseError('Invalid setting CONSOLE_SMOKE_WORKSPACE');
 	}
@@ -364,6 +370,7 @@ async function main() {
 	const uploadSecrets = {
 		...telemetrySecrets,
 		...(smokeWorkspace && { CONSOLE_SMOKE_WORKSPACE: smokeWorkspace }),
+		...(operatorTokenHash && { OPERATOR_TOKEN_SHA256: operatorTokenHash }),
 		...(canary && { TOKEN_CANARY_CONFIG: JSON.stringify(canary) })
 	};
 	deploy(

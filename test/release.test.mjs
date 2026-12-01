@@ -24,7 +24,8 @@ test('private deployment settings use masked GitHub secret values', () => {
 		'COST_TELEMETRY_SCOPE',
 		'COST_TELEMETRY_ANALYTICS_TOKEN',
 		'TOKEN_CANARY_CONFIG',
-		'CONSOLE_SMOKE_WORKSPACE'
+		'CONSOLE_SMOKE_WORKSPACE',
+		'OPERATOR_TOKEN_SHA256'
 	]) {
 		assert.ok(workflow.includes(setting + ': ${{ secrets.' + setting + ' }}'), setting);
 	}
@@ -429,3 +430,19 @@ for (const target of ['staging', 'production']) {
 		else assert.doesNotMatch(commands(), /migrations apply/);
 	});
 }
+
+test('the operator token hash is uploaded as a secret and checked', (t) => {
+	const hash = 'e'.repeat(64);
+	const { result, api, console, commands, readUploadedSecrets } = release(t, 'production', [], {
+		OPERATOR_TOKEN_SHA256: hash
+	});
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(readUploadedSecrets(), { OPERATOR_TOKEN_SHA256: hash });
+	for (const output of [result.stdout, result.stderr, commands(), JSON.stringify({ api, console })])
+		assert.equal(output.includes(hash), false);
+	for (const bad of ['E'.repeat(64), 'e'.repeat(63), 'not a hash']) {
+		const refused = release(t, 'production', [], { OPERATOR_TOKEN_SHA256: bad });
+		assert.equal(refused.result.status, 1);
+		assert.match(refused.result.stderr, /Invalid setting OPERATOR_TOKEN_SHA256/);
+	}
+});
