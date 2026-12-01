@@ -205,6 +205,7 @@ pub(super) async fn handle(
         audit: kofra_store::api::SqlAudit::new(Rc::clone(db)),
         rate: kofra_store::api::SqlRate::new(Rc::clone(db)),
         billing: None,
+        smoke_workspace: settings.smoke_workspace.clone(),
         storage,
         env: WorkerEnv,
     };

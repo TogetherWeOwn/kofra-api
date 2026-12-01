@@ -39,8 +39,15 @@ impl Config {
     }
 }
 
-pub(super) async fn scheduled(api: &Api<ApiPorts>, host: &'static str, config: &str) {
-    let Some(config) = Config::parse(config) else {
+pub(super) async fn scheduled(
+    api: &Api<ApiPorts>,
+    host: &'static str,
+    config: &str,
+    smoke_workspace: Option<&str>,
+) {
+    let Some(config) =
+        Config::parse(config).filter(|config| Some(config.workspace.as_str()) == smoke_workspace)
+    else {
         worker::console_error!("token canary: invalid configuration");
         return;
     };

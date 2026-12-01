@@ -23,12 +23,14 @@ test('private deployment settings use masked GitHub secret values', () => {
 		'MAIL_FROM',
 		'COST_TELEMETRY_SCOPE',
 		'COST_TELEMETRY_ANALYTICS_TOKEN',
-		'TOKEN_CANARY_CONFIG'
+		'TOKEN_CANARY_CONFIG',
+		'CONSOLE_SMOKE_WORKSPACE'
 	]) {
 		assert.ok(workflow.includes(setting + ': ${{ secrets.' + setting + ' }}'), setting);
 	}
 });
 
+const smokeWorkspace = `ws_${'a'.repeat(26)}`;
 const telemetryToken = 'test-analytics-token-value';
 const telemetryScope = {
 	accountId: 'a'.repeat(32),
@@ -113,9 +115,9 @@ if [ "$1 $2 $3" = 'd1 migrations apply' ] && case "$*" in *wrangler.telemetry-sc
   touch telemetry-applied
 fi
 if [ "$1" = deploy ] && [ "$5" = --secrets-file ]; then
-  test "$(stat -c '%a' "$6")" = 600 || exit 1
-  cp "$6" uploaded-secrets
-  cat "$6"
+  test "$6" = /dev/stdin || exit 1
+  cat "$6" > uploaded-secrets
+  cat uploaded-secrets
 fi
 if [ "$1" = secret ]; then cat; fi
 if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '{"bookmark":"test-bookmark"}'; fi
@@ -207,13 +209,14 @@ test('production snapshots an empty database before migrating and deploys privat
 
 test('a configured token canary is armed only on the API with a masked subject', (t) => {
 	const config = JSON.stringify({
-		workspace: `ws_${'a'.repeat(26)}`,
+		workspace: smokeWorkspace,
 		owner: `usr_${'b'.repeat(26)}`,
 		run: 'c'.repeat(32),
 		until_ms: Date.now() + 300_000
 	});
 	const { result, api, console, commands, readUploadedSecrets } = release(t, 'staging', [], {
 		PUBLIC_API_HOST: 'api-staging.kofra.app',
+		CONSOLE_SMOKE_WORKSPACE: smokeWorkspace,
 		TOKEN_CANARY_CONFIG: config
 	});
 	assert.equal(result.status, 0, result.stderr);
@@ -222,20 +225,23 @@ test('a configured token canary is armed only on the API with a masked subject',
 	const { deployment, ...subject } = JSON.parse(readUploadedSecrets().TOKEN_CANARY_CONFIG);
 	assert.deepEqual(subject, JSON.parse(config));
 	assert.equal(deployment.length, 32);
+	assert.equal(readUploadedSecrets().CONSOLE_SMOKE_WORKSPACE, smokeWorkspace);
 	assert.match(
 		result.stdout,
 		/Verify token canary signed read \(200\) and revoked bearer \(401\): success/
 	);
 	for (const output of [result.stdout, result.stderr, commands(), JSON.stringify(api)]) {
 		assert.equal(output.includes('b'.repeat(26)), false);
+		assert.equal(output.includes(smokeWorkspace), false);
 	}
 });
 
 test('an armed release fails if the scheduled token canary did not pass', (t) => {
 	const settings = {
 		PUBLIC_API_HOST: 'api-staging.kofra.app',
+		CONSOLE_SMOKE_WORKSPACE: smokeWorkspace,
 		TOKEN_CANARY_CONFIG: JSON.stringify({
-			workspace: `ws_${'a'.repeat(26)}`,
+			workspace: smokeWorkspace,
 			owner: `usr_${'b'.repeat(26)}`,
 			run: 'c'.repeat(32),
 			until_ms: Date.now() + 300_000
@@ -255,8 +261,9 @@ test('an armed release fails if the scheduled token canary did not pass', (t) =>
 test('an armed release refuses to reuse a completed token canary run', (t) => {
 	const settings = {
 		PUBLIC_API_HOST: 'api-staging.kofra.app',
+		CONSOLE_SMOKE_WORKSPACE: smokeWorkspace,
 		TOKEN_CANARY_CONFIG: JSON.stringify({
-			workspace: `ws_${'a'.repeat(26)}`,
+			workspace: smokeWorkspace,
 			owner: `usr_${'b'.repeat(26)}`,
 			run: 'c'.repeat(32),
 			until_ms: Date.now() + 300_000
@@ -270,11 +277,44 @@ test('an armed release refuses to reuse a completed token canary run', (t) => {
 	assert.doesNotMatch(commands(), /^deploy /m);
 });
 
+test('required console smoke and the token canary reject an unprotected workspace', (t) => {
+	const { result: noFixture } = release(t, 'production', [], { CONSOLE_SMOKE_REQUIRED: 'true' });
+	assert.equal(noFixture.status, 1);
+	assert.match(noFixture.stderr, /The required console smoke workspace is not configured/);
+
+	const { result: wrongFixture } = release(t, 'staging', [], {
+		PUBLIC_API_HOST: 'api-staging.kofra.app',
+		CONSOLE_SMOKE_WORKSPACE: `ws_${'d'.repeat(26)}`,
+		TOKEN_CANARY_CONFIG: JSON.stringify({
+			workspace: smokeWorkspace,
+			owner: `usr_${'b'.repeat(26)}`,
+			run: 'c'.repeat(32),
+			until_ms: Date.now() + 300_000
+		})
+	});
+	assert.equal(wrongFixture.status, 1);
+	assert.match(
+		wrongFixture.stderr,
+		/The token canary must target the configured console smoke workspace/
+	);
+});
+
+test('the console smoke workspace stays protected when the token canary is off', (t) => {
+	const { result, api, console, readUploadedSecrets } = release(t, 'production', [], {
+		CONSOLE_SMOKE_REQUIRED: 'true',
+		CONSOLE_SMOKE_WORKSPACE: smokeWorkspace
+	});
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(api.vars.TOKEN_CANARY_ENABLED, 'false');
+	assert.deepEqual(readUploadedSecrets(), { CONSOLE_SMOKE_WORKSPACE: smokeWorkspace });
+	assert.doesNotMatch(JSON.stringify({ api, console }), new RegExp(smokeWorkspace));
+});
+
 test('the release refuses an expired or incomplete token canary before deploying', (t) => {
 	for (const config of [
-		{ workspace: `ws_${'a'.repeat(26)}` },
+		{ workspace: smokeWorkspace },
 		{
-			workspace: `ws_${'a'.repeat(26)}`,
+			workspace: smokeWorkspace,
 			owner: `usr_${'b'.repeat(26)}`,
 			run: 'c'.repeat(32),
 			until_ms: 1
