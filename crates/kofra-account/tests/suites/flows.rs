@@ -135,14 +135,25 @@ impl Harness {
         self.send(method, path, session, body, true)
     }
 
-    /// Adds an invite for `email` and returns its token.
+    /// Adds an invite for `email` and returns its token: a smoke invite
+    /// for a fixture's address, as the operator mints it.
     fn invite(&self, email: &str) -> String {
-        let seed = email
+        let prefix = if kofra_account::email::is_fixture(email) {
+            kofra_account::email::SMOKE_INVITE_PREFIX
+        } else {
+            "inv_"
+        };
+        self.invite_with_id(email, &format!("{prefix}{email}"))
+    }
+
+    /// Adds an invite with a given ID for `email` and returns its token.
+    fn invite_with_id(&self, email: &str, id: &str) -> String {
+        let seed = id
             .bytes()
             .fold(7u8, |a, b| a.wrapping_mul(31).wrapping_add(b));
         let (token, hash) = crypto::new_token([seed; 32]);
         self.ports().store.add_invite(InviteRecord {
-            id: format!("inv_{email}"),
+            id: id.to_owned(),
             token_hash: hash,
             email_key: email.to_ascii_lowercase(),
             created_at: T0,
@@ -2313,4 +2324,164 @@ fn a_session_touch_goes_through_the_time_only_write() {
         .store
         .restamp_before_next_session_update
         .set(false);
+}
+
+/// A release smoke fixture's address, in the reserved domain.
+fn fixture_addr(local: &str) -> String {
+    format!(
+        "{local}{}{}",
+        '@',
+        kofra_account::email::FIXTURE_DOMAIN
+    )
+}
+
+#[test]
+fn a_smoke_fixture_needs_its_invite_in_every_mode_is_verified_and_gets_no_mail() {
+    for mode in [SignupMode::Invite, SignupMode::Open] {
+        let h = Harness::new(mode);
+        let email = fixture_addr("smoke-1");
+        let body = |invite: Option<&str>, to: &str| {
+            let mut b = json!({"email": to, "name": "Release smoke", "password": PW});
+            if let Some(i) = invite {
+                b["invite"] = json!(i);
+            }
+            Some(b)
+        };
+        let none = h.call("POST", "signup", None, body(None, &email));
+        assert_eq!(none.code(), "invite_invalid", "{mode:?}: no invite");
+        let other = h.invite(&fixture_addr("smoke-2"));
+        let wrong = h.call("POST", "signup", None, body(Some(&other), &email));
+        assert_eq!(wrong.code(), "invite_invalid", "{mode:?}: another address");
+        let inv = h.invite(&email);
+        let ok = h.call("POST", "signup", None, body(Some(&inv), &email));
+        assert_eq!(ok.status, 202, "{}", ok.body);
+        let again = h.call("POST", "signup", None, body(Some(&inv), &email));
+        assert_eq!(again.code(), "invite_invalid", "{mode:?}: an invite works once");
+        // Verified at creation: it signs in and makes a workspace at once.
+        let s = h.login(&email);
+        let w = h.call("POST", "workspaces", Some(&s), Some(json!({"name": "Smoke"})));
+        assert_eq!(w.status, 201, "{}", w.body);
+        // Mail that would go to the fixture is dropped.
+        let forgot = h.call("POST", "password/forgot", None, Some(json!({"email": email})));
+        assert_eq!(forgot.status, 202, "{}", forgot.body);
+        assert!(
+            h.ports().mailer.sent.borrow().is_empty(),
+            "{mode:?}: no mail at all"
+        );
+        // The mark cannot be gained or lost by changing the address.
+        let out = h.call(
+            "POST",
+            "email/change",
+            Some(&s),
+            Some(json!({"email": addr("smoke")})),
+        );
+        assert_eq!(out.code(), "invalid_email");
+        let real = h.signed_up("ada");
+        let into = h.call(
+            "POST",
+            "email/change",
+            Some(&real),
+            Some(json!({"email": fixture_addr("ada")})),
+        );
+        assert_eq!(into.code(), "invalid_email");
+    }
+}
+
+#[test]
+fn only_a_smoke_invite_creates_a_fixture() {
+    let h = Harness::new(SignupMode::Invite);
+    let email = fixture_addr("smoke-legacy");
+    // An invite for the address made any other way (an older script, SQL).
+    let legacy = h.invite_with_id(&email, "inv_0123456789abcdef0123456789abcdef");
+    let r = h.call(
+        "POST",
+        "signup",
+        None,
+        Some(json!({"invite": legacy, "email": email, "name": "Legacy", "password": PW})),
+    );
+    assert_eq!(r.code(), "invite_invalid");
+}
+
+#[test]
+fn a_pending_email_change_link_cannot_move_an_account_into_or_out_of_the_fixture_domain() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    let user = h.call("POST", "session/resolve", Some(&s), None).body["user"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let stored = pollster::block_on(h.ports().store.user(&user))
+        .unwrap()
+        .unwrap();
+    // A link issued before the domain was reserved.
+    let (token, hash) = crypto::new_token([9; 32]);
+    pollster::block_on(h.ports().store.insert_email_token(&kofra_account::model::EmailToken {
+        token_hash: hash,
+        purpose: Purpose::EmailChange,
+        user_id: user.clone(),
+        email: fixture_addr("ada"),
+        epoch: stored.epoch,
+        created_at: T0,
+        expires_at: T0 + 60 * MINUTE,
+        used_at: None,
+    }))
+    .unwrap();
+    let v = h.call("POST", "email/verify", None, Some(json!({"token": token})));
+    assert_eq!(v.code(), "token_invalid");
+    let r = h.call("POST", "session/resolve", Some(&s), None);
+    assert_eq!(r.body["user"]["email"], addr("ada"));
+
+    // Nor out of it: a fixture keeps its address.
+    let fixture = fixture_addr("smoke-out");
+    let inv = h.invite(&fixture);
+    let up = h.call(
+        "POST",
+        "signup",
+        None,
+        Some(json!({"invite": inv, "email": fixture, "name": "Smoke", "password": PW})),
+    );
+    assert_eq!(up.status, 202, "{}", up.body);
+    let fs = h.login(&fixture);
+    let fid = h.call("POST", "session/resolve", Some(&fs), None).body["user"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fstored = pollster::block_on(h.ports().store.user(&fid))
+        .unwrap()
+        .unwrap();
+    let (token, hash) = crypto::new_token([10; 32]);
+    pollster::block_on(
+        h.ports()
+            .store
+            .insert_email_token(&kofra_account::model::EmailToken {
+                token_hash: hash,
+                purpose: Purpose::EmailChange,
+                user_id: fid.clone(),
+                email: addr("smoke-out"),
+                epoch: fstored.epoch,
+                created_at: T0,
+                expires_at: T0 + 60 * MINUTE,
+                used_at: None,
+            }),
+    )
+    .unwrap();
+    let v = h.call("POST", "email/verify", None, Some(json!({"token": token})));
+    assert_eq!(v.code(), "token_invalid");
+    let r = h.call("POST", "session/resolve", Some(&fs), None);
+    assert_eq!(r.body["user"]["email"], fixture);
+}
+
+#[test]
+fn a_smoke_fixture_invite_expires() {
+    let h = Harness::new(SignupMode::Invite);
+    let email = fixture_addr("smoke-late");
+    let inv = h.invite(&email);
+    h.advance(7 * 24 * 60 * MINUTE);
+    let late = h.call(
+        "POST",
+        "signup",
+        None,
+        Some(json!({"invite": inv, "email": email, "name": "Late", "password": PW})),
+    );
+    assert_eq!(late.code(), "invite_invalid");
 }

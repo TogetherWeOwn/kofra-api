@@ -91,6 +91,8 @@ impl Mailer for WorkerMailer {
         let work = async move {
             let outcome = deliver(&mode, &settings, &env, &db, &mail).await;
             let label = match &mode {
+                // `deliver` drops mail to release smoke fixtures.
+                _ if kofra_account::email::is_fixture(&mail.to) => "suppressed",
                 MailMode::Send => "send",
                 MailMode::Log => "log",
                 MailMode::Outbox => "outbox",
@@ -128,6 +130,11 @@ async fn deliver(
     db: &D1Db,
     mail: &Mail,
 ) -> Result<(), &'static str> {
+    // Release smoke fixtures never receive mail, whatever the mode: not
+    // sent, not kept in the outbox, not captured.
+    if kofra_account::email::is_fixture(&mail.to) {
+        return Ok(());
+    }
     match mode {
         MailMode::Log => Ok(()),
         MailMode::Send => {

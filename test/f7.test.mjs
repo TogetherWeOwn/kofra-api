@@ -49,6 +49,8 @@ test('prose words are found in customer text only, and allowed exact tokens are 
 test('e-mail addresses and home paths are found; example and role domains are allowed', () => {
 	assert.deepEqual(classes('a.md', 'mail someone' + '@gmail.com'), ['email']);
 	assert.deepEqual(classes('a.md', 'security@kofra.app and you@example.com'), []);
+	assert.deepEqual(classes('a.md', 'smoke-1' + '@fixtures.kofra.invalid'), []);
+	assert.deepEqual(classes('a.md', 'someone' + '@kofra.invalid'), ['email']);
 	assert.deepEqual(classes('a.sh', 'cd /ho' + 'me/someone/work'), ['path']);
 });
 

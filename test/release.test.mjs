@@ -25,7 +25,8 @@ test('private deployment settings use masked GitHub secret values', () => {
 		'COST_TELEMETRY_SCOPE',
 		'COST_TELEMETRY_ANALYTICS_TOKEN',
 		'TOKEN_CANARY_CONFIG',
-		'CONSOLE_SMOKE_WORKSPACE'
+		'CONSOLE_SMOKE_WORKSPACE',
+		'OPERATOR_TOKEN_SHA256'
 	]) {
 		assert.ok(workflow.includes(setting + ': ${{ secrets.' + setting + ' }}'), setting);
 	}
@@ -127,6 +128,9 @@ if [ "$1" = deploy ] && [ "$5" = --secrets-file ]; then
   test "$6" = /dev/stdin || exit 1
   cat "$6" > uploaded-secrets
   cat uploaded-secrets
+  # One line per upload, in order, for tests that compare the Workers.
+  tr -d '\\n' < uploaded-secrets >> uploaded-secrets-each
+  echo >> uploaded-secrets-each
 fi
 if [ "$1" = secret ]; then cat; fi
 if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '{"bookmark":"test-bookmark"}'; fi
@@ -176,22 +180,33 @@ if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '{"bookmark":"tes
 		get schemaConfig() {
 			return config('api/wrangler.telemetry-schema.json');
 		},
-		readUploadedSecrets: () => JSON.parse(readFileSync(join(dir, 'uploaded-secrets'), 'utf8'))
+		readUploadedSecrets: () => JSON.parse(readFileSync(join(dir, 'uploaded-secrets'), 'utf8')),
+		readEachUpload: () =>
+			readFileSync(join(dir, 'uploaded-secrets-each'), 'utf8')
+				.trim()
+				.split('\n')
+				.map((line) => JSON.parse(line))
 	};
 }
 
 test('only the console receives the Web Analytics token', (t) => {
 	const token = 'f'.repeat(32);
-	const { result, commands, readUploadedSecrets } = release(t, 'staging', [], {
+	const { result, commands, readEachUpload } = release(t, 'staging', [], {
 		KOFRA_WEB_ANALYTICS_TOKEN: token
 	});
 	assert.equal(result.status, 0, result.stderr);
 	const secretUploads = commands()
 		.split('\n')
 		.filter((line) => line.includes('--secrets-file'));
-	assert.equal(secretUploads.length, 1);
-	assert.match(secretUploads[0], /console\/worker\/wrangler\.release\.json$/);
-	assert.deepEqual(readUploadedSecrets(), { KOFRA_WEB_ANALYTICS_TOKEN: token });
+	// The API's upload carries only its own secrets (the operator hash, `off`
+	// here); the console's, written last, only the analytics token.
+	assert.equal(secretUploads.length, 2);
+	assert.match(secretUploads[0], /api\/wrangler\.release\.json$/);
+	assert.match(secretUploads[1], /console\/worker\/wrangler\.release\.json$/);
+	assert.deepEqual(readEachUpload(), [
+		{ OPERATOR_TOKEN_SHA256: 'off' },
+		{ KOFRA_WEB_ANALYTICS_TOKEN: token }
+	]);
 	assert.ok(!result.stdout.includes(token));
 	assert.ok(!result.stderr.includes(token));
 });
@@ -378,7 +393,10 @@ test('the console smoke workspace stays protected when the token canary is off',
 	});
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(api.vars.TOKEN_CANARY_ENABLED, 'false');
-	assert.deepEqual(readUploadedSecrets(), { CONSOLE_SMOKE_WORKSPACE: smokeWorkspace });
+	assert.deepEqual(readUploadedSecrets(), {
+		CONSOLE_SMOKE_WORKSPACE: smokeWorkspace,
+		OPERATOR_TOKEN_SHA256: 'off'
+	});
 	assert.doesNotMatch(JSON.stringify({ api, console }), new RegExp(smokeWorkspace));
 });
 
@@ -492,7 +510,8 @@ for (const target of ['staging', 'production']) {
 		assert.equal(console.vars.COST_TELEMETRY_ENABLED, undefined);
 		assert.deepEqual(readUploadedSecrets(), {
 			COST_TELEMETRY_SCOPE: enableTelemetry.COST_TELEMETRY_SCOPE,
-			COST_TELEMETRY_ANALYTICS_TOKEN: telemetryToken
+			COST_TELEMETRY_ANALYTICS_TOKEN: telemetryToken,
+			OPERATOR_TOKEN_SHA256: 'off'
 		});
 		for (const output of [result.stdout, result.stderr, commands(), JSON.stringify(api)])
 			assert.equal(output.includes(telemetryToken), false);
@@ -501,3 +520,23 @@ for (const target of ['staging', 'production']) {
 		else assert.doesNotMatch(commands(), /migrations apply/);
 	});
 }
+
+test('the operator token hash is uploaded as a secret and checked', (t) => {
+	// Unset, the release overwrites any earlier hash: the interface turns off.
+	const off = release(t, 'production', []);
+	assert.equal(off.result.status, 0, off.result.stderr);
+	assert.deepEqual(off.readUploadedSecrets(), { OPERATOR_TOKEN_SHA256: 'off' });
+	const hash = 'e'.repeat(64);
+	const { result, api, console, commands, readUploadedSecrets } = release(t, 'production', [], {
+		OPERATOR_TOKEN_SHA256: hash
+	});
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(readUploadedSecrets(), { OPERATOR_TOKEN_SHA256: hash });
+	for (const output of [result.stdout, result.stderr, commands(), JSON.stringify({ api, console })])
+		assert.equal(output.includes(hash), false);
+	for (const bad of ['E'.repeat(64), 'e'.repeat(63), 'not a hash']) {
+		const refused = release(t, 'production', [], { OPERATOR_TOKEN_SHA256: bad });
+		assert.equal(refused.result.status, 1);
+		assert.match(refused.result.stderr, /Invalid setting OPERATOR_TOKEN_SHA256/);
+	}
+});

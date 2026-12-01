@@ -10,6 +10,31 @@
 /// The longest address accepted (RFC 5321 path limit).
 pub const MAX_LEN: usize = 254;
 
+/// The domain of release smoke fixtures: synthetic accounts that exist only
+/// for a release check and are erased right after it. `.invalid` (RFC 2606)
+/// never resolves, so no mailbox exists there. The domain is the account's
+/// test mark: only a smoke invite minted by the operator can create an
+/// account here, no address can be changed into it, and no mail is ever
+/// sent to it.
+pub const FIXTURE_DOMAIN: &str = "fixtures.kofra.invalid";
+
+/// The ID prefix of an invite the operator minted for a smoke fixture
+/// (`inv_smoke_<time ID body>`). Sign-up in the fixture domain accepts only
+/// such an invite, so an invite made any other way never creates a marked
+/// account.
+pub const SMOKE_INVITE_PREFIX: &str = "inv_smoke_";
+
+/// Whether an address (a lookup key, or as typed) is a smoke fixture's:
+/// the part after its last `@` is exactly [`FIXTURE_DOMAIN`], ignoring case.
+pub fn is_fixture(address: &str) -> bool {
+    address
+        .trim()
+        .rsplit_once('@')
+        .is_some_and(|(local, domain)| {
+            !local.is_empty() && domain.eq_ignore_ascii_case(FIXTURE_DOMAIN)
+        })
+}
+
 /// A checked address: as typed (trimmed) and its lookup key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Email {
@@ -81,6 +106,24 @@ mod tests {
     /// scanner does not read test inputs as real addresses.
     fn at(local: &str, domain: &str) -> String {
         format!("{local}{}{domain}", '@')
+    }
+
+    #[test]
+    fn only_the_exact_fixture_domain_is_marked() {
+        let fixture = parse(&at("smoke-1", FIXTURE_DOMAIN)).unwrap();
+        assert!(is_fixture(&fixture.key));
+        assert!(is_fixture(&at("Smoke", "Fixtures.Kofra.INVALID")));
+        for other in [
+            at("a", "example.com"),
+            at("a", &format!("x.{FIXTURE_DOMAIN}")),
+            at("a", &format!("{FIXTURE_DOMAIN}.example.com")),
+            at("a", "fixtures.kofra.invalid.x"),
+            at(&at("a", FIXTURE_DOMAIN), "example.com"),
+            at("", FIXTURE_DOMAIN),
+            FIXTURE_DOMAIN.to_owned(),
+        ] {
+            assert!(!is_fixture(&other), "{other:?} is not a fixture address");
+        }
     }
 
     #[test]

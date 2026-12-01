@@ -9,7 +9,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -33,10 +33,37 @@ const at = (local) => `${local}+${RUN}${'@'}example.com`;
 const wrangler = path.join(root, 'node_modules', '.bin', 'wrangler');
 const apiConfig = path.join(root, `.e2e-${RUN}.toml`);
 
+// A release smoke fixture's address for this run, in the reserved domain.
+const fixtureAt = (local) => `${local}-${RUN}${'@'}fixtures.kofra.invalid`;
+// The operator's bearer token: random per local run; a deployed copy's comes
+// in KOFRA_E2E_OPERATOR_TOKEN (its operator tests skip without it).
+const OPERATOR_TOKEN = EXTERNAL
+	? process.env.KOFRA_E2E_OPERATOR_TOKEN
+	: randomBytes(32).toString('base64url');
+// Checked before it goes into a header, whose error messages quote it.
+if (OPERATOR_TOKEN !== undefined && !/^[A-Za-z0-9._~+/=-]{1,512}$/.test(OPERATOR_TOKEN)) {
+	throw new Error('KOFRA_E2E_OPERATOR_TOKEN is malformed');
+}
+// Whether the Worker under test has the operator interface on: always for the
+// local runtime; for a deployed copy, as KOFRA_E2E_OPERATOR says (`on` or
+// `off`, default `on`), independent of whether this run holds the token.
+const OPERATOR_ON = !EXTERNAL || process.env.KOFRA_E2E_OPERATOR !== 'off';
+// Where operator requests go: the local public entry point, or for a
+// deployed copy its HTTPS API origin (KOFRA_E2E_API) directly, so the
+// operator's token never passes through the stand-in console.
+const OPERATOR_BASE = EXTERNAL ? process.env.KOFRA_E2E_API : `${BASE}/public`;
+// Only the staging API: this run mints invites and cannot clean up anywhere else.
+const STAGING_API = 'https://api-staging.kofra.app';
+if (EXTERNAL && (OPERATOR_TOKEN || OPERATOR_BASE) && OPERATOR_BASE !== STAGING_API) {
+	throw new Error(`KOFRA_E2E_API must be ${STAGING_API}`);
+}
 const keys = {
 	ACCOUNT_SECRET_KEY: randomBytes(32).toString('hex'),
 	ASSERTION_KEY: process.env.KOFRA_E2E_ASSERTION_KEY ?? randomBytes(32).toString('hex'),
-	CURSOR_KEY: randomBytes(32).toString('hex')
+	CURSOR_KEY: randomBytes(32).toString('hex'),
+	...(OPERATOR_TOKEN && {
+		OPERATOR_TOKEN_SHA256: createHash('sha256').update(OPERATOR_TOKEN).digest('hex')
+	})
 };
 let state;
 let server;
@@ -127,12 +154,26 @@ async function neutralText(response) {
 	return text;
 }
 
-async function call(method, p, { session, body, token } = {}) {
+/** An operator request, straight to the API's public entry point. */
+async function operatorCall(method, { body, token } = {}) {
+	let answer;
+	try {
+		answer = await call(method, '/operator/v1/invites', { body, token, base: OPERATOR_BASE });
+	} catch (e) {
+		if (e instanceof assert.AssertionError) throw e;
+	}
+	// A fixed message, without the original error: it can quote the headers.
+	if (!answer) throw new Error('operator request failed');
+	return answer;
+}
+
+async function call(method, p, { session, body, token, base = BASE } = {}) {
 	const headers = { 'Kofra-Client-IP': '203.0.113.9', 'Kofra-User-Agent': 'e2e' };
 	if (session) headers['Kofra-Session'] = session;
 	if (token) headers.Authorization = `Bearer ${token}`;
 	if (body !== undefined) headers['Content-Type'] = 'application/json';
-	const r = await fetch(`${BASE}${p}`, {
+	const r = await fetch(`${base}${p}`, {
+		redirect: 'error',
 		method,
 		headers,
 		body: body === undefined ? undefined : JSON.stringify(body)
@@ -243,6 +284,133 @@ test('the account interface does not exist on the public entry point', async () 
 	});
 	assert.equal(forged.status, 401);
 });
+
+test(
+	'the operator interface needs its token and exists only on the public entry point',
+	{ skip: !OPERATOR_BASE },
+	async () => {
+		// With the interface off every caller gets 404; with it on, every caller
+		// without the token gets 401.
+		const refused = OPERATOR_ON ? 401 : 404;
+		const none = await operatorCall('POST', { body: { smoke: true } });
+		assert.equal(none.status, refused);
+		assert.equal(none.headers.get('Cache-Control'), 'no-store');
+		const wrong = await operatorCall('POST', {
+			token: randomBytes(32).toString('base64url'),
+			body: { smoke: true }
+		});
+		assert.equal(wrong.status, refused);
+		// A console session assertion is not the operator's token.
+		const forged = await operatorCall('POST', {
+			token: assertion('ws_x', 'usr_x', 'ses_x'),
+			body: { smoke: true }
+		});
+		assert.equal(forged.status, refused);
+		if (OPERATOR_ON) assert.equal(none.json.code, 'unauthenticated');
+		// The console binding has no operator interface at all.
+		const console = await call('POST', '/operator/v1/invites', {
+			// A synthetic token: the operator's own never goes to the console.
+			token: randomBytes(32).toString('base64url'),
+			body: { smoke: true }
+		});
+		assert.equal(console.status, 404);
+	}
+);
+
+test(
+	'an operator smoke invite signs up one verified, mail-less, zero-quota fixture',
+	{ skip: !OPERATOR_ON || !OPERATOR_TOKEN },
+	async (t) => {
+		const email = fixtureAt('smoke');
+		let invite;
+		let session;
+		let me;
+
+		await t.test('the operator mints a single-use, short-lived, audited invite', async () => {
+			const get = await operatorCall('GET', { token: OPERATOR_TOKEN });
+			assert.equal(get.status, 405);
+			const real = await operatorCall('POST', {
+				token: OPERATOR_TOKEN,
+				body: { smoke: true, email: at('person') }
+			});
+			assert.equal(real.status, 400);
+			assert.equal(real.json.code, 'validation_failed');
+			const before = Date.now();
+			const r = await operatorCall('POST', {
+				token: OPERATOR_TOKEN,
+				body: { smoke: true, email, ttl_minutes: 30 }
+			});
+			assert.equal(r.status, 201, r.json?.code);
+			assert.equal(r.headers.get('Cache-Control'), 'no-store');
+			assert.equal(r.json.email, email);
+			assert.equal(r.json.smoke, true);
+			assert.match(r.json.id, /^inv_smoke_[0-9a-hjkmnp-tv-z]{26}$/);
+			assert.ok(r.json.expires_at_ms > before + 29 * 60_000);
+			assert.ok(r.json.expires_at_ms <= Date.now() + 30 * 60_000);
+			const m = /\/signup\?invite=([A-Za-z0-9_-]{43})$/.exec(r.json.url);
+			assert.ok(m, 'a console sign-up link');
+			invite = m[1];
+			const audit = await fetch(`${BASE}/__test/audit?target=${r.json.id}`);
+			assert.equal(audit.status, 200);
+			assert.deepEqual(await audit.json(), {
+				workspace_id: '_operator',
+				actor_type: 'token',
+				actor_id: null,
+				credential_id: 'operator',
+				operation: 'operator.invites.create',
+				outcome: 'succeeded',
+				status: 201,
+				request_id: r.headers.get('Kofra-Request-Id'),
+				ip: null,
+				user_agent: null
+			});
+		});
+
+		await t.test('sign-up needs that invite once and is verified at once', async () => {
+			const body = { email, name: 'Release smoke', password: PW };
+			const none = await call('POST', '/account/v1/signup', { body });
+			assert.equal(none.json.code, 'invite_invalid');
+			const ok = await call('POST', '/account/v1/signup', { body: { ...body, invite } });
+			assert.equal(ok.status, 202);
+			const again = await call('POST', '/account/v1/signup', { body: { ...body, invite } });
+			assert.equal(again.json.code, 'invite_invalid', 'an invite works once');
+			const r = await call('POST', '/account/v1/login/password', {
+				body: { email, password: PW }
+			});
+			assert.equal(r.status, 200);
+			session = r.json.session.token;
+			me = (await call('POST', '/account/v1/session/resolve', { session })).json;
+			assert.equal(me.needs, 'workspace', 'verified: no address check is asked for');
+			// A deployed copy may provision a real storage tenant, which this
+			// run's clean-up cannot close: workspaces are made locally only.
+			if (EXTERNAL) return;
+			const ws = await call('POST', '/account/v1/workspaces', {
+				session,
+				body: { name: 'Release smoke' }
+			});
+			assert.equal(ws.status, 201);
+			me = (await call('POST', '/account/v1/session/resolve', { session })).json;
+			assert.equal(me.workspaces.length, 1);
+		});
+
+		await t.test('the fixture gets no mail and no upload keys', async () => {
+			const forgot = await call('POST', '/account/v1/password/forgot', { body: { email } });
+			assert.equal(forgot.status, 202);
+			// Mail is delivered after the answer: give it the time it takes.
+			await new Promise((r) => setTimeout(r, 500));
+			const outbox = await fetch(`${BASE}/__test/outbox?to=${encodeURIComponent(email)}`);
+			assert.equal(outbox.status, 404, 'nothing kept for the fixture');
+			if (EXTERNAL) return;
+			const cs = assertion(me.workspaces[0].id, me.user.id, me.session.id);
+			const upload = await call('POST', '/v1/keys', {
+				token: cs,
+				body: { name: 'smoke-write', grants: [{ bucket: 'photos', access: 'read_write' }] }
+			});
+			assert.equal(upload.status, 403);
+			assert.equal(upload.json.code, 'account_read_only');
+		});
+	}
+);
 
 test('invite, sign-up, verification, workspace, API, two-step and recovery', async (t) => {
 	const email = at('owner');

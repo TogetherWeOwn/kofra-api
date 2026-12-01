@@ -33,6 +33,7 @@ mod cost_samples;
 pub mod d1;
 pub mod env;
 pub mod mail;
+mod operator;
 pub mod route;
 pub mod storage;
 mod token_canary;
@@ -78,6 +79,7 @@ pub struct ApiPorts {
     rate: SqlRate<Rc<D1Db>>,
     billing: Option<(Rc<D1Db>, Env)>,
     smoke_workspace: Option<String>,
+    db: Rc<D1Db>,
     storage: StoragePlane,
     env: WorkerEnv,
 }
@@ -108,6 +110,15 @@ impl kofra_api_core::ports::Ports for ApiPorts {
         if self.smoke_workspace.as_deref() == Some(workspace) {
             return Err(Problem::new("account_read_only")
                 .detail("The release smoke workspace cannot issue upload keys."));
+        }
+        // Release smoke fixtures stay at zero bytes, configured or not.
+        match kofra_store::operator::has_fixture_member(&*self.db, workspace).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(Problem::new("account_read_only")
+                    .detail("A release smoke fixture cannot issue upload keys."));
+            }
+            Err(_) => return Err(Problem::new("service_unavailable").retry_after(5)),
         }
         match &self.billing {
             Some((db, env)) => billing::check_storage_write(env, &**db, workspace).await,
@@ -161,6 +172,15 @@ fn settings(env: &Env) -> std::result::Result<Settings, BadSetting> {
         let v = Reflect::get(env, &JsValue::from_str(name)).ok()?;
         v.as_string()
     })
+}
+
+/// The operator interface's token hash: read here, with the other settings,
+/// and before them, so a request without the token is refused before the
+/// settings, the body or the database are read.
+fn operator_setting(env: &Env) -> Option<String> {
+    Reflect::get(env, &JsValue::from_str(operator::TOKEN_SETTING))
+        .ok()?
+        .as_string()
 }
 
 fn token_canary_settings(env: &Env) -> Option<(&'static str, String)> {
@@ -242,6 +262,7 @@ fn api(db: &Rc<D1Db>, s: &Settings, storage: StoragePlane, env: &Env) -> Api<Api
             rate: SqlRate::new(Rc::clone(db)),
             billing: billing::enabled(env).then(|| (Rc::clone(db), env.clone())),
             smoke_workspace: s.smoke_workspace.clone(),
+            db: Rc::clone(db),
             storage,
             env: WorkerEnv,
         },
@@ -429,6 +450,11 @@ async fn answer(
     if target == Target::NotFound || (target == Target::Billing && !billing::enabled(&env)) {
         return problem("not_found", None);
     }
+    if target == Target::Operator
+        && let Some(refused) = operator::gate(&req, operator_setting(&env).as_deref())
+    {
+        return refused;
+    }
     let s = match settings(&env) {
         Ok(s) => s,
         Err(BadSetting(name)) => {
@@ -500,6 +526,10 @@ async fn answer(
             }
         }
         Target::Billing => match with_deadline(billing::handle(&env, &db, &s, p)).await {
+            Some(result) => result,
+            None => problem("service_unavailable", Some(5)),
+        },
+        Target::Operator => match with_deadline(operator::handle(&db, &s, p)).await {
             Some(result) => result,
             None => problem("service_unavailable", Some(5)),
         },

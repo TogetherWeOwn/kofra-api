@@ -20,6 +20,9 @@ pub enum Target {
     Account,
     /// Private billing interface, gated by the shell before configuration or body reads.
     Billing,
+    /// The operator interface (`crate::operator`), gated by the shell before
+    /// configuration or body reads.
+    Operator,
     /// `404`
     NotFound,
 }
@@ -34,6 +37,9 @@ pub fn target(ingress: Ingress, path: &str) -> Target {
     }
     if ingress == Ingress::Console && crate::billing::routed(path) {
         return Target::Billing;
+    }
+    if ingress == Ingress::Public && crate::operator::routed(path) {
+        return Target::Operator;
     }
     Target::NotFound
 }
@@ -51,6 +57,7 @@ pub fn operation(target: Target, method: &str, path: &str) -> &'static str {
         Target::Api => kofra_api_core::router::route(method, path).map_or("unrouted", |m| m.op.id),
         Target::Account => "account",
         Target::Billing => "billing",
+        Target::Operator => "operator",
         Target::NotFound => "unrouted",
     }
 }
@@ -108,6 +115,19 @@ mod tests {
     }
 
     #[test]
+    fn the_operator_interface_exists_only_on_the_public_entry_point() {
+        assert_eq!(
+            target(Ingress::Public, "/operator/v1/invites"),
+            Target::Operator
+        );
+        assert_eq!(
+            target(Ingress::Console, "/operator/v1/invites"),
+            Target::NotFound
+        );
+        assert_eq!(target(Ingress::Public, "/operator/v1"), Target::NotFound);
+    }
+
+    #[test]
     fn operations_are_fixed_names_never_path_data() {
         assert_eq!(operation(Target::Api, "GET", "/v1/buckets"), "buckets.list");
         assert_eq!(operation(Target::Api, "GET", "/v1/account"), "account.get");
@@ -124,6 +144,10 @@ mod tests {
         assert_eq!(
             operation(Target::Billing, "POST", "/billing/v1/webhook"),
             "billing"
+        );
+        assert_eq!(
+            operation(Target::Operator, "POST", "/operator/v1/invites"),
+            "operator"
         );
         assert_eq!(operation(Target::NotFound, "GET", "/x"), "unrouted");
     }

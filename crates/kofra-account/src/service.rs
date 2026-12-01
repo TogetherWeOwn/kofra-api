@@ -299,6 +299,11 @@ impl<P: Ports> Accounts<P> {
     }
 
     pub(crate) async fn send(&self, m: Mail) {
+        // Release smoke fixtures never receive mail: their domain has no
+        // mailbox, and their links must not exist outside this service.
+        if email::is_fixture(&m.to) {
+            return;
+        }
         // Never reported: see the module notes on enumeration. The shell's
         // mailer logs its own failures.
         let _ = self.ports.mailer().send(&m).await;
@@ -658,15 +663,26 @@ impl<P: Ports> Accounts<P> {
         let name = clean_name(name)?;
         let store = self.ports.store();
         let now = self.now();
-        let invite_hash = match (self.config.signup, invite) {
-            (SignupMode::Invite, None) => return Err(Code::InviteInvalid.into()),
-            (SignupMode::Invite, Some(t)) => {
+        // A release smoke fixture's address (its test mark) needs an invite
+        // for that address in every sign-up mode: only the operator mints
+        // them, so no one else can create a marked account.
+        let fixture = email::is_fixture(&email.key);
+        let needs_invite = self.config.signup == SignupMode::Invite || fixture;
+        let invite_hash = match (needs_invite, invite) {
+            (true, None) => return Err(Code::InviteInvalid.into()),
+            (true, Some(t)) => {
                 if !crypto::token_shape_ok(t) {
                     return Err(Code::InviteInvalid.into());
                 }
                 let h = crypto::token_hash(t);
+                // A fixture's invite must also be one the operator minted as
+                // a smoke invite: an invite made any other way never creates
+                // a marked account.
                 let usable = store.invite(&h).await?.is_some_and(|i| {
-                    i.used_at.is_none() && i.expires_at > now && i.email_key == email.key
+                    i.used_at.is_none()
+                        && i.expires_at > now
+                        && i.email_key == email.key
+                        && (!fixture || i.id.starts_with(email::SMOKE_INVITE_PREFIX))
                 });
                 if !usable {
                     return Err(Code::InviteInvalid.into());
@@ -702,7 +718,9 @@ impl<P: Ports> Accounts<P> {
             email_key: email.key.clone(),
             name,
             password_hash: self.hash_password(pw)?,
-            email_verified_at: None,
+            // A fixture's address has no mailbox to confirm: the operator's
+            // invite for exactly this address stands in for the link.
+            email_verified_at: fixture.then_some(now),
             epoch: 0,
             created_at: now,
             updated_at: now,
@@ -715,6 +733,9 @@ impl<P: Ports> Accounts<P> {
             // Another request created the account in between: same answer.
             InsertUser::AddressTaken => return Ok(()),
             InsertUser::InviteUnusable => return Err(Code::InviteInvalid.into()),
+        }
+        if fixture {
+            return Ok(());
         }
         self.send_link(&user, Purpose::Verify, &user.email).await
     }
@@ -795,6 +816,12 @@ impl<P: Ports> Accounts<P> {
         {
             let user = store.user(&t.user_id).await?.ok_or(Code::TokenInvalid)?;
             let new = email::parse(&t.email).ok_or(Code::TokenInvalid)?;
+            // Checked again here, not only when the link was sent: a link
+            // made before the fixture domain was reserved must not move an
+            // account into or out of it.
+            if email::is_fixture(&new.key) || email::is_fixture(&user.email_key) {
+                return Err(Code::TokenInvalid.into());
+            }
             if !store
                 .set_email(&user.id, &new.display, &new.key, t.epoch, now)
                 .await?
@@ -1235,6 +1262,11 @@ impl<P: Ports> Accounts<P> {
     ) -> Result<()> {
         let (_, user) = self.fresh(token).await?;
         let new = email::parse(new_in).ok_or(Code::InvalidEmail)?;
+        // The fixture domain is a test mark: no address moves into it, and a
+        // fixture keeps its address until it is erased.
+        if email::is_fixture(&new.key) || email::is_fixture(&user.email_key) {
+            return Err(Code::InvalidEmail.into());
+        }
         if new.key == user.email_key {
             return Err(
                 AccountError::new(Code::InvalidRequest).detail("That is already your address.")

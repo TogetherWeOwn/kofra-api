@@ -19,11 +19,11 @@
 //            skipped there (for example the HTTP method name in capitals, and its
 //            plural).
 //
-// Plus two plain-text rules: no e-mail address outside the example and
-// Kofra role domains, and no home-directory path. File paths themselves are
-// checked with the strict, short, e-mail and path rules. It fails closed: a
-// file that cannot be read, or that holds a NUL byte without a binary
-// extension, is a finding.
+// Plus two plain-text rules: no e-mail address outside the example, Kofra
+// role and release smoke fixture domains, and no home-directory path. File
+// paths themselves are checked with the strict, short, e-mail and path
+// rules. It fails closed: a file that cannot be read, or that holds a NUL
+// byte without a binary extension, is a finding.
 //
 // Usage: node tools/f7/check.mjs [paths...]   (default: every tracked file)
 // Exit 1 and one line per hit (file:line, class, the matched text) on failure.
@@ -74,7 +74,7 @@ const COMMENT_EXT = new Set([
 ]);
 const COMMENT = /(?:^|\s)(?:\/\/+|#|\/\*+|\*)\s?(.*)$/;
 const EMAIL = /[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g;
-const EMAIL_OK = /@(example\.(com|org|net)|kofra\.(app|io))$/i;
+const EMAIL_OK = /@(example\.(com|org|net)|kofra\.(app|io)|fixtures\.kofra\.invalid)$/i;
 // Home directories: /home/<name>, /Users/<name>, the root home, ~/<path>, and
 // Windows user folders, with single or doubled (escaped) separators. The root
 // home may end a sentence (a period not followed by a filename character).
