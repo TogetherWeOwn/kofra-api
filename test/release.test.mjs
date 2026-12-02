@@ -1,4 +1,5 @@
 import { consoleHasOpenSignup, signupConfig } from '../tools/release/signup.mjs';
+import { billingDefaults, billingSettings } from './fixtures/billing.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -106,6 +107,11 @@ function release(
 
 	mkdirSync(join(dir, 'release-bundle/api'), { recursive: true });
 	mkdirSync(join(dir, 'release-bundle/billing-policy'), { recursive: true });
+	writeFileSync(
+		join(dir, 'release-bundle/billing-policy/defaults.json'),
+		JSON.stringify(billingDefaults)
+	);
+	writeFileSync(join(dir, 'release-bundle/billing-policy/terms.json'), '{}');
 	writeFileSync(
 		join(dir, 'release-bundle/billing-policy/seller-defaults.json'),
 		JSON.stringify({
@@ -311,6 +317,44 @@ test('billing-enabled deployment requires an explicit seller name even with a bu
 	}).result;
 	assert.equal(result.status, 1);
 	assert.match(result.stderr, /SELLER_LEGAL_NAME/);
+});
+
+test('production deploys the current Stripe credentials and owner list with the billing flag', (t) => {
+	const secrets = {
+		BILLING_ALLOWED_ACCOUNTS: smokeWorkspace,
+		STRIPE_SECRET_KEY: `rk_live_${'x'.repeat(12)}`,
+		STRIPE_WEBHOOK_SECRET: billingSettings.STRIPE_WEBHOOK_SECRET
+	};
+	const settings = {
+		...billingSettings,
+		SELLER_LEGAL_NAME: sellerFixture.SELLER_LEGAL_NAME,
+		BACKUP_PURGE_DAYS: '30',
+		PUBLIC_API_HOST: 'api.kofra.app',
+		...secrets
+	};
+	const enabled = release(t, 'production', existingSchema, settings);
+	assert.equal(enabled.result.status, 0, enabled.result.stderr);
+	assert.equal(enabled.api.vars.BILLING_ENABLED, 'true');
+	for (const [name, value] of Object.entries(secrets)) {
+		assert.equal(enabled.readEachUpload()[0][name], value);
+		assert.ok(!enabled.commands().includes(`secret put ${name}`));
+		assert.ok(!enabled.result.stdout.includes(value));
+		assert.ok(!enabled.result.stderr.includes(value));
+	}
+
+	const paused = release(t, 'production', existingSchema, {
+		...settings,
+		BILLING_ALLOWED_ACCOUNTS: ''
+	});
+	assert.equal(paused.result.status, 0, paused.result.stderr);
+	assert.equal(paused.readEachUpload()[0].BILLING_ALLOWED_ACCOUNTS, 'off');
+
+	const pending = release(t, 'production', existingSchema, settings, false, {
+		billingApplied: false
+	});
+	assert.notEqual(pending.result.status, 0);
+	assert.match(pending.result.stderr, /separate reviewed migration release/);
+	assert.doesNotMatch(pending.result.stdout, /Deploy API/);
 });
 
 test('protected seller and legal contact fields reject placeholders or malformed input', (t) => {
@@ -733,6 +777,9 @@ test('the self-serve flag needs billing and is checked', (t) => {
 	const refused = release(t, 'staging', [], { SELF_SERVE_ENABLED: 'true' });
 	assert.equal(refused.result.status, 1);
 	assert.match(refused.result.stderr, /SELF_SERVE_ENABLED requires billing/);
+	const production = release(t, 'production', existingSchema, { SELF_SERVE_ENABLED: 'true' });
+	assert.equal(production.result.status, 1);
+	assert.match(production.result.stderr, /Production self-serve is disabled/);
 	for (const bad of ['on', 'TRUE', '1']) {
 		const invalid = release(t, 'staging', [], { SELF_SERVE_ENABLED: bad });
 		assert.equal(invalid.result.status, 1);

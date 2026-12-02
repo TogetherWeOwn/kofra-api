@@ -146,7 +146,7 @@ async function main() {
 	} catch (error) {
 		throw new ReleaseError(error.message);
 	}
-	if (billing.enabled && !apiHost)
+	if (production && billing.enabled && !apiHost)
 		throw new ReleaseError('Billing requires the public API hostname for Stripe webhooks');
 	if (billing.enabled && billingSchemaOnly)
 		throw new ReleaseError('The billing schema release requires billing off');
@@ -154,7 +154,7 @@ async function main() {
 	// onboarding page and the first-upload check. Sign-up stays as configured.
 	let selfServe;
 	try {
-		selfServe = selfServeConfig(process.env, billing);
+		selfServe = selfServeConfig(target, process.env, billing);
 	} catch (error) {
 		throw new ReleaseError(error.message);
 	}
@@ -167,7 +167,6 @@ async function main() {
 	if (turnstile && !consoleHasOpenSignup(resolve('release-bundle/console')))
 		throw new ReleaseError('SIGNUP_MODE=open requires a console bundle with the open sign-up form');
 	const apiSecrets = {
-		...billing.secrets,
 		ACCOUNT_SECRET_KEY: setting('ACCOUNT_SECRET_KEY', hexKey),
 		ASSERTION_KEY: setting('ASSERTION_KEY', hexKey),
 		CURSOR_KEY: setting('CURSOR_KEY', hexKey),
@@ -572,6 +571,8 @@ async function main() {
 		throw new ReleaseError('Too little time remains in the token canary window');
 	}
 	const uploadSecrets = {
+		// Publish the live key, webhook secret and allow-list with the billing flags.
+		...billing.secrets,
 		...seller,
 		...telemetrySecrets,
 		...(smokeWorkspace && { CONSOLE_SMOKE_WORKSPACE: smokeWorkspace }),

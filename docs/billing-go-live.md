@@ -98,7 +98,9 @@ isolated test account.
    (comma-separated for multiple enrolled workspaces). Release with
    `BILLING_ENABLED=true`, `SELF_SERVE_ENABLED=false`, and invite-only sign-up.
    Keep meter event delivery and automatic billing data deletion off.
-   The test owner can buy a prepaid plan from Billing in the console.
+   The test owner can choose among prepaid plans from Billing in the console. Issuing
+   upload keys for that workspace requires a verified payment once the release
+   enrolls it. Public self-serve requires a separate production launch change.
 4. Verify the paid invoice, signed delivery, enabled storage writes, Customer
    Portal, and seller identity on the invoice and receipt. After the owner test,
    leaving `SELF_SERVE_ENABLED=false` and removing the workspace from the list

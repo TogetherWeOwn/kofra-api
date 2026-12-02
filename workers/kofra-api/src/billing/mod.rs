@@ -100,9 +100,13 @@ pub(super) fn enabled(env: &Env) -> bool {
 }
 
 /// Whether the self-serve purchase path is on: the public price list and the
-/// first-upload check. Off unless the release sets it.
+/// first-upload check. The production owner rollout uses an allow-list.
 pub(super) fn self_serve(env: &Env) -> bool {
-    variable(env, "SELF_SERVE_ENABLED").as_deref() == Some("true")
+    !production(env) && variable(env, "SELF_SERVE_ENABLED").as_deref() == Some("true")
+}
+
+fn production(env: &Env) -> bool {
+    variable(env, "KOFRA_ENV").as_deref() == Some("production")
 }
 
 pub(super) fn public_webhook_enabled(env: &Env) -> bool {
@@ -113,19 +117,20 @@ pub(super) fn public_webhook_enabled(env: &Env) -> bool {
 }
 
 fn checkout_allowed(env: &Env, workspace: &str) -> bool {
-    if variable(env, "KOFRA_ENV").as_deref() != Some("production") {
+    if !production(env) {
         return true;
     }
     let allowed = crate::billing_secret(env, "BILLING_ALLOWED_ACCOUNTS");
-    production_checkout_allowed(self_serve(env), allowed.as_deref(), workspace)
+    production_checkout_allowed(allowed.as_deref(), workspace)
 }
 
-fn production_checkout_allowed(self_serve: bool, allowed: Option<&str>, workspace: &str) -> bool {
-    match allowed {
-        Some("off") => self_serve,
-        Some(ids) => ids.split(',').any(|id| id == workspace),
-        None => false,
-    }
+fn production_checkout_allowed(allowed: Option<&str>, workspace: &str) -> bool {
+    allowed.is_some_and(|ids| ids.split(',').any(|id| id == workspace))
+}
+
+fn plan_available(plan: &Plan, live: bool) -> bool {
+    // The pilot needs a collected first payment. Meter delivery is disabled.
+    !live || plan.capacity_tb.is_some()
 }
 
 fn variable(env: &Env, key: &str) -> Option<String> {
@@ -434,7 +439,11 @@ async fn plan_options(
 ) -> BillingResult<Vec<serde_json::Value>> {
     let mut options = Vec::new();
     let mut active_founders = BTreeMap::new();
-    for plan in Plan::choices(policy) {
+    let live = production(env);
+    for plan in Plan::choices(policy)
+        .into_iter()
+        .filter(|plan| plan_available(plan, live))
+    {
         if price(env, &plan.setting).is_err() {
             continue;
         }
@@ -560,32 +569,34 @@ pub(super) async fn scheduled(env: &Env, db: &D1Db, settings: &Settings) -> Bill
 #[cfg(test)]
 mod tests {
     #[test]
-    fn production_checkout_matches_only_enrolled_workspaces_until_self_serve_opens() {
+    fn production_checkout_matches_only_enrolled_workspaces_during_the_owner_rollout() {
         use super::production_checkout_allowed;
 
-        assert!(!production_checkout_allowed(false, None, "ws_first"));
+        assert!(!production_checkout_allowed(None, "ws_first"));
         assert!(production_checkout_allowed(
-            false,
             Some("ws_first,ws_second"),
             "ws_first"
         ));
         assert!(!production_checkout_allowed(
-            false,
             Some("ws_first,ws_second"),
             "ws_fir"
         ));
-        assert!(!production_checkout_allowed(
-            true,
-            Some("ws_first"),
-            "ws_second"
-        ));
-        assert!(!production_checkout_allowed(true, None, "ws_second"));
-        assert!(!production_checkout_allowed(
-            false,
-            Some("off"),
-            "ws_second"
-        ));
-        assert!(production_checkout_allowed(true, Some("off"), "ws_second"));
+        assert!(!production_checkout_allowed(Some("ws_first"), "ws_second"));
+        assert!(!production_checkout_allowed(Some("off"), "ws_second"));
+    }
+
+    #[test]
+    fn live_checkout_offers_only_prepaid_plans() {
+        let plans = super::Plan::choices(&test_policy());
+        assert!(plans.iter().any(|plan| plan.capacity_tb.is_none()));
+        assert!(plans.iter().any(|plan| plan.capacity_tb.is_some()));
+        for plan in plans {
+            assert!(super::plan_available(&plan, false));
+            assert_eq!(
+                super::plan_available(&plan, true),
+                plan.capacity_tb.is_some()
+            );
+        }
     }
 
     pub(super) fn test_policy() -> super::policy::Policy {

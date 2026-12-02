@@ -1,3 +1,4 @@
+import { billingDefaults, billingSettings } from './fixtures/billing.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -42,46 +43,9 @@ test('billing release configuration is off by default in production', () => {
 test('billing releases isolate Stripe modes and validate the owner rollout', (t) => {
 	const dir = mkdtempSync(join(tmpdir(), 'kofra-billing-config-'));
 	t.after(() => rmSync(dir, { recursive: true }));
-	writeFileSync(
-		join(dir, 'defaults.json'),
-		JSON.stringify({
-			BILLING_DATA_DELETE_ENABLED: true,
-			FOUNDING_DEFAULT_YEARS: 1,
-			PRICE_CHANGE_NOTICE_DAYS: 30,
-			DELETION_WARNING_DAYS: [7, 1],
-			DATA_RETENTION_AFTER_END_DAYS: 30,
-			RENEWAL_REFUND_MODE: 'prorata_whole_months'
-		})
-	);
+	writeFileSync(join(dir, 'defaults.json'), JSON.stringify(billingDefaults));
 	writeFileSync(join(dir, 'terms.json'), '{}');
-	const priceSlots = Object.fromEntries(
-		['PLAN_12M', 'DOWNLOAD_OVERAGE'].flatMap((slot, i) => [
-			[`STRIPE_PRICE_${slot}`, `price_exclusive_${i}`],
-			[`STRIPE_PRICE_${slot}_TAX_INCLUSIVE`, `price_inclusive_${i}`]
-		])
-	);
-	const env = {
-		...legal,
-		BILLING_ENABLED: 'true',
-		STORAGE_SERVICE: 'fixture',
-		KOFRA_BILLING_CATALOG: JSON.stringify({
-			PRICE_EXTRA_PER_GB: 0.01,
-			DOWNLOAD_MULTIPLE: 2,
-			PLANS: [
-				{ id: 'plan', label: 'Fixed', monthly_cents: 500, capacity_tb: 1, terms: [{ months: 12 }] }
-			]
-		}),
-		COST_VAR_PER_TB_MONTH_USD: '0',
-		COST_INGEST_PER_TB_USD: '0',
-		COST_DOWNLOAD_PER_GB_USD: '0',
-		COST_WORKER_GET_PER_GB_USD: '0',
-		COST_STRIPE_FEE_PCT: '0',
-		COST_STRIPE_FEE_PER_PAYMENT_USD: '0',
-		STRIPE_PRICE_IDS: JSON.stringify(priceSlots),
-		STRIPE_METER_DOWNLOAD: 'mtr_fixture',
-		STRIPE_PORTAL_CONFIGURATION: 'bpc_fixture',
-		STRIPE_WEBHOOK_SECRET: `whsec_${'x'.repeat(12)}`
-	};
+	const env = { ...legal, ...billingSettings, STORAGE_SERVICE: 'fixture' };
 	const config = (target, keyMode, settings = {}, keyClass = 'rk') =>
 		billingConfig(
 			target,
@@ -105,14 +69,6 @@ test('billing releases isolate Stripe modes and validate the owner rollout', (t)
 			/BILLING_ALLOWED_ACCOUNTS/
 		);
 	}
-	assert.throws(
-		() =>
-			config('production', 'live', {
-				BILLING_ALLOWED_ACCOUNTS: workspace,
-				SELF_SERVE_ENABLED: 'true'
-			}),
-		/BILLING_ALLOWED_ACCOUNTS/
-	);
 	assert.throws(
 		() => config('production', 'live', { STRIPE_WEBHOOK_SECRET: 'invalid' }),
 		/STRIPE_WEBHOOK_SECRET/
@@ -227,14 +183,24 @@ test('the release schema includes billing and isolates billing records', () => {
 });
 
 test('self-serve is off by default and needs billing on', () => {
-	assert.equal(selfServeConfig({}, { enabled: false }), false);
-	assert.equal(selfServeConfig({ SELF_SERVE_ENABLED: 'false' }, { enabled: true }), false);
-	assert.equal(selfServeConfig({ SELF_SERVE_ENABLED: 'true' }, { enabled: true }), true);
+	assert.equal(selfServeConfig('production', {}, { enabled: false }), false);
+	assert.equal(
+		selfServeConfig('staging', { SELF_SERVE_ENABLED: 'false' }, { enabled: true }),
+		false
+	);
+	assert.equal(selfServeConfig('staging', { SELF_SERVE_ENABLED: 'true' }, { enabled: true }), true);
 	assert.throws(
-		() => selfServeConfig({ SELF_SERVE_ENABLED: 'true' }, { enabled: false }),
+		() => selfServeConfig('staging', { SELF_SERVE_ENABLED: 'true' }, { enabled: false }),
 		/requires billing/
 	);
-	assert.throws(() => selfServeConfig({ SELF_SERVE_ENABLED: 'yes' }, { enabled: true }), /Invalid/);
+	assert.throws(
+		() => selfServeConfig('production', { SELF_SERVE_ENABLED: 'true' }, { enabled: true }),
+		/Production self-serve is disabled/
+	);
+	assert.throws(
+		() => selfServeConfig('staging', { SELF_SERVE_ENABLED: 'yes' }, { enabled: true }),
+		/Invalid/
+	);
 });
 
 test('the funnel marks count each step once, fenced to the lease', () => {

@@ -244,6 +244,9 @@ pub(super) async fn checkout(
     }
     let selection: Selection = serde_json::from_slice(body).map_err(|_| Fault::Invalid)?;
     let plan = Plan::find(disclosures.policy, &selection.plan)?;
+    if !super::plan_available(&plan, super::production(env)) {
+        return Err(Fault::NotFound);
+    }
     selection.check(&disclosures, &plan)?;
     if storage
         .tenant(tenant)

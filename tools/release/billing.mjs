@@ -391,14 +391,11 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 		const accounts = allowed.split(',').map((id) => id.trim());
 		if (
 			target !== 'production' ||
-			env.SELF_SERVE_ENABLED === 'true' ||
 			accounts.length > 50 ||
 			!accounts.every((id) => /^ws_[0-9abcdefghjkmnpqrstvwxyz]{26}$/.test(id)) ||
 			new Set(accounts).size !== accounts.length
 		)
-			throw new Error(
-				'BILLING_ALLOWED_ACCOUNTS requires production with self-serve off and distinct workspace IDs.'
-			);
+			throw new Error('BILLING_ALLOWED_ACCOUNTS requires production and distinct workspace IDs.');
 		secrets.BILLING_ALLOWED_ACCOUNTS = accounts.join(',');
 	} else if (target === 'production') {
 		// Explicitly replace any restricted list retained from a previous deploy.
@@ -411,10 +408,12 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
  * The self-serve purchase path (`SELF_SERVE_ENABLED`): the public price list, the console's
  * onboarding and the funnel counts. It needs billing on: without it there is nothing to buy.
  */
-export function selfServeConfig(env, billing) {
+export function selfServeConfig(target, env, billing) {
 	const value = env.SELF_SERVE_ENABLED ?? '';
 	if (!/^(?:true|false)?$/.test(value)) throw new Error('Invalid setting SELF_SERVE_ENABLED');
 	const on = value === 'true';
+	if (on && target === 'production')
+		throw new Error('Production self-serve is disabled during the owner rollout.');
 	if (on && !billing.enabled) throw new Error('SELF_SERVE_ENABLED requires billing');
 	return on;
 }

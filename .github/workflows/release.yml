@@ -164,7 +164,7 @@ jobs:
           package-manager-cache: false
       - run: pnpm install --frozen-lockfile
       - name: Check signed-in smoke configuration
-        if: vars.CONSOLE_SMOKE_EPHEMERAL != 'true'
+        if: vars.CONSOLE_SMOKE_EPHEMERAL != 'true' && inputs.billing_schema == false
         env:
           CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
           CONSOLE_SMOKE_REQUIRED: ${{ vars.CONSOLE_SMOKE_REQUIRED }}
@@ -301,7 +301,7 @@ jobs:
           console.log('The staging console redirects unsigned requests to Access.');
           JS
       - name: Check signed-in console pages
-        if: vars.CONSOLE_SMOKE_EPHEMERAL != 'true'
+        if: vars.CONSOLE_SMOKE_EPHEMERAL != 'true' && inputs.billing_schema == false
         env:
           CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
           CONSOLE_SMOKE_REQUIRED: ${{ vars.CONSOLE_SMOKE_REQUIRED }}
