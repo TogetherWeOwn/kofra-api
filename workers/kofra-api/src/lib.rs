@@ -226,6 +226,7 @@ fn billing_variable(env: &Env, name: &str) -> Option<String> {
             | "BILLING_METER_EVENTS_ENABLED"
             | "BILLING_DATA_DELETE_ENABLED"
             | "SELF_SERVE_ENABLED"
+            | "KOFRA_ENV"
             | "KOFRA_BILLING_POLICY"
             | "KOFRA_BILLING_TERMS"
             | "STRIPE_PORTAL_CONFIGURATION"
@@ -243,6 +244,7 @@ fn billing_secret(env: &Env, name: &str) -> Option<String> {
         name,
         "STRIPE_SECRET_KEY"
             | "STRIPE_WEBHOOK_SECRET"
+            | "BILLING_ALLOWED_ACCOUNTS"
             | "SELLER_LEGAL_NAME"
             | "SELLER_ADDRESS"
             | "SELLER_JURISDICTION"
@@ -482,10 +484,7 @@ async fn answer(
     *operation = route::operation(target, &req.inner().method().to_ascii_uppercase(), &path);
     let billing_closed = target == Target::Billing
         && (!billing::enabled(&env)
-            || (ingress == Ingress::Public
-                && !env
-                    .var("KOFRA_ENV")
-                    .is_ok_and(|v| v.to_string() == "staging")));
+            || (ingress == Ingress::Public && !billing::public_webhook_enabled(&env)));
     // Both self-serve routes are dark while the flag is off, before any
     // configuration or body read.
     let plans_closed = ((target == Target::Plans

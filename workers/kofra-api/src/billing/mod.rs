@@ -1,5 +1,5 @@
-//! The billing interface is private to the console binding. Staging also
-//! accepts Stripe-signed webhooks on its public API host.
+//! The billing interface is private to the console binding. The public API
+//! accepts Stripe-signed webhooks in staging and production.
 use catalog::Plan;
 
 mod actions;
@@ -24,17 +24,11 @@ use kofra_api_core::{
     ports::{Env as _, RateLimiter as _},
     scope::Role,
 };
-use kofra_store::{Db, DbError};
+use kofra_store::{Db, DbError, Row};
 use serde_json::json;
 use worker::{Env, Response, Result};
 
-use crate::{
-    Plain, Settings,
-    config::{Deployment, StorageSetting},
-    d1::D1Db,
-    env::WorkerEnv,
-    problem,
-};
+use crate::{Plain, Settings, config::StorageSetting, d1::D1Db, env::WorkerEnv, problem};
 
 type BillingResult<T> = std::result::Result<T, Fault>;
 
@@ -67,7 +61,7 @@ const CANCEL: &str = "/billing/v1/cancel";
 const WITHDRAW: &str = "/billing/v1/withdraw";
 const WEBHOOK: &str = "/billing/v1/webhook";
 pub(super) const FIRST_PUT: &str = "/billing/v1/first-put";
-pub(super) const STAGING_WEBHOOK: &str = "/webhooks/stripe";
+pub(super) const PUBLIC_WEBHOOK: &str = "/webhooks/stripe";
 
 pub(super) fn routed(path: &str) -> bool {
     matches!(
@@ -83,8 +77,11 @@ pub(super) async fn check_storage_write(
 ) -> std::result::Result<(), kofra_api_core::problem::Problem> {
     use kofra_api_core::problem::Problem;
     let allowed = async {
-        let policy = policy::Policy::read(env)?;
         let account = db::account(db, workspace).await?;
+        if unenrolled_write_allowed(account.as_ref(), checkout_allowed(env, workspace))? {
+            return Ok(true);
+        }
+        let policy = policy::Policy::read(env)?;
         funding::write_allowed(account.as_ref(), &policy, now())
     }
     .await;
@@ -96,14 +93,59 @@ pub(super) async fn check_storage_write(
     }
 }
 
+fn unenrolled_write_allowed(account: Option<&Row>, enrolled: bool) -> BillingResult<bool> {
+    if enrolled {
+        return Ok(false);
+    }
+    // A Checkout attempt alone must not lock writes after enrollment ends.
+    // Keep the billing policy for workspaces with a verified payment.
+    match account {
+        None => Ok(true),
+        Some(row) => Ok(row.i64("ever_billed")? == 0 && row.i64("payment_verified")? == 0),
+    }
+}
+
 pub(super) fn enabled(env: &Env) -> bool {
     variable(env, "BILLING_ENABLED").as_deref() == Some("true")
 }
 
 /// Whether the self-serve purchase path is on: the public price list and the
-/// first-upload check. Off unless the release sets it.
+/// first-upload check. The production owner rollout uses an allow-list.
 pub(super) fn self_serve(env: &Env) -> bool {
-    variable(env, "SELF_SERVE_ENABLED").as_deref() == Some("true")
+    !production(env) && variable(env, "SELF_SERVE_ENABLED").as_deref() == Some("true")
+}
+
+fn production(env: &Env) -> bool {
+    variable(env, "KOFRA_ENV").as_deref() == Some("production")
+}
+
+pub(super) fn public_webhook_enabled(env: &Env) -> bool {
+    matches!(
+        variable(env, "KOFRA_ENV").as_deref(),
+        Some("staging" | "production")
+    )
+}
+
+fn checkout_allowed(env: &Env, workspace: &str) -> bool {
+    if !production(env) {
+        return true;
+    }
+    let allowed = crate::billing_secret(env, "BILLING_ALLOWED_ACCOUNTS");
+    production_checkout_allowed(allowed.as_deref(), workspace)
+}
+
+fn production_checkout_allowed(allowed: Option<&str>, workspace: &str) -> bool {
+    allowed.is_some_and(|ids| ids.split(',').any(|id| id == workspace))
+}
+
+fn plan_available(plan: &Plan, live: bool, storage_limit_bytes: Option<i64>) -> bool {
+    // Production can sell a prepaid plan only at the tenant's existing limit.
+    // Checkout does not change storage quotas, and meter delivery is disabled.
+    !live
+        || plan
+            .capacity_tb
+            .and_then(|tb| i64::try_from(tb).ok()?.checked_mul(1_000_000_000_000))
+            .is_some_and(|bytes| storage_limit_bytes == Some(bytes))
 }
 
 fn variable(env: &Env, key: &str) -> Option<String> {
@@ -138,15 +180,18 @@ fn price(env: &Env, setting: &str) -> BillingResult<String> {
 fn stripe_config(env: &Env) -> BillingResult<stripe::Stripe> {
     let key = secret(env, "STRIPE_SECRET_KEY")?;
     let webhook_secret = secret(env, "STRIPE_WEBHOOK_SECRET")?;
-    if !(stripe::object_id(&key, "sk_test_") || stripe::object_id(&key, "rk_test_"))
-        || !stripe::object_id(&webhook_secret, "whsec_")
-    {
+    let live = match variable(env, "KOFRA_ENV").as_deref() {
+        Some("production") => true,
+        Some("staging" | "local") => false,
+        _ => return Err(Fault::Unavailable),
+    };
+    if !stripe::secret_key(&key, live) || !stripe::object_id(&webhook_secret, "whsec_") {
         return Err(Fault::Unavailable);
     }
     Ok(stripe::Stripe {
         key,
         webhook_secret,
-        live: false,
+        live,
     })
 }
 
@@ -198,14 +243,11 @@ pub(super) async fn handle(
         Ok(terms) => terms,
         Err(err) => return render(Err(err)),
     };
-    if settings.deployment == Deployment::Production {
-        return render(Err(Fault::Unavailable));
-    }
     let policy = match policy::Policy::read(env) {
         Ok(policy) => policy,
         Err(err) => return render(Err(err)),
     };
-    if matches!(p.path.as_str(), WEBHOOK | STAGING_WEBHOOK) {
+    if matches!(p.path.as_str(), WEBHOOK | PUBLIC_WEBHOOK) {
         return render(webhook::handle(env, &**db, &p, &policy).await);
     }
     let Some(storage) = crate::storage_plane(settings, env) else {
@@ -245,6 +287,9 @@ pub(super) async fn handle(
     };
     let owner = principal.user_id;
     let workspace = principal.workspace.id;
+    if req.path == CHECKOUT && !checkout_allowed(env, &workspace) {
+        return problem("not_found", None);
+    }
     let Some(tenant) = principal.workspace.tenant_id else {
         return problem("account_unavailable", None);
     };
@@ -358,7 +403,17 @@ async fn state(
     let ready = usage::checkout_ready(storage, tenant, current.as_ref()).await;
     let configured =
         stripe_config(env).is_ok() && price(env, "STRIPE_PRICE_DOWNLOAD_OVERAGE").is_ok();
-    let options = plan_options(db, env, policy).await?;
+    let options = if checkout_allowed(env, workspace) {
+        plan_options(
+            db,
+            env,
+            policy,
+            current.as_ref().and_then(|usage| usage.storage_limit_bytes),
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
     let preferred_plan = options
         .iter()
         .find(|option| option["founders_spots_left"].as_u64() != Some(0))
@@ -402,10 +457,15 @@ async fn plan_options(
     db: &impl Db,
     env: &Env,
     policy: &policy::Policy,
+    storage_limit_bytes: Option<i64>,
 ) -> BillingResult<Vec<serde_json::Value>> {
     let mut options = Vec::new();
     let mut active_founders = BTreeMap::new();
-    for plan in Plan::choices(policy) {
+    let live = production(env);
+    for plan in Plan::choices(policy)
+        .into_iter()
+        .filter(|plan| plan_available(plan, live, storage_limit_bytes))
+    {
         if price(env, &plan.setting).is_err() {
             continue;
         }
@@ -485,7 +545,7 @@ pub(super) async fn plans(env: &Env, db: &D1Db) -> Result<Response> {
     let listed = async {
         policy::Terms::read(env)?;
         let policy = policy::Policy::read(env)?;
-        let options = plan_options(db, env, &policy).await?;
+        let options = plan_options(db, env, &policy, None).await?;
         if options.is_empty() {
             return Err(Fault::Unavailable);
         }
@@ -511,9 +571,6 @@ pub(super) async fn plans(env: &Env, db: &D1Db) -> Result<Response> {
 }
 
 pub(super) async fn scheduled(env: &Env, db: &D1Db, settings: &Settings) -> BillingResult<()> {
-    if settings.deployment == Deployment::Production {
-        return Ok(());
-    }
     policy::Terms::read(env)?;
     let policy = policy::Policy::read(env)?;
     let Some(storage) = crate::storage_plane(settings, env) else {
@@ -533,6 +590,55 @@ pub(super) async fn scheduled(env: &Env, db: &D1Db, settings: &Settings) -> Bill
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn production_checkout_matches_only_enrolled_workspaces_during_the_owner_rollout() {
+        use super::production_checkout_allowed;
+
+        assert!(!production_checkout_allowed(None, "ws_first"));
+        assert!(production_checkout_allowed(
+            Some("ws_first,ws_second"),
+            "ws_first"
+        ));
+        assert!(!production_checkout_allowed(
+            Some("ws_first,ws_second"),
+            "ws_fir"
+        ));
+        assert!(!production_checkout_allowed(Some("ws_first"), "ws_second"));
+        assert!(!production_checkout_allowed(Some("off"), "ws_second"));
+    }
+
+    #[test]
+    fn live_checkout_offers_only_prepaid_plans_matching_the_storage_limit() {
+        let plans = super::Plan::choices(&test_policy());
+        assert!(plans.iter().any(|plan| plan.capacity_tb.is_none()));
+        assert!(plans.iter().any(|plan| plan.capacity_tb.is_some()));
+        for plan in plans {
+            assert!(super::plan_available(&plan, false, None));
+            assert!(!super::plan_available(&plan, true, None));
+            assert!(!super::plan_available(&plan, true, Some(1_000_000_000_000)));
+            assert_eq!(
+                super::plan_available(&plan, true, Some(25_000_000_000_000)),
+                plan.capacity_tb.is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn removing_an_unpaid_workspace_from_enrollment_restores_ordinary_writes() {
+        let account = |billed: i64, verified: i64| {
+            super::Row(vec![
+                ("ever_billed".into(), billed.into()),
+                ("payment_verified".into(), verified.into()),
+            ])
+        };
+        assert!(super::unenrolled_write_allowed(None, false).unwrap());
+        assert!(!super::unenrolled_write_allowed(None, true).unwrap());
+        assert!(super::unenrolled_write_allowed(Some(&account(0, 0)), false).unwrap());
+        assert!(!super::unenrolled_write_allowed(Some(&account(0, 0)), true).unwrap());
+        assert!(!super::unenrolled_write_allowed(Some(&account(1, 0)), false).unwrap());
+        assert!(!super::unenrolled_write_allowed(Some(&account(0, 1)), false).unwrap());
+    }
+
     pub(super) fn test_policy() -> super::policy::Policy {
         serde_json::from_value(serde_json::json!({
             "MARGIN_FLOOR_PCT":50, "COST_STRIPE_FEE_PCT":0, "COST_STRIPE_FEE_PER_PAYMENT_USD":0,

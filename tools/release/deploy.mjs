@@ -1,11 +1,11 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseScope } from '../../workers/kofra-api/cost-telemetry/analytics.mjs';
 import {
 	billingConfig,
-	billingMigrations,
+	billingMigrationNames,
 	migrationName,
 	releaseSeller,
 	selfServeConfig
@@ -76,11 +76,18 @@ async function main() {
 	const signupLegalSchemaOnly = setting('SIGNUP_LEGAL_SCHEMA', /^(?:true|false)?$/) === 'true';
 	const auditRetentionSchemaOnly =
 		setting('AUDIT_RETENTION_SCHEMA', /^(?:true|false)?$/) === 'true';
-	const schemaOnly = telemetrySchemaOnly || signupLegalSchemaOnly || auditRetentionSchemaOnly;
+	const billingSchemaOnly = setting('BILLING_SCHEMA', /^(?:true|false)?$/) === 'true';
+	const schemaOnly =
+		telemetrySchemaOnly || signupLegalSchemaOnly || auditRetentionSchemaOnly || billingSchemaOnly;
 	if (signupLegalSchemaOnly && (!production || telemetrySchemaOnly))
 		throw new ReleaseError('The sign-up legal schema option requires its own production release');
 	if (auditRetentionSchemaOnly && (!production || telemetrySchemaOnly || signupLegalSchemaOnly))
 		throw new ReleaseError('The audit retention schema option requires its own production release');
+	if (
+		billingSchemaOnly &&
+		(!production || telemetrySchemaOnly || signupLegalSchemaOnly || auditRetentionSchemaOnly)
+	)
+		throw new ReleaseError('The billing schema option requires its own production release');
 	const telemetryFlag = setting('COST_TELEMETRY_ENABLED', /^(?:true|false)?$/);
 	const telemetryEnabled = telemetryFlag === 'true';
 	const observabilityEnabled =
@@ -139,11 +146,15 @@ async function main() {
 	} catch (error) {
 		throw new ReleaseError(error.message);
 	}
+	if (production && billing.enabled && !apiHost)
+		throw new ReleaseError('Billing requires the public API hostname for Stripe webhooks');
+	if (billing.enabled && billingSchemaOnly)
+		throw new ReleaseError('The billing schema release requires billing off');
 	// The self-serve purchase path: the public price list, the console's
 	// onboarding page and the first-upload check. Sign-up stays as configured.
 	let selfServe;
 	try {
-		selfServe = selfServeConfig(process.env, billing);
+		selfServe = selfServeConfig(target, process.env, billing);
 	} catch (error) {
 		throw new ReleaseError(error.message);
 	}
@@ -156,7 +167,6 @@ async function main() {
 	if (turnstile && !consoleHasOpenSignup(resolve('release-bundle/console')))
 		throw new ReleaseError('SIGNUP_MODE=open requires a console bundle with the open sign-up form');
 	const apiSecrets = {
-		...billing.secrets,
 		ACCOUNT_SECRET_KEY: setting('ACCOUNT_SECRET_KEY', hexKey),
 		ASSERTION_KEY: setting('ASSERTION_KEY', hexKey),
 		CURSOR_KEY: setting('CURSOR_KEY', hexKey),
@@ -205,7 +215,7 @@ async function main() {
 		});
 	}
 
-	const migrations = billingMigrations(resolve('migrations'), billing.enabled);
+	const migrations = resolve('migrations');
 	const apiConfig = resolve('release-bundle/api/wrangler.release.json');
 	const consoleConfig = resolve('release-bundle/console/worker/wrangler.release.json');
 	const options = {
@@ -365,10 +375,41 @@ async function main() {
 		: [];
 	if (production && schema.length > 0) {
 		const applied = await appliedMigrations();
-		if (migrationFiles.some((file) => !applied.has(file)))
+		const pending = migrationFiles.filter((file) => !applied.has(file));
+		// An off release can ship before the reviewed billing schema run.
+		// Enabled releases and every unrelated migration still require an applied schema.
+		if (pending.some((file) => billing.enabled || !billingMigrationNames.includes(file)))
 			throw new ReleaseError(
 				'Existing production D1 requires a separate reviewed migration release'
 			);
+		if (billingSchemaOnly && pending.length > 0) {
+			const schemaDir = resolve('release-bundle/billing-migrations');
+			mkdirSync(schemaDir);
+			// Give Wrangler only the reviewed files, with the original staging names.
+			for (const file of billingMigrationNames)
+				copyFileSync(resolve(migrations, file), resolve(schemaDir, file));
+			const schemaConfig = resolve('release-bundle/api/wrangler.billing-schema.json');
+			writeConfig(schemaConfig, {
+				name: apiName,
+				d1_databases: [{ ...database, migrations_dir: schemaDir }]
+			});
+			const snapshot = run('Request billing schema Time Travel snapshot', apiConfig, [
+				'd1',
+				'time-travel',
+				'info',
+				'DB',
+				'--json'
+			]);
+			if (!JSON.parse(snapshot).bookmark)
+				throw new ReleaseError('D1 Time Travel bookmark is missing');
+			run('Apply billing migrations', schemaConfig, [
+				'd1',
+				'migrations',
+				'apply',
+				'DB',
+				'--remote'
+			]);
+		}
 	} else if (production && (telemetryEnabled || schemaOnly)) {
 		throw new ReleaseError('The schema release requires the existing API schema');
 	} else {
@@ -388,6 +429,15 @@ async function main() {
 		if (migrationFiles.some((file) => !applied.has(file)))
 			throw new ReleaseError('D1 migrations are incomplete');
 		consoleLog('Verify D1 migrations');
+	}
+	if (billingSchemaOnly || billing.enabled) {
+		const applied = await appliedMigrations();
+		if (billingMigrationNames.some((file) => !applied.has(file)))
+			throw new ReleaseError('The billing migrations are incomplete');
+		await query(`SELECT
+			EXISTS(SELECT first_put_at, funnel_checkout_for, funnel_paid_for FROM billing_accounts LIMIT 1),
+			EXISTS(SELECT 1 FROM billing_webhook_events LIMIT 1)`);
+		consoleLog('Verify billing schema');
 	}
 
 	if (telemetrySchemaOnly || (telemetryEnabled && !production)) {
@@ -521,6 +571,8 @@ async function main() {
 		throw new ReleaseError('Too little time remains in the token canary window');
 	}
 	const uploadSecrets = {
+		// Publish the live key, webhook secret and allow-list with the billing flags.
+		...billing.secrets,
 		...seller,
 		...telemetrySecrets,
 		...(smokeWorkspace && { CONSOLE_SMOKE_WORKSPACE: smokeWorkspace }),

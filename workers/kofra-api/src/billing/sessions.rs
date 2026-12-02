@@ -41,7 +41,7 @@ impl Checkout {
             || self.customer != customer
             || self.client_reference_id.as_deref() != Some(workspace)
             || self.metadata.kofra_attempt.as_deref() != Some(attempt)
-            || !stripe::object_id(&self.id, "cs_test_")
+            || !stripe::checkout_id(&self.id, stripe.live)
         {
             return Err(Fault::Unavailable);
         }
@@ -245,22 +245,22 @@ pub(super) async fn checkout(
     let selection: Selection = serde_json::from_slice(body).map_err(|_| Fault::Invalid)?;
     let plan = Plan::find(disclosures.policy, &selection.plan)?;
     selection.check(&disclosures, &plan)?;
-    if storage
+    let tenant_state = storage
         .tenant(tenant)
         .await
-        .map_err(|_| Fault::Unavailable)?
-        .access
-        != AccountAccess::Full
-    {
+        .map_err(|_| Fault::Unavailable)?;
+    if tenant_state.access != AccountAccess::Full {
         return Err(Fault::AccountUnavailable);
     }
-    if !usage::checkout_ready(
-        storage,
-        tenant,
-        usage::current(storage, tenant).await.as_ref(),
-    )
-    .await
+    let current = usage::current(storage, tenant).await;
+    let storage_limit = current.as_ref().and_then(|usage| usage.storage_limit_bytes);
+    if super::production(env)
+        && (tenant_state.limits.storage_bytes != storage_limit
+            || !super::plan_available(&plan, true, storage_limit))
     {
+        return Err(Fault::NotFound);
+    }
+    if !usage::checkout_ready(storage, tenant, current.as_ref()).await {
         return Err(Fault::Unavailable);
     }
     let stripe = stripe_config(env)?;
@@ -641,7 +641,7 @@ async fn create_checkout(
         ("cancel_url", &cancel),
         ("expires_at", &expires),
         ("metadata[kofra_attempt]", &attempt),
-        ("payment_method_types[0]", "card"),
+        ("allowed_payment_method_types[0]", "card"),
         ("payment_method_collection", "always"),
         ("automatic_tax[enabled]", "true"),
         ("adaptive_pricing[enabled]", "false"),
@@ -697,11 +697,11 @@ async fn set_invoice_footer(
 }
 
 pub(super) async fn get_checkout(stripe: &stripe::Stripe, id: &str) -> BillingResult<Checkout> {
-    if !stripe::object_id(id, "cs_test_") {
+    if !stripe::checkout_id(id, stripe.live) {
         return Err(Fault::Unavailable);
     }
     let session: Checkout = stripe.get(&format!("/checkout/sessions/{id}")).await?;
-    if session.id != id {
+    if session.id != id || session.livemode != stripe.live {
         return Err(Fault::Unavailable);
     }
     Ok(session)

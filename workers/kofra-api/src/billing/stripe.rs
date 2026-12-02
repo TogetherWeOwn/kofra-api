@@ -114,6 +114,19 @@ pub(super) fn object_id(value: &str, prefix: &str) -> bool {
     })
 }
 
+pub(super) fn secret_key(key: &str, live: bool) -> bool {
+    let prefixes = if live {
+        ["sk_live_", "rk_live_"]
+    } else {
+        ["sk_test_", "rk_test_"]
+    };
+    prefixes.into_iter().any(|prefix| object_id(key, prefix))
+}
+
+pub(super) fn checkout_id(value: &str, live: bool) -> bool {
+    object_id(value, if live { "cs_live_" } else { "cs_test_" })
+}
+
 pub(super) fn hosted_url(value: &str, host: &str) -> bool {
     Url::parse(value).is_ok_and(|url| {
         url.scheme() == "https"

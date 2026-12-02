@@ -1,7 +1,8 @@
 import { consoleHasOpenSignup, signupConfig } from '../tools/release/signup.mjs';
+import { billingDefaults, billingSettings } from './fixtures/billing.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -29,6 +30,7 @@ test('private deployment settings use masked GitHub secret values', () => {
 		'DMCA_AGENT',
 		'COST_TELEMETRY_SCOPE',
 		'COST_TELEMETRY_ANALYTICS_TOKEN',
+		'BILLING_ALLOWED_ACCOUNTS',
 		'TOKEN_CANARY_CONFIG',
 		'CONSOLE_SMOKE_WORKSPACE',
 		'OPERATOR_TOKEN_SHA256'
@@ -78,6 +80,8 @@ function release(
 		canaryRows = [{ state: 'done', status: 204, body_size: 0 }],
 		consoleObservability,
 		auditRetentionApplied = false,
+		billingApplied = true,
+		unrelatedMigration = false,
 		auditIndexNames = [
 			'api_audit_client_data_by_time',
 			'account_security_events_client_data_by_time'
@@ -104,6 +108,11 @@ function release(
 	mkdirSync(join(dir, 'release-bundle/api'), { recursive: true });
 	mkdirSync(join(dir, 'release-bundle/billing-policy'), { recursive: true });
 	writeFileSync(
+		join(dir, 'release-bundle/billing-policy/defaults.json'),
+		JSON.stringify(billingDefaults)
+	);
+	writeFileSync(join(dir, 'release-bundle/billing-policy/terms.json'), '{}');
+	writeFileSync(
 		join(dir, 'release-bundle/billing-policy/seller-defaults.json'),
 		JSON.stringify({
 			SELLER_LEGAL_NAME: seller.SELLER_LEGAL_NAME,
@@ -113,6 +122,10 @@ function release(
 	mkdirSync(join(dir, 'release-bundle/console/worker'), { recursive: true });
 	mkdirSync(join(dir, 'workers/kofra-api/node_modules/.bin'), { recursive: true });
 	writeFileSync(join(dir, 'migrations/0001_fixture.sql'), '-- fixture\n');
+	for (const file of ['0006_billing.sql', '0010_funnel_first_put.sql'])
+		writeFileSync(join(dir, 'migrations', file), '-- billing fixture\n');
+	if (unrelatedMigration)
+		writeFileSync(join(dir, 'migrations/0011_other.sql'), '-- another fixture\n');
 	writeFileSync(
 		join(dir, 'migrations/pending/cost-telemetry/0007_cost_telemetry.sql'),
 		readFileSync(
@@ -158,6 +171,8 @@ function release(
         results.push({ name: '0007_cost_telemetry.sql' });
       if (sql.includes('d1_migrations') && auditRetentionApplied)
         results.push({ name: '0009_audit_client_data_retention.sql' });
+      if (sql.includes('d1_migrations') && (${billingApplied} || existsSync('billing-applied')))
+        results.push({ name: '0006_billing.sql' }, { name: '0010_funnel_first_put.sql' });
       return Response.json({ success: true, result: [{ success: true, results }] });
     };`
 	);
@@ -173,6 +188,9 @@ if [ "$1 $2 $3" = 'd1 migrations apply' ] && case "$*" in *wrangler.signup-legal
 fi
 if [ "$1 $2 $3" = 'd1 migrations apply' ] && case "$*" in *wrangler.audit-retention-schema.json*) true;; *) false;; esac; then
   touch audit-retention-applied
+fi
+if [ "$1 $2 $3" = 'd1 migrations apply' ] && case "$*" in *wrangler.billing-schema.json*|*api/wrangler.release.json*) true;; *) false;; esac; then
+  touch billing-applied
 fi
 
 if [ "$1" = deploy ] && [ "$5" = --secrets-file ]; then
@@ -233,6 +251,8 @@ if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '{"bookmark":"tes
 		get schemaConfig() {
 			return config('api/wrangler.telemetry-schema.json');
 		},
+		billingSchemaFiles: () =>
+			readdirSync(config('api/wrangler.billing-schema.json').d1_databases[0].migrations_dir).sort(),
 		readUploadedSecrets: () => JSON.parse(readFileSync(join(dir, 'uploaded-secrets'), 'utf8')),
 		readEachUpload: () =>
 			readFileSync(join(dir, 'uploaded-secrets-each'), 'utf8')
@@ -297,6 +317,44 @@ test('billing-enabled deployment requires an explicit seller name even with a bu
 	}).result;
 	assert.equal(result.status, 1);
 	assert.match(result.stderr, /SELLER_LEGAL_NAME/);
+});
+
+test('production deploys the current Stripe credentials and owner list with the billing flag', (t) => {
+	const secrets = {
+		BILLING_ALLOWED_ACCOUNTS: smokeWorkspace,
+		STRIPE_SECRET_KEY: `rk_live_${'x'.repeat(12)}`,
+		STRIPE_WEBHOOK_SECRET: billingSettings.STRIPE_WEBHOOK_SECRET
+	};
+	const settings = {
+		...billingSettings,
+		SELLER_LEGAL_NAME: sellerFixture.SELLER_LEGAL_NAME,
+		BACKUP_PURGE_DAYS: '30',
+		PUBLIC_API_HOST: 'api.kofra.app',
+		...secrets
+	};
+	const enabled = release(t, 'production', existingSchema, settings);
+	assert.equal(enabled.result.status, 0, enabled.result.stderr);
+	assert.equal(enabled.api.vars.BILLING_ENABLED, 'true');
+	for (const [name, value] of Object.entries(secrets)) {
+		assert.equal(enabled.readEachUpload()[0][name], value);
+		assert.ok(!enabled.commands().includes(`secret put ${name}`));
+		assert.ok(!enabled.result.stdout.includes(value));
+		assert.ok(!enabled.result.stderr.includes(value));
+	}
+
+	const paused = release(t, 'production', existingSchema, {
+		...settings,
+		BILLING_ALLOWED_ACCOUNTS: ''
+	});
+	assert.equal(paused.result.status, 0, paused.result.stderr);
+	assert.equal(paused.readEachUpload()[0].BILLING_ALLOWED_ACCOUNTS, 'off');
+
+	const pending = release(t, 'production', existingSchema, settings, false, {
+		billingApplied: false
+	});
+	assert.notEqual(pending.result.status, 0);
+	assert.match(pending.result.stderr, /separate reviewed migration release/);
+	assert.doesNotMatch(pending.result.stdout, /Deploy API/);
 });
 
 test('protected seller and legal contact fields reject placeholders or malformed input', (t) => {
@@ -635,6 +693,39 @@ test('the production telemetry schema action applies only its migration and exit
 	assert.doesNotMatch(commands(), /^(deploy|secret) /m);
 });
 
+test('production billing schema release snapshots and applies only billing without deploying', (t) => {
+	const options = [false, { billingApplied: false }];
+	const ordinary = release(t, 'production', existingSchema, {}, ...options);
+	assert.equal(ordinary.result.status, 0, ordinary.result.stderr);
+	assert.equal(ordinary.api.vars.BILLING_ENABLED, 'false');
+	assert.doesNotMatch(ordinary.commands(), /d1 migrations apply|d1 time-travel info/);
+
+	const settings = { BILLING_SCHEMA: 'true' };
+	const reviewed = release(t, 'production', existingSchema, settings, ...options);
+	assert.equal(reviewed.result.status, 0, reviewed.result.stderr);
+	assert.deepEqual(reviewed.billingSchemaFiles(), [
+		'0006_billing.sql',
+		'0010_funnel_first_put.sql'
+	]);
+	assert.match(
+		reviewed.commands(),
+		/^d1 time-travel info[^\n]*\nd1 migrations apply[^\n]+wrangler\.billing-schema\.json\n$/
+	);
+	assert.match(reviewed.result.stdout, /Verify billing schema/);
+
+	const retry = release(t, 'production', existingSchema, settings);
+	assert.equal(retry.result.status, 0, retry.result.stderr);
+	assert.doesNotMatch(retry.result.stdout, /Apply billing migrations|Deploy API/);
+
+	const unrelated = release(t, 'production', existingSchema, settings, false, {
+		billingApplied: false,
+		unrelatedMigration: true
+	});
+	assert.notEqual(unrelated.result.status, 0);
+	assert.match(unrelated.result.stderr, /separate reviewed migration release/);
+	assert.doesNotMatch(unrelated.result.stdout, /Time Travel|Apply billing migrations/);
+});
+
 for (const target of ['staging', 'production']) {
 	test(`the ${target} telemetry release deploys the enabled API with its secrets`, (t) => {
 		const { result, api, console, commands, readUploadedSecrets } = release(
@@ -686,6 +777,9 @@ test('the self-serve flag needs billing and is checked', (t) => {
 	const refused = release(t, 'staging', [], { SELF_SERVE_ENABLED: 'true' });
 	assert.equal(refused.result.status, 1);
 	assert.match(refused.result.stderr, /SELF_SERVE_ENABLED requires billing/);
+	const production = release(t, 'production', existingSchema, { SELF_SERVE_ENABLED: 'true' });
+	assert.equal(production.result.status, 1);
+	assert.match(production.result.stderr, /Production self-serve is disabled/);
 	for (const bad of ['on', 'TRUE', '1']) {
 		const invalid = release(t, 'staging', [], { SELF_SERVE_ENABLED: bad });
 		assert.equal(invalid.result.status, 1);

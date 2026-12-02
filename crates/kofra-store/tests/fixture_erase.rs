@@ -450,16 +450,6 @@ fn a_refusal_is_recorded_without_personal_data() {
 #[test]
 fn a_workspace_with_billing_records_rolls_the_whole_erase_back() {
     let db = SqliteDb::new();
-    db.conn
-        .borrow()
-        .execute_batch(
-            &std::fs::read_to_string(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../migrations/pending/0006_billing.sql"
-            ))
-            .unwrap(),
-        )
-        .unwrap();
     let (_, ws) = account(&db, 2, &fixture_address());
     db.exec(
         "INSERT INTO billing_accounts (workspace_id) VALUES (?1)",
@@ -968,16 +958,6 @@ mod operator_request {
     #[test]
     fn a_refused_erase_revokes_no_key() {
         let (db, m) = setup();
-        db.conn
-            .borrow()
-            .execute_batch(
-                &std::fs::read_to_string(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../migrations/pending/0006_billing.sql"
-                ))
-                .unwrap(),
-            )
-            .unwrap();
         let (usr, ws) = account(&db, 2, &fixture_address());
         db.exec(
             "INSERT INTO billing_accounts (workspace_id) VALUES (?1)",

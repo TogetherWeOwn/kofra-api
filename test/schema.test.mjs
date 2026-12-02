@@ -60,7 +60,16 @@ test('the migrations apply in order on an empty database', () => {
 		'api_members',
 		'api_rate_limits',
 		'api_tokens',
-		'api_workspaces'
+		'api_workspaces',
+		'billing_accounts',
+		'billing_checkout_consent',
+		'billing_customer_actions',
+		'billing_lifecycle_jobs',
+		'billing_meter_delivery',
+		'billing_meter_reports',
+		'billing_storage_daily',
+		'billing_usage_periods',
+		'billing_webhook_events'
 	]);
 });
 

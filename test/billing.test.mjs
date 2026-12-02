@@ -1,3 +1,4 @@
+import { billingDefaults, billingSettings } from './fixtures/billing.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -7,7 +8,6 @@ import { DatabaseSync } from 'node:sqlite';
 import {
 	approvedCatalog,
 	billingConfig,
-	billingMigrations,
 	legalConfig,
 	selfServeConfig,
 	sellerSettings,
@@ -22,27 +22,57 @@ const legal = {
 	BACKUP_PURGE_DAYS: '30'
 };
 
-test('billing release configuration is default off and disallows a production switch', () => {
+test('billing release configuration is off by default in production', () => {
 	assert.deepEqual(billingConfig('production', {}), {
 		enabled: false,
 		api: {
 			BILLING_ENABLED: 'false',
 			BILLING_METER_EVENTS_ENABLED: 'false',
-			BILLING_DATA_DELETE_ENABLED: 'true'
+			BILLING_DATA_DELETE_ENABLED: 'false'
 		},
 		console: { BILLING_ENABLED: 'false' },
 		secrets: {}
 	});
 	assert.throws(
-		() => billingConfig('production', { BILLING_ENABLED: 'true', ...legal }),
-		/restricted to staging/
-	);
-	assert.throws(
 		() => billingConfig('staging', { BILLING_METER_EVENTS_ENABLED: 'true' }),
 		/require billing/
 	);
 	assert.throws(() => billingConfig('staging', { BILLING_ENABLED: 'true' }), /SELLER_LEGAL_NAME/);
-	assert.equal(billingMigrations('migrations', false), 'migrations');
+});
+
+test('billing releases isolate Stripe modes and validate the owner rollout', (t) => {
+	const dir = mkdtempSync(join(tmpdir(), 'kofra-billing-config-'));
+	t.after(() => rmSync(dir, { recursive: true }));
+	writeFileSync(join(dir, 'defaults.json'), JSON.stringify(billingDefaults));
+	writeFileSync(join(dir, 'terms.json'), '{}');
+	const env = { ...legal, ...billingSettings, STORAGE_SERVICE: 'fixture' };
+	const config = (target, keyMode, settings = {}, keyClass = 'rk') =>
+		billingConfig(
+			target,
+			{ ...env, STRIPE_SECRET_KEY: `${keyClass}_${keyMode}_${'x'.repeat(12)}`, ...settings },
+			dir
+		);
+	assert.equal(config('staging', 'test').enabled, true);
+	assert.throws(() => config('staging', 'live'), /STRIPE_SECRET_KEY/);
+	assert.throws(() => config('production', 'test'), /STRIPE_SECRET_KEY/);
+	assert.equal(config('production', 'live', {}, 'sk').enabled, true);
+	const workspace = `ws_${'a'.repeat(26)}`;
+	const restricted = config('production', 'live', { BILLING_ALLOWED_ACCOUNTS: workspace });
+	assert.equal(restricted.secrets.BILLING_ALLOWED_ACCOUNTS, workspace);
+	assert.equal(restricted.api.BILLING_ALLOWED_ACCOUNTS, undefined);
+	assert.equal(restricted.console.BILLING_ALLOWED_ACCOUNTS, undefined);
+	assert.equal(restricted.api.BILLING_DATA_DELETE_ENABLED, 'false');
+	assert.equal(config('production', 'live').secrets.BILLING_ALLOWED_ACCOUNTS, 'off');
+	for (const allowed of [`${workspace},${workspace}`, `${workspace},`, 'ws_abc']) {
+		assert.throws(
+			() => config('production', 'live', { BILLING_ALLOWED_ACCOUNTS: allowed }),
+			/BILLING_ALLOWED_ACCOUNTS/
+		);
+	}
+	assert.throws(
+		() => config('production', 'live', { STRIPE_WEBHOOK_SECRET: 'invalid' }),
+		/STRIPE_WEBHOOK_SECRET/
+	);
 });
 
 test('billing requires each seller detail and a verified positive backup purge window', () => {
@@ -123,11 +153,6 @@ function database() {
 		.sort())
 		db.exec(readFileSync(`migrations/${file}`, 'utf8'));
 
-	const table = db.prepare("SELECT name FROM sqlite_schema WHERE name = 'billing_accounts'");
-	assert.equal(table.get(), undefined);
-	db.exec(readFileSync('migrations/pending/0006_billing.sql', 'utf8'));
-	assert.equal(table.get().name, 'billing_accounts');
-
 	db.exec(`
 		INSERT INTO api_workspaces (id, tenant_id, state, created_at)
 		VALUES ('ws_one', 'tenant_one', 'active', 1), ('ws_two', 'tenant_two', 'active', 1);
@@ -137,7 +162,7 @@ function database() {
 	return db;
 }
 
-test('pending billing schema applies after the release schema and isolates billing records', () => {
+test('the release schema includes billing and isolates billing records', () => {
 	const db = database();
 	assert.throws(
 		() =>
@@ -158,19 +183,28 @@ test('pending billing schema applies after the release schema and isolates billi
 });
 
 test('self-serve is off by default and needs billing on', () => {
-	assert.equal(selfServeConfig({}, { enabled: false }), false);
-	assert.equal(selfServeConfig({ SELF_SERVE_ENABLED: 'false' }, { enabled: true }), false);
-	assert.equal(selfServeConfig({ SELF_SERVE_ENABLED: 'true' }, { enabled: true }), true);
+	assert.equal(selfServeConfig('production', {}, { enabled: false }), false);
+	assert.equal(
+		selfServeConfig('staging', { SELF_SERVE_ENABLED: 'false' }, { enabled: true }),
+		false
+	);
+	assert.equal(selfServeConfig('staging', { SELF_SERVE_ENABLED: 'true' }, { enabled: true }), true);
 	assert.throws(
-		() => selfServeConfig({ SELF_SERVE_ENABLED: 'true' }, { enabled: false }),
+		() => selfServeConfig('staging', { SELF_SERVE_ENABLED: 'true' }, { enabled: false }),
 		/requires billing/
 	);
-	assert.throws(() => selfServeConfig({ SELF_SERVE_ENABLED: 'yes' }, { enabled: true }), /Invalid/);
+	assert.throws(
+		() => selfServeConfig('production', { SELF_SERVE_ENABLED: 'true' }, { enabled: true }),
+		/Production self-serve is disabled/
+	);
+	assert.throws(
+		() => selfServeConfig('staging', { SELF_SERVE_ENABLED: 'yes' }, { enabled: true }),
+		/Invalid/
+	);
 });
 
 test('the funnel marks count each step once, fenced to the lease', () => {
 	const db = database();
-	db.exec(readFileSync('migrations/pending/0010_funnel_first_put.sql', 'utf8'));
 	const sql = (name) => readFileSync(`workers/kofra-api/src/billing/${name}.sql`, 'utf8');
 	// The statements src/billing/db.rs and mod.rs run.
 	const firstPut = db.prepare(sql('mark-first-put'));
@@ -211,7 +245,6 @@ test('the funnel marks count each step once, fenced to the lease', () => {
 
 test('journey teardown deletes only a journey-only workspace billing records', () => {
 	const db = database();
-	db.exec(readFileSync('migrations/pending/0010_funnel_first_put.sql', 'utf8'));
 	const at = (local) => `${local}${'@'}fixtures.kofra.invalid`;
 	db.exec(`
 		INSERT INTO account_users (id, email, email_key, name, password_hash, email_verified_at, epoch, created_at, updated_at)
