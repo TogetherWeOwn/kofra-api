@@ -162,10 +162,14 @@ impl<T: Transport, E: Env> MgmtStorage<T, E> {
         if req.body.is_some() {
             req.headers.push(("Content-Type", headers::JSON.to_owned()));
         }
+        self.send_request(&req).await
+    }
+
+    async fn send_request(&self, req: &Request) -> Result<Response, StorageError> {
         // The plane did not answer: whether it applied the write is not
         // known, so the client is asked to retry (with its key, the retry
         // is safe). A local fault is no "not now".
-        self.transport.send(&req).await.map_err(|e| match e {
+        self.transport.send(req).await.map_err(|e| match e {
             TransportError::Unreachable => StorageError::Unavailable { retry_after: 1 },
             TransportError::Local => UPSTREAM,
         })
@@ -317,19 +321,12 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
         // The workspace can be missing its storage ID if it lost the
         // response to provisioning. The reference is still derivable.
         let reference = smoke_tenant_ref(workspace).ok_or(UPSTREAM)?;
-        let body = w::SmokeTenantErase {
-            external_ref: reference.clone(),
-        };
-        let counts: w::SmokeTenantCounts = self
-            .answer(&Call {
-                method: Method::Post,
-                path: paths::SMOKE_TENANT_ERASE.to_owned(),
-                pass: self.tokens.signup_pass(),
-                acting: None,
-                key: Some(reference),
-                body: Some(json(&body)?),
-            })
-            .await?;
+        let request = self.tokens.smoke_erase_request(reference)?;
+        let response = self.send_request(&request).await?;
+        if response.status != 200 {
+            return refused(&response);
+        }
+        let counts: w::SmokeTenantCounts = parse(&response)?;
         if counts.before > 1 || counts.after != 0 {
             return Err(UPSTREAM);
         }
