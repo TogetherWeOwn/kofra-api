@@ -89,41 +89,37 @@ storage fixture, and Stripe test mode for a one-year prepaid plan.
 | 20:05:53          | Full refund                   | Pass   | Stripe reported a successful refund for the full paid invoice amount.                                                                          |
 | 20:09:14          | Signed failed invoice webhook | Pass   | After a Stripe resend, staging marked `invoice.payment_failed` processed, stored the failure timestamp, and queued the payment-failure notice. |
 
-## Live mode
+## Production release with billing off
 
-1. Release the exact staging artifact with production billing off. For an existing
-   production database, run the protected `release.yml` workflow with
-   `target=production`, the successful `staging_run`, and `billing_schema=true`.
-   Follow the production backup and restore rehearsal before this run. It snapshots
-   D1, applies `0006_billing.sql` and `0010_funnel_first_put.sql`, and verifies both
-   migrations without deploying either Worker. The staging migration names carry
-   forward, so an already migrated database skips those files. For a code rollback,
-   redeploy the previous artifact with billing off and retain the additive schema.
-2. Compare `node tools/release/stripe-provision.mjs --plan` with the approved live
-   catalog. Use the live account ID, reviewed tax code, and live provisioning key.
-   The command requires live charges and payouts to be enabled and Stripe Tax
-   settings to be active before it creates any object.
+Release the exact staging artifact with `BILLING_ENABLED=false`. Apply the billing
+schema in a separate protected `release.yml` run with `target=production`, the
+successful `staging_run`, and `billing_schema=true`. Follow the production backup
+and restore rehearsal before the schema run. It snapshots D1, applies
+`0006_billing.sql` and `0010_funnel_first_put.sql`, and verifies both migrations
+without deploying either Worker. The staging migration names carry forward, so
+an already migrated database skips those files. For a code rollback, restore
+the previous Worker versions with billing off and retain the additive schema.
 
-   ```sh
-   STRIPE_WEBHOOK_ORIGIN=https://api.kofra.app \
-     node tools/release/stripe-provision.mjs --apply live "$billing_receipt"
-   ```
+## Future live activation
 
-3. Use the private receipt to set the production secrets in the table above.
-   Stage the same build again before switching on the owner test. Set the
-   production `BILLING_ALLOWED_ACCOUNTS` secret to the owner's workspace ID
-   (comma-separated for multiple enrolled workspaces). Release with
-   `BILLING_ENABLED=true`, `SELF_SERVE_ENABLED=false`, and invite-only sign-up.
-   Keep meter event delivery and automatic billing data deletion off.
-   The test owner can choose among prepaid plans from Billing in the console. Issuing
-   upload keys for that workspace requires a verified payment once the release
-   enrolls it. Public self-serve requires a separate production launch change.
-4. Verify the paid invoice, signed delivery, enabled storage writes, Customer
-   Portal, and seller identity on the invoice and receipt. After the owner test,
-   leaving `SELF_SERVE_ENABLED=false` and removing the workspace from the list
-   pauses new Checkout sessions while existing subscriptions can still use
-   Portal and receive webhook updates. An open Stripe Checkout session remains
-   payable until it expires. To stop it earlier, expire it in Stripe.
+For a separately reviewed live launch, compare the provisioner's `--plan`
+output with the approved live catalog. The apply command requires live charges
+and payouts to be enabled and active Stripe Tax settings.
+
+```sh
+STRIPE_WEBHOOK_ORIGIN=https://api.kofra.app \
+  node tools/release/stripe-provision.mjs --apply live "$billing_receipt"
+```
+
+Use the private receipt to set the production secrets in the table above.
+Set the production `BILLING_ALLOWED_ACCOUNTS` secret to the approved workspace
+IDs, comma-separated. A billing-enabled production release requires
+`SELF_SERVE_ENABLED=false` and only offers prepaid plans that match the tenant's
+verified storage limit. An enrolled workspace needs a verified payment to issue
+upload keys. Removing an unpaid workspace from the list restores its ordinary
+write policy. An open Stripe Checkout session remains payable until it expires.
+To stop it earlier, expire it in Stripe. Keep meter delivery and automatic
+billing data deletion off. Public self-serve requires a separate release change.
 
 Use separate account-level restricted keys. Grant the following resource access
 in the Stripe Dashboard. Write access includes the reads on that resource.

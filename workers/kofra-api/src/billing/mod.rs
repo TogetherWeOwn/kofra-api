@@ -24,7 +24,7 @@ use kofra_api_core::{
     ports::{Env as _, RateLimiter as _},
     scope::Role,
 };
-use kofra_store::{Db, DbError};
+use kofra_store::{Db, DbError, Row};
 use serde_json::json;
 use worker::{Env, Response, Result};
 
@@ -78,9 +78,7 @@ pub(super) async fn check_storage_write(
     use kofra_api_core::problem::Problem;
     let allowed = async {
         let account = db::account(db, workspace).await?;
-        // Existing workspaces outside the production rollout keep their normal
-        // write access. A workspace with billing records stays under billing.
-        if account.is_none() && !checkout_allowed(env, workspace) {
+        if unenrolled_write_allowed(account.as_ref(), checkout_allowed(env, workspace))? {
             return Ok(true);
         }
         let policy = policy::Policy::read(env)?;
@@ -92,6 +90,18 @@ pub(super) async fn check_storage_write(
         Ok(false) => Err(Problem::new("account_read_only")
             .detail("A verified payment is required before issuing an upload key.")),
         Err(_) => Err(Problem::new("service_unavailable").retry_after(5)),
+    }
+}
+
+fn unenrolled_write_allowed(account: Option<&Row>, enrolled: bool) -> BillingResult<bool> {
+    if enrolled {
+        return Ok(false);
+    }
+    // A Checkout attempt alone must not lock writes after enrollment ends.
+    // Keep the billing policy for workspaces with a verified payment.
+    match account {
+        None => Ok(true),
+        Some(row) => Ok(row.i64("ever_billed")? == 0 && row.i64("payment_verified")? == 0),
     }
 }
 
@@ -128,9 +138,14 @@ fn production_checkout_allowed(allowed: Option<&str>, workspace: &str) -> bool {
     allowed.is_some_and(|ids| ids.split(',').any(|id| id == workspace))
 }
 
-fn plan_available(plan: &Plan, live: bool) -> bool {
-    // The pilot needs a collected first payment. Meter delivery is disabled.
-    !live || plan.capacity_tb.is_some()
+fn plan_available(plan: &Plan, live: bool, storage_limit_bytes: Option<i64>) -> bool {
+    // Production can sell a prepaid plan only at the tenant's existing limit.
+    // Checkout does not change storage quotas, and meter delivery is disabled.
+    !live
+        || plan
+            .capacity_tb
+            .and_then(|tb| i64::try_from(tb).ok()?.checked_mul(1_000_000_000_000))
+            .is_some_and(|bytes| storage_limit_bytes == Some(bytes))
 }
 
 fn variable(env: &Env, key: &str) -> Option<String> {
@@ -389,7 +404,13 @@ async fn state(
     let configured =
         stripe_config(env).is_ok() && price(env, "STRIPE_PRICE_DOWNLOAD_OVERAGE").is_ok();
     let options = if checkout_allowed(env, workspace) {
-        plan_options(db, env, policy).await?
+        plan_options(
+            db,
+            env,
+            policy,
+            current.as_ref().and_then(|usage| usage.storage_limit_bytes),
+        )
+        .await?
     } else {
         Vec::new()
     };
@@ -436,13 +457,14 @@ async fn plan_options(
     db: &impl Db,
     env: &Env,
     policy: &policy::Policy,
+    storage_limit_bytes: Option<i64>,
 ) -> BillingResult<Vec<serde_json::Value>> {
     let mut options = Vec::new();
     let mut active_founders = BTreeMap::new();
     let live = production(env);
     for plan in Plan::choices(policy)
         .into_iter()
-        .filter(|plan| plan_available(plan, live))
+        .filter(|plan| plan_available(plan, live, storage_limit_bytes))
     {
         if price(env, &plan.setting).is_err() {
             continue;
@@ -523,7 +545,7 @@ pub(super) async fn plans(env: &Env, db: &D1Db) -> Result<Response> {
     let listed = async {
         policy::Terms::read(env)?;
         let policy = policy::Policy::read(env)?;
-        let options = plan_options(db, env, &policy).await?;
+        let options = plan_options(db, env, &policy, None).await?;
         if options.is_empty() {
             return Err(Fault::Unavailable);
         }
@@ -586,17 +608,35 @@ mod tests {
     }
 
     #[test]
-    fn live_checkout_offers_only_prepaid_plans() {
+    fn live_checkout_offers_only_prepaid_plans_matching_the_storage_limit() {
         let plans = super::Plan::choices(&test_policy());
         assert!(plans.iter().any(|plan| plan.capacity_tb.is_none()));
         assert!(plans.iter().any(|plan| plan.capacity_tb.is_some()));
         for plan in plans {
-            assert!(super::plan_available(&plan, false));
+            assert!(super::plan_available(&plan, false, None));
+            assert!(!super::plan_available(&plan, true, None));
+            assert!(!super::plan_available(&plan, true, Some(1_000_000_000_000)));
             assert_eq!(
-                super::plan_available(&plan, true),
+                super::plan_available(&plan, true, Some(25_000_000_000_000)),
                 plan.capacity_tb.is_some()
             );
         }
+    }
+
+    #[test]
+    fn removing_an_unpaid_workspace_from_enrollment_restores_ordinary_writes() {
+        let account = |billed: i64, verified: i64| {
+            super::Row(vec![
+                ("ever_billed".into(), billed.into()),
+                ("payment_verified".into(), verified.into()),
+            ])
+        };
+        assert!(super::unenrolled_write_allowed(None, false).unwrap());
+        assert!(!super::unenrolled_write_allowed(None, true).unwrap());
+        assert!(super::unenrolled_write_allowed(Some(&account(0, 0)), false).unwrap());
+        assert!(!super::unenrolled_write_allowed(Some(&account(0, 0)), true).unwrap());
+        assert!(!super::unenrolled_write_allowed(Some(&account(1, 0)), false).unwrap());
+        assert!(!super::unenrolled_write_allowed(Some(&account(0, 1)), false).unwrap());
     }
 
     pub(super) fn test_policy() -> super::policy::Policy {

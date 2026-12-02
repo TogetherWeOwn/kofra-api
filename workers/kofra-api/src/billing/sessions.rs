@@ -244,26 +244,23 @@ pub(super) async fn checkout(
     }
     let selection: Selection = serde_json::from_slice(body).map_err(|_| Fault::Invalid)?;
     let plan = Plan::find(disclosures.policy, &selection.plan)?;
-    if !super::plan_available(&plan, super::production(env)) {
-        return Err(Fault::NotFound);
-    }
     selection.check(&disclosures, &plan)?;
-    if storage
+    let tenant_state = storage
         .tenant(tenant)
         .await
-        .map_err(|_| Fault::Unavailable)?
-        .access
-        != AccountAccess::Full
-    {
+        .map_err(|_| Fault::Unavailable)?;
+    if tenant_state.access != AccountAccess::Full {
         return Err(Fault::AccountUnavailable);
     }
-    if !usage::checkout_ready(
-        storage,
-        tenant,
-        usage::current(storage, tenant).await.as_ref(),
-    )
-    .await
+    let current = usage::current(storage, tenant).await;
+    let storage_limit = current.as_ref().and_then(|usage| usage.storage_limit_bytes);
+    if super::production(env)
+        && (tenant_state.limits.storage_bytes != storage_limit
+            || !super::plan_available(&plan, true, storage_limit))
     {
+        return Err(Fault::NotFound);
+    }
+    if !usage::checkout_ready(storage, tenant, current.as_ref()).await {
         return Err(Fault::Unavailable);
     }
     let stripe = stripe_config(env)?;
