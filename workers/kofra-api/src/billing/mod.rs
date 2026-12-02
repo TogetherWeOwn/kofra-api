@@ -1,5 +1,5 @@
-//! The billing interface is private to the console binding. Only webhooks use
-//! Stripe's signature in place of the existing owner assertion.
+//! The billing interface is private to the console binding. Staging also
+//! accepts Stripe-signed webhooks on its public API host.
 use catalog::Plan;
 
 mod actions;
@@ -65,6 +65,7 @@ const PORTAL: &str = "/billing/v1/portal";
 const CANCEL: &str = "/billing/v1/cancel";
 const WITHDRAW: &str = "/billing/v1/withdraw";
 const WEBHOOK: &str = "/billing/v1/webhook";
+pub(super) const STAGING_WEBHOOK: &str = "/webhooks/stripe";
 
 pub(super) fn routed(path: &str) -> bool {
     matches!(
@@ -193,7 +194,7 @@ pub(super) async fn handle(
         Ok(policy) => policy,
         Err(err) => return render(Err(err)),
     };
-    if p.path == WEBHOOK {
+    if matches!(p.path.as_str(), WEBHOOK | STAGING_WEBHOOK) {
         return render(webhook::handle(env, &**db, &p, &policy).await);
     }
     let Some(storage) = crate::storage_plane(settings, env) else {

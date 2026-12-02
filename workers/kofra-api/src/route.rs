@@ -2,7 +2,7 @@
 //! rules are tested natively.
 //!
 //! - The public hostname (the default entry point) serves the API, `/v1/*`,
-//!   with API tokens only.
+//!   with API tokens. Staging also has one Stripe-signed webhook route.
 //! - The console's private service binding (the `Console` named entry point,
 //!   which has no route) serves the API with console session assertions and
 //!   the account interface, `/account/v1/*`. The account interface does not
@@ -18,7 +18,7 @@ pub enum Target {
     Api,
     /// `kofra_account::handler::handle`
     Account,
-    /// Private billing interface, gated by the shell before configuration or body reads.
+    /// Billing interface, gated by the shell before configuration or body reads.
     Billing,
     /// The operator interface (`crate::operator`), gated by the shell before
     /// configuration or body reads.
@@ -36,6 +36,9 @@ pub fn target(ingress: Ingress, path: &str) -> Target {
         return Target::Account;
     }
     if ingress == Ingress::Console && crate::billing::routed(path) {
+        return Target::Billing;
+    }
+    if ingress == Ingress::Public && path == crate::billing::STAGING_WEBHOOK {
         return Target::Billing;
     }
     if ingress == Ingress::Public && crate::operator::routed(path) {
@@ -100,7 +103,7 @@ mod tests {
     }
 
     #[test]
-    fn billing_is_only_routed_through_the_console_binding() {
+    fn checkout_and_private_billing_routes_stay_on_the_console_binding() {
         for endpoint in [
             "state", "checkout", "portal", "cancel", "withdraw", "webhook",
         ] {
@@ -125,6 +128,14 @@ mod tests {
             Target::NotFound
         );
         assert_eq!(target(Ingress::Public, "/operator/v1"), Target::NotFound);
+    }
+
+    #[test]
+    fn the_stripe_webhook_has_one_exact_public_path() {
+        use Ingress::{Console, Public};
+        assert_eq!(target(Public, "/webhooks/stripe"), Target::Billing);
+        assert_eq!(target(Public, "/webhooks/stripe/"), Target::NotFound);
+        assert_eq!(target(Console, "/webhooks/stripe"), Target::NotFound);
     }
 
     #[test]

@@ -17,10 +17,11 @@ Run `node tools/release/stripe-provision.mjs --plan` to see the intervals and
 Stripe billing units without calling Stripe. Compare the output to the approved
 PAYG, fixed-term, Founders and overage prices, including any first-term amount,
 before provisioning.
-Set `STRIPE_ACCOUNT_ID`, `STRIPE_PROVISIONING_KEY` and the protected release's
-`CONSOLE_ORIGIN` in the operator process. Allow Stripe delivery through an
-exact-path access exception for `/webhooks/stripe`. Keep the staging endpoint
-and production endpoint separate.
+Set `STRIPE_ACCOUNT_ID` and `STRIPE_PROVISIONING_KEY` in the operator process.
+For staging, set `STRIPE_WEBHOOK_ORIGIN` to the staging public API HTTPS origin.
+The provisioner appends `/webhooks/stripe`. The API serves that exact path only
+with staging billing enabled. Keep the staging endpoint and any future production
+endpoint separate.
 
 With the sandbox key, run the following command using a private path outside every
 checkout. For a reviewed live provisioning run, change `test` to `live` and use the

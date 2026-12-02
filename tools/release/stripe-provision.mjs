@@ -320,7 +320,7 @@ async function main(args, env) {
 		!objectId(account, 'acct_')
 	)
 		throw new Error('Set STRIPE_ACCOUNT_ID and a STRIPE_PROVISIONING_KEY for the requested mode.');
-	const url = URL.parse(env.CONSOLE_ORIGIN ?? '');
+	const url = URL.parse(env.STRIPE_WEBHOOK_ORIGIN ?? env.CONSOLE_ORIGIN ?? '');
 	if (
 		url?.protocol !== 'https:' ||
 		url.username ||
@@ -330,7 +330,7 @@ async function main(args, env) {
 		url.search ||
 		url.hash
 	)
-		throw new Error('Set CONSOLE_ORIGIN to the protected release console HTTPS origin.');
+		throw new Error('Set STRIPE_WEBHOOK_ORIGIN to the approved HTTPS origin for delivery.');
 	const endpoint = new URL('/webhooks/stripe', url).href;
 	const prior = privateRecord(path);
 	if (prior && (prior.account !== account || prior.mode !== mode || prior.endpoint !== endpoint))
