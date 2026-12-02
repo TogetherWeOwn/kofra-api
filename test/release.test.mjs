@@ -290,6 +290,15 @@ test('the release requires seller identity and supplies it to the API even with 
 	assert.match(mismatchedName.result.stderr, /SELLER_LEGAL_NAME differs/);
 });
 
+test('billing-enabled deployment requires an explicit seller name even with a bundled default', (t) => {
+	const result = release(t, 'staging', existingSchema, {
+		BILLING_ENABLED: 'true',
+		SELLER_LEGAL_NAME: ''
+	}).result;
+	assert.equal(result.status, 1);
+	assert.match(result.stderr, /SELLER_LEGAL_NAME/);
+});
+
 test('protected seller and legal contact fields reject placeholders or malformed input', (t) => {
 	for (const [key, value] of [
 		['SELLER_ADDRESS', '[SELLER ADDRESS]'],

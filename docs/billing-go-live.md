@@ -112,7 +112,8 @@ isolated test account.
 ## Human inputs
 
 - The Kofra Web release bundle supplies the legal name and support address. The protected
-  release environment supplies `SELLER_ADDRESS` and `SELLER_JURISDICTION`. Stripe's public
+  release environment supplies `SELLER_ADDRESS` and `SELLER_JURISDICTION`. A billing-enabled
+  release must also set `SELLER_LEGAL_NAME` to the bundled legal name. Stripe's public
   business profile supplies the branding and contact details for Stripe receipts.
 - The release validates `PRIVACY_EMAIL` and `DMCA_AGENT` from protected settings when supplied.
   The legal site uses the corresponding values in its protected configuration.

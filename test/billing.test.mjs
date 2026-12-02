@@ -77,7 +77,6 @@ test('billing requires each seller detail and a verified positive backup purge w
 test('only a billing-enabled release requires a Stripe statement descriptor', () => {
 	const seller = {
 		...legal,
-		...jurisdiction,
 		SELLER_LEGAL_NAME: 'Fixture Storage and Trade Limited',
 		STORAGE_SERVICE: 'fixture'
 	};

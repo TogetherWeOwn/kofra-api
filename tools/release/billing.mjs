@@ -289,10 +289,7 @@ export function releaseSeller(env) {
 	if (placeholderContact.test(seller.SUPPORT_EMAIL ?? '')) {
 		throw new Error('Billing requires a valid SUPPORT_EMAIL.');
 	}
-	return {
-		...sellerContact(seller),
-		SELLER_JURISDICTION: legalValue(seller, 'SELLER_JURISDICTION', textField(100))
-	};
+	return sellerContact(seller);
 }
 
 export function billingConfig(target, env, configDir = 'release-bundle/billing-policy') {
@@ -313,7 +310,7 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 	if (target !== 'staging') throw new Error('Billing is restricted to staging.');
 	if (!env.STORAGE_SERVICE) throw new Error('Billing requires STORAGE_SERVICE.');
 	if (meter) throw new Error('Meter delivery requires invoice hold and reconciliation.');
-	stripeStatementDescriptor(seller);
+	stripeStatementDescriptor(secrets);
 	const catalog = approvedCatalog(env.KOFRA_BILLING_CATALOG);
 	const costs = costPolicy(env);
 	validateMargins(catalog, costs);
