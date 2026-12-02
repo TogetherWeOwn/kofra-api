@@ -13,7 +13,11 @@ approved for the service in `STRIPE_PRODUCT_TAX_CODE`. The catalog supplies
 A Founders product can declare its locked price directly and set `FOUNDERS_LIMIT`.
 All terms on that product draw from the same cap.
 
-Run `node tools/release/stripe-provision.mjs --plan` to see the intervals and
+From the Kofra API checkout, set `KOFRA_SELLER_CONFIG_DIR` to the absolute path of
+`packages/billing-policy` in the exact Kofra Web checkout used for the release.
+Stripe provisioning and billing-enabled releases require the seller legal name to fit the
+subscription statement descriptor. Run
+`node tools/release/stripe-provision.mjs --plan` to see the intervals and
 Stripe billing units without calling Stripe. Compare the output to the approved
 PAYG, fixed-term, Founders and overage prices, including any first-term amount,
 before provisioning.
@@ -37,6 +41,11 @@ and fails on drift. If the webhook was created before the receipt could be writt
 signing secret in Stripe Workbench. Set `STRIPE_WEBHOOK_ID` and
 `STRIPE_WEBHOOK_SECRET` in the process and rerun with a fresh receipt path. The
 provisioner writes the receipt with owner-only permissions.
+
+If an existing product predates the descriptor, review its ID and current descriptor in the
+matching Stripe mode. Through the protected release gate, update only `statement_descriptor`
+on the existing product to the value shown by `--plan`. Rerun verification with the original
+receipt. Keep the existing product, price and subscription IDs.
 
 For any approved first-term discount, provision the product and price first.
 Create the coupon with the catalog's `coupon_id`, a duration of `once`, and
@@ -79,6 +88,17 @@ isolated test account.
    terms, and complete hosted Checkout. Check the signed webhook, paid capacity,
    the Customer Portal and a declined payment. Exercise PAYG first-payment admission,
    full-day meter reconciliation and tax-inclusive and exclusive invoices.
+   Before allowing purchases, pause new Checkout links and record the Stripe cutover start.
+   Inventory Kofra subscriptions and open sessions for the affected prices. Save the previous
+   product descriptors and customer footers privately before the first Stripe write. Through
+   the protected release gate, set and read back the approved footer for each customer with an
+   affected subscription or open Checkout session. Expire any open session whose customer
+   footer cannot be verified. Keep purchases paused while any affected subscriber's footer
+   remains unverified. Account for all sessions that completed and all invoices finalized during
+   the cutover, including renewal invoices. Check the first
+   finalized test-mode invoice, resolve any mismatch through the reviewed billing correction
+   path, and record the final inventory and cutover end before resuming purchases. Restore the
+   recorded Stripe settings separately if rolling back the Worker requires undoing those changes.
 3. Verify that a failed payment retries for 14 days. Confirm read-only access on day
    14, subscription end on day 44, warnings on days 67 and 73, and scoped erasure on
    day 74. Verify that recovery restores writes and cancels pending deletion. The
@@ -91,7 +111,12 @@ isolated test account.
 
 ## Human inputs
 
-- `SELLER_LEGAL_NAME`, `SELLER_ADDRESS` and `SELLER_JURISDICTION` for the seller. The copied web billing policy supplies the public support address unless `SUPPORT_EMAIL` is set.
+- The Kofra Web release bundle supplies the legal name and support address. The protected
+  release environment supplies `SELLER_ADDRESS` and `SELLER_JURISDICTION`. A billing-enabled
+  release must also set `SELLER_LEGAL_NAME` to the bundled legal name. Stripe's public
+  business profile supplies the branding and contact details for Stripe receipts.
+- The release validates `PRIVACY_EMAIL` and `DMCA_AGENT` from protected settings when supplied.
+  The legal site uses the corresponding values in its protected configuration.
 - For Stripe activation, the legal entity and business information Stripe requests
   for its country and business type. This includes the entity name, business address,
   entity type, tax or registration number where required, and website or description

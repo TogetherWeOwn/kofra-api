@@ -191,44 +191,105 @@ export function sellerSettings(env, configDir) {
 	};
 }
 
-export function legalConfig(env) {
-	const value = (name, valid) => {
-		const text = env[name]?.trim() ?? '';
-		if (!valid(text)) throw new Error(`Billing requires a valid ${name}.`);
-		return text;
-	};
-	const textField =
-		(max, multiline = false) =>
-		(text) =>
-			text.length > 0 &&
-			Buffer.byteLength(text) <= max &&
-			[...text].every((character) => {
-				const code = character.codePointAt(0);
-				return (multiline && code === 10) || (code >= 32 && !(code >= 127 && code <= 159));
-			});
+function legalValue(env, name, valid) {
+	const text = typeof env?.[name] === 'string' ? env[name].trim() : '';
+	if (!valid(text)) throw new Error(`Billing requires a valid ${name}.`);
+	return text;
+}
+
+const sellerPlaceholder =
+	/[{}[\]<>]|\b(?:Kofra,?\s+(?:Inc\.?|LLC)|Your\s+Company|ACME|TBD|TODO\s+company|123\s+Main|lorem)\b/iu;
+const placeholderContact =
+	/@(?:[a-z\d-]+\.)*(?:example\.[a-z\d-]+|example|invalid|test|localhost|local)(?![a-z\d-]|\.[a-z\d-])/iu;
+
+const textField =
+	(max, multiline = false) =>
+	(text) =>
+		text.length > 0 &&
+		Buffer.byteLength(text) <= max &&
+		!sellerPlaceholder.test(text) &&
+		[...text].every((character) => {
+			const code = character.codePointAt(0);
+			return (multiline && code === 10) || (code >= 32 && !(code >= 127 && code <= 159));
+		});
+
+function emailField(text) {
+	const [local, domain, extra] = text.split('@');
+	if (
+		text.length > 254 ||
+		!domain ||
+		extra !== undefined ||
+		local.length > 64 ||
+		!/^[A-Za-z0-9_+-]+(?:\.[A-Za-z0-9_+-]+)*$/u.test(local)
+	)
+		return false;
+	const labels = domain.split('.');
+	return (
+		labels.length >= 2 &&
+		/^[A-Za-z]{2,63}$/u.test(labels.at(-1)) &&
+		labels.every((label) => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/u.test(label))
+	);
+}
+
+function sellerLegalName(env) {
+	return legalValue(env, 'SELLER_LEGAL_NAME', textField(200));
+}
+
+export function stripeStatementDescriptor(env) {
+	const descriptor = sellerLegalName(env).toUpperCase();
+	if (!/^[A-Z0-9 .&-]{5,22}$/u.test(descriptor) || !/[A-Z]/u.test(descriptor))
+		throw new Error('SELLER_LEGAL_NAME must fit the Stripe subscription statement descriptor.');
+	return descriptor;
+}
+
+function sellerContact(env) {
 	return {
-		SELLER_LEGAL_NAME: value('SELLER_LEGAL_NAME', textField(200)),
-		SELLER_ADDRESS: value('SELLER_ADDRESS', textField(500, true)),
-		SELLER_JURISDICTION: value('SELLER_JURISDICTION', textField(200)),
-		SUPPORT_EMAIL: value('SUPPORT_EMAIL', (text) => {
-			const [local, domain, extra] = text.split('@');
-			if (
-				text.length > 254 ||
-				!domain ||
-				extra !== undefined ||
-				local.length > 64 ||
-				!/^[A-Za-z0-9_+-]+(?:\.[A-Za-z0-9_+-]+)*$/u.test(local)
-			)
-				return false;
-			const labels = domain.split('.');
-			return (
-				labels.length >= 2 &&
-				/^[A-Za-z]{2,63}$/u.test(labels.at(-1)) &&
-				labels.every((label) => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/u.test(label))
-			);
-		}),
-		BACKUP_PURGE_DAYS: value('BACKUP_PURGE_DAYS', (text) => /^[1-9][0-9]{0,3}$/u.test(text))
+		SELLER_LEGAL_NAME: sellerLegalName(env),
+		SELLER_ADDRESS: legalValue(env, 'SELLER_ADDRESS', textField(500, true)),
+		SELLER_JURISDICTION: legalValue(env, 'SELLER_JURISDICTION', textField(200)),
+		SUPPORT_EMAIL: legalValue(env, 'SUPPORT_EMAIL', emailField)
 	};
+}
+
+export function legalConfig(env) {
+	return {
+		...sellerContact(env),
+		BACKUP_PURGE_DAYS: legalValue(env, 'BACKUP_PURGE_DAYS', (text) =>
+			/^[1-9][0-9]{0,3}$/u.test(text)
+		)
+	};
+}
+
+export function sellerDefaults(configDir = 'release-bundle/billing-policy') {
+	return parseSetting(
+		readFileSync(resolve(configDir, 'seller-defaults.json'), 'utf8'),
+		'seller-defaults.json'
+	);
+}
+
+export function releaseSeller(env) {
+	if (env.PRIVACY_EMAIL) {
+		legalValue(env, 'PRIVACY_EMAIL', (text) => emailField(text) && !placeholderContact.test(text));
+	}
+	if (env.DMCA_AGENT) {
+		legalValue(env, 'DMCA_AGENT', (text) => textField(900)(text) && !placeholderContact.test(text));
+	}
+	const source = sellerDefaults();
+	const seller = {
+		SELLER_LEGAL_NAME: source?.SELLER_LEGAL_NAME,
+		SUPPORT_EMAIL: source?.SUPPORT_EMAIL,
+		SELLER_ADDRESS: env.SELLER_ADDRESS,
+		SELLER_JURISDICTION: env.SELLER_JURISDICTION
+	};
+	for (const key of ['SELLER_LEGAL_NAME', 'SUPPORT_EMAIL']) {
+		if (env[key]?.trim() && env[key].trim() !== seller[key]) {
+			throw new Error(`Protected ${key} differs from the bundled seller identity.`);
+		}
+	}
+	if (placeholderContact.test(seller.SUPPORT_EMAIL ?? '')) {
+		throw new Error('Billing requires a valid SUPPORT_EMAIL.');
+	}
+	return sellerContact(seller);
 }
 
 export function billingConfig(target, env, configDir = 'release-bundle/billing-policy') {
@@ -249,6 +310,7 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 	if (target !== 'staging') throw new Error('Billing is restricted to staging.');
 	if (!env.STORAGE_SERVICE) throw new Error('Billing requires STORAGE_SERVICE.');
 	if (meter) throw new Error('Meter delivery requires invoice hold and reconciliation.');
+	stripeStatementDescriptor(secrets);
 	const catalog = approvedCatalog(env.KOFRA_BILLING_CATALOG);
 	const costs = costPolicy(env);
 	validateMargins(catalog, costs);

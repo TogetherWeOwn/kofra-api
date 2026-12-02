@@ -74,6 +74,20 @@ test('billing requires each seller detail and a verified positive backup purge w
 	);
 });
 
+test('only a billing-enabled release requires a Stripe statement descriptor', () => {
+	const seller = {
+		...legal,
+		SELLER_LEGAL_NAME: 'Fixture Storage and Trade Limited',
+		STORAGE_SERVICE: 'fixture'
+	};
+	assert.equal(legalConfig(seller).SELLER_LEGAL_NAME, seller.SELLER_LEGAL_NAME);
+	assert.equal(billingConfig('staging', seller).enabled, false);
+	assert.throws(
+		() => billingConfig('staging', { ...seller, BILLING_ENABLED: 'true' }),
+		/SELLER_LEGAL_NAME must fit the Stripe subscription statement descriptor/
+	);
+});
+
 test('billing uses the shared public support address while keeping the seller facts required', (t) => {
 	const dir = mkdtempSync(join(tmpdir(), 'kofra-seller-'));
 	t.after(() => rmSync(dir, { recursive: true }));

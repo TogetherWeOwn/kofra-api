@@ -3,7 +3,13 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseScope } from '../../workers/kofra-api/cost-telemetry/analytics.mjs';
-import { billingConfig, billingMigrations, migrationName, selfServeConfig } from './billing.mjs';
+import {
+	billingConfig,
+	billingMigrations,
+	migrationName,
+	releaseSeller,
+	selfServeConfig
+} from './billing.mjs';
 import { consoleHasOpenSignup, signupConfig } from './signup.mjs';
 
 class ReleaseError extends Error {}
@@ -126,7 +132,9 @@ async function main() {
 		throw new ReleaseError('Invalid setting MAIL_ALLOW');
 
 	let billing;
+	let seller;
 	try {
+		seller = schemaOnly ? {} : releaseSeller(process.env);
 		billing = billingConfig(target, process.env);
 	} catch (error) {
 		throw new ReleaseError(error.message);
@@ -513,6 +521,7 @@ async function main() {
 		throw new ReleaseError('Too little time remains in the token canary window');
 	}
 	const uploadSecrets = {
+		...seller,
 		...telemetrySecrets,
 		...(smokeWorkspace && { CONSOLE_SMOKE_WORKSPACE: smokeWorkspace }),
 		// Always written: Wrangler keeps an existing secret that a deploy omits,
@@ -527,8 +536,10 @@ async function main() {
 		Object.keys(uploadSecrets).length ? JSON.stringify(uploadSecrets) : undefined
 	);
 	const canaryReadAt = Date.now() + canaryGraceMs;
-	for (const [name, value] of Object.entries(apiSecrets))
+	for (const [name, value] of Object.entries(apiSecrets)) {
+		if (Object.hasOwn(seller, name)) continue;
 		run(`Set API secret ${name}`, apiConfig, ['secret', 'put', name], value);
+	}
 	deploy(
 		'Deploy console',
 		consoleConfig,

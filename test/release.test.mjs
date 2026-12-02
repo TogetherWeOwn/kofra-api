@@ -23,6 +23,10 @@ test('private deployment settings use masked GitHub secret values', () => {
 		'STORAGE_SERVICE',
 		'STORAGE_ENTRYPOINT',
 		'MAIL_FROM',
+		'SELLER_ADDRESS',
+		'SELLER_JURISDICTION',
+		'PRIVACY_EMAIL',
+		'DMCA_AGENT',
 		'COST_TELEMETRY_SCOPE',
 		'COST_TELEMETRY_ANALYTICS_TOKEN',
 		'TOKEN_CANARY_CONFIG',
@@ -56,6 +60,13 @@ const enableTelemetry = {
 	COST_TELEMETRY_ANALYTICS_TOKEN: telemetryToken
 };
 
+const sellerFixture = {
+	SELLER_LEGAL_NAME: 'Fixture Seller',
+	SELLER_ADDRESS: 'Fixture address',
+	SUPPORT_EMAIL: `team${'@'}release-fixture.kofra.app`,
+	SELLER_JURISDICTION: 'Fixture jurisdiction'
+};
+
 function release(
 	t,
 	target,
@@ -70,7 +81,8 @@ function release(
 		auditIndexNames = [
 			'api_audit_client_data_by_time',
 			'account_security_events_client_data_by_time'
-		]
+		],
+		seller = sellerFixture
 	} = {}
 ) {
 	const dir = mkdtempSync(join(tmpdir(), 'kofra-release-'));
@@ -90,6 +102,14 @@ function release(
 	);
 
 	mkdirSync(join(dir, 'release-bundle/api'), { recursive: true });
+	mkdirSync(join(dir, 'release-bundle/billing-policy'), { recursive: true });
+	writeFileSync(
+		join(dir, 'release-bundle/billing-policy/seller-defaults.json'),
+		JSON.stringify({
+			SELLER_LEGAL_NAME: seller.SELLER_LEGAL_NAME,
+			SUPPORT_EMAIL: seller.SUPPORT_EMAIL
+		})
+	);
 	mkdirSync(join(dir, 'release-bundle/console/worker'), { recursive: true });
 	mkdirSync(join(dir, 'workers/kofra-api/node_modules/.bin'), { recursive: true });
 	writeFileSync(join(dir, 'migrations/0001_fixture.sql'), '-- fixture\n');
@@ -186,6 +206,8 @@ if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '{"bookmark":"tes
 			S3_ENDPOINT: 'https://storage.example.com',
 			MAIL_FROM: 'noreply@example.com',
 			MAIL_ALLOW: 'operator@example.com',
+			SELLER_ADDRESS: seller.SELLER_ADDRESS,
+			SELLER_JURISDICTION: seller.SELLER_JURISDICTION,
 			ACCOUNT_SECRET_KEY: 'a'.repeat(64),
 			ASSERTION_KEY: 'b'.repeat(64),
 			CURSOR_KEY: 'c'.repeat(64),
@@ -229,17 +251,91 @@ test('only the console receives the Web Analytics token', (t) => {
 	const secretUploads = commands()
 		.split('\n')
 		.filter((line) => line.includes('--secrets-file'));
-	// The API's upload carries only its own secrets (the operator hash, `off`
-	// here); the console's, written last, only the analytics token.
+	// The API's upload carries its own settings. The console's, written last,
+	// carries only the analytics token.
 	assert.equal(secretUploads.length, 2);
 	assert.match(secretUploads[0], /api\/wrangler\.release\.json$/);
 	assert.match(secretUploads[1], /console\/worker\/wrangler\.release\.json$/);
 	assert.deepEqual(readEachUpload(), [
-		{ OPERATOR_TOKEN_SHA256: 'off' },
+		{ ...sellerFixture, OPERATOR_TOKEN_SHA256: 'off' },
 		{ KOFRA_WEB_ANALYTICS_TOKEN: token }
 	]);
 	assert.ok(!result.stdout.includes(token));
 	assert.ok(!result.stderr.includes(token));
+});
+
+test('the release requires seller identity and supplies it to the API even with billing off', (t) => {
+	const valid = release(t, 'production', existingSchema, {
+		KOFRA_WEB_ANALYTICS_TOKEN: 'a'.repeat(32)
+	});
+	assert.equal(valid.result.status, 0, valid.result.stderr);
+	assert.equal(valid.api.vars.BILLING_ENABLED, 'false');
+	const [apiSecrets, consoleSecrets] = valid.readEachUpload();
+	for (const [key, value] of Object.entries(sellerFixture)) {
+		assert.equal(apiSecrets[key], value);
+		assert.equal(consoleSecrets[key], undefined);
+	}
+	const rejected = release(t, 'production', existingSchema, {}, false, {
+		seller: { ...sellerFixture, SELLER_LEGAL_NAME: '' }
+	});
+	assert.equal(rejected.result.status, 1);
+	assert.match(rejected.result.stderr, /SELLER_LEGAL_NAME/);
+	const missingAddress = release(t, 'production', existingSchema, { SELLER_ADDRESS: '' });
+	assert.equal(missingAddress.result.status, 1);
+	assert.match(missingAddress.result.stderr, /SELLER_ADDRESS/);
+	const mismatchedName = release(t, 'production', existingSchema, {
+		SELLER_LEGAL_NAME: 'Another Seller'
+	});
+	assert.equal(mismatchedName.result.status, 1);
+	assert.match(mismatchedName.result.stderr, /SELLER_LEGAL_NAME differs/);
+});
+
+test('billing-enabled deployment requires an explicit seller name even with a bundled default', (t) => {
+	const result = release(t, 'staging', existingSchema, {
+		BILLING_ENABLED: 'true',
+		SELLER_LEGAL_NAME: ''
+	}).result;
+	assert.equal(result.status, 1);
+	assert.match(result.stderr, /SELLER_LEGAL_NAME/);
+});
+
+test('protected seller and legal contact fields reject placeholders or malformed input', (t) => {
+	for (const [key, value] of [
+		['SELLER_ADDRESS', '[SELLER ADDRESS]'],
+		['SELLER_JURISDICTION', 'TBD'],
+		['PRIVACY_EMAIL', 'two@@example.com'],
+		['PRIVACY_EMAIL', 'privacy@example.com'],
+		['DMCA_AGENT', '{COMPANY_ADDRESS}'],
+		['DMCA_AGENT', 'Fixture Seller, Fixture address, agent@example.org']
+	]) {
+		const rejected = release(t, 'production', existingSchema, { [key]: value });
+		assert.equal(rejected.result.status, 1);
+		assert.match(rejected.result.stderr, new RegExp(key));
+	}
+	for (const domain of [
+		'example.com',
+		'example.io',
+		'seller.invalid',
+		'company.example',
+		'kofra.test',
+		'x.localhost',
+		'mail.local'
+	]) {
+		const email = `team@${domain}`;
+		const reported = release(t, 'production', existingSchema, {}, false, {
+			seller: { ...sellerFixture, SUPPORT_EMAIL: email }
+		});
+		assert.equal(reported.result.status, 1);
+		assert.match(reported.result.stderr, /SUPPORT_EMAIL/);
+		for (const [key, value] of [
+			['PRIVACY_EMAIL', email],
+			['DMCA_AGENT', `Fixture Seller, Fixture address, ${email}`]
+		]) {
+			const rejected = release(t, 'production', existingSchema, { [key]: value });
+			assert.equal(rejected.result.status, 1);
+			assert.match(rejected.result.stderr, new RegExp(key));
+		}
+	}
 });
 
 test('production snapshots an empty database before migrating and deploys private bindings', (t) => {
@@ -434,6 +530,7 @@ test('the console smoke workspace stays protected when the token canary is off',
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(api.vars.TOKEN_CANARY_ENABLED, 'false');
 	assert.deepEqual(readUploadedSecrets(), {
+		...sellerFixture,
 		CONSOLE_SMOKE_WORKSPACE: smokeWorkspace,
 		OPERATOR_TOKEN_SHA256: 'off'
 	});
@@ -551,6 +648,7 @@ for (const target of ['staging', 'production']) {
 		assert.equal(api.vars.COST_TELEMETRY_ENABLED, 'true');
 		assert.equal(console.vars.COST_TELEMETRY_ENABLED, undefined);
 		assert.deepEqual(readUploadedSecrets(), {
+			...sellerFixture,
 			COST_TELEMETRY_SCOPE: enableTelemetry.COST_TELEMETRY_SCOPE,
 			COST_TELEMETRY_ANALYTICS_TOKEN: telemetryToken,
 			OPERATOR_TOKEN_SHA256: 'off'
@@ -567,13 +665,13 @@ test('the operator token hash is uploaded as a secret and checked', (t) => {
 	// Unset, the release overwrites any earlier hash: the interface turns off.
 	const off = release(t, 'production', []);
 	assert.equal(off.result.status, 0, off.result.stderr);
-	assert.deepEqual(off.readUploadedSecrets(), { OPERATOR_TOKEN_SHA256: 'off' });
+	assert.deepEqual(off.readUploadedSecrets(), { ...sellerFixture, OPERATOR_TOKEN_SHA256: 'off' });
 	const hash = 'e'.repeat(64);
 	const { result, api, console, commands, readUploadedSecrets } = release(t, 'production', [], {
 		OPERATOR_TOKEN_SHA256: hash
 	});
 	assert.equal(result.status, 0, result.stderr);
-	assert.deepEqual(readUploadedSecrets(), { OPERATOR_TOKEN_SHA256: hash });
+	assert.deepEqual(readUploadedSecrets(), { ...sellerFixture, OPERATOR_TOKEN_SHA256: hash });
 	for (const output of [result.stdout, result.stderr, commands(), JSON.stringify({ api, console })])
 		assert.equal(output.includes(hash), false);
 	for (const bad of ['E'.repeat(64), 'e'.repeat(63), 'not a hash']) {

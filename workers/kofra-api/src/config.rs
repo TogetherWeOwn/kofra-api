@@ -48,6 +48,41 @@ pub struct MailSettings {
     pub from_name: String,
     /// Reply-To, when set.
     pub reply_to: Option<String>,
+    /// Operator and support contact appended at delivery.
+    pub operator_footer: Option<String>,
+}
+
+pub(crate) fn valid_support_email(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    let Some((_, top)) = domain.rsplit_once('.') else {
+        return false;
+    };
+    value.len() <= 254
+        && local.len() <= 64
+        && local.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+' | b'-'))
+        })
+        && (2..=63).contains(&top.len())
+        && top.bytes().all(|byte| byte.is_ascii_alphabetic())
+        && domain.split('.').all(|label| {
+            label.len() <= 63
+                && label
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                && label
+                    .as_bytes()
+                    .last()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
 }
 
 impl MailSettings {
@@ -329,13 +364,33 @@ impl Settings {
         let from = get("MAIL_FROM")
             .filter(|v| v.contains('@') && !v.contains(['<', '>', ',', ' ']))
             .ok_or(BadSetting("MAIL_FROM"))?;
+        let seller_name = get("SELLER_LEGAL_NAME");
+        let support_email = get("SUPPORT_EMAIL");
+        let operator_footer = match (&seller_name, &support_email) {
+            (None, None) if local => None,
+            (name, email) => {
+                let name = name
+                    .as_deref()
+                    .filter(|value| {
+                        !value.trim().is_empty()
+                            && value.len() <= 200
+                            && !value.chars().any(char::is_control)
+                    })
+                    .ok_or(BadSetting("SELLER_LEGAL_NAME"))?;
+                let email = email
+                    .as_deref()
+                    .filter(|value| valid_support_email(value))
+                    .ok_or(BadSetting("SUPPORT_EMAIL"))?;
+                Some(format!("Kofra is operated by {name} · {email}"))
+            }
+        };
         let reply_to = get("MAIL_REPLY_TO");
-        if reply_to
-            .as_deref()
-            .is_some_and(|v| !v.contains('@') || v.contains(['<', '>', ',', ' ']))
-        {
+        if reply_to.as_deref().is_some_and(|value| {
+            kofra_account::email::parse(value).is_none_or(|mailbox| mailbox.display != value)
+        }) {
             return Err(BadSetting("MAIL_REPLY_TO"));
         }
+        let reply_to = reply_to.or(support_email);
         let breach_check = match get("BREACH_CHECK").as_deref() {
             None | Some("on") => true,
             Some("off") if local => false,
@@ -393,6 +448,7 @@ impl Settings {
                 from,
                 from_name: get("MAIL_FROM_NAME").unwrap_or_else(|| "Kofra".to_owned()),
                 reply_to,
+                operator_footer,
             },
             breach_check,
             smoke_workspace,
@@ -452,6 +508,8 @@ mod tests {
             ("SIGNUP_MODE", "invite".to_owned()),
             ("MAIL_MODE", "send".to_owned()),
             ("MAIL_FROM", at("noreply", "mail.example.com")),
+            ("SELLER_LEGAL_NAME", "Fixture Seller".to_owned()),
+            ("SUPPORT_EMAIL", at("support", "example.test")),
             ("ACCOUNT_SECRET_KEY", "11".repeat(32)),
             ("ASSERTION_KEY", "22".repeat(32)),
             ("CURSOR_KEY", "33".repeat(32)),
@@ -474,6 +532,29 @@ mod tests {
         assert_eq!(s.api().console_key, Some([0x22; 32]));
         // Debug never shows a key.
         assert!(!format!("{s:?}").contains("11111111"));
+    }
+
+    #[test]
+    fn reply_to_requires_one_bounded_mailbox() {
+        let mut settings = base();
+        assert_eq!(
+            parse(&settings).unwrap().mail.reply_to,
+            settings.get("SUPPORT_EMAIL").cloned()
+        );
+        for invalid in [
+            "user@@example.com",
+            "user\n@example.com",
+            "user@example.com\r\n",
+            "user@example.com,other@example.com",
+        ] {
+            settings.insert("MAIL_REPLY_TO", invalid.to_owned());
+            assert_eq!(parse(&settings).err(), Some(BadSetting("MAIL_REPLY_TO")));
+        }
+        settings.insert("MAIL_REPLY_TO", at("o'brien+reply", "example.com"));
+        assert_eq!(
+            parse(&settings).unwrap().mail.reply_to,
+            settings.get("MAIL_REPLY_TO").cloned()
+        );
     }
 
     #[test]

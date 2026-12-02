@@ -234,6 +234,8 @@ jobs:
           SELLER_LEGAL_NAME: ${{ secrets.SELLER_LEGAL_NAME }}
           SELLER_ADDRESS: ${{ secrets.SELLER_ADDRESS }}
           SUPPORT_EMAIL: ${{ secrets.SUPPORT_EMAIL }}
+          PRIVACY_EMAIL: ${{ secrets.PRIVACY_EMAIL }}
+          DMCA_AGENT: ${{ secrets.DMCA_AGENT }}
           SELLER_JURISDICTION: ${{ secrets.SELLER_JURISDICTION }}
           BACKUP_PURGE_DAYS: ${{ vars.BACKUP_PURGE_DAYS }}
           BILLING_METER_EVENTS_ENABLED: ${{ vars.BILLING_METER_EVENTS_ENABLED }}

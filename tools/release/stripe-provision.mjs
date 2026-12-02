@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants, openSync, closeSync, readFileSync, fstatSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { approvedCatalog } from './billing.mjs';
+import { approvedCatalog, sellerDefaults, stripeStatementDescriptor } from './billing.mjs';
 import { termPrices } from './pricing.mjs';
 
 const version = '2026-11-18.endive';
@@ -28,6 +28,7 @@ export function provisioningPlan(env) {
 	const taxCode = env.STRIPE_PRODUCT_TAX_CODE;
 	if (!/^txcd_[0-9]{8}$/u.test(taxCode ?? ''))
 		throw new Error('Set STRIPE_PRODUCT_TAX_CODE to the reviewed Stripe Tax classification.');
+	const statementDescriptor = stripeStatementDescriptor(env);
 	const meters = [{ setting: 'STRIPE_METER_DOWNLOAD', event: 'kofra_download_mb' }];
 	const prices = [
 		{
@@ -61,6 +62,7 @@ export function provisioningPlan(env) {
 	}
 	return {
 		taxCode,
+		statementDescriptor,
 		downloadMultiple: catalog.DOWNLOAD_MULTIPLE,
 		meters,
 		prices: prices.flatMap((price) => [
@@ -171,7 +173,8 @@ export async function provision(
 				(await create('/products', {
 					id: spec.product,
 					name: spec.label,
-					tax_code: plan.taxCode
+					tax_code: plan.taxCode,
+					statement_descriptor: plan.statementDescriptor
 				}));
 			requireMatch(
 				product.id === spec.product &&
@@ -180,6 +183,10 @@ export async function provision(
 					product.name === spec.label &&
 					product.tax_code === plan.taxCode,
 				'product configuration'
+			);
+			requireMatch(
+				product.statement_descriptor === plan.statementDescriptor,
+				'product statement descriptor'
 			);
 			products.add(spec.product);
 		}
@@ -318,16 +325,19 @@ export function webhookEndpoint(env) {
 }
 
 async function main(args, env) {
+	const plan = () => {
+		const { SELLER_LEGAL_NAME } = sellerDefaults(env.KOFRA_SELLER_CONFIG_DIR);
+		return provisioningPlan({ ...env, SELLER_LEGAL_NAME });
+	};
 	if (args.length === 0 || (args.length === 1 && args[0] === '--plan')) {
-		const plan = provisioningPlan(env);
-		process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
+		process.stdout.write(`${JSON.stringify(plan(), null, 2)}\n`);
 		return;
 	}
 	const [action, mode, path] = args;
 	if (args.length !== 3 || action !== '--apply' || !['test', 'live'].includes(mode))
 		throw new Error('Use --plan or --apply test|live <private-receipt-path>.');
 	const live = mode === 'live';
-	const plan = provisioningPlan(env);
+	const config = plan();
 	const key = env.STRIPE_PROVISIONING_KEY;
 	const account = env.STRIPE_ACCOUNT_ID;
 	if (
@@ -350,7 +360,7 @@ async function main(args, env) {
 		throw new Error(
 			'Recover with a valid endpoint ID and signing secret and a fresh receipt path.'
 		);
-	await provision(plan, {
+	await provision(config, {
 		request: stripe(key),
 		live,
 		account,
