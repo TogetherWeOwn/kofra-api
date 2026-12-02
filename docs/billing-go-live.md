@@ -72,6 +72,23 @@ treatment agree before enabling purchases. Set subscription payment retries to a
 two-week window in Stripe Revenue Recovery. Verify the retry schedule in the
 isolated test account.
 
+## Staging Stripe sandbox journey
+
+On 2026-12-02, the staging console used a synthetic workspace, an isolated
+storage fixture, and Stripe test mode for a one-year prepaid plan.
+
+| Observed at (UTC) | Step                          | Result | Evidence                                                                                                                                       |
+| ----------------- | ----------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| 19:53:35          | Checkout before the fix       | Fail   | Stripe rejected the retired `payment_method_types` field.                                                                                      |
+| 19:56:16          | Console redirect before fix   | Fail   | Stripe created a session. The console returned HTTP 500 because the redirect lacked an explicit external origin.                               |
+| 20:00:40          | Hosted Checkout               | Pass   | The staging console returned HTTP 303 to Stripe Checkout in sandbox mode.                                                                      |
+| 20:03:12          | Payment and subscription      | Pass   | A Stripe test card completed Checkout and Stripe reported the subscription active and the invoice paid.                                        |
+| 20:03:42          | Signed webhook and invoice    | Pass   | Staging processed `checkout.session.completed` and `invoice.paid` and recorded verified payment.                                               |
+| 20:04:16          | Customer Portal               | Pass   | The Stripe-hosted Portal showed the test subscription and invoice history.                                                                     |
+| 20:05:50          | Declined subscription invoice | Pass   | A Stripe decline test card returned `card_declined` and Stripe emitted `invoice.payment_failed`.                                               |
+| 20:05:53          | Full refund                   | Pass   | Stripe reported a successful refund for the full paid invoice amount.                                                                          |
+| 20:09:14          | Signed failed invoice webhook | Pass   | After a Stripe resend, staging marked `invoice.payment_failed` processed, stored the failure timestamp, and queued the payment-failure notice. |
+
 ## Live mode
 
 1. Release the exact staging artifact with production billing off. For an existing

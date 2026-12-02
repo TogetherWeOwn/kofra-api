@@ -644,7 +644,7 @@ async fn create_checkout(
         ("cancel_url", &cancel),
         ("expires_at", &expires),
         ("metadata[kofra_attempt]", &attempt),
-        ("payment_method_types[0]", "card"),
+        ("allowed_payment_method_types[0]", "card"),
         ("payment_method_collection", "always"),
         ("automatic_tax[enabled]", "true"),
         ("adaptive_pricing[enabled]", "false"),
