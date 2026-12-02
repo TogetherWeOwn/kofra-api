@@ -33,6 +33,7 @@ mod cost_samples;
 pub mod d1;
 pub mod env;
 mod fixture_erase;
+mod funnel;
 pub mod mail;
 mod operator;
 pub mod route;
@@ -112,10 +113,14 @@ impl kofra_api_core::ports::Ports for ApiPorts {
             return Err(Problem::new("account_read_only")
                 .detail("The release smoke workspace cannot issue upload keys."));
         }
-        // Release smoke fixtures stay at zero bytes, configured or not.
-        match kofra_store::operator::has_fixture_member(&*self.db, workspace).await {
-            Ok(false) => {}
-            Ok(true) => {
+        // Release smoke fixtures stay at zero bytes, configured or not. A
+        // journey fixture writes only after a verified (test-mode) payment,
+        // so never while billing is off.
+        use kofra_store::operator::Fixture;
+        match kofra_store::operator::fixture_kind(&*self.db, workspace).await {
+            Ok(Fixture::None) => {}
+            Ok(Fixture::Journey) if self.billing.is_some() => {}
+            Ok(Fixture::Smoke | Fixture::Journey) => {
                 return Err(Problem::new("account_read_only")
                     .detail("A release smoke fixture cannot issue upload keys."));
             }
@@ -209,6 +214,7 @@ fn billing_variable(env: &Env, name: &str) -> Option<String> {
         "BILLING_ENABLED"
             | "BILLING_METER_EVENTS_ENABLED"
             | "BILLING_DATA_DELETE_ENABLED"
+            | "SELF_SERVE_ENABLED"
             | "KOFRA_BILLING_POLICY"
             | "KOFRA_BILLING_TERMS"
             | "STRIPE_PORTAL_CONFIGURATION"
@@ -455,7 +461,8 @@ async fn answer(
                 && !env
                     .var("KOFRA_ENV")
                     .is_ok_and(|v| v.to_string() == "staging")));
-    if target == Target::NotFound || billing_closed {
+    let plans_closed = target == Target::Plans && !billing::self_serve(&env);
+    if target == Target::NotFound || billing_closed || plans_closed {
         return problem("not_found", None);
     }
     if target == Target::Operator
@@ -558,6 +565,17 @@ async fn answer(
             ))
             .await
             {
+                Some(result) => result,
+                None => problem("service_unavailable", Some(5)),
+            }
+        }
+        Target::Plans => {
+            if p.method != "GET" {
+                let mut response = problem("method_not_allowed", None)?;
+                response.headers_mut().set("Allow", "GET")?;
+                return Ok(response);
+            }
+            match with_deadline(billing::plans(&env, &db)).await {
                 Some(result) => result,
                 None => problem("service_unavailable", Some(5)),
             }

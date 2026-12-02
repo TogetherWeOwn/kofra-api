@@ -258,8 +258,12 @@ test('production snapshots an empty database before migrating and deploys privat
 	assert.deepEqual(api.observability, { enabled: false, redact_query_string: true });
 	assert.deepEqual(console.observability, { enabled: false, redact_query_string: true });
 	assert.deepEqual(api.analytics_engine_datasets, [
-		{ binding: 'WORKER_ERRORS', dataset: 'kofra_api_errors_production' }
+		{ binding: 'WORKER_ERRORS', dataset: 'kofra_api_errors_production' },
+		{ binding: 'FUNNEL', dataset: 'kofra_funnel_production' }
 	]);
+	// The self-serve path stays off unless the release turns it on.
+	assert.equal(api.vars.SELF_SERVE_ENABLED, 'false');
+	assert.equal(console.vars.SELF_SERVE, 'off');
 	assert.deepEqual(console.analytics_engine_datasets, [
 		{ binding: 'WORKER_ERRORS', dataset: 'kofra_console_errors_production' }
 	]);
@@ -575,6 +579,24 @@ test('the operator token hash is uploaded as a secret and checked', (t) => {
 		const refused = release(t, 'production', [], { OPERATOR_TOKEN_SHA256: bad });
 		assert.equal(refused.result.status, 1);
 		assert.match(refused.result.stderr, /Invalid setting OPERATOR_TOKEN_SHA256/);
+	}
+});
+
+test('the self-serve flag turns on the price list and onboarding together', (t) => {
+	const { result, api, console } = release(t, 'staging', [], { SELF_SERVE_ENABLED: 'true' });
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(api.vars.SELF_SERVE_ENABLED, 'true');
+	assert.equal(console.vars.SELF_SERVE, 'on');
+	// Sign-up is its own setting: the flag never opens it.
+	assert.equal(api.vars.SIGNUP_MODE, 'invite');
+	assert.deepEqual(api.analytics_engine_datasets.at(-1), {
+		binding: 'FUNNEL',
+		dataset: 'kofra_funnel_staging'
+	});
+	for (const bad of ['on', 'TRUE', '1']) {
+		const refused = release(t, 'staging', [], { SELF_SERVE_ENABLED: bad });
+		assert.equal(refused.result.status, 1);
+		assert.match(refused.result.stderr, /Invalid setting SELF_SERVE_ENABLED/);
 	}
 });
 

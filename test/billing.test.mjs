@@ -142,6 +142,22 @@ test('pending billing schema applies after the release schema and isolates billi
 	assert.equal(db.prepare('SELECT count(*) AS n FROM billing_webhook_events').get().n, 1);
 });
 
+test('a paid workspace is marked with its first upload once', () => {
+	const db = database();
+	db.exec(readFileSync('migrations/pending/0010_funnel_first_put.sql', 'utf8'));
+	// The statement in src/billing/mod.rs (`first_put`).
+	const mark = db.prepare(`UPDATE billing_accounts SET first_put_at = ?2
+		WHERE workspace_id = ?1 AND first_put_at IS NULL AND subscription_id IS NOT NULL`);
+	assert.equal(mark.run('ws_one', 10).changes, 0, 'not paid: nothing to count');
+	db.exec(
+		"UPDATE billing_accounts SET subscription_id = 'sub_fixture' WHERE workspace_id = 'ws_one'"
+	);
+	assert.equal(mark.run('ws_one', 11).changes, 1);
+	assert.equal(mark.run('ws_one', 12).changes, 0, 'counted once');
+	const row = db.prepare("SELECT first_put_at FROM billing_accounts WHERE workspace_id = 'ws_one'");
+	assert.equal(row.get().first_put_at, 11);
+});
+
 test('the 51st Founders purchase waits until an active subscription ends', () => {
 	const db = database();
 	const ids = Array.from({ length: 51 }, (_, i) => `ws_founder${i}`);

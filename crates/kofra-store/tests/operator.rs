@@ -128,4 +128,23 @@ fn a_workspace_is_marked_by_any_fixture_member() {
         &[Value::from(T0)],
     );
     assert!(marked("ws_real"));
+    let kind = |ws: &str| block_on(operator::fixture_kind(&db, ws)).unwrap();
+    assert_eq!(kind("ws_fixture"), operator::Fixture::Smoke);
+    assert_eq!(kind("ws_lookalike"), operator::Fixture::None);
+    assert_eq!(kind("ws_unknown"), operator::Fixture::None);
+    assert_eq!(kind("ws_real"), operator::Fixture::Smoke);
+    // A journey fixture's workspace; one plain smoke member makes it Smoke.
+    user("usr_journey", &at("journey-1", FIXTURE_DOMAIN));
+    user("usr_journey_like", &at("journey-1", "example.com"));
+    workspace("ws_journey", "usr_journey");
+    workspace("ws_journey_like", "usr_journey_like");
+    assert_eq!(kind("ws_journey"), operator::Fixture::Journey);
+    assert_eq!(kind("ws_journey_like"), operator::Fixture::None);
+    assert!(marked("ws_journey"));
+    db.exec(
+        "INSERT INTO api_members (workspace_id, user_id, role, status, created_at) \
+         VALUES ('ws_journey', 'usr_fixture', 'viewer', 'active', ?1)",
+        &[Value::from(T0)],
+    );
+    assert_eq!(kind("ws_journey"), operator::Fixture::Smoke);
 }

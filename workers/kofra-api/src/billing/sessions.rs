@@ -413,6 +413,7 @@ async fn checkout_locked(
     let attempt = row.text("attempt_id")?;
     record_consent(lease, &attempt, selection, disclosures).await?;
     let customer = customer(lease, stripe, &row).await?;
+    let plan_id = plan.id.clone();
     let session = create_checkout(
         stripe,
         settings,
@@ -424,9 +425,14 @@ async fn checkout_locked(
     )
     .await?;
     session.check(stripe, &customer, lease.workspace, &attempt)?;
+    // Stripe answers a retried create with the session it already made.
+    let new_session = row.opt_text("checkout_id")?.as_deref() != Some(session.id.as_str());
     lease
         .update("checkout_id = ?4", vec![(&session.id).into()])
         .await?;
+    if new_session {
+        crate::funnel::count(env, crate::funnel::Step::CheckoutStart, Some(&plan_id));
+    }
     checkout_link(session)
 }
 

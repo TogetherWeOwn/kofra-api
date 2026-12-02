@@ -260,12 +260,17 @@ test('billing flag off leaves both entry points dark with the base schema', asyn
 			['POST', 'portal'],
 			['POST', 'cancel'],
 			['POST', 'withdraw'],
-			['POST', 'webhook']
+			['POST', 'webhook'],
+			['POST', 'first-put']
 		]) {
 			const { status, json } = await call(method, `${prefix}/billing/v1/${endpoint}`);
 			assert.equal(status, 404);
 			assert.equal(json.code, 'not_found');
 		}
+		// The self-serve flag is off too: no public price list.
+		const plans = await call('GET', `${prefix}/public/v1/plans`);
+		assert.equal(plans.status, 404);
+		assert.equal(plans.json.code, 'not_found');
 	}
 });
 
@@ -412,6 +417,35 @@ test(
 			assert.equal(upload.status, 403);
 			assert.equal(upload.json.code, 'account_read_only');
 		});
+	}
+);
+
+test(
+	'a journey fixture issues no upload key while billing is off',
+	{ skip: !OPERATOR_ON || !OPERATOR_TOKEN || EXTERNAL },
+	async () => {
+		const email = fixtureAt('journey');
+		const r = await operatorCall('POST', { token: OPERATOR_TOKEN, body: { smoke: true, email } });
+		assert.equal(r.status, 201, r.json?.code);
+		const invite = /\/signup\?invite=([A-Za-z0-9_-]{43})$/.exec(r.json.url)[1];
+		const body = { email, name: 'Journey', password: PW, invite };
+		assert.equal((await call('POST', '/account/v1/signup', { body })).status, 202);
+		const login = await call('POST', '/account/v1/login/password', {
+			body: { email, password: PW }
+		});
+		assert.equal(login.status, 200);
+		const session = login.json.session.token;
+		const ws = await call('POST', '/account/v1/workspaces', { session, body: { name: 'Journey' } });
+		assert.equal(ws.status, 201);
+		const me = (await call('POST', '/account/v1/session/resolve', { session })).json;
+		const cs = assertion(me.workspaces[0].id, me.user.id, me.session.id);
+		// Only a verified (test-mode) payment lets a journey fixture write.
+		const upload = await call('POST', '/v1/keys', {
+			token: cs,
+			body: { name: 'journey-write', grants: [{ bucket: 'photos', access: 'read_write' }] }
+		});
+		assert.equal(upload.status, 403);
+		assert.equal(upload.json.code, 'account_read_only');
 	}
 );
 

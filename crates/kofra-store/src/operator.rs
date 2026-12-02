@@ -74,3 +74,45 @@ pub async fn has_fixture_member<D: Db>(db: &D, workspace: &str) -> Result<bool, 
         None => Err(DbError::Other),
     }
 }
+
+/// The test mark of a workspace's members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fixture {
+    /// No member is a fixture: a customer workspace.
+    None,
+    /// A release smoke fixture: zero bytes, never billed.
+    Smoke,
+    /// Every fixture member is a journey fixture
+    /// ([`kofra_account::email::JOURNEY_PREFIX`]): it may pay in Stripe test
+    /// mode and store the journey's test object.
+    Journey,
+}
+
+/// The test mark of `workspace` ([`Fixture`]). One member that is a plain
+/// smoke fixture makes the whole workspace [`Fixture::Smoke`], the stricter
+/// mark.
+pub async fn fixture_kind<D: Db>(db: &D, workspace: &str) -> Result<Fixture, DbError> {
+    let domain = kofra_account::email::FIXTURE_DOMAIN;
+    let any = format!("%@{domain}");
+    let journey = format!("{}%@{domain}", kofra_account::email::JOURNEY_PREFIX);
+    let done = db
+        .run(&Stmt::new(
+            "SELECT EXISTS (SELECT 1 FROM api_members AS m \
+             JOIN account_users AS u ON u.id = m.user_id \
+             WHERE m.workspace_id = ?1 AND u.email_key LIKE ?2) AS fixture, \
+             EXISTS (SELECT 1 FROM api_members AS m \
+             JOIN account_users AS u ON u.id = m.user_id \
+             WHERE m.workspace_id = ?1 AND u.email_key LIKE ?2 \
+             AND u.email_key NOT LIKE ?3) AS smoke",
+            params![workspace, any, journey],
+        ))
+        .await?;
+    let Some(row) = done.rows.first() else {
+        return Err(DbError::Other);
+    };
+    Ok(match (row.bool("fixture")?, row.bool("smoke")?) {
+        (false, _) => Fixture::None,
+        (true, true) => Fixture::Smoke,
+        (true, false) => Fixture::Journey,
+    })
+}

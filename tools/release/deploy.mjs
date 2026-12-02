@@ -79,6 +79,9 @@ async function main() {
 	const observabilityEnabled =
 		setting('WORKERS_OBSERVABILITY_ENABLED', /^(?:true|false)?$/) === 'true';
 	const observabilityOff = { enabled: false, redact_query_string: true };
+	// The self-serve purchase path: the public price list, the console's
+	// onboarding page and the first-upload check. Sign-up stays as configured.
+	const selfServe = setting('SELF_SERVE_ENABLED', /^(?:true|false)?$/) === 'true';
 	if (telemetrySchemaOnly && (!production || telemetryEnabled))
 		throw new ReleaseError('The telemetry schema release requires production with telemetry off');
 
@@ -195,7 +198,11 @@ async function main() {
 		routes: apiHost ? [{ pattern: apiHost, custom_domain: true }] : [],
 		compatibility_date: '2026-11-19',
 		d1_databases: [{ ...database, migrations_dir: migrations }],
-		analytics_engine_datasets: workerErrors('api'),
+		analytics_engine_datasets: [
+			...workerErrors('api'),
+			// Step counts only (`src/funnel.rs`): no personal data.
+			{ binding: 'FUNNEL', dataset: `kofra_funnel_${target}` }
+		],
 		services,
 		send_email: [{ name: 'EMAIL', allowed_sender_addresses: [from] }],
 		triggers: { crons: ['* * * * *'] },
@@ -211,6 +218,7 @@ async function main() {
 			MAIL_OTHERS: production ? 'log' : 'outbox',
 			MAIL_FROM: from,
 			STORAGE_PLANE: services.length ? 'mgmt' : 'stub',
+			SELF_SERVE_ENABLED: selfServe ? 'true' : 'false',
 			...(telemetryEnabled && { COST_TELEMETRY_ENABLED: 'true' }),
 			...billing.api
 		},
@@ -255,6 +263,7 @@ async function main() {
 		],
 		vars: {
 			CONSOLE_DATA: 'live',
+			SELF_SERVE: selfServe ? 'on' : 'off',
 			BILLING: 'off',
 			STRIPE_PRICE_ID: '',
 			STRIPE_PORTAL_CUSTOMER: '',

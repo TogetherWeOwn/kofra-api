@@ -134,8 +134,25 @@ pub(super) async fn handle(
     {
         let workspace = row.text("workspace_id")?;
         let lease = db::Lease::acquire(database, &workspace).await?;
+        // Read under the lease, so two events for one checkout count it once.
+        let before = status(database, &workspace).await?;
         let outcome = reconcile(&lease, &stripe, customer, signal, policy, &event).await;
+        let activated = match &outcome {
+            Ok(())
+                if before
+                    .as_ref()
+                    .is_some_and(|(s, _)| s == "checkout_pending") =>
+            {
+                status(database, &workspace)
+                    .await?
+                    .filter(|(s, _)| s == "active")
+            }
+            _ => None,
+        };
         lease.finish(outcome).await?;
+        if let Some((_, plan)) = activated {
+            crate::funnel::count(env, crate::funnel::Step::Paid, plan.as_deref());
+        }
     }
     // Stripe retries a non-2xx response. Reconciliation reads current Stripe
     // state under the workspace lease, so a crash before this mark is safe.
@@ -147,6 +164,14 @@ pub(super) async fn handle(
     )
     .await?;
     Ok(None)
+}
+
+/// A billing account's status and plan, for the funnel's `paid` count.
+async fn status(db: &impl Db, workspace: &str) -> BillingResult<Option<(String, Option<String>)>> {
+    db::account(db, workspace)
+        .await?
+        .map(|row| -> BillingResult<_> { Ok((row.text("status")?, row.opt_text("plan")?)) })
+        .transpose()
 }
 
 async fn reconcile(
