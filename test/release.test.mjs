@@ -258,8 +258,12 @@ test('production snapshots an empty database before migrating and deploys privat
 	assert.deepEqual(api.observability, { enabled: false, redact_query_string: true });
 	assert.deepEqual(console.observability, { enabled: false, redact_query_string: true });
 	assert.deepEqual(api.analytics_engine_datasets, [
-		{ binding: 'WORKER_ERRORS', dataset: 'kofra_api_errors_production' }
+		{ binding: 'WORKER_ERRORS', dataset: 'kofra_api_errors_production' },
+		{ binding: 'FUNNEL', dataset: 'kofra_funnel_production' }
 	]);
+	// The self-serve path stays off unless the release turns it on.
+	assert.equal(api.vars.SELF_SERVE_ENABLED, 'false');
+	assert.equal(console.vars.SELF_SERVE, 'off');
 	assert.deepEqual(console.analytics_engine_datasets, [
 		{ binding: 'WORKER_ERRORS', dataset: 'kofra_console_errors_production' }
 	]);
@@ -576,6 +580,22 @@ test('the operator token hash is uploaded as a secret and checked', (t) => {
 		assert.equal(refused.result.status, 1);
 		assert.match(refused.result.stderr, /Invalid setting OPERATOR_TOKEN_SHA256/);
 	}
+});
+
+test('the self-serve flag needs billing and is checked', (t) => {
+	// Billing is off in this release: there is nothing to sell, so it is refused.
+	const refused = release(t, 'staging', [], { SELF_SERVE_ENABLED: 'true' });
+	assert.equal(refused.result.status, 1);
+	assert.match(refused.result.stderr, /SELF_SERVE_ENABLED requires billing/);
+	for (const bad of ['on', 'TRUE', '1']) {
+		const invalid = release(t, 'staging', [], { SELF_SERVE_ENABLED: bad });
+		assert.equal(invalid.result.status, 1);
+		assert.match(invalid.result.stderr, /Invalid setting SELF_SERVE_ENABLED/);
+	}
+	const off = release(t, 'staging', [], { SELF_SERVE_ENABLED: 'false' });
+	assert.equal(off.result.status, 0, off.result.stderr);
+	assert.equal(off.api.vars.SELF_SERVE_ENABLED, 'false');
+	assert.equal(off.console.vars.SELF_SERVE, 'off');
 });
 
 test('sign-up release binds the site and reports whether the acceptance schema exists', (t) => {

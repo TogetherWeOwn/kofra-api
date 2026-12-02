@@ -252,13 +252,17 @@ pub(super) async fn checkout(
         return Err(Fault::Unavailable);
     }
     let stripe = stripe_config(env)?;
+    // Only an active workspace starts a checkout: a journey teardown closes
+    // the workspace first, so a checkout already under way cannot add a
+    // billing record or take the lease after it.
     db::run(
         db,
-        "INSERT OR IGNORE INTO billing_accounts (workspace_id) VALUES (?1)",
+        "INSERT OR IGNORE INTO billing_accounts (workspace_id)
+         SELECT ?1 WHERE EXISTS (SELECT 1 FROM api_workspaces WHERE id = ?1 AND state = 'active')",
         vec![workspace.into()],
     )
     .await?;
-    let lease = db::Lease::acquire(db, workspace).await?;
+    let lease = db::Lease::acquire_active(db, workspace).await?;
     let outcome = checkout_locked(
         &lease,
         env,
@@ -309,6 +313,8 @@ async fn checkout_locked(
         )?;
         if session.status == "open" && row.text("plan")? == plan.id {
             require_consent(lease.db, &row.text("attempt_id")?, selection).await?;
+            // A session whose create answer was lost is counted here.
+            count_checkout(lease, env, &session.id, &plan.id).await;
             return checkout_link(session);
         }
         if session.status != "expired" {
@@ -413,6 +419,7 @@ async fn checkout_locked(
     let attempt = row.text("attempt_id")?;
     record_consent(lease, &attempt, selection, disclosures).await?;
     let customer = customer(lease, stripe, &row).await?;
+    let plan_id = plan.id.clone();
     let session = create_checkout(
         stripe,
         settings,
@@ -427,13 +434,35 @@ async fn checkout_locked(
     lease
         .update("checkout_id = ?4", vec![(&session.id).into()])
         .await?;
+    count_checkout(lease, env, &session.id, &plan_id).await;
     checkout_link(session)
 }
 
+/// Counts the funnel's `checkout_start` for `session` once (a fenced mark),
+/// whether the session was just created or recovered. A failed mark loses
+/// the count, never the checkout.
+async fn count_checkout(lease: &db::Lease<'_, impl Db>, env: &Env, session: &str, plan: &str) {
+    // The mark is only taken while self-serve is on: a session from before
+    // the switch-on is counted if checkout is asked for it again.
+    if !super::self_serve(env) {
+        return;
+    }
+    let marked = lease
+        .mark_checkout_counted(session)
+        .await
+        .unwrap_or_else(|_| {
+            worker::console_error!("funnel: checkout mark failed; count dropped");
+            false
+        });
+    if marked {
+        crate::funnel::count(env, crate::funnel::Step::CheckoutStart, Some(plan));
+    }
+}
+
 #[derive(Deserialize)]
-struct SessionList {
-    data: Vec<Checkout>,
-    has_more: bool,
+pub(super) struct SessionList {
+    pub data: Vec<Checkout>,
+    pub has_more: bool,
 }
 
 async fn existing_checkout(stripe: &stripe::Stripe, row: &Row) -> BillingResult<Option<Checkout>> {

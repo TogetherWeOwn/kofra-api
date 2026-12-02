@@ -12,6 +12,7 @@ mod notices;
 mod policy;
 mod sessions;
 mod stripe;
+pub(crate) mod teardown;
 mod usage;
 mod webhook;
 
@@ -65,12 +66,13 @@ const PORTAL: &str = "/billing/v1/portal";
 const CANCEL: &str = "/billing/v1/cancel";
 const WITHDRAW: &str = "/billing/v1/withdraw";
 const WEBHOOK: &str = "/billing/v1/webhook";
+pub(super) const FIRST_PUT: &str = "/billing/v1/first-put";
 pub(super) const STAGING_WEBHOOK: &str = "/webhooks/stripe";
 
 pub(super) fn routed(path: &str) -> bool {
     matches!(
         path,
-        STATE | CHECKOUT | PORTAL | CANCEL | WITHDRAW | WEBHOOK
+        STATE | CHECKOUT | PORTAL | CANCEL | WITHDRAW | WEBHOOK | FIRST_PUT
     )
 }
 
@@ -96,6 +98,12 @@ pub(super) async fn check_storage_write(
 
 pub(super) fn enabled(env: &Env) -> bool {
     variable(env, "BILLING_ENABLED").as_deref() == Some("true")
+}
+
+/// Whether the self-serve purchase path is on: the public price list and the
+/// first-upload check. Off unless the release sets it.
+pub(super) fn self_serve(env: &Env) -> bool {
+    variable(env, "SELF_SERVE_ENABLED").as_deref() == Some("true")
 }
 
 fn variable(env: &Env, key: &str) -> Option<String> {
@@ -177,6 +185,9 @@ pub(super) async fn handle(
     settings: &Settings,
     p: Plain,
 ) -> Result<Response> {
+    if p.path == FIRST_PUT && !self_serve(env) {
+        return problem("not_found", None);
+    }
     let method = if p.path == STATE { "GET" } else { "POST" };
     if p.method != method {
         let mut response = problem("method_not_allowed", None)?;
@@ -237,11 +248,24 @@ pub(super) async fn handle(
     let Some(tenant) = principal.workspace.tenant_id else {
         return problem("account_unavailable", None);
     };
-    if matches!(req.path.as_str(), CHECKOUT | PORTAL | CANCEL | WITHDRAW) {
-        let limit = kofra_api_core::ratelimit::Policy {
-            name: "billing",
-            quota: 10,
-            window_secs: 60,
+    if matches!(
+        req.path.as_str(),
+        CHECKOUT | PORTAL | CANCEL | WITHDRAW | FIRST_PUT
+    ) {
+        // The first-upload check is polled by the console's onboarding page
+        // (every 5 seconds at most), so it has its own allowance.
+        let limit = if req.path == FIRST_PUT {
+            kofra_api_core::ratelimit::Policy {
+                name: "first_put",
+                quota: 30,
+                window_secs: 60,
+            }
+        } else {
+            kofra_api_core::ratelimit::Policy {
+                name: "billing",
+                quota: 10,
+                window_secs: 60,
+            }
         };
         match ports
             .rate
@@ -253,11 +277,15 @@ pub(super) async fn handle(
             Err(_) => return problem("service_unavailable", Some(5)),
         }
     }
-    // A release smoke fixture is never billed.
+    // A release smoke fixture is never billed. A journey fixture pays only
+    // in Stripe test mode, which moves no money.
     if req.path == CHECKOUT {
-        match kofra_store::operator::has_fixture_member(&**db, &workspace).await {
-            Ok(false) => {}
-            Ok(true) => return problem("account_read_only", None),
+        use kofra_store::operator::Fixture;
+        match kofra_store::operator::fixture_kind(&**db, &workspace).await {
+            Ok(Fixture::None) => {}
+            Ok(Fixture::Journey)
+                if self_serve(env) && stripe_config(env).is_ok_and(|stripe| !stripe.live) => {}
+            Ok(Fixture::Smoke | Fixture::Journey) => return problem("account_read_only", None),
             Err(_) => return problem("service_unavailable", Some(5)),
         }
     }
@@ -295,6 +323,7 @@ pub(super) async fn handle(
         PORTAL => sessions::portal(db, env, settings, &workspace).await,
         CANCEL => actions::request(db, env, &workspace, &owner, "cancel", &policy).await,
         WITHDRAW => actions::request(db, env, &workspace, &owner, "withdraw", &policy).await,
+        FIRST_PUT => first_put(db, env, &ports.storage, &workspace, &tenant).await,
         _ => Err(Fault::NotFound),
     };
     render(result.map(Some))
@@ -329,35 +358,7 @@ async fn state(
     let ready = usage::checkout_ready(storage, tenant, current.as_ref()).await;
     let configured =
         stripe_config(env).is_ok() && price(env, "STRIPE_PRICE_DOWNLOAD_OVERAGE").is_ok();
-    let mut options = Vec::new();
-    let mut active_founders = BTreeMap::new();
-    for plan in Plan::choices(policy) {
-        if price(env, &plan.setting).is_err() {
-            continue;
-        }
-        let spots = if let Some((founders_id, limit)) = plan.founder_group().zip(plan.founders_cap)
-        {
-            let active = match active_founders.entry(founders_id.to_owned()) {
-                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    *entry.insert(db::founders_active(db, founders_id).await?)
-                }
-            };
-            Some(u64::from(limit).saturating_sub(active))
-        } else {
-            None
-        };
-        let interval = plan.interval();
-        let count = plan.interval_count();
-        options.push(json!({
-            "id": plan.id, "label": plan.label, "amount": plan.cents as f64 / 100.0,
-            "interval": interval, "interval_count": count, "capacity_tb": plan.capacity_tb,
-            "minimum_monthly": plan.minimum_monthly_cents.map(|cents| cents as f64 / 100.0),
-            "first_term_amount": plan.first_term.map(|first| first.cents as f64 / 100.0),
-            "downloads_tb": plan.capacity_tb.map(|tb| tb * policy.download_multiple),
-            "founders_spots_left": spots,
-        }));
-    }
+    let options = plan_options(db, env, policy).await?;
     let preferred_plan = options
         .iter()
         .find(|option| option["founders_spots_left"].as_u64() != Some(0))
@@ -393,6 +394,120 @@ async fn state(
             "requests": measured.requests,
         },
     }))
+}
+
+/// The plans a customer can buy now (each has its Stripe price configured),
+/// as the console and the public price list show them.
+async fn plan_options(
+    db: &impl Db,
+    env: &Env,
+    policy: &policy::Policy,
+) -> BillingResult<Vec<serde_json::Value>> {
+    let mut options = Vec::new();
+    let mut active_founders = BTreeMap::new();
+    for plan in Plan::choices(policy) {
+        if price(env, &plan.setting).is_err() {
+            continue;
+        }
+        let spots = if let Some((founders_id, limit)) = plan.founder_group().zip(plan.founders_cap)
+        {
+            let active = match active_founders.entry(founders_id.to_owned()) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    *entry.insert(db::founders_active(db, founders_id).await?)
+                }
+            };
+            Some(u64::from(limit).saturating_sub(active))
+        } else {
+            None
+        };
+        let interval = plan.interval();
+        let count = plan.interval_count();
+        options.push(json!({
+            "id": plan.id, "label": plan.label, "amount": plan.cents as f64 / 100.0,
+            "interval": interval, "interval_count": count, "capacity_tb": plan.capacity_tb,
+            "minimum_monthly": plan.minimum_monthly_cents.map(|cents| cents as f64 / 100.0),
+            "first_term_amount": plan.first_term.map(|first| first.cents as f64 / 100.0),
+            "downloads_tb": plan.capacity_tb.map(|tb| tb * policy.download_multiple),
+            "founders_spots_left": spots,
+        }));
+    }
+    Ok(options)
+}
+
+/// `POST /billing/v1/first-put`: whether the workspace has stored an object
+/// yet. The first time a paid workspace has, it is marked once and counted as
+/// the funnel's `first_put`.
+async fn first_put(
+    db: &impl Db,
+    env: &Env,
+    storage: &crate::StoragePlane,
+    workspace: &str,
+    tenant: &str,
+) -> BillingResult<serde_json::Value> {
+    let account = db::account(db, workspace).await?;
+    if let Some(row) = &account
+        && row.opt_u64("first_put_at")?.is_some()
+    {
+        return Ok(json!({ "stored": true }));
+    }
+    let usage = usage::current(storage, tenant)
+        .await
+        .ok_or(Fault::Unavailable)?;
+    if usage.object_count == 0 {
+        return Ok(json!({ "stored": false }));
+    }
+    if account.is_some() {
+        // Only a verified payment counts: the mark and the plan come from the
+        // one conditional update that wins.
+        let marked = db::run(
+            db,
+            include_str!("mark-first-put.sql"),
+            vec![workspace.into(), now().into()],
+        )
+        .await?;
+        if let Some(row) = marked.rows.first() {
+            crate::funnel::count(
+                env,
+                crate::funnel::Step::FirstPut,
+                row.opt_text("plan")?.as_deref(),
+            );
+        }
+    }
+    Ok(json!({ "stored": true }))
+}
+
+/// `GET /public/v1/plans`: the public price list, for the marketing site's
+/// pricing page. The same plans and amounts as the console's billing state
+/// (each one purchasable now, from the margin-checked catalogue), and nothing
+/// about any workspace. Answered only while self-serve is on.
+pub(super) async fn plans(env: &Env, db: &D1Db) -> Result<Response> {
+    let listed = async {
+        policy::Terms::read(env)?;
+        let policy = policy::Policy::read(env)?;
+        let options = plan_options(db, env, &policy).await?;
+        if options.is_empty() {
+            return Err(Fault::Unavailable);
+        }
+        Ok(json!({
+            "currency": "usd",
+            "download_multiple": policy.download_multiple,
+            "extra_per_gb": policy.price_extra_per_gb,
+            "plans": options,
+        }))
+    }
+    .await;
+    match listed {
+        Ok(body) => {
+            let mut response = Response::from_json(&body)?;
+            response
+                .headers_mut()
+                .set("Cache-Control", "public, max-age=300")?;
+            Ok(response)
+        }
+        Err(Fault::BadConfig(_)) => problem("service_unavailable", Some(60)),
+        Err(err) => render(Err(err)),
+    }
 }
 
 pub(super) async fn scheduled(env: &Env, db: &D1Db, settings: &Settings) -> BillingResult<()> {

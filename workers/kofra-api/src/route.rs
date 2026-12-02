@@ -23,14 +23,23 @@ pub enum Target {
     /// The operator interface (`crate::operator`), gated by the shell before
     /// configuration or body reads.
     Operator,
+    /// The public price list ([`PLANS`]), on both entry points, gated by the
+    /// shell on the self-serve flag.
+    Plans,
     /// `404`
     NotFound,
 }
+
+/// The public price list: no credentials, nothing about any workspace.
+pub const PLANS: &str = "/public/v1/plans";
 
 /// The service for `path` (percent-encoded, without the query) on `ingress`.
 pub fn target(ingress: Ingress, path: &str) -> Target {
     if path == "/v1" || path.starts_with("/v1/") {
         return Target::Api;
+    }
+    if path == PLANS {
+        return Target::Plans;
     }
     if ingress == Ingress::Console && path.starts_with(kofra_account::handler::PREFIX) {
         return Target::Account;
@@ -61,6 +70,7 @@ pub fn operation(target: Target, method: &str, path: &str) -> &'static str {
         Target::Account => "account",
         Target::Billing => "billing",
         Target::Operator => "operator",
+        Target::Plans => "plans",
         Target::NotFound => "unrouted",
     }
 }
@@ -103,9 +113,26 @@ mod tests {
     }
 
     #[test]
+    fn the_public_price_list_is_on_both_entry_points_and_nowhere_else() {
+        use Ingress::{Console, Public};
+        assert_eq!(target(Public, "/public/v1/plans"), Target::Plans);
+        assert_eq!(target(Console, "/public/v1/plans"), Target::Plans);
+        assert_eq!(target(Public, "/public/v1/plans/"), Target::NotFound);
+        assert_eq!(target(Public, "/public/v1/plans/x"), Target::NotFound);
+        assert_eq!(target(Public, "/public/v1"), Target::NotFound);
+        assert_eq!(operation(Target::Plans, "GET", "/public/v1/plans"), "plans");
+    }
+
+    #[test]
     fn checkout_and_private_billing_routes_stay_on_the_console_binding() {
         for endpoint in [
-            "state", "checkout", "portal", "cancel", "withdraw", "webhook",
+            "state",
+            "checkout",
+            "portal",
+            "cancel",
+            "withdraw",
+            "webhook",
+            "first-put",
         ] {
             let path = format!("/billing/v1/{endpoint}");
             assert_eq!(target(Ingress::Public, &path), Target::NotFound);

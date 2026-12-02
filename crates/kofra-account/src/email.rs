@@ -35,6 +35,24 @@ pub fn is_fixture(address: &str) -> bool {
         })
 }
 
+/// The local-part prefix of a journey fixture: a smoke fixture that runs the
+/// self-serve purchase journey end to end, so it may pay in Stripe test mode
+/// and store the journey's one test object. It is still a smoke fixture in
+/// every other way (operator invite, no mail, erased after the run).
+pub const JOURNEY_PREFIX: &str = "journey-";
+
+/// Whether an address is a journey fixture's: a smoke fixture address
+/// ([`is_fixture`]) whose local part starts with [`JOURNEY_PREFIX`],
+/// ignoring case.
+pub fn is_journey(address: &str) -> bool {
+    is_fixture(address)
+        && address.trim().rsplit_once('@').is_some_and(|(local, _)| {
+            local.len() > JOURNEY_PREFIX.len()
+                && local.as_bytes()[..JOURNEY_PREFIX.len()]
+                    .eq_ignore_ascii_case(JOURNEY_PREFIX.as_bytes())
+        })
+}
+
 /// A checked address: as typed (trimmed) and its lookup key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Email {
@@ -123,6 +141,22 @@ mod tests {
             FIXTURE_DOMAIN.to_owned(),
         ] {
             assert!(!is_fixture(&other), "{other:?} is not a fixture address");
+        }
+    }
+
+    #[test]
+    fn a_journey_fixture_is_a_marked_fixture_with_the_prefix() {
+        let journey = parse(&at("journey-0a1b", FIXTURE_DOMAIN)).unwrap();
+        assert!(is_journey(&journey.key));
+        assert!(is_journey(&at("Journey-X", "Fixtures.Kofra.INVALID")));
+        for other in [
+            at("journey-0a1b", "example.com"),
+            at("smoke-0a1b", FIXTURE_DOMAIN),
+            at("journey-", FIXTURE_DOMAIN),
+            at("xjourney-1", FIXTURE_DOMAIN),
+            at("journey", FIXTURE_DOMAIN),
+        ] {
+            assert!(!is_journey(&other), "{other:?} is not a journey fixture");
         }
     }
 

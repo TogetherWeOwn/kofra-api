@@ -56,21 +56,52 @@ pub async fn mint_invite<D: Db>(
     db.batch(&[audit, insert]).await.map(drop)
 }
 
-/// Whether any member of `workspace` is a release smoke fixture (its
-/// address is in the fixture domain). Such a workspace stays at zero bytes
-/// and is never billed. One indexed lookup per member.
-pub async fn has_fixture_member<D: Db>(db: &D, workspace: &str) -> Result<bool, DbError> {
-    let pattern = format!("%@{}", kofra_account::email::FIXTURE_DOMAIN);
+/// The test mark of a workspace's members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fixture {
+    /// No member is a fixture: a customer workspace.
+    None,
+    /// A release smoke fixture: zero bytes, never billed.
+    Smoke,
+    /// Every member is a journey fixture
+    /// ([`kofra_account::email::is_journey`]): it may pay in Stripe test
+    /// mode and store the journey's test object.
+    Journey,
+}
+
+/// The test mark of `workspace` ([`Fixture`]). The workspace is a journey
+/// fixture only when every member is one; one member that is a plain smoke
+/// fixture, or one that is not a fixture at all next to a fixture, makes it
+/// [`Fixture::Smoke`], the stricter mark.
+pub async fn fixture_kind<D: Db>(db: &D, workspace: &str) -> Result<Fixture, DbError> {
+    let domain = kofra_account::email::FIXTURE_DOMAIN;
+    let any = format!("%@{domain}");
+    // `_%`: at least one character after the prefix, as
+    // [`kofra_account::email::is_journey`] requires.
+    let journey = format!("{}_%@{domain}", kofra_account::email::JOURNEY_PREFIX);
     let done = db
         .run(&Stmt::new(
-            "SELECT EXISTS (SELECT 1 FROM api_members AS m \
-             JOIN account_users AS u ON u.id = m.user_id \
-             WHERE m.workspace_id = ?1 AND u.email_key LIKE ?2) AS fixture",
-            params![workspace, pattern],
+            "SELECT count(*) AS members, \
+             count(CASE WHEN u.email_key LIKE ?2 THEN 1 END) AS fixtures, \
+             count(CASE WHEN u.email_key LIKE ?3 THEN 1 END) AS journeys \
+             FROM api_members AS m JOIN account_users AS u ON u.id = m.user_id \
+             WHERE m.workspace_id = ?1",
+            params![workspace, any, journey],
         ))
         .await?;
-    match done.rows.first() {
-        Some(row) => row.bool("fixture"),
-        None => Err(DbError::Other),
-    }
+    let Some(row) = done.rows.first() else {
+        return Err(DbError::Other);
+    };
+    let (members, fixtures, journeys) = (
+        row.i64("members")?,
+        row.i64("fixtures")?,
+        row.i64("journeys")?,
+    );
+    Ok(if fixtures == 0 {
+        Fixture::None
+    } else if journeys == members {
+        Fixture::Journey
+    } else {
+        Fixture::Smoke
+    })
 }

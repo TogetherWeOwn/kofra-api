@@ -331,3 +331,15 @@ export function billingMigrations(base, staging) {
 			copyFileSync(resolve(folder, file), resolve(temp, file));
 	return temp;
 }
+
+/**
+ * The self-serve purchase path (`SELF_SERVE_ENABLED`): the public price list, the console's
+ * onboarding and the funnel counts. It needs billing on: without it there is nothing to buy.
+ */
+export function selfServeConfig(env, billing) {
+	const value = env.SELF_SERVE_ENABLED ?? '';
+	if (!/^(?:true|false)?$/.test(value)) throw new Error('Invalid setting SELF_SERVE_ENABLED');
+	const on = value === 'true';
+	if (on && !billing.enabled) throw new Error('SELF_SERVE_ENABLED requires billing');
+	return on;
+}

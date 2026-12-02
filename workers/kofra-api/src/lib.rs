@@ -33,6 +33,8 @@ mod cost_samples;
 pub mod d1;
 pub mod env;
 mod fixture_erase;
+mod funnel;
+mod journey_teardown;
 pub mod mail;
 mod operator;
 pub mod route;
@@ -112,10 +114,18 @@ impl kofra_api_core::ports::Ports for ApiPorts {
             return Err(Problem::new("account_read_only")
                 .detail("The release smoke workspace cannot issue upload keys."));
         }
-        // Release smoke fixtures stay at zero bytes, configured or not.
-        match kofra_store::operator::has_fixture_member(&*self.db, workspace).await {
-            Ok(false) => {}
-            Ok(true) => {
+        // Release smoke fixtures stay at zero bytes, configured or not. A
+        // journey fixture writes only after a verified (test-mode) payment,
+        // so never while billing is off.
+        use kofra_store::operator::Fixture;
+        match kofra_store::operator::fixture_kind(&*self.db, workspace).await {
+            Ok(Fixture::None) => {}
+            Ok(Fixture::Journey)
+                if self
+                    .billing
+                    .as_ref()
+                    .is_some_and(|(_, env)| billing::self_serve(env)) => {}
+            Ok(Fixture::Smoke | Fixture::Journey) => {
                 return Err(Problem::new("account_read_only")
                     .detail("A release smoke fixture cannot issue upload keys."));
             }
@@ -209,6 +219,7 @@ fn billing_variable(env: &Env, name: &str) -> Option<String> {
         "BILLING_ENABLED"
             | "BILLING_METER_EVENTS_ENABLED"
             | "BILLING_DATA_DELETE_ENABLED"
+            | "SELF_SERVE_ENABLED"
             | "KOFRA_BILLING_POLICY"
             | "KOFRA_BILLING_TERMS"
             | "STRIPE_PORTAL_CONFIGURATION"
@@ -446,7 +457,14 @@ async fn answer(
     } else {
         Ingress::Public
     };
-    let path = req.url()?.path().to_owned();
+    let url = req.url()?;
+    let path = url.path().to_owned();
+    // The price list's cache key: this Worker's own hostname.
+    let plans_key = format!(
+        "https://{}{}",
+        url.host_str().unwrap_or_default(),
+        route::PLANS
+    );
     let target = route::target(ingress, &path);
     *operation = route::operation(target, &req.inner().method().to_ascii_uppercase(), &path);
     let billing_closed = target == Target::Billing
@@ -455,7 +473,17 @@ async fn answer(
                 && !env
                     .var("KOFRA_ENV")
                     .is_ok_and(|v| v.to_string() == "staging")));
-    if target == Target::NotFound || billing_closed {
+    // Both self-serve routes are dark while the flag is off, before any
+    // configuration or body read.
+    let plans_closed = ((target == Target::Plans
+        || (target == Target::Billing && path == billing::FIRST_PUT))
+        && !(billing::self_serve(&env) && billing::enabled(&env)))
+        // The teardown only needs billing: journey fixtures left from a run
+        // stay erasable after self-serve is switched off.
+        || (target == Target::Operator
+            && path == journey_teardown::PATH
+            && !billing::enabled(&env));
+    if target == Target::NotFound || billing_closed || plans_closed {
         return problem("not_found", None);
     }
     if target == Target::Operator
@@ -537,6 +565,12 @@ async fn answer(
             Some(result) => result,
             None => problem("service_unavailable", Some(5)),
         },
+        Target::Operator if p.path == journey_teardown::PATH => {
+            match with_deadline(journey_teardown::handle(&env, &db, &p.method, &p.body)).await {
+                Some(result) => result,
+                None => problem("service_unavailable", Some(5)),
+            }
+        }
         Target::Operator if p.path == fixture_erase::PATH => {
             // The real storage plane only: the stub would list a fixture's
             // tenant as empty.
@@ -561,6 +595,30 @@ async fn answer(
                 Some(result) => result,
                 None => problem("service_unavailable", Some(5)),
             }
+        }
+        Target::Plans => {
+            if p.method != "GET" {
+                let mut response = problem("method_not_allowed", None)?;
+                response.headers_mut().set("Allow", "GET")?;
+                return Ok(response);
+            }
+            // One answer per colo for its `max-age`: the public list costs no
+            // database read per request. Cache errors only skip the cache.
+            let cache = worker::Cache::default();
+            let key = plans_key;
+            if let Ok(Some(hit)) = cache.get(key.as_str(), false).await {
+                return Ok(hit);
+            }
+            let mut response = match with_deadline(billing::plans(&env, &db)).await {
+                Some(result) => result?,
+                None => return problem("service_unavailable", Some(5)),
+            };
+            if response.status_code() == 200
+                && let Ok(copy) = response.cloned()
+            {
+                let _ = cache.put(key.as_str(), copy).await;
+            }
+            Ok(response)
         }
         Target::Operator => match with_deadline(operator::handle(&db, &s, p)).await {
             Some(result) => result,
