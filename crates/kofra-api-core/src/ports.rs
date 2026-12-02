@@ -557,6 +557,17 @@ pub trait Storage {
     async fn tenant_reach(&self, tenant: &str) -> Result<Reach, StorageError>;
     /// Schedules the deletion of a tenant (after a console confirmation).
     async fn delete_tenant(&self, acting: Acting<'_>) -> Result<t::Deletion, StorageError>;
+    /// Erases an isolated release fixture tenant for this workspace. The
+    /// operator verified the account marker and drained its workspaces.
+    /// Returns its before count (0 or 1), with an after count of zero.
+    /// `None` means the backend does not manage a tenant for this fixture.
+    async fn erase_smoke_tenant(
+        &self,
+        _workspace: &str,
+        _tenant: Option<&str>,
+    ) -> Result<Option<u8>, StorageError> {
+        Ok(None)
+    }
     /// Cancels the scheduled customer deletion set by the record with
     /// sequence number `deletion_seq` (as [`Tenant::deletion_seq`] showed
     /// it). Another deletion answers `DeletionNotRequested`; one the customer

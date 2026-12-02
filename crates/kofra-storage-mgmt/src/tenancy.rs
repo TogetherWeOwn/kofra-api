@@ -3,10 +3,10 @@
 //!
 //! - `create_tenant`: `POST /v1/tenants` with the workspace ID as
 //!   `external_ref` and as `Idempotency-Key`, and nothing else in the body
-//!   ([`create_body`]): no `limits` (a new tenant gets the plane's free
-//!   allowance), no `jurisdiction` and no `rate_class` (the plane serves
-//!   neither yet). A retry finds the same tenant (the plane creates or
-//!   adopts by `external_ref`).
+//!   ([`create_body`]): ordinary tenants get the plane's free allowance.
+//!   Smoke tenants use a reserved reference with a one-byte storage quota
+//!   and no storage credentials. Neither path sends a jurisdiction or a
+//!   rate class. A retry finds the same tenant by `external_ref`.
 //! - Workspace provisioning ends after the returned tenant ID is recorded.
 //!   The initial rollout does not register member principals.
 //! - Tenant creation and its retries use the confirmed token
@@ -26,7 +26,7 @@ use kofra_account::{
 use mgmt_types::{
     codes::TenancyMapping,
     headers,
-    ids::{valid_external_ref, valid_owner_ref, valid_tenant_id},
+    ids::{SMOKE_TENANT_ID_PREFIX, valid_external_ref, valid_owner_ref, valid_tenant_id},
     paths, wire as w,
 };
 
@@ -149,20 +149,47 @@ impl<T: Transport, P: Pager> MgmtTenancy<T, P> {
     }
 }
 
+pub(crate) fn smoke_tenant_ref(workspace: &str) -> Option<String> {
+    let reference = format!("smoke-{workspace}");
+    mgmt_types::ids::valid_smoke_tenant_ref(&reference).then_some(reference)
+}
+
+pub(crate) fn smoke_tenant_id(workspace: &str) -> Option<String> {
+    let suffix = workspace.strip_prefix("ws_")?;
+    let id = format!("{SMOKE_TENANT_ID_PREFIX}{suffix}");
+    mgmt_types::ids::valid_smoke_tenant_id(&id).then_some(id)
+}
+
 impl<T: Transport, P: Pager> Tenancy for MgmtTenancy<T, P> {
     async fn create_tenant(&self, req: &CreateTenant) -> Result<String, TenancyError> {
         const CALL: &str = "create_tenant";
         if !valid_external_ref(&req.external_ref) || req.idempotency_key != req.external_ref {
             return Err(self.fault(CALL, "bad_external_ref"));
         }
-        // The body is the workspace ID only (`create_body`).
-        let body = serde_json::to_vec(&create_body(&req.external_ref))
-            .map_err(|_| self.fault(CALL, "unserializable"))?;
+        let (body, expected) = if req.smoke_fixture {
+            let reference = smoke_tenant_ref(&req.external_ref)
+                .ok_or_else(|| self.fault(CALL, "bad_smoke_ref"))?;
+            let expected = smoke_tenant_id(&req.external_ref)
+                .ok_or_else(|| self.fault(CALL, "bad_smoke_ref"))?;
+            let mut body = create_body(&reference);
+            body.limits = Some(w::SMOKE_TENANT_LIMITS);
+            (body, Some(expected))
+        } else {
+            (create_body(&req.external_ref), None)
+        };
+        let encoded = serde_json::to_vec(&body).map_err(|_| self.fault(CALL, "unserializable"))?;
         let tenant: w::Tenant = self
-            .send(CALL, paths::tenants(), &req.idempotency_key, body)
+            .send(CALL, paths::tenants(), &body.external_ref, encoded)
             .await?;
-        if !valid_tenant_id(&tenant.id) {
-            return Err(self.fault(CALL, "bad_tenant_id"));
+        match expected {
+            Some(id)
+                if tenant.id == id
+                    && tenant.state == w::TenantState::Active
+                    && tenant.access == w::TenantAccess::ReadOnly
+                    && tenant.limits == w::SMOKE_TENANT_LIMITS.into() => {}
+            Some(_) => return Err(self.fault(CALL, "bad_smoke_tenant_answer")),
+            None if valid_tenant_id(&tenant.id) => {}
+            None => return Err(self.fault(CALL, "bad_tenant_id")),
         }
         Ok(tenant.id)
     }

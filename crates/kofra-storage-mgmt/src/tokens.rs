@@ -11,6 +11,8 @@
 //! - [`Tokens::signup_pass`]: sign-up and its retry cron, which the person
 //!   signing up confirmed, take the confirmed token. Only the tenancy port
 //!   calls it.
+//! - [`Tokens::smoke_erase_request`] authenticates a fixed operator erase
+//!   request for a validated smoke reference and never hands out a pass.
 //!
 //! A [`Pass`] can only be made in this module, the token values never leave
 //! it except into the `Authorization` header of a request, and neither is
@@ -25,6 +27,9 @@ use kofra_api_core::{
     ports::{Confirmation, StorageError},
 };
 pub use mgmt_types::idem::TokenClass;
+use mgmt_types::{headers, ids::valid_smoke_tenant_ref, paths, wire::SmokeTenantErase};
+
+use crate::transport::{Method, Request};
 
 /// The service tokens the adapter holds.
 #[derive(Clone)]
@@ -105,6 +110,28 @@ impl Tokens {
         Pass(TokenClass::Confirmed)
     }
 
+    /// Constructs the only operator erase request that can use this token.
+    /// The caller cannot supply a path, method, or ordinary tenant ID.
+    pub(crate) fn smoke_erase_request(&self, reference: String) -> Result<Request, StorageError> {
+        if !valid_smoke_tenant_ref(&reference) {
+            return Err(StorageError::Upstream);
+        }
+        let body = serde_json::to_vec(&SmokeTenantErase {
+            external_ref: reference.clone(),
+        })
+        .map_err(|_| StorageError::Upstream)?;
+        Ok(Request {
+            method: Method::Post,
+            path: paths::SMOKE_TENANT_ERASE.to_owned(),
+            headers: vec![
+                (headers::AUTHORIZATION, format!("Bearer {}", self.confirmed)),
+                (headers::IDEMPOTENCY_KEY, reference),
+                ("Content-Type", headers::JSON.to_owned()),
+            ],
+            body: Some(body),
+        })
+    }
+
     /// The token of `pass`, for the `Authorization` header only.
     pub(crate) fn token(&self, pass: Pass) -> &str {
         match pass.0 {
@@ -152,6 +179,25 @@ mod tests {
         assert_eq!(t.token(t.signup_pass()), "confirmed-token-0123456789");
         let shown = format!("{t:?}");
         assert!(!shown.contains("0123456789"), "{shown}");
+    }
+
+    #[test]
+    fn fixture_erase_authentication_is_bound_to_the_exact_smoke_request() {
+        let tokens =
+            Tokens::new("standard-token-0123456789", "confirmed-token-0123456789").unwrap();
+        assert!(tokens.smoke_erase_request("ws_ordinary".into()).is_err());
+        let reference = "smoke-ws_0123456789abcdefghjkmnpqrs";
+        let request = tokens.smoke_erase_request(reference.into()).unwrap();
+        assert_eq!(request.method, Method::Post);
+        assert_eq!(request.path, paths::SMOKE_TENANT_ERASE);
+        assert_eq!(request.header(headers::IDEMPOTENCY_KEY), Some(reference));
+        assert_eq!(
+            request.header(headers::AUTHORIZATION),
+            Some("Bearer confirmed-token-0123456789")
+        );
+        let body: SmokeTenantErase =
+            serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body.external_ref, reference);
     }
 
     #[test]

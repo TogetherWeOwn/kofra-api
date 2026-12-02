@@ -11,7 +11,8 @@
 //!    into `Tokens`. Release tooling and its fixture may name the secret
 //!    to install it without using it to authenticate requests.
 //! 2. Only `tokens.rs` names the confirmed class or makes a pass, and the
-//!    sign-up pass is asked for exactly once, by the tenancy port.
+//!    sign-up pass is asked for exactly once, by the tenancy port. The
+//!    separate smoke erase constructor has one operator adapter caller.
 //! 3. Only `ports.rs` and `confirm.rs` name what a confirmation is, only
 //!    authentication makes a console credential's proof, and the test-only
 //!    confirmations are reached from tests only: the `test-support`
@@ -197,6 +198,14 @@ fn only_the_tokens_module_reaches_the_confirmed_token() {
         .partition(|h| h.starts_with(tenancy) && h.contains("self.tokens.signup_pass()"));
     assert!(other.is_empty(), "{other:#?}");
     assert_eq!(signup.len(), 1, "{signup:#?}");
+
+    let erase = hits(
+        &files,
+        &["crates/kofra-storage-mgmt/src/tokens.rs"],
+        &["smoke_erase_request"],
+    );
+    assert_eq!(erase.len(), 1, "{erase:#?}");
+    assert!(erase[0].starts_with("crates/kofra-storage-mgmt/src/storage.rs:"));
 }
 
 #[test]

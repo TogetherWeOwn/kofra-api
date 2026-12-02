@@ -12,7 +12,7 @@ use common::*;
 use kofra_account::{
     Accounts, Config,
     memory::{MemoryBreach, MemoryMailer, MemoryStore, MemoryThrottle, TestEnv as AccountEnv},
-    model::{MemberRecord, Role, WorkspaceRecord, WorkspaceState},
+    model::{MemberRecord, Role, UserRecord, WorkspaceRecord, WorkspaceState},
     ports::{CreatePrincipal, CreateTenant, Ports, Store, Tenancy, TenancyError},
     service::{PROVISION_RETRY_MS, Provisioned},
 };
@@ -61,6 +61,7 @@ fn create_tenant_sends_the_example() {
     let id = block_on(t.create_tenant(&CreateTenant {
         external_ref: workspace.into(),
         idempotency_key: workspace.into(),
+        smoke_fixture: false,
         plan: "free".into(),
         jurisdiction: "us".into(),
     }))
@@ -109,6 +110,7 @@ fn create(t: &MgmtTenancy<&Fake, &Pages>) -> Result<String, TenancyError> {
     block_on(t.create_tenant(&CreateTenant {
         external_ref: "ws_a".into(),
         idempotency_key: "ws_a".into(),
+        smoke_fixture: false,
         plan: "free".into(),
         jurisdiction: "us".into(),
     }))
@@ -269,6 +271,18 @@ fn accounts<'a>(fake: &'a Fake, pages: &'a Pages) -> Accounts<AccountPorts<'a>> 
         active: true,
         created_at: T0,
     };
+    let user = UserRecord {
+        id: owner.user_id.clone(),
+        email: "owner@example.com".into(),
+        email_key: "owner@example.com".into(),
+        name: "Owner".into(),
+        password_hash: "".into(),
+        email_verified_at: Some(T0),
+        epoch: 0,
+        created_at: T0,
+        updated_at: T0,
+    };
+    block_on(ports.store.insert_user(&user, None, T0, None)).unwrap();
     assert!(block_on(ports.store.insert_workspace(&ws, &owner, 2)).unwrap());
     Accounts::new(ports, &[7; 32], Config::new("https://console.kofra.app"))
 }
@@ -359,6 +373,7 @@ fn a_plane_that_does_not_answer_is_retried_without_a_page_and_a_local_fault_page
         let req = CreateTenant {
             external_ref: "ws_a".into(),
             idempotency_key: "ws_a".into(),
+            smoke_fixture: false,
             plan: "free".into(),
             jurisdiction: "us".into(),
         };
@@ -449,6 +464,7 @@ fn the_tenant_create_body_is_the_workspace_id_only() {
         block_on(t.create_tenant(&CreateTenant {
             external_ref: "ws_a".into(),
             idempotency_key: "ws_a".into(),
+            smoke_fixture: false,
             plan: "free".into(),
             jurisdiction: region.into(),
         }))
@@ -562,4 +578,62 @@ fn a_racing_principal_create_retries_in_silence_and_then_succeeds() {
     }
     assert_eq!(sent[0].body, sent[1].body);
     assert!(pages.0.borrow().is_empty());
+}
+
+#[test]
+fn smoke_tenant_create_requires_the_exact_isolated_tenant_and_limits() {
+    use mgmt_types::wire::SMOKE_TENANT_LIMITS;
+    use serde_json::json;
+
+    let workspace = "ws_0123456789abcdefghjkmnpqrs";
+    let reference = format!("smoke-{workspace}");
+    let smoke_id = "t_smoke_0123456789abcdefghjkmnpqrs";
+    let request = CreateTenant {
+        external_ref: workspace.into(),
+        idempotency_key: workspace.into(),
+        smoke_fixture: true,
+        plan: "free".into(),
+        jurisdiction: "us".into(),
+    };
+    let fake = Fake::new();
+    let pages = Pages::default();
+    let t = MgmtTenancy::new(&fake, tokens(), &pages);
+    let response: String = example("Tenancy::create_tenant").answer.unwrap().into();
+
+    // A deployed older storage plane rejects the explicit limit. The
+    // adapter must never retry with ordinary provisioning parameters.
+    fake.answer_next(coded("limits_not_served", 400));
+    assert_eq!(
+        block_on(t.create_tenant(&request)),
+        Err(TenancyError::Retry)
+    );
+    assert_eq!(fake.requests().len(), 1);
+    // Even a successful HTTP response cannot adopt a default-quota tenant.
+    fake.answer_next(Response {
+        status: 201,
+        retry_after: None,
+        body: response.clone().into_bytes(),
+    });
+    assert_eq!(
+        block_on(t.create_tenant(&request)),
+        Err(TenancyError::Retry)
+    );
+
+    let mut answer: serde_json::Value = serde_json::from_str(&response).unwrap();
+    answer["id"] = json!(smoke_id);
+    answer["access"] = json!("read_only");
+    answer["limits"] = json!(SMOKE_TENANT_LIMITS);
+    fake.answer_next(Response {
+        status: 201,
+        retry_after: None,
+        body: serde_json::to_vec(&answer).unwrap(),
+    });
+    assert_eq!(block_on(t.create_tenant(&request)).unwrap(), smoke_id);
+    for sent in fake.requests() {
+        assert_eq!(sent.header("Idempotency-Key"), Some(reference.as_str()));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(sent.body.as_deref().unwrap()).unwrap(),
+            json!({ "external_ref": reference, "limits": SMOKE_TENANT_LIMITS })
+        );
+    }
 }

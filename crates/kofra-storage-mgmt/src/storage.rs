@@ -162,10 +162,14 @@ impl<T: Transport, E: Env> MgmtStorage<T, E> {
         if req.body.is_some() {
             req.headers.push(("Content-Type", headers::JSON.to_owned()));
         }
+        self.send_request(&req).await
+    }
+
+    async fn send_request(&self, req: &Request) -> Result<Response, StorageError> {
         // The plane did not answer: whether it applied the write is not
         // known, so the client is asked to retry (with its key, the retry
         // is safe). A local fault is no "not now".
-        self.transport.send(&req).await.map_err(|e| match e {
+        self.transport.send(req).await.map_err(|e| match e {
             TransportError::Unreachable => StorageError::Unavailable { retry_after: 1 },
             TransportError::Local => UPSTREAM,
         })
@@ -296,6 +300,37 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
             .answer(&Call::read(path(paths::tenant_reach(tenant))?))
             .await?;
         Ok(shape::reach(&r))
+    }
+
+    async fn erase_smoke_tenant(
+        &self,
+        workspace: &str,
+        tenant: Option<&str>,
+    ) -> Result<Option<u8>, StorageError> {
+        use crate::tenancy::{smoke_tenant_id, smoke_tenant_ref};
+
+        let expected = smoke_tenant_id(workspace).ok_or(UPSTREAM)?;
+        // Legacy fixture workspaces can point at an ordinary tenant.
+        // Leave that tenant alone and report it as retained.
+        if tenant.is_some_and(|id| id != expected) {
+            if tenant.is_some_and(mgmt_types::ids::valid_tenant_id) {
+                return Ok(None);
+            }
+            return Err(UPSTREAM);
+        }
+        // The workspace can be missing its storage ID if it lost the
+        // response to provisioning. The reference is still derivable.
+        let reference = smoke_tenant_ref(workspace).ok_or(UPSTREAM)?;
+        let request = self.tokens.smoke_erase_request(reference)?;
+        let response = self.send_request(&request).await?;
+        if response.status != 200 {
+            return refused(&response);
+        }
+        let counts: w::SmokeTenantCounts = parse(&response)?;
+        if counts.before > 1 || counts.after != 0 {
+            return Err(UPSTREAM);
+        }
+        Ok(Some(counts.before))
     }
 
     async fn delete_tenant(&self, acting: Acting<'_>) -> Result<t::Deletion, StorageError> {

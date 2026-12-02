@@ -135,9 +135,10 @@ looks the fixture up again. The answer gives each table's rows naming the
 fixture before and after; the script succeeds only on `200` with every after
 count, key and bucket at zero. The stop, the erase and each refusal write an
 audit row (workspace `_operator`, no address); the operator's invite and erase
-records stay. Not erased: throttle rows, which name no one and expire within a
-day, and the empty storage tenant, until the storage plane serves tenant
-deletion. Customer deletion stays a request (`account.delete`).
+records stay. Throttle rows expire within a day. The isolated smoke tenant
+and its count are checked through the storage binding before fixture rows are
+removed. A legacy tenant retains its ordinary storage identity and is reported
+in `tenants_retained`. Customer deletion stays a request (`account.delete`).
 
 Deploying: give the Worker its own configuration with the database ID and
 the settings, apply `migrations/` with `wrangler d1 migrations apply`, and set
