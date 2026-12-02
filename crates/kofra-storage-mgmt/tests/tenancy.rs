@@ -218,6 +218,7 @@ impl<'a> Ports for AccountPorts<'a> {
     type Tenancy = MgmtTenancy<&'a Fake, &'a Pages>;
     type Throttle = MemoryThrottle;
     type Breach = MemoryBreach;
+    type Captcha = kofra_account::ports::NoCaptcha;
     type Env = AccountEnv;
     fn store(&self) -> &MemoryStore {
         &self.store
@@ -233,6 +234,9 @@ impl<'a> Ports for AccountPorts<'a> {
     }
     fn breach(&self) -> &MemoryBreach {
         &self.breach
+    }
+    fn captcha(&self) -> &kofra_account::ports::NoCaptcha {
+        &kofra_account::ports::NoCaptcha
     }
     fn env(&self) -> &AccountEnv {
         &self.env

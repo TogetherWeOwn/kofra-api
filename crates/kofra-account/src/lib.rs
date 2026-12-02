@@ -34,4 +34,4 @@ pub mod totp;
 pub mod webauthn;
 
 pub use error::{AccountError, Code};
-pub use service::{Accounts, Config, SignupMode};
+pub use service::{Accounts, Config, Signup, SignupMode};

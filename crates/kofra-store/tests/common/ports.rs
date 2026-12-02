@@ -567,6 +567,7 @@ pub struct TestPorts {
     pub tenancy: StubTenancy,
     pub throttle: SqlThrottle<Rc<SqliteDb>>,
     pub breach: MemoryBreach,
+    pub captcha: kofra_account::memory::MemoryCaptcha,
     pub env: TestEnv,
 }
 
@@ -588,6 +589,7 @@ impl TestPorts {
             tenancy: StubTenancy::default(),
             throttle: SqlThrottle::new(db, [7; 32]),
             breach: MemoryBreach::default(),
+            captcha: kofra_account::memory::MemoryCaptcha::default(),
             env: TestEnv::new(now_ms),
         }
     }
@@ -599,6 +601,7 @@ impl Ports for TestPorts {
     type Tenancy = StubTenancy;
     type Throttle = SqlThrottle<Rc<SqliteDb>>;
     type Breach = MemoryBreach;
+    type Captcha = kofra_account::memory::MemoryCaptcha;
     type Env = TestEnv;
 
     fn store(&self) -> &Self::Store {
@@ -619,6 +622,9 @@ impl Ports for TestPorts {
 
     fn breach(&self) -> &Self::Breach {
         &self.breach
+    }
+    fn captcha(&self) -> &Self::Captcha {
+        &self.captcha
     }
 
     fn env(&self) -> &Self::Env {

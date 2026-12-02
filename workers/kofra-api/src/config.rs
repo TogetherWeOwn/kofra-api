@@ -113,6 +113,8 @@ pub struct Settings {
     pub s3_endpoint: String,
     /// Sign-up mode.
     pub signup: SignupMode,
+    /// Open sign-up's abuse controls; `Some` exactly when `signup` is open.
+    pub open_signup: Option<OpenSignup>,
     /// Root secret of the account service (CSRF, recovery codes, TOTP seal).
     pub account_secret: [u8; 32],
     /// Key of the console's session assertions (shared with the console).
@@ -139,6 +141,17 @@ impl std::fmt::Debug for Settings {
             .field("storage", &self.storage)
             .finish_non_exhaustive()
     }
+}
+
+/// The abuse controls open sign-up requires (accounts design): the
+/// Turnstile secret for the server-side check of the console's challenge,
+/// and a daily cap on accounts opened without an invite.
+#[derive(Clone)]
+pub struct OpenSignup {
+    /// Turnstile's secret key (a Worker secret; never in Debug output).
+    pub turnstile_secret: String,
+    /// Sign-ups without an invite accepted per day, 1 to 10,000.
+    pub daily_cap: u32,
 }
 
 /// A refused configuration: the name of the setting at fault.
@@ -252,11 +265,37 @@ impl Settings {
             Some("open") => SignupMode::Open,
             _ => return Err(BadSetting("SIGNUP_MODE")),
         };
-        // Open sign-up needs the abuse controls of the accounts design
-        // (Turnstile, caps), which are not built: refused for now.
-        if signup == SignupMode::Open {
-            return Err(BadSetting("SIGNUP_MODE"));
-        }
+        // Open sign-up only with its abuse controls: a Turnstile secret and
+        // a daily cap. In any other mode they are unused (a Worker secret
+        // outlives the release that set it, so it must not stop the API).
+        let open_signup = match (signup, get("TURNSTILE_SECRET"), get("SIGNUP_DAILY_CAP")) {
+            (SignupMode::Open, Some(secret), Some(cap)) => {
+                let secret = secret.trim();
+                let shaped = secret.len() <= 128
+                    && secret.len() >= 22
+                    && secret.as_bytes()[0].is_ascii_digit()
+                    && secret.as_bytes()[1] == b'x'
+                    && secret[2..]
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                if !shaped {
+                    return Err(BadSetting("TURNSTILE_SECRET"));
+                }
+                let daily_cap = cap
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| (1..=10_000).contains(n))
+                    .ok_or(BadSetting("SIGNUP_DAILY_CAP"))?;
+                Some(OpenSignup {
+                    turnstile_secret: secret.to_owned(),
+                    daily_cap,
+                })
+            }
+            (SignupMode::Open, None, _) => return Err(BadSetting("TURNSTILE_SECRET")),
+            (SignupMode::Open, _, None) => return Err(BadSetting("SIGNUP_DAILY_CAP")),
+            _ => None,
+        };
         let mode = mail_mode(&get, "MAIL_MODE", deployment)?;
         let allow = match get("MAIL_ALLOW") {
             None => None,
@@ -277,6 +316,16 @@ impl Settings {
         } else {
             MailMode::Log
         };
+        // Open sign-up in production must deliver its verification links to
+        // anyone, not only to the allow list.
+        if open_signup.is_some() && deployment == Deployment::Production {
+            if mode != MailMode::Send {
+                return Err(BadSetting("MAIL_MODE"));
+            }
+            if allow.is_some() && others != MailMode::Send {
+                return Err(BadSetting("MAIL_OTHERS"));
+            }
+        }
         let from = get("MAIL_FROM")
             .filter(|v| v.contains('@') && !v.contains(['<', '>', ',', ' ']))
             .ok_or(BadSetting("MAIL_FROM"))?;
@@ -333,6 +382,7 @@ impl Settings {
             console_origin,
             s3_endpoint,
             signup,
+            open_signup,
             account_secret,
             console_key,
             cursor_key,
@@ -367,6 +417,7 @@ impl Settings {
     pub fn accounts(&self) -> kofra_account::Config {
         let mut c = kofra_account::Config::new(&self.console_origin);
         c.signup = self.signup;
+        c.open_signup_daily_cap = self.open_signup.as_ref().map_or(0, |open| open.daily_cap);
         c
     }
 
@@ -488,6 +539,63 @@ mod tests {
     }
 
     #[test]
+    fn open_sign_up_needs_a_turnstile_secret_and_a_daily_cap() {
+        let secret = format!("0x{}", "A".repeat(22));
+        let mut m = base();
+        assert!(parse(&m).unwrap().open_signup.is_none());
+        assert_eq!(parse(&m).unwrap().accounts().open_signup_daily_cap, 0);
+        m.insert("SIGNUP_MODE", "open".to_owned());
+        assert_eq!(parse(&m).err(), Some(BadSetting("TURNSTILE_SECRET")));
+        m.insert("TURNSTILE_SECRET", secret.clone());
+        assert_eq!(parse(&m).err(), Some(BadSetting("SIGNUP_DAILY_CAP")));
+        for bad in ["0", "10001", "-1", "ten", ""] {
+            m.insert("SIGNUP_DAILY_CAP", bad.to_owned());
+            assert_eq!(
+                parse(&m).err(),
+                Some(BadSetting("SIGNUP_DAILY_CAP")),
+                "{bad}"
+            );
+        }
+        m.insert("SIGNUP_DAILY_CAP", "200".to_owned());
+        let s = parse(&m).unwrap();
+        assert_eq!(s.signup, SignupMode::Open);
+        assert_eq!(s.accounts().open_signup_daily_cap, 200);
+        assert_eq!(s.open_signup.as_ref().unwrap().turnstile_secret, secret);
+        // Debug never shows the secret.
+        assert!(!format!("{s:?}").contains(&secret));
+        for bad in [
+            "0xshort",
+            "xx0000000000000000000000000",
+            "0x has spaces in the secret",
+        ] {
+            m.insert("TURNSTILE_SECRET", bad.to_owned());
+            assert_eq!(
+                parse(&m).err(),
+                Some(BadSetting("TURNSTILE_SECRET")),
+                "{bad}"
+            );
+        }
+        // In production, open sign-up must mail anyone its verification link.
+        let mut prod = m.clone();
+        prod.insert("TURNSTILE_SECRET", secret.clone());
+        prod.insert("KOFRA_ENV", "production".to_owned());
+        prod.insert("MAIL_ALLOW", at("owner", "example.com"));
+        prod.insert("MAIL_OTHERS", "log".to_owned());
+        assert_eq!(parse(&prod).err(), Some(BadSetting("MAIL_OTHERS")));
+        prod.insert("MAIL_OTHERS", "send".to_owned());
+        assert!(parse(&prod).unwrap().open_signup.is_some());
+        prod.insert("MAIL_MODE", "log".to_owned());
+        assert_eq!(parse(&prod).err(), Some(BadSetting("MAIL_MODE")));
+        // Outside open mode a leftover secret or cap is unused, not fatal.
+        let mut invite = base();
+        invite.insert("TURNSTILE_SECRET", secret);
+        invite.insert("SIGNUP_DAILY_CAP", "200".to_owned());
+        let s = parse(&invite).unwrap();
+        assert!(s.open_signup.is_none());
+        assert_eq!(s.accounts().open_signup_daily_cap, 0);
+    }
+
+    #[test]
     fn every_missing_or_malformed_setting_is_named() {
         for (name, bad) in [
             ("KOFRA_ENV", Some("prod")),
@@ -497,7 +605,7 @@ mod tests {
             ("CONSOLE_ORIGIN", Some("not a url")),
             ("CONSOLE_ORIGIN", Some("https://console.example.com/app/..")),
             ("S3_ENDPOINT", None),
-            ("SIGNUP_MODE", Some("open")),
+            ("SIGNUP_MODE", Some("public")),
             ("SIGNUP_MODE", None),
             ("MAIL_MODE", Some("smtp")),
             ("MAIL_FROM", Some("Kofra <noreply>")),

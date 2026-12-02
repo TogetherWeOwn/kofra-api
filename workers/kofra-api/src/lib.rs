@@ -40,6 +40,7 @@ mod operator;
 pub mod route;
 pub mod storage;
 mod token_canary;
+pub mod turnstile;
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -148,6 +149,7 @@ pub struct AccountPorts {
     tenancy: TenancyPlane,
     throttle: SqlThrottle<Rc<D1Db>>,
     breach: Breach,
+    captcha: turnstile::Turnstile,
     env: WorkerEnv,
 }
 
@@ -157,6 +159,7 @@ impl kofra_account::ports::Ports for AccountPorts {
     type Tenancy = TenancyPlane;
     type Throttle = SqlThrottle<Rc<D1Db>>;
     type Breach = Breach;
+    type Captcha = turnstile::Turnstile;
     type Env = WorkerEnv;
     fn store(&self) -> &Self::Store {
         &self.store
@@ -172,6 +175,9 @@ impl kofra_account::ports::Ports for AccountPorts {
     }
     fn breach(&self) -> &Self::Breach {
         &self.breach
+    }
+    fn captcha(&self) -> &Self::Captcha {
+        &self.captcha
     }
     fn env(&self) -> &Self::Env {
         &self.env
@@ -319,6 +325,13 @@ fn accounts(
             throttle: SqlThrottle::new(Rc::clone(db), s.subkey(THROTTLE_KEY)),
             breach: Breach {
                 enabled: s.breach_check,
+            },
+            captcha: turnstile::Turnstile {
+                secret: s
+                    .open_signup
+                    .as_ref()
+                    .map(|open| open.turnstile_secret.clone()),
+                hostname: s.accounts().rp_id,
             },
             env: WorkerEnv,
         },
