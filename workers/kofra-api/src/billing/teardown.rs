@@ -38,6 +38,17 @@ struct Subscription {
     status: String,
 }
 
+#[derive(Deserialize)]
+struct SubscriptionItem {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct SubscriptionList {
+    data: Vec<SubscriptionItem>,
+    has_more: bool,
+}
+
 /// The only member-set condition of the teardown, as one SQL condition on
 /// `?1` (the workspace) and `?2` (the journey address pattern).
 const ONLY_JOURNEY: &str = "EXISTS (SELECT 1 FROM api_members WHERE workspace_id = ?1) \
@@ -73,9 +84,9 @@ async fn end_subscription(stripe: &super::stripe::Stripe, sub: &str) -> BillingR
 ///    journey fixture (members are only ever added when a workspace is
 ///    created; a closed one serves no request).
 /// 2. Take its billing lease, so no checkout or webhook runs alongside.
-/// 3. Resolve its Checkout session: expire it if open, and take the
-///    subscription a completed one made. End every subscription and confirm
-///    it is over. Anything Stripe cannot confirm keeps every record.
+/// 3. List every Checkout session and subscription of its Stripe customer:
+///    expire open sessions, end every subscription and confirm it is over.
+///    Anything Stripe cannot list or confirm keeps every record.
 /// 4. Delete the records, guarded again; a skipped account delete is a
 ///    conflict, never a success.
 pub(crate) async fn journey(
@@ -113,32 +124,55 @@ pub(crate) async fn journey(
             let row = db::account(database, workspace)
                 .await?
                 .ok_or(Fault::Unavailable)?;
-            let mut subscriptions: Vec<String> =
-                row.opt_text("subscription_id")?.into_iter().collect();
-            if let Some(id) = row.opt_text("checkout_id")? {
-                let session = super::sessions::get_checkout(&stripe, &id).await?;
-                if session.client_reference_id.as_deref() != Some(workspace.as_str()) {
+            // Every Stripe object of the workspace's customer, not only the
+            // ones the records name: a create whose answer was lost left none
+            // there. Anything Stripe cannot list in full keeps the records.
+            let mut ended = 0_u64;
+            if let Some(customer) = row.opt_text("customer_id")? {
+                if !super::stripe::object_id(&customer, "cus_") {
                     return Err(Fault::Unavailable);
                 }
-                if session.status == "open" {
-                    let expired: super::sessions::Checkout = stripe
-                        .post(&format!("/checkout/sessions/{id}/expire"), &[], None)
-                        .await?;
-                    if expired.status != "expired" {
+                let sessions: super::sessions::SessionList = stripe
+                    .get(&format!("/checkout/sessions?customer={customer}&limit=100"))
+                    .await?;
+                if sessions.has_more {
+                    return Err(Fault::Unavailable);
+                }
+                for session in sessions.data {
+                    if session.client_reference_id.as_deref() != Some(workspace.as_str()) {
                         return Err(Fault::Unavailable);
                     }
+                    if session.status == "open" {
+                        let expired: super::sessions::Checkout = stripe
+                            .post(
+                                &format!("/checkout/sessions/{}/expire", session.id),
+                                &[],
+                                None,
+                            )
+                            .await?;
+                        if expired.status != "expired" {
+                            return Err(Fault::Unavailable);
+                        }
+                    }
                 }
-                if let Some(sub) = session.subscription
-                    && !subscriptions.contains(&sub)
-                {
-                    subscriptions.push(sub);
+                let subscriptions: SubscriptionList = stripe
+                    .get(&format!(
+                        "/subscriptions?customer={customer}&status=all&limit=100"
+                    ))
+                    .await?;
+                if subscriptions.has_more {
+                    return Err(Fault::Unavailable);
                 }
-            }
-            let mut ended = 0_u64;
-            for sub in &subscriptions {
-                if end_subscription(&stripe, sub).await? {
-                    ended += 1;
+                for sub in subscriptions.data {
+                    if end_subscription(&stripe, &sub.id).await? {
+                        ended += 1;
+                    }
                 }
+            } else if row.opt_text("subscription_id")?.is_some()
+                || row.opt_text("checkout_id")?.is_some()
+            {
+                // A session or subscription always has a stored customer.
+                return Err(Fault::Unavailable);
             }
             let mut args = guard(workspace);
             args.push(Value::from(lease.token()));

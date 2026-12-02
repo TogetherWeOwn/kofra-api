@@ -59,6 +59,33 @@ impl<'a, D: Db> Lease<'a, D> {
         })
     }
 
+    /// [`Self::acquire`], only while the workspace is active (checkout).
+    pub async fn acquire_active(db: &'a D, workspace: &'a str) -> BillingResult<Self> {
+        let token = super::nonce();
+        let now = super::now();
+        let claim = run(
+            db,
+            "UPDATE billing_accounts SET lease_token = ?1, lease_until = ?2
+             WHERE workspace_id = ?3 AND lease_until <= ?4
+               AND EXISTS (SELECT 1 FROM api_workspaces WHERE id = ?3 AND state = 'active')",
+            vec![
+                (&token).into(),
+                (now + 60).into(),
+                workspace.into(),
+                now.into(),
+            ],
+        )
+        .await?;
+        if claim.changes != 1 {
+            return Err(Fault::Unavailable);
+        }
+        Ok(Self {
+            db,
+            workspace,
+            token,
+        })
+    }
+
     /// Every workspace write is fenced, including a write from a stalled Worker.
     pub async fn update(&self, set: &str, args: Vec<Value>) -> BillingResult<()> {
         let sql = format!(

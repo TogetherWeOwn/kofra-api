@@ -252,13 +252,17 @@ pub(super) async fn checkout(
         return Err(Fault::Unavailable);
     }
     let stripe = stripe_config(env)?;
+    // Only an active workspace starts a checkout: a journey teardown closes
+    // the workspace first, so a checkout already under way cannot add a
+    // billing record or take the lease after it.
     db::run(
         db,
-        "INSERT OR IGNORE INTO billing_accounts (workspace_id) VALUES (?1)",
+        "INSERT OR IGNORE INTO billing_accounts (workspace_id)
+         SELECT ?1 WHERE EXISTS (SELECT 1 FROM api_workspaces WHERE id = ?1 AND state = 'active')",
         vec![workspace.into()],
     )
     .await?;
-    let lease = db::Lease::acquire(db, workspace).await?;
+    let lease = db::Lease::acquire_active(db, workspace).await?;
     let outcome = checkout_locked(
         &lease,
         env,
@@ -446,9 +450,9 @@ async fn count_checkout(lease: &db::Lease<'_, impl Db>, env: &Env, session: &str
 }
 
 #[derive(Deserialize)]
-struct SessionList {
-    data: Vec<Checkout>,
-    has_more: bool,
+pub(super) struct SessionList {
+    pub data: Vec<Checkout>,
+    pub has_more: bool,
 }
 
 async fn existing_checkout(stripe: &stripe::Stripe, row: &Row) -> BillingResult<Option<Checkout>> {
