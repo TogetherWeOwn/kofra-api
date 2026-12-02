@@ -1,7 +1,7 @@
 // The Worker's entry points around the Rust build (build/index.js, made by
 // worker-build).
 //
-// - default: the public hostname. The API with API tokens only.
+// - default: the public hostname. The token API and staging Stripe webhook.
 // - Console: a named entry point with no route, reached only by the
 //   console's service binding (`entrypoint = "Console"`). The Rust handler
 //   gets an environment with a function under KOFRA_CONSOLE_INGRESS. No

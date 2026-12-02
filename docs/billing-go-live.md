@@ -20,8 +20,8 @@ before provisioning.
 Set `STRIPE_ACCOUNT_ID` and `STRIPE_PROVISIONING_KEY` in the operator process.
 For staging, set `STRIPE_WEBHOOK_ORIGIN` to the staging public API HTTPS origin.
 The provisioner appends `/webhooks/stripe`. The API serves that exact path only
-with staging billing enabled. Keep the staging endpoint and any future production
-endpoint separate.
+with staging billing enabled. A future live provisioning run requires its own
+deployed endpoint.
 
 With the sandbox key, run the following command using a private path outside every
 checkout. For a reviewed live provisioning run, change `test` to `live` and use the

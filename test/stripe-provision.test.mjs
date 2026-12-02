@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { provision, provisioningPlan } from '../tools/release/stripe-provision.mjs';
+import {
+	provision,
+	provisioningPlan,
+	webhookEndpoint
+} from '../tools/release/stripe-provision.mjs';
 
 const catalog = {
 	DOWNLOAD_MULTIPLE: 2,
@@ -34,6 +38,20 @@ const env = {
 	KOFRA_BILLING_CATALOG: JSON.stringify(catalog),
 	STRIPE_PRODUCT_TAX_CODE: 'txcd_10000000'
 };
+
+test('requires a separate HTTPS origin for the Stripe webhook', () => {
+	const origin = 'https://api-staging.example.com';
+	const consoleConfig = { CONSOLE_ORIGIN: 'https://console.example.com' };
+	assert.equal(
+		webhookEndpoint({ ...consoleConfig, STRIPE_WEBHOOK_ORIGIN: origin }),
+		`${origin}/webhooks/stripe`
+	);
+	assert.throws(() => webhookEndpoint(consoleConfig), /STRIPE_WEBHOOK_ORIGIN/);
+	assert.throws(
+		() => webhookEndpoint({ STRIPE_WEBHOOK_ORIGIN: `${origin}/billing` }),
+		/STRIPE_WEBHOOK_ORIGIN/
+	);
+});
 
 test('converts configured rates into the quantities and intervals used by Checkout', () => {
 	const plan = provisioningPlan(env);
