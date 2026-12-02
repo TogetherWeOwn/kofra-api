@@ -49,11 +49,15 @@ struct SubscriptionList {
     has_more: bool,
 }
 
-/// The only member-set condition of the teardown, as one SQL condition on
-/// `?1` (the workspace) and `?2` (the journey address pattern).
+/// The member-set condition of the workspace close, on `?1` (the workspace)
+/// and `?2` (the journey address pattern): at least one member, and every
+/// member an account whose address matches (a member without an account row
+/// does not match). `journey-teardown.sql` repeats it in each delete; keep
+/// them the same.
 const ONLY_JOURNEY: &str = "EXISTS (SELECT 1 FROM api_members WHERE workspace_id = ?1) \
-     AND NOT EXISTS (SELECT 1 FROM api_members AS m JOIN account_users AS u ON u.id = m.user_id \
-       WHERE m.workspace_id = ?1 AND u.email_key NOT LIKE ?2)";
+     AND NOT EXISTS (SELECT 1 FROM api_members AS m WHERE m.workspace_id = ?1 \
+       AND NOT EXISTS (SELECT 1 FROM account_users AS u \
+         WHERE u.id = m.user_id AND u.email_key LIKE ?2))";
 
 /// A Stripe subscription is over (nothing more can be charged).
 fn ended(status: &str) -> bool {
@@ -66,7 +70,10 @@ async fn end_subscription(stripe: &super::stripe::Stripe, sub: &str) -> BillingR
         return Err(Fault::Unavailable);
     }
     let path = format!("/subscriptions/{sub}");
-    let current: Subscription = stripe.get(&path).await?;
+    // A subscription Stripe no longer has is over.
+    let Some(current) = stripe.get_existing::<Subscription>(&path).await? else {
+        return Ok(false);
+    };
     if ended(&current.status) {
         return Ok(false);
     }
@@ -94,10 +101,6 @@ pub(crate) async fn journey(
     database: &impl Db,
     workspaces: &[String],
 ) -> BillingResult<serde_json::Value> {
-    let stripe = stripe_config(env)?;
-    if stripe.live {
-        return Err(Fault::BadConfig("test-mode Stripe keys"));
-    }
     let journey = format!(
         "{}_%@{}",
         kofra_account::email::JOURNEY_PREFIX,
@@ -118,6 +121,12 @@ pub(crate) async fn journey(
         }
         if db::account(database, workspace).await?.is_none() {
             continue;
+        }
+        // Stripe settings only for a workspace with billing records: a
+        // fixture that never paid needs none.
+        let stripe = stripe_config(env)?;
+        if stripe.live {
+            return Err(Fault::BadConfig("test-mode Stripe keys"));
         }
         let lease = db::Lease::acquire(database, workspace).await?;
         let cleared = async {

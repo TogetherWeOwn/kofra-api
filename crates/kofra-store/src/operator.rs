@@ -56,25 +56,6 @@ pub async fn mint_invite<D: Db>(
     db.batch(&[audit, insert]).await.map(drop)
 }
 
-/// Whether any member of `workspace` is a release smoke fixture (its
-/// address is in the fixture domain). Such a workspace stays at zero bytes
-/// and is never billed. One indexed lookup per member.
-pub async fn has_fixture_member<D: Db>(db: &D, workspace: &str) -> Result<bool, DbError> {
-    let pattern = format!("%@{}", kofra_account::email::FIXTURE_DOMAIN);
-    let done = db
-        .run(&Stmt::new(
-            "SELECT EXISTS (SELECT 1 FROM api_members AS m \
-             JOIN account_users AS u ON u.id = m.user_id \
-             WHERE m.workspace_id = ?1 AND u.email_key LIKE ?2) AS fixture",
-            params![workspace, pattern],
-        ))
-        .await?;
-    match done.rows.first() {
-        Some(row) => row.bool("fixture"),
-        None => Err(DbError::Other),
-    }
-}
-
 /// The test mark of a workspace's members.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fixture {

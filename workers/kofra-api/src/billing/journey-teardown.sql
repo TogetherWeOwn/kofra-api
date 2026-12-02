@@ -6,56 +6,56 @@
 DELETE FROM billing_meter_delivery
 WHERE identifier IN (SELECT identifier FROM billing_meter_reports WHERE workspace_id = ?1)
   AND EXISTS (SELECT 1 FROM api_members WHERE workspace_id = ?1)
-  AND NOT EXISTS (SELECT 1 FROM api_members AS m JOIN account_users AS u ON u.id = m.user_id
-    WHERE m.workspace_id = ?1 AND u.email_key NOT LIKE ?2)
+  AND NOT EXISTS (SELECT 1 FROM api_members AS m WHERE m.workspace_id = ?1
+    AND NOT EXISTS (SELECT 1 FROM account_users AS u WHERE u.id = m.user_id AND u.email_key LIKE ?2))
   AND EXISTS (SELECT 1 FROM billing_accounts
     WHERE workspace_id = ?1 AND lease_token = ?3 AND lease_until > ?4);
 DELETE FROM billing_meter_reports
 WHERE workspace_id = ?1
   AND EXISTS (SELECT 1 FROM api_members WHERE workspace_id = ?1)
-  AND NOT EXISTS (SELECT 1 FROM api_members AS m JOIN account_users AS u ON u.id = m.user_id
-    WHERE m.workspace_id = ?1 AND u.email_key NOT LIKE ?2)
+  AND NOT EXISTS (SELECT 1 FROM api_members AS m WHERE m.workspace_id = ?1
+    AND NOT EXISTS (SELECT 1 FROM account_users AS u WHERE u.id = m.user_id AND u.email_key LIKE ?2))
   AND EXISTS (SELECT 1 FROM billing_accounts
     WHERE workspace_id = ?1 AND lease_token = ?3 AND lease_until > ?4);
 DELETE FROM billing_usage_periods
 WHERE workspace_id = ?1
   AND EXISTS (SELECT 1 FROM api_members WHERE workspace_id = ?1)
-  AND NOT EXISTS (SELECT 1 FROM api_members AS m JOIN account_users AS u ON u.id = m.user_id
-    WHERE m.workspace_id = ?1 AND u.email_key NOT LIKE ?2)
+  AND NOT EXISTS (SELECT 1 FROM api_members AS m WHERE m.workspace_id = ?1
+    AND NOT EXISTS (SELECT 1 FROM account_users AS u WHERE u.id = m.user_id AND u.email_key LIKE ?2))
   AND EXISTS (SELECT 1 FROM billing_accounts
     WHERE workspace_id = ?1 AND lease_token = ?3 AND lease_until > ?4);
 DELETE FROM billing_storage_daily
 WHERE workspace_id = ?1
   AND EXISTS (SELECT 1 FROM api_members WHERE workspace_id = ?1)
-  AND NOT EXISTS (SELECT 1 FROM api_members AS m JOIN account_users AS u ON u.id = m.user_id
-    WHERE m.workspace_id = ?1 AND u.email_key NOT LIKE ?2)
+  AND NOT EXISTS (SELECT 1 FROM api_members AS m WHERE m.workspace_id = ?1
+    AND NOT EXISTS (SELECT 1 FROM account_users AS u WHERE u.id = m.user_id AND u.email_key LIKE ?2))
   AND EXISTS (SELECT 1 FROM billing_accounts
     WHERE workspace_id = ?1 AND lease_token = ?3 AND lease_until > ?4);
 DELETE FROM billing_lifecycle_jobs
 WHERE workspace_id = ?1
   AND EXISTS (SELECT 1 FROM api_members WHERE workspace_id = ?1)
-  AND NOT EXISTS (SELECT 1 FROM api_members AS m JOIN account_users AS u ON u.id = m.user_id
-    WHERE m.workspace_id = ?1 AND u.email_key NOT LIKE ?2)
+  AND NOT EXISTS (SELECT 1 FROM api_members AS m WHERE m.workspace_id = ?1
+    AND NOT EXISTS (SELECT 1 FROM account_users AS u WHERE u.id = m.user_id AND u.email_key LIKE ?2))
   AND EXISTS (SELECT 1 FROM billing_accounts
     WHERE workspace_id = ?1 AND lease_token = ?3 AND lease_until > ?4);
 DELETE FROM billing_customer_actions
 WHERE workspace_id = ?1
   AND EXISTS (SELECT 1 FROM api_members WHERE workspace_id = ?1)
-  AND NOT EXISTS (SELECT 1 FROM api_members AS m JOIN account_users AS u ON u.id = m.user_id
-    WHERE m.workspace_id = ?1 AND u.email_key NOT LIKE ?2)
+  AND NOT EXISTS (SELECT 1 FROM api_members AS m WHERE m.workspace_id = ?1
+    AND NOT EXISTS (SELECT 1 FROM account_users AS u WHERE u.id = m.user_id AND u.email_key LIKE ?2))
   AND EXISTS (SELECT 1 FROM billing_accounts
     WHERE workspace_id = ?1 AND lease_token = ?3 AND lease_until > ?4);
 DELETE FROM billing_checkout_consent
 WHERE workspace_id = ?1
   AND EXISTS (SELECT 1 FROM api_members WHERE workspace_id = ?1)
-  AND NOT EXISTS (SELECT 1 FROM api_members AS m JOIN account_users AS u ON u.id = m.user_id
-    WHERE m.workspace_id = ?1 AND u.email_key NOT LIKE ?2)
+  AND NOT EXISTS (SELECT 1 FROM api_members AS m WHERE m.workspace_id = ?1
+    AND NOT EXISTS (SELECT 1 FROM account_users AS u WHERE u.id = m.user_id AND u.email_key LIKE ?2))
   AND EXISTS (SELECT 1 FROM billing_accounts
     WHERE workspace_id = ?1 AND lease_token = ?3 AND lease_until > ?4);
 DELETE FROM billing_accounts
 WHERE workspace_id = ?1
   AND EXISTS (SELECT 1 FROM api_members WHERE workspace_id = ?1)
-  AND NOT EXISTS (SELECT 1 FROM api_members AS m JOIN account_users AS u ON u.id = m.user_id
-    WHERE m.workspace_id = ?1 AND u.email_key NOT LIKE ?2)
+  AND NOT EXISTS (SELECT 1 FROM api_members AS m WHERE m.workspace_id = ?1
+    AND NOT EXISTS (SELECT 1 FROM account_users AS u WHERE u.id = m.user_id AND u.email_key LIKE ?2))
   AND EXISTS (SELECT 1 FROM billing_accounts
     WHERE workspace_id = ?1 AND lease_token = ?3 AND lease_until > ?4);

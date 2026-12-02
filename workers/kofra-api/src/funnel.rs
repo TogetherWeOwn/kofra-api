@@ -54,7 +54,7 @@ fn plan_blob(plan: Option<&str>) -> &str {
 /// Counts one `step` (for `plan`, when it has one).
 pub fn count(env: &Env, step: Step, plan: Option<&str>) {
     // Counted only while the self-serve path is on.
-    if crate::billing_variable(env, "SELF_SERVE_ENABLED").as_deref() != Some("true") {
+    if !crate::billing::self_serve(env) {
         return;
     }
     let Ok(dataset) = env.analytics_engine(BINDING) else {

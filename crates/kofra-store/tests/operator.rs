@@ -116,7 +116,8 @@ fn a_workspace_is_marked_by_any_fixture_member() {
     workspace("ws_fixture", "usr_fixture");
     workspace("ws_real", "usr_real");
     workspace("ws_lookalike", "usr_lookalike");
-    let marked = |ws: &str| block_on(operator::has_fixture_member(&db, ws)).unwrap();
+    let marked =
+        |ws: &str| block_on(operator::fixture_kind(&db, ws)).unwrap() != operator::Fixture::None;
     assert!(marked("ws_fixture"));
     assert!(!marked("ws_real"));
     assert!(!marked("ws_lookalike"));

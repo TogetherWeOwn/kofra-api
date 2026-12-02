@@ -217,7 +217,15 @@ test('journey teardown deletes only a journey-only workspace billing records', (
 			VALUES ('${ws}', 0, 86400, 'cus', 'sub_x', 'storage', '{}', 'mtr');
 			INSERT INTO billing_meter_reports VALUES ('mr_${ws}', '${ws}', 0, 'download', 'e', 1, 1, 'cus');
 			INSERT INTO billing_meter_delivery VALUES ('mr_${ws}', 1, 1, NULL);
+			INSERT INTO billing_customer_actions VALUES ('${ws}', 'sub_x', 'usr_j', 'cancel', 1);
 		`);
+	// A member with no account row (api_members has no foreign key to it) is not a journey fixture.
+	db.exec(`
+		INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES ('ws_three', 'tenant_three', 'active', 1);
+		INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
+		VALUES ('ws_three', 'usr_j', 'owner', 'active', 1), ('ws_three', 'usr_gone', 'viewer', 'active', 1);
+		INSERT INTO billing_accounts (workspace_id, customer_id) VALUES ('ws_three', 'cus_three');
+	`);
 	// The statements of src/billing/journey-teardown.sql, split as teardown.rs splits them.
 	const deletes = readFileSync('workers/kofra-api/src/billing/journey-teardown.sql', 'utf8')
 		.split(';\n')
@@ -230,21 +238,34 @@ test('journey teardown deletes only a journey-only workspace billing records', (
 		.filter((sql) => sql.trim());
 	assert.equal(deletes.length, 8);
 	const pattern = 'journey-_%@fixtures.kofra.invalid';
+	const tables = [
+		'billing_meter_reports',
+		'billing_usage_periods',
+		'billing_storage_daily',
+		'billing_lifecycle_jobs',
+		'billing_customer_actions',
+		'billing_checkout_consent',
+		'billing_accounts'
+	];
 	const left = (ws) =>
+		tables.reduce(
+			(n, t) => n + db.prepare(`SELECT count(*) AS n FROM ${t} WHERE workspace_id = ?`).get(ws).n,
+			0
+		) +
 		db
 			.prepare(
-				`SELECT (SELECT count(*) FROM billing_accounts WHERE workspace_id = ?1)
-				 + (SELECT count(*) FROM billing_checkout_consent WHERE workspace_id = ?1)
-				 + (SELECT count(*) FROM billing_meter_reports WHERE workspace_id = ?1) AS n`
+				`SELECT count(*) AS n FROM billing_meter_delivery WHERE identifier IN
+				 (SELECT identifier FROM billing_meter_reports WHERE workspace_id = ?)`
 			)
 			.get(ws).n;
 	db.exec("UPDATE billing_accounts SET lease_token = 'lease', lease_until = 100");
 	for (const sql of deletes) db.prepare(sql).run('ws_one', pattern, 'other', 50);
-	assert.equal(left('ws_one'), 3, 'another lease holder: nothing deleted');
-	for (const ws of ['ws_one', 'ws_two'])
+	assert.equal(left('ws_one'), 8, 'another lease holder: nothing deleted');
+	for (const ws of ['ws_one', 'ws_two', 'ws_three'])
 		for (const sql of deletes) db.prepare(sql).run(ws, pattern, 'lease', 50);
+	assert.equal(left('ws_three'), 1, 'a member without an account keeps the records');
 	assert.equal(left('ws_one'), 0, 'journey-only workspace: every record deleted');
-	assert.equal(left('ws_two'), 3, 'a smoke member keeps the records');
+	assert.equal(left('ws_two'), 8, 'a smoke member keeps the records');
 	assert.equal(db.prepare('SELECT count(*) AS n FROM billing_meter_delivery').get().n, 1);
 });
 

@@ -16,9 +16,26 @@ impl Stripe {
         self.call(path, None, None).await
     }
 
+    /// `GET`, with `None` when Stripe answers 404 (the object is gone).
+    pub(super) async fn get_existing<T: DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> BillingResult<Option<T>> {
+        match self.send(Method::Get, path, None, None).await {
+            Ok(value) => Ok(Some(value)),
+            Err(Fault::NotFound) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     /// `DELETE`: used only to end a journey fixture's test-mode subscription.
     pub(super) async fn delete<T: DeserializeOwned>(&self, path: &str) -> BillingResult<T> {
-        self.send(Method::Delete, path, None, None).await
+        self.send(Method::Delete, path, None, None)
+            .await
+            .map_err(|err| match err {
+                Fault::NotFound => Fault::Unavailable,
+                other => other,
+            })
     }
 
     pub(super) async fn post<T: DeserializeOwned>(
@@ -41,7 +58,13 @@ impl Stripe {
         } else {
             Method::Get
         };
-        self.send(method, path, fields, idempotency).await
+        // Only `get_existing` tells a missing object apart.
+        self.send(method, path, fields, idempotency)
+            .await
+            .map_err(|err| match err {
+                Fault::NotFound => Fault::Unavailable,
+                other => other,
+            })
     }
 
     async fn send<T: DeserializeOwned>(
@@ -71,6 +94,9 @@ impl Stripe {
         let mut response = Fetch::Request(Request::new_with_init(&url, &init)?)
             .send()
             .await?;
+        if response.status_code() == 404 {
+            return Err(Fault::NotFound);
+        }
         if response.status_code() != 200 {
             return Err(Fault::Unavailable);
         }

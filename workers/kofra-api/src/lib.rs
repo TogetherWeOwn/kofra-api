@@ -457,7 +457,14 @@ async fn answer(
     } else {
         Ingress::Public
     };
-    let path = req.url()?.path().to_owned();
+    let url = req.url()?;
+    let path = url.path().to_owned();
+    // The price list's cache key: this Worker's own hostname.
+    let plans_key = format!(
+        "https://{}{}",
+        url.host_str().unwrap_or_default(),
+        route::PLANS
+    );
     let target = route::target(ingress, &path);
     *operation = route::operation(target, &req.inner().method().to_ascii_uppercase(), &path);
     let billing_closed = target == Target::Billing
@@ -468,10 +475,14 @@ async fn answer(
                     .is_ok_and(|v| v.to_string() == "staging")));
     // Both self-serve routes are dark while the flag is off, before any
     // configuration or body read.
-    let plans_closed = (target == Target::Plans
-        || (target == Target::Billing && path == billing::FIRST_PUT)
-        || (target == Target::Operator && path == journey_teardown::PATH))
-        && !(billing::self_serve(&env) && billing::enabled(&env));
+    let plans_closed = ((target == Target::Plans
+        || (target == Target::Billing && path == billing::FIRST_PUT))
+        && !(billing::self_serve(&env) && billing::enabled(&env)))
+        // The teardown only needs billing: journey fixtures left from a run
+        // stay erasable after self-serve is switched off.
+        || (target == Target::Operator
+            && path == journey_teardown::PATH
+            && !billing::enabled(&env));
     if target == Target::NotFound || billing_closed || plans_closed {
         return problem("not_found", None);
     }
@@ -594,7 +605,7 @@ async fn answer(
             // One answer per colo for its `max-age`: the public list costs no
             // database read per request. Cache errors only skip the cache.
             let cache = worker::Cache::default();
-            let key = format!("https://{}{}", route::PLANS_CACHE_HOST, route::PLANS);
+            let key = plans_key;
             if let Ok(Some(hit)) = cache.get(key.as_str(), false).await {
                 return Ok(hit);
             }

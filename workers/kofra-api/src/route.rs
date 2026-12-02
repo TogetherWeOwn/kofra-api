@@ -32,9 +32,6 @@ pub enum Target {
 
 /// The public price list: no credentials, nothing about any workspace.
 pub const PLANS: &str = "/public/v1/plans";
-/// The host of the price list's cache key: one key whichever host or entry
-/// point asked. Never resolved (`.invalid`).
-pub const PLANS_CACHE_HOST: &str = "plans.kofra.invalid";
 
 /// The service for `path` (percent-encoded, without the query) on `ingress`.
 pub fn target(ingress: Ingress, path: &str) -> Target {
