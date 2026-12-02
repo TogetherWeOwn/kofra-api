@@ -469,8 +469,9 @@ async fn answer(
     // Both self-serve routes are dark while the flag is off, before any
     // configuration or body read.
     let plans_closed = (target == Target::Plans
-        || (target == Target::Billing && path == billing::FIRST_PUT))
-        && !billing::self_serve(&env);
+        || (target == Target::Billing && path == billing::FIRST_PUT)
+        || (target == Target::Operator && path == journey_teardown::PATH))
+        && !(billing::self_serve(&env) && billing::enabled(&env));
     if target == Target::NotFound || billing_closed || plans_closed {
         return problem("not_found", None);
     }

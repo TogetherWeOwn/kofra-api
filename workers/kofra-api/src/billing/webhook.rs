@@ -136,21 +136,21 @@ pub(super) async fn handle(
         let lease = db::Lease::acquire(database, &workspace).await?;
         let outcome = reconcile(&lease, &stripe, customer, signal, policy, &event).await;
         // The funnel's `paid`: the first time this subscription is active with
-        // a verified payment, marked under the lease so it counts once.
-        let paid = outcome.is_ok() && lease.mark_paid_counted().await.unwrap_or(false);
-        let plan = if paid {
-            db::account(database, &workspace)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|row| row.opt_text("plan").ok().flatten())
-        } else {
-            None
+        // a verified payment, marked under the lease so it counts once, and
+        // counted as soon as the mark wins. A failed mark fails the delivery
+        // (Stripe retries it); the mark is only taken while self-serve is on.
+        let paid = match &outcome {
+            Ok(()) if super::self_serve(env) => lease.mark_paid_counted().await,
+            _ => Ok(None),
         };
-        lease.finish(outcome).await?;
-        if paid {
+        if let Ok(Some(plan)) = &paid {
             crate::funnel::count(env, crate::funnel::Step::Paid, plan.as_deref());
         }
+        let outcome = match (outcome, paid) {
+            (Ok(()), Err(err)) => Err(err),
+            (outcome, _) => outcome,
+        };
+        lease.finish(outcome).await?;
     }
     // Stripe retries a non-2xx response. Reconciliation reads current Stripe
     // state under the workspace lease, so a crash before this mark is safe.

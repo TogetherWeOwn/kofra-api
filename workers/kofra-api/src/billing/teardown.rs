@@ -38,8 +38,46 @@ struct Subscription {
     status: String,
 }
 
-/// Ends the test subscriptions of `workspaces` and deletes their billing
-/// records. Answers the counts.
+/// The only member-set condition of the teardown, as one SQL condition on
+/// `?1` (the workspace) and `?2` (the journey address pattern).
+const ONLY_JOURNEY: &str = "EXISTS (SELECT 1 FROM api_members WHERE workspace_id = ?1) \
+     AND NOT EXISTS (SELECT 1 FROM api_members AS m JOIN account_users AS u ON u.id = m.user_id \
+       WHERE m.workspace_id = ?1 AND u.email_key NOT LIKE ?2)";
+
+/// A Stripe subscription is over (nothing more can be charged).
+fn ended(status: &str) -> bool {
+    matches!(status, "canceled" | "incomplete_expired")
+}
+
+/// Ends `sub` in Stripe test mode and confirms it is over.
+async fn end_subscription(stripe: &super::stripe::Stripe, sub: &str) -> BillingResult<bool> {
+    if !super::stripe::object_id(sub, "sub_") {
+        return Err(Fault::Unavailable);
+    }
+    let path = format!("/subscriptions/{sub}");
+    let current: Subscription = stripe.get(&path).await?;
+    if ended(&current.status) {
+        return Ok(false);
+    }
+    let after: Subscription = stripe.delete(&path).await?;
+    if !ended(&after.status) {
+        return Err(Fault::Unavailable);
+    }
+    Ok(true)
+}
+
+/// Ends the test-mode Stripe state of `workspaces` and deletes their billing
+/// records. Answers the counts. For each workspace, in order:
+///
+/// 1. Close it, in one statement that also requires every member to be a
+///    journey fixture (members are only ever added when a workspace is
+///    created; a closed one serves no request).
+/// 2. Take its billing lease, so no checkout or webhook runs alongside.
+/// 3. Resolve its Checkout session: expire it if open, and take the
+///    subscription a completed one made. End every subscription and confirm
+///    it is over. Anything Stripe cannot confirm keeps every record.
+/// 4. Delete the records, guarded again; a skipped account delete is a
+///    conflict, never a success.
 pub(crate) async fn journey(
     env: &Env,
     database: &impl Db,
@@ -54,39 +92,69 @@ pub(crate) async fn journey(
         kofra_account::email::JOURNEY_PREFIX,
         kofra_account::email::FIXTURE_DOMAIN
     );
-    let mut ended = 0_u64;
+    let guard = |workspace: &str| vec![Value::from(workspace), Value::from(journey.as_str())];
+    let mut ended_count = 0_u64;
     let mut deleted = 0_u64;
     for workspace in workspaces {
-        let Some(row) = db::account(database, workspace).await? else {
+        let closed = db::run(
+            database,
+            &format!("UPDATE api_workspaces SET state = 'closed' WHERE id = ?1 AND {ONLY_JOURNEY}"),
+            guard(workspace),
+        )
+        .await?;
+        if closed.changes != 1 {
+            return Err(Fault::Conflict);
+        }
+        if db::account(database, workspace).await?.is_none() {
             continue;
-        };
-        if let Some(sub) = row.opt_text("subscription_id")? {
-            if !super::stripe::object_id(&sub, "sub_") {
+        }
+        let lease = db::Lease::acquire(database, workspace).await?;
+        let row = db::account(database, workspace)
+            .await?
+            .ok_or(Fault::Unavailable)?;
+        let mut subscriptions: Vec<String> = row.opt_text("subscription_id")?.into_iter().collect();
+        if let Some(id) = row.opt_text("checkout_id")? {
+            let session = super::sessions::get_checkout(&stripe, &id).await?;
+            if session.client_reference_id.as_deref() != Some(workspace.as_str()) {
                 return Err(Fault::Unavailable);
             }
-            let path = format!("/subscriptions/{sub}");
-            let current: Subscription = stripe.get(&path).await?;
-            if current.status != "canceled" && current.status != "incomplete_expired" {
-                let _: Subscription = stripe.delete(&path).await?;
-                ended += 1;
+            if session.status == "open" {
+                let expired: super::sessions::Checkout = stripe
+                    .post(&format!("/checkout/sessions/{id}/expire"), &[], None)
+                    .await?;
+                if expired.status != "expired" {
+                    return Err(Fault::Unavailable);
+                }
+            }
+            if let Some(sub) = session.subscription
+                && !subscriptions.contains(&sub)
+            {
+                subscriptions.push(sub);
             }
         }
-        let statements: Vec<Stmt> = deletes()
-            .map(|sql| {
-                Stmt::new(
-                    sql,
-                    vec![
-                        Value::from(workspace.as_str()),
-                        Value::from(journey.as_str()),
-                    ],
-                )
-            })
-            .collect();
-        for done in database.batch(&statements).await? {
-            deleted += done.changes;
+        for sub in &subscriptions {
+            if end_subscription(&stripe, sub).await? {
+                ended_count += 1;
+            }
         }
+        let fenced = |workspace: &str| {
+            let mut args = guard(workspace);
+            args.push(Value::from(lease.token()));
+            args.push(Value::from(super::now()));
+            args
+        };
+        let statements: Vec<Stmt> = deletes()
+            .map(|sql| Stmt::new(sql, fenced(workspace)))
+            .collect();
+        let results = database.batch(&statements).await?;
+        // The last statement deletes the account (and with it the lease).
+        if results.last().is_none_or(|done| done.changes != 1) {
+            return Err(Fault::Conflict);
+        }
+        deleted += results.iter().map(|done| done.changes).sum::<u64>();
+        drop(lease);
     }
-    Ok(json!({ "subscriptions_ended": ended, "billing_rows_deleted": deleted }))
+    Ok(json!({ "subscriptions_ended": ended_count, "billing_rows_deleted": deleted }))
 }
 
 #[cfg(test)]

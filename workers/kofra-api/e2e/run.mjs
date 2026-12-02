@@ -446,18 +446,13 @@ test(
 		});
 		assert.equal(upload.status, 403);
 		assert.equal(upload.json.code, 'account_read_only');
-		// The teardown before the erase: only for journey fixtures, nothing to do
-		// without billing records, and the normal erase then runs.
-		const path = '/operator/v1/fixtures/journey-teardown';
-		const smoke = await operatorCall('POST', {
-			path,
+		// The journey teardown exists only with billing and self-serve on: dark here.
+		const teardown = await operatorCall('POST', {
+			path: '/operator/v1/fixtures/journey-teardown',
 			token: OPERATOR_TOKEN,
-			body: { email: fixtureAt('smoke') }
+			body: { email }
 		});
-		assert.equal(smoke.status, 400);
-		const teardown = await operatorCall('POST', { path, token: OPERATOR_TOKEN, body: { email } });
-		assert.equal(teardown.status, 200);
-		assert.deepEqual(teardown.json, { subscriptions_ended: 0, billing_rows_deleted: 0 });
+		assert.equal(teardown.status, 404);
 		const erase = await operatorCall('POST', {
 			path: '/operator/v1/fixtures/erase',
 			token: OPERATOR_TOKEN,

@@ -154,38 +154,45 @@ test('self-serve is off by default and needs billing on', () => {
 	assert.throws(() => selfServeConfig({ SELF_SERVE_ENABLED: 'yes' }, { enabled: true }), /Invalid/);
 });
 
-test('a paid workspace is marked with its first upload once', () => {
+test('the funnel marks count each step once, fenced to the lease', () => {
 	const db = database();
 	db.exec(readFileSync('migrations/pending/0010_funnel_first_put.sql', 'utf8'));
-	// The statement in src/billing/mod.rs (`first_put`).
-	const mark = db.prepare(`UPDATE billing_accounts SET first_put_at = ?2
-		WHERE workspace_id = ?1 AND first_put_at IS NULL AND payment_verified = 1 RETURNING plan`);
-	const marks = (at) => mark.all('ws_one', at).length;
-	assert.equal(marks(10), 0, 'not paid: nothing to count');
+	const sql = (name) => readFileSync(`workers/kofra-api/src/billing/${name}.sql`, 'utf8');
+	// The statements src/billing/db.rs and mod.rs run.
+	const firstPut = db.prepare(sql('mark-first-put'));
+	const paid = db.prepare(sql('mark-paid'));
+	const checkout = db.prepare(sql('mark-checkout'));
+	db.exec(`UPDATE billing_accounts SET lease_token = 'lease', lease_until = 100, plan = 'storage',
+		base_price_id = 'price_a', overage_price_id = 'price_b', plan_snapshot = '{}'
+		WHERE workspace_id = 'ws_one'`);
+	// first_put: only with a verified payment, once.
+	assert.equal(firstPut.all('ws_one', 10).length, 0, 'not paid: nothing to count');
 	db.exec("UPDATE billing_accounts SET subscription_id = 'sub_one' WHERE workspace_id = 'ws_one'");
-	assert.equal(marks(10), 0, 'linked but unpaid: nothing to count');
+	assert.equal(firstPut.all('ws_one', 10).length, 0, 'linked but unpaid: nothing to count');
 	db.exec("UPDATE billing_accounts SET payment_verified = 1 WHERE workspace_id = 'ws_one'");
-	assert.equal(marks(11), 1);
-	assert.equal(marks(12), 0, 'counted once');
-	const row = db.prepare("SELECT first_put_at FROM billing_accounts WHERE workspace_id = 'ws_one'");
-	assert.equal(row.get().first_put_at, 11);
-	// The paid mark (src/billing/db.rs, here without its lease fence): once per
-	// subscription, and only when it is active with a verified payment.
-	const paid = db.prepare(`UPDATE billing_accounts SET funnel_paid_for = subscription_id
-		WHERE workspace_id = 'ws_one' AND status = 'active' AND payment_verified = 1
-		  AND subscription_id IS NOT NULL AND funnel_paid_for IS NOT subscription_id`);
-	assert.equal(paid.run().changes, 0, 'not active yet');
+	assert.deepEqual(
+		firstPut.all('ws_one', 11).map((r) => r.plan),
+		['storage']
+	);
+	assert.equal(firstPut.all('ws_one', 12).length, 0, 'counted once');
+	// paid: active with a verified payment, under the lease, once per subscription.
+	assert.equal(paid.all('ws_one', 'lease', 50).length, 0, 'not active yet');
 	db.exec("UPDATE billing_accounts SET status = 'active' WHERE workspace_id = 'ws_one'");
-	assert.equal(paid.run().changes, 1);
-	assert.equal(paid.run().changes, 0, 'counted once');
+	assert.equal(paid.all('ws_one', 'other', 50).length, 0, 'another lease token');
+	assert.equal(paid.all('ws_one', 'lease', 100).length, 0, 'an expired lease');
+	assert.deepEqual(
+		paid.all('ws_one', 'lease', 50).map((r) => r.plan),
+		['storage']
+	);
+	assert.equal(paid.all('ws_one', 'lease', 50).length, 0, 'counted once');
 	db.exec("UPDATE billing_accounts SET subscription_id = 'sub_two' WHERE workspace_id = 'ws_one'");
-	assert.equal(paid.run().changes, 1, 'a new subscription counts again');
-	// The checkout mark: once per session.
-	const checkout = db.prepare(`UPDATE billing_accounts SET funnel_checkout_for = ?1
-		WHERE workspace_id = 'ws_one' AND funnel_checkout_for IS NOT ?1`);
-	assert.equal(checkout.run('cs_test_a').changes, 1);
-	assert.equal(checkout.run('cs_test_a').changes, 0, 'a recovered session counts once');
-	assert.equal(checkout.run('cs_test_b').changes, 1);
+	assert.equal(paid.all('ws_one', 'lease', 50).length, 1, 'a new subscription counts again');
+	// checkout_start: once per session, under the lease.
+	assert.equal(checkout.run('ws_one', 'other', 50, 'cs_test_a').changes, 0, 'another lease token');
+	assert.equal(checkout.run('ws_one', 'lease', 100, 'cs_test_a').changes, 0, 'an expired lease');
+	assert.equal(checkout.run('ws_one', 'lease', 50, 'cs_test_a').changes, 1);
+	assert.equal(checkout.run('ws_one', 'lease', 50, 'cs_test_a').changes, 0, 'recovered: once');
+	assert.equal(checkout.run('ws_one', 'lease', 50, 'cs_test_b').changes, 1);
 });
 
 test('journey teardown deletes only a journey-only workspace billing records', () => {
@@ -231,8 +238,11 @@ test('journey teardown deletes only a journey-only workspace billing records', (
 				 + (SELECT count(*) FROM billing_meter_reports WHERE workspace_id = ?1) AS n`
 			)
 			.get(ws).n;
+	db.exec("UPDATE billing_accounts SET lease_token = 'lease', lease_until = 100");
+	for (const sql of deletes) db.prepare(sql).run('ws_one', pattern, 'other', 50);
+	assert.equal(left('ws_one'), 3, 'another lease holder: nothing deleted');
 	for (const ws of ['ws_one', 'ws_two'])
-		for (const sql of deletes) db.prepare(sql).run(ws, pattern);
+		for (const sql of deletes) db.prepare(sql).run(ws, pattern, 'lease', 50);
 	assert.equal(left('ws_one'), 0, 'journey-only workspace: every record deleted');
 	assert.equal(left('ws_two'), 3, 'a smoke member keeps the records');
 	assert.equal(db.prepare('SELECT count(*) AS n FROM billing_meter_delivery').get().n, 1);

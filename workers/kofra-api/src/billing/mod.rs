@@ -462,9 +462,7 @@ async fn first_put(
         // one conditional update that wins.
         let marked = db::run(
             db,
-            "UPDATE billing_accounts SET first_put_at = ?2
-             WHERE workspace_id = ?1 AND first_put_at IS NULL AND payment_verified = 1
-             RETURNING plan",
+            include_str!("mark-first-put.sql"),
             vec![workspace.into(), now().into()],
         )
         .await?;
