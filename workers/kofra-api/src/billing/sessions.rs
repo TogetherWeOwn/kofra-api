@@ -41,7 +41,7 @@ impl Checkout {
             || self.customer != customer
             || self.client_reference_id.as_deref() != Some(workspace)
             || self.metadata.kofra_attempt.as_deref() != Some(attempt)
-            || !stripe::object_id(&self.id, "cs_test_")
+            || !stripe::checkout_id(&self.id, stripe.live)
         {
             return Err(Fault::Unavailable);
         }
@@ -697,11 +697,11 @@ async fn set_invoice_footer(
 }
 
 pub(super) async fn get_checkout(stripe: &stripe::Stripe, id: &str) -> BillingResult<Checkout> {
-    if !stripe::object_id(id, "cs_test_") {
+    if !stripe::checkout_id(id, stripe.live) {
         return Err(Fault::Unavailable);
     }
     let session: Checkout = stripe.get(&format!("/checkout/sessions/{id}")).await?;
-    if session.id != id {
+    if session.id != id || session.livemode != stripe.live {
         return Err(Fault::Unavailable);
     }
     Ok(session)

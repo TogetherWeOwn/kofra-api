@@ -2,7 +2,7 @@
 //! rules are tested natively.
 //!
 //! - The public hostname (the default entry point) serves the API, `/v1/*`,
-//!   with API tokens. Staging also has one Stripe-signed webhook route.
+//!   with API tokens. It also has one Stripe-signed webhook route.
 //! - The console's private service binding (the `Console` named entry point,
 //!   which has no route) serves the API with console session assertions and
 //!   the account interface, `/account/v1/*`. The account interface does not
@@ -47,7 +47,7 @@ pub fn target(ingress: Ingress, path: &str) -> Target {
     if ingress == Ingress::Console && crate::billing::routed(path) {
         return Target::Billing;
     }
-    if ingress == Ingress::Public && path == crate::billing::STAGING_WEBHOOK {
+    if ingress == Ingress::Public && path == crate::billing::PUBLIC_WEBHOOK {
         return Target::Billing;
     }
     if ingress == Ingress::Public && crate::operator::routed(path) {

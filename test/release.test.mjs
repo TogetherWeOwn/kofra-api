@@ -1,7 +1,7 @@
 import { consoleHasOpenSignup, signupConfig } from '../tools/release/signup.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -29,6 +29,7 @@ test('private deployment settings use masked GitHub secret values', () => {
 		'DMCA_AGENT',
 		'COST_TELEMETRY_SCOPE',
 		'COST_TELEMETRY_ANALYTICS_TOKEN',
+		'BILLING_ALLOWED_ACCOUNTS',
 		'TOKEN_CANARY_CONFIG',
 		'CONSOLE_SMOKE_WORKSPACE',
 		'OPERATOR_TOKEN_SHA256'
@@ -78,6 +79,8 @@ function release(
 		canaryRows = [{ state: 'done', status: 204, body_size: 0 }],
 		consoleObservability,
 		auditRetentionApplied = false,
+		billingApplied = true,
+		unrelatedMigration = false,
 		auditIndexNames = [
 			'api_audit_client_data_by_time',
 			'account_security_events_client_data_by_time'
@@ -113,6 +116,10 @@ function release(
 	mkdirSync(join(dir, 'release-bundle/console/worker'), { recursive: true });
 	mkdirSync(join(dir, 'workers/kofra-api/node_modules/.bin'), { recursive: true });
 	writeFileSync(join(dir, 'migrations/0001_fixture.sql'), '-- fixture\n');
+	for (const file of ['0006_billing.sql', '0010_funnel_first_put.sql'])
+		writeFileSync(join(dir, 'migrations', file), '-- billing fixture\n');
+	if (unrelatedMigration)
+		writeFileSync(join(dir, 'migrations/0011_other.sql'), '-- another fixture\n');
 	writeFileSync(
 		join(dir, 'migrations/pending/cost-telemetry/0007_cost_telemetry.sql'),
 		readFileSync(
@@ -158,6 +165,8 @@ function release(
         results.push({ name: '0007_cost_telemetry.sql' });
       if (sql.includes('d1_migrations') && auditRetentionApplied)
         results.push({ name: '0009_audit_client_data_retention.sql' });
+      if (sql.includes('d1_migrations') && (${billingApplied} || existsSync('billing-applied')))
+        results.push({ name: '0006_billing.sql' }, { name: '0010_funnel_first_put.sql' });
       return Response.json({ success: true, result: [{ success: true, results }] });
     };`
 	);
@@ -173,6 +182,9 @@ if [ "$1 $2 $3" = 'd1 migrations apply' ] && case "$*" in *wrangler.signup-legal
 fi
 if [ "$1 $2 $3" = 'd1 migrations apply' ] && case "$*" in *wrangler.audit-retention-schema.json*) true;; *) false;; esac; then
   touch audit-retention-applied
+fi
+if [ "$1 $2 $3" = 'd1 migrations apply' ] && case "$*" in *wrangler.billing-schema.json*|*api/wrangler.release.json*) true;; *) false;; esac; then
+  touch billing-applied
 fi
 
 if [ "$1" = deploy ] && [ "$5" = --secrets-file ]; then
@@ -233,6 +245,8 @@ if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '{"bookmark":"tes
 		get schemaConfig() {
 			return config('api/wrangler.telemetry-schema.json');
 		},
+		billingSchemaFiles: () =>
+			readdirSync(config('api/wrangler.billing-schema.json').d1_databases[0].migrations_dir).sort(),
 		readUploadedSecrets: () => JSON.parse(readFileSync(join(dir, 'uploaded-secrets'), 'utf8')),
 		readEachUpload: () =>
 			readFileSync(join(dir, 'uploaded-secrets-each'), 'utf8')
@@ -633,6 +647,39 @@ test('the production telemetry schema action applies only its migration and exit
 	assert.equal(api.vars.COST_TELEMETRY_ENABLED, undefined);
 	assert.match(commands(), /^d1 migrations apply /);
 	assert.doesNotMatch(commands(), /^(deploy|secret) /m);
+});
+
+test('production billing schema release snapshots and applies only billing without deploying', (t) => {
+	const options = [false, { billingApplied: false }];
+	const ordinary = release(t, 'production', existingSchema, {}, ...options);
+	assert.equal(ordinary.result.status, 0, ordinary.result.stderr);
+	assert.equal(ordinary.api.vars.BILLING_ENABLED, 'false');
+	assert.doesNotMatch(ordinary.commands(), /d1 migrations apply|d1 time-travel info/);
+
+	const settings = { BILLING_SCHEMA: 'true' };
+	const reviewed = release(t, 'production', existingSchema, settings, ...options);
+	assert.equal(reviewed.result.status, 0, reviewed.result.stderr);
+	assert.deepEqual(reviewed.billingSchemaFiles(), [
+		'0006_billing.sql',
+		'0010_funnel_first_put.sql'
+	]);
+	assert.match(
+		reviewed.commands(),
+		/^d1 time-travel info[^\n]*\nd1 migrations apply[^\n]+wrangler\.billing-schema\.json\n$/
+	);
+	assert.match(reviewed.result.stdout, /Verify billing schema/);
+
+	const retry = release(t, 'production', existingSchema, settings);
+	assert.equal(retry.result.status, 0, retry.result.stderr);
+	assert.doesNotMatch(retry.result.stdout, /Apply billing migrations|Deploy API/);
+
+	const unrelated = release(t, 'production', existingSchema, settings, false, {
+		billingApplied: false,
+		unrelatedMigration: true
+	});
+	assert.notEqual(unrelated.result.status, 0);
+	assert.match(unrelated.result.stderr, /separate reviewed migration release/);
+	assert.doesNotMatch(unrelated.result.stdout, /Time Travel|Apply billing migrations/);
 });
 
 for (const target of ['staging', 'production']) {

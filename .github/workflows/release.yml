@@ -27,6 +27,11 @@ on:
         type: boolean
         default: false
 
+      billing_schema:
+        description: Apply only the reviewed production billing migrations
+        type: boolean
+        default: false
+
 permissions:
   contents: read # Check out the two source trees.
   actions: read # Verify required runs and download the staging artifact.
@@ -53,6 +58,7 @@ jobs:
           TELEMETRY_SCHEMA: ${{ inputs.telemetry_schema }}
           SIGNUP_LEGAL_SCHEMA: ${{ inputs.signup_legal_schema }}
           AUDIT_RETENTION_SCHEMA: ${{ inputs.audit_retention_schema }}
+          BILLING_SCHEMA: ${{ inputs.billing_schema }}
         run: |
           set -euo pipefail
           if [[ "$TARGET" == production ]]; then
@@ -68,7 +74,7 @@ jobs:
             printf 'artifact_run=%s\n' "$STAGING_RUN" >> "$GITHUB_OUTPUT"
           else
             [[ -z "$STAGING_RUN" ]]
-            [[ "$TELEMETRY_SCHEMA" == false && "$SIGNUP_LEGAL_SCHEMA" == false && "$AUDIT_RETENTION_SCHEMA" == false ]]
+            [[ "$TELEMETRY_SCHEMA" == false && "$SIGNUP_LEGAL_SCHEMA" == false && "$AUDIT_RETENTION_SCHEMA" == false && "$BILLING_SCHEMA" == false ]]
             console_commit="$(gh api repos/TogetherWeOwn/kofra-web/git/ref/heads/main --jq .object.sha)"
             [[ "$console_commit" =~ ^[a-f0-9]{40}$ ]]
             for source in "$GITHUB_REPOSITORY:$GITHUB_SHA" "TogetherWeOwn/kofra-web:$console_commit"; do
@@ -169,7 +175,7 @@ jobs:
           CONSOLE_SMOKE_ACCESS_SECRET: ${{ secrets.CONSOLE_SMOKE_ACCESS_SECRET }}
         run: node tools/release/usage-smoke.mjs --check-config
       - name: Check ephemeral smoke configuration
-        if: vars.CONSOLE_SMOKE_EPHEMERAL == 'true' && inputs.telemetry_schema == false && inputs.signup_legal_schema == false && inputs.audit_retention_schema == false
+        if: vars.CONSOLE_SMOKE_EPHEMERAL == 'true' && inputs.telemetry_schema == false && inputs.signup_legal_schema == false && inputs.audit_retention_schema == false && inputs.billing_schema == false
         env:
           PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
           CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
@@ -187,6 +193,7 @@ jobs:
           TELEMETRY_SCHEMA: ${{ inputs.telemetry_schema }}
           SIGNUP_LEGAL_SCHEMA: ${{ inputs.signup_legal_schema }}
           AUDIT_RETENTION_SCHEMA: ${{ inputs.audit_retention_schema }}
+          BILLING_SCHEMA: ${{ inputs.billing_schema }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           # GitHub logs step env values unless they come from secrets.
@@ -221,6 +228,7 @@ jobs:
           COST_TELEMETRY_SCOPE: ${{ secrets.COST_TELEMETRY_SCOPE }}
           COST_TELEMETRY_ANALYTICS_TOKEN: ${{ secrets.COST_TELEMETRY_ANALYTICS_TOKEN }}
           BILLING_ENABLED: ${{ vars.BILLING_ENABLED }}
+          BILLING_ALLOWED_ACCOUNTS: ${{ secrets.BILLING_ALLOWED_ACCOUNTS }}
           BILLING_DATA_DELETE_ENABLED: ${{ vars.BILLING_DATA_DELETE_ENABLED }}
           COST_VAR_PER_TB_MONTH_USD: ${{ secrets.COST_VAR_PER_TB_MONTH_USD }}
           COST_INGEST_PER_TB_USD: ${{ secrets.COST_INGEST_PER_TB_USD }}
@@ -246,10 +254,11 @@ jobs:
           STRIPE_METER_DOWNLOAD: ${{ secrets.STRIPE_METER_DOWNLOAD }}
           STRIPE_PORTAL_CONFIGURATION: ${{ secrets.STRIPE_PORTAL_CONFIGURATION }}
         run: node tools/release/deploy.mjs
-      - name: Check that the public API requires a bearer token
-        if: inputs.telemetry_schema == false && inputs.signup_legal_schema == false && inputs.audit_retention_schema == false && vars.PUBLIC_API_HOST != ''
+      - name: Check the public API bearer and Stripe webhook boundaries
+        if: inputs.telemetry_schema == false && inputs.signup_legal_schema == false && inputs.audit_retention_schema == false && inputs.billing_schema == false && vars.PUBLIC_API_HOST != ''
         env:
           PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
+          BILLING_ENABLED: ${{ vars.BILLING_ENABLED }}
         run: |
           node --input-type=module - <<'JS'
           const response = await fetch(`https://${process.env.PUBLIC_API_HOST}/v1/tokens/verify`, {
@@ -263,6 +272,17 @@ jobs:
             process.exit(1);
           }
           console.log('The public API returned its own bearer challenge.');
+          const webhook = await fetch(`https://${process.env.PUBLIC_API_HOST}/webhooks/stripe`, {
+            method: 'POST',
+            redirect: 'manual',
+            signal: AbortSignal.timeout(15000)
+          });
+          const billing = process.env.BILLING_ENABLED === 'true';
+          if (webhook.status !== (billing ? 400 : 404) ||
+              (await webhook.json()).code !== (billing ? 'validation_failed' : 'not_found')) {
+            process.exit(1);
+          }
+          console.log('The public API enforced the Stripe webhook gate.');
           JS
       - name: Check the staging console is behind Access
         if: inputs.target == 'staging'
@@ -293,7 +313,7 @@ jobs:
         run: node tools/release/usage-smoke.mjs
       - name: Check signed-in console and public API
         id: fixture_smoke
-        if: vars.CONSOLE_SMOKE_EPHEMERAL == 'true' && inputs.telemetry_schema == false && inputs.signup_legal_schema == false && inputs.audit_retention_schema == false
+        if: vars.CONSOLE_SMOKE_EPHEMERAL == 'true' && inputs.telemetry_schema == false && inputs.signup_legal_schema == false && inputs.audit_retention_schema == false && inputs.billing_schema == false
         env:
           PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
           CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}

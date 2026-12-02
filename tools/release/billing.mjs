@@ -1,8 +1,9 @@
-import { existsSync, copyFileSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { costPolicy, discountBps, termPrices, validateMargins } from './pricing.mjs';
 import { resolve } from 'node:path';
 
 export const migrationName = /^\d{4}_.+\.sql$/;
+export const billingMigrationNames = ['0006_billing.sql', '0010_funnel_first_put.sql'];
 
 function parseSetting(value, name) {
 	try {
@@ -116,7 +117,7 @@ export function approvedCatalog(value) {
 	return catalog;
 }
 
-function approvedPolicy(env, configDir) {
+function approvedPolicy(env, configDir, production) {
 	const defaults = JSON.parse(readFileSync(resolve(configDir, 'defaults.json'), 'utf8'));
 	const overrides = parseSetting(env.KOFRA_BILLING_OVERRIDES || '{}', 'KOFRA_BILLING_OVERRIDES');
 	if (overrides === null || typeof overrides !== 'object' || Array.isArray(overrides))
@@ -146,7 +147,11 @@ function approvedPolicy(env, configDir) {
 			: typeof value === typeof expected;
 		if (!Object.hasOwn(defaults, key) || !valid) throw new Error(`Invalid billing setting ${key}`);
 	}
-	const policy = { ...defaults, ...overrides };
+	const policy = {
+		...defaults,
+		...overrides,
+		...(production ? { BILLING_DATA_DELETE_ENABLED: false } : {})
+	};
 	const positive = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0;
 	for (const [key, value] of Object.entries(policy)) {
 		if (typeof value === 'number' && !positive(value))
@@ -300,14 +305,15 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 	const api = {
 		BILLING_ENABLED: enabled ? 'true' : 'false',
 		BILLING_METER_EVENTS_ENABLED: meter ? 'true' : 'false',
-		BILLING_DATA_DELETE_ENABLED: 'true'
+		BILLING_DATA_DELETE_ENABLED: target === 'production' ? 'false' : 'true'
 	};
 	const console = { BILLING_ENABLED: api.BILLING_ENABLED };
 	const secrets = {};
 	if (!enabled) return { enabled, api, console, secrets };
 
 	Object.assign(secrets, legalConfig(sellerSettings(env, configDir)));
-	if (target !== 'staging') throw new Error('Billing is restricted to staging.');
+	if (target !== 'staging' && target !== 'production')
+		throw new Error('Invalid billing release environment.');
 	if (!env.STORAGE_SERVICE) throw new Error('Billing requires STORAGE_SERVICE.');
 	if (meter) throw new Error('Meter delivery requires invoice hold and reconciliation.');
 	stripeStatementDescriptor(secrets);
@@ -315,7 +321,7 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 	const costs = costPolicy(env);
 	validateMargins(catalog, costs);
 	const policy = {
-		...approvedPolicy(env, configDir),
+		...approvedPolicy(env, configDir, target === 'production'),
 		...catalog,
 		...costs
 	};
@@ -370,8 +376,9 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 	}
 	if (new Set(settings.map(([name]) => api[name])).size !== settings.length)
 		throw new Error('Set a distinct Stripe object for each billing slot.');
+	const mode = target === 'production' ? 'live' : 'test';
 	const patterns = {
-		STRIPE_SECRET_KEY: /^(sk|rk)_test_[a-zA-Z0-9]{10,100}$/,
+		STRIPE_SECRET_KEY: new RegExp(`^(sk|rk)_${mode}_[a-zA-Z0-9]{10,100}$`),
 		STRIPE_WEBHOOK_SECRET: /^whsec_[a-zA-Z0-9]{10,100}$/
 	};
 	for (const [name, pattern] of Object.entries(patterns)) {
@@ -379,19 +386,25 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 		if (!pattern.test(value)) throw new Error(`Invalid setting ${name}`);
 		secrets[name] = value;
 	}
+	const allowed = env.BILLING_ALLOWED_ACCOUNTS?.trim();
+	if (allowed) {
+		const accounts = allowed.split(',').map((id) => id.trim());
+		if (
+			target !== 'production' ||
+			env.SELF_SERVE_ENABLED === 'true' ||
+			accounts.length > 50 ||
+			!accounts.every((id) => /^ws_[0-9abcdefghjkmnpqrstvwxyz]{26}$/.test(id)) ||
+			new Set(accounts).size !== accounts.length
+		)
+			throw new Error(
+				'BILLING_ALLOWED_ACCOUNTS requires production with self-serve off and distinct workspace IDs.'
+			);
+		secrets.BILLING_ALLOWED_ACCOUNTS = accounts.join(',');
+	} else if (target === 'production') {
+		// Explicitly replace any restricted list retained from a previous deploy.
+		secrets.BILLING_ALLOWED_ACCOUNTS = 'off';
+	}
 	return { enabled, api, console, secrets };
-}
-
-export function billingMigrations(base, staging) {
-	if (!staging) return base;
-	// Only an explicitly opted-in staging release sees the pending migration.
-	// The production migration guard still reads the normal migration series.
-	const temp = resolve('release-bundle/staging-billing-migrations');
-	mkdirSync(temp);
-	for (const folder of [base, resolve(base, 'pending')])
-		for (const file of readdirSync(folder).filter((entry) => migrationName.test(entry)))
-			copyFileSync(resolve(folder, file), resolve(temp, file));
-	return temp;
 }
 
 /**

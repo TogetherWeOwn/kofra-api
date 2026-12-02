@@ -58,7 +58,7 @@ impl Event {
             "checkout.session.completed" | "checkout.session.expired" => Signal::Checkout(
                 object["id"]
                     .as_str()
-                    .filter(|id| stripe::object_id(id, "cs_test_"))
+                    .filter(|id| stripe::checkout_id(id, self.livemode))
                     .ok_or(Fault::Invalid)?,
             ),
             "customer.subscription.updated" | "customer.subscription.deleted" => {
@@ -647,6 +647,45 @@ mod tests {
             got.signal().unwrap(),
             Some(("cus_fixture", Signal::Subscription("sub_fixture")))
         ));
+    }
+
+    #[test]
+    fn signed_live_checkout_requires_live_mode_and_a_live_checkout_id() {
+        let raw = std::str::from_utf8(CHECKOUT)
+            .unwrap()
+            .replace("\"livemode\": false", "\"livemode\": true");
+        let live = raw.replace("cs_test_fixture", "cs_live_fixture");
+        let event = Event::parse(
+            KEY,
+            &sign(live.as_bytes(), CLOCK),
+            live.as_bytes(),
+            true,
+            CLOCK,
+        )
+        .unwrap();
+        assert!(matches!(
+            event.signal().unwrap(),
+            Some(("cus_fixture", Signal::Checkout("cs_live_fixture")))
+        ));
+        assert!(
+            Event::parse(
+                KEY,
+                &sign(live.as_bytes(), CLOCK),
+                live.as_bytes(),
+                false,
+                CLOCK
+            )
+            .is_err()
+        );
+        let mixed = Event::parse(
+            KEY,
+            &sign(raw.as_bytes(), CLOCK),
+            raw.as_bytes(),
+            true,
+            CLOCK,
+        )
+        .unwrap();
+        assert!(matches!(mixed.signal(), Err(Fault::Invalid)));
     }
 
     #[test]

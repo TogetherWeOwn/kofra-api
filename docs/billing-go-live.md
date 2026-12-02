@@ -1,8 +1,7 @@
 # Billing go-live
 
-The production release currently refuses `BILLING_ENABLED=true`. Keep it off until
-the storage, payment and retention checks below pass. The console renders the seller
-details and retention period from the API's versioned terms.
+Billing defaults to off in production. Keep it off for the first production release.
+The console renders the seller details and retention period from the API's versioned terms.
 
 ## Provision Stripe
 
@@ -23,13 +22,11 @@ PAYG, fixed-term, Founders and overage prices, including any first-term amount,
 before provisioning.
 Set `STRIPE_ACCOUNT_ID` and `STRIPE_PROVISIONING_KEY` in the operator process.
 For staging, set `STRIPE_WEBHOOK_ORIGIN` to the staging public API HTTPS origin.
-The provisioner appends `/webhooks/stripe`. The API serves that exact path only
-with staging billing enabled. A future live provisioning run requires its own
-deployed endpoint.
+The provisioner appends `/webhooks/stripe`. The public API serves the endpoint
+when billing is enabled and verifies the signature and Stripe mode before processing events.
 
 With the sandbox key, run the following command using a private path outside every
-checkout. For a reviewed live provisioning run, change `test` to `live` and use the
-live account and key.
+checkout.
 
 ```sh
 node tools/release/stripe-provision.mjs --apply test "$billing_receipt"
@@ -74,6 +71,71 @@ prices for EU and UK consumers. Verify that the billing address and displayed ta
 treatment agree before enabling purchases. Set subscription payment retries to a
 two-week window in Stripe Revenue Recovery. Verify the retry schedule in the
 isolated test account.
+
+## Live mode
+
+1. Release the exact staging artifact with production billing off. For an existing
+   production database, run the protected `release.yml` workflow with
+   `target=production`, the successful `staging_run`, and `billing_schema=true`.
+   Follow the production backup and restore rehearsal before this run. It snapshots
+   D1, applies `0006_billing.sql` and `0010_funnel_first_put.sql`, and verifies both
+   migrations without deploying either Worker. The staging migration names carry
+   forward, so an already migrated database skips those files. For a code rollback,
+   redeploy the previous artifact with billing off and retain the additive schema.
+2. Compare `node tools/release/stripe-provision.mjs --plan` with the approved live
+   catalog. Use the live account ID, reviewed tax code, and live provisioning key.
+   The command requires live charges and payouts to be enabled and Stripe Tax
+   settings to be active before it creates any object.
+
+   ```sh
+   STRIPE_WEBHOOK_ORIGIN=https://api.kofra.app \
+     node tools/release/stripe-provision.mjs --apply live "$billing_receipt"
+   ```
+
+3. Use the private receipt to set the production secrets in the table above.
+   Stage the same build again before switching on the owner test. Set the
+   production `BILLING_ALLOWED_ACCOUNTS` secret to the owner's workspace ID
+   (comma-separated for multiple enrolled workspaces). Release with
+   `BILLING_ENABLED=true`, `SELF_SERVE_ENABLED=false`, and invite-only sign-up.
+   Keep meter event delivery and automatic billing data deletion off.
+   The test owner can buy a prepaid plan from Billing in the console.
+4. Verify the paid invoice, signed delivery, enabled storage writes, Customer
+   Portal, and seller identity on the invoice and receipt. After the owner test,
+   leaving `SELF_SERVE_ENABLED=false` and removing the workspace from the list
+   pauses new Checkout sessions while existing subscriptions can still use
+   Portal and receive webhook updates. An open Stripe Checkout session remains
+   payable until it expires. To stop it earlier, expire it in Stripe.
+
+Use separate account-level restricted keys. Grant the following resource access
+in the Stripe Dashboard. Write access includes the reads on that resource.
+
+| Runtime resource             | Access                                  | Calls                                                                                                              |
+| ---------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Customers                    | Write                                   | Search, create, and update the invoice footer on `/customers`                                                      |
+| Checkout Sessions            | Write                                   | List, retrieve, and create `/checkout/sessions`                                                                    |
+| Prices                       | Read                                    | Retrieve `/prices/{id}` and check its amount, recurrence and tax behavior                                          |
+| Coupons                      | Read, if a first-term coupon is offered | Retrieve `/coupons/{id}` with the eligible products expanded                                                       |
+| Customer Portal              | Write                                   | Retrieve `/billing_portal/configurations/{id}` and create `/billing_portal/sessions`                               |
+| Subscriptions                | Write                                   | Retrieve and update `/subscriptions/{id}` and attach the prepaid plan's overage item through `/subscription_items` |
+| Invoices and Payment Methods | Read                                    | Read the expanded latest invoice, its payments, and the default payment method in the subscription response        |
+
+Meter Events Write is needed only for `POST /billing/meter_events` when meter
+delivery is released. The runtime verifies webhooks with `STRIPE_WEBHOOK_SECRET`.
+
+| Provisioning resource          | Access | Calls                                               |
+| ------------------------------ | ------ | --------------------------------------------------- |
+| Accounts                       | Read   | `GET /account` to verify the account and activation |
+| Tax Settings and Registrations | Read   | `GET /tax/settings`                                 |
+| Checkout Sessions              | Read   | Includes Tax Codes access for `GET /tax_codes/{id}` |
+| Billing Meters                 | Write  | List and create `/billing/meters`                   |
+| Products                       | Write  | Retrieve and create `/products`                     |
+| Prices                         | Write  | Find and create `/prices`                           |
+| Customer Portal                | Write  | List and create `/billing_portal/configurations`    |
+| Webhook Endpoints              | Write  | List and create `/webhook_endpoints`                |
+
+Coupon creation, Tax registration, and refunds are separate operations. The
+provisioning key stays outside the release environment.
+[Stripe permission reference](https://docs.stripe.com/stripe-apps/reference/permissions)
 
 ## Release evidence
 
