@@ -147,6 +147,7 @@ impl Terms {
     pub fn read(env: &Env) -> BillingResult<Self> {
         let seller_legal_name = nonempty(env, "SELLER_LEGAL_NAME", 200)?;
         let seller_address = nonempty(env, "SELLER_ADDRESS", 500)?;
+        nonempty(env, "SELLER_JURISDICTION", 200)?;
         let support_email = nonempty(env, "SUPPORT_EMAIL", 254)?;
         if !valid_support_email(&support_email) {
             return Err(Fault::BadConfig("SUPPORT_EMAIL"));

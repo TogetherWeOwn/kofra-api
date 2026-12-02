@@ -228,6 +228,7 @@ fn billing_secret(env: &Env, name: &str) -> Option<String> {
             | "STRIPE_WEBHOOK_SECRET"
             | "SELLER_LEGAL_NAME"
             | "SELLER_ADDRESS"
+            | "SELLER_JURISDICTION"
             | "SUPPORT_EMAIL"
             | "BACKUP_PURGE_DAYS"
     ) {

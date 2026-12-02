@@ -13,10 +13,10 @@ import {
 	migrationName
 } from '../tools/release/billing.mjs';
 
-const jurisdiction = { SELLER_JURISDICTION: 'Fixture Jurisdiction' };
 const legal = {
 	SELLER_LEGAL_NAME: 'Test Seller',
 	SELLER_ADDRESS: 'Temporary Fixture Address',
+	SELLER_JURISDICTION: 'Fixture Jurisdiction',
 	SUPPORT_EMAIL: `support${'@'}example.com`,
 	BACKUP_PURGE_DAYS: '30'
 };
@@ -33,7 +33,7 @@ test('billing release configuration is default off and disallows a production sw
 		secrets: {}
 	});
 	assert.throws(
-		() => billingConfig('production', { BILLING_ENABLED: 'true', ...legal, ...jurisdiction }),
+		() => billingConfig('production', { BILLING_ENABLED: 'true', ...legal }),
 		/restricted to staging/
 	);
 	assert.throws(
@@ -58,14 +58,13 @@ test('billing requires each seller detail and a verified positive backup purge w
 	);
 	assert.throws(() => legalConfig({ ...legal, BACKUP_PURGE_DAYS: 'unknown' }), /BACKUP_PURGE_DAYS/);
 	assert.throws(
-		() => billingConfig('staging', { ...legal, ...jurisdiction, BILLING_ENABLED: 'true' }),
+		() => billingConfig('staging', { ...legal, BILLING_ENABLED: 'true' }),
 		/STORAGE_SERVICE/
 	);
 	assert.throws(
 		() =>
 			billingConfig('staging', {
 				...legal,
-				...jurisdiction,
 				BILLING_ENABLED: 'true',
 				STORAGE_SERVICE: 'fixture',
 				BILLING_METER_EVENTS_ENABLED: 'true'
@@ -79,26 +78,26 @@ test('billing uses the shared public support address while keeping the seller fa
 	t.after(() => rmSync(dir, { recursive: true }));
 	writeFileSync(
 		join(dir, 'seller-defaults.json'),
-		JSON.stringify({ SUPPORT_EMAIL: legal.SUPPORT_EMAIL })
+		JSON.stringify({
+			SELLER_LEGAL_NAME: 'Default Name',
+			SELLER_ADDRESS: 'Default Address',
+			SELLER_JURISDICTION: 'Default Jurisdiction',
+			SUPPORT_EMAIL: legal.SUPPORT_EMAIL
+		})
 	);
 	assert.equal(sellerSettings({ SUPPORT_EMAIL: '' }, dir).SUPPORT_EMAIL, legal.SUPPORT_EMAIL);
 	assert.equal(
 		sellerSettings({ SUPPORT_EMAIL: 'help@example.com' }, dir).SUPPORT_EMAIL,
 		'help@example.com'
 	);
-	assert.throws(
-		() => billingConfig('staging', { ...legal, BILLING_ENABLED: 'true' }, dir),
-		/SELLER_JURISDICTION/
-	);
-	assert.throws(
-		() =>
-			billingConfig(
-				'staging',
-				{ SELLER_JURISDICTION: 'Fixture Jurisdiction', BILLING_ENABLED: 'true' },
-				dir
-			),
-		/SELLER_LEGAL_NAME/
-	);
+	for (const key of ['SELLER_LEGAL_NAME', 'SELLER_ADDRESS', 'SELLER_JURISDICTION']) {
+		for (const value of [undefined, ' ']) {
+			assert.throws(
+				() => billingConfig('staging', { ...legal, [key]: value, BILLING_ENABLED: 'true' }, dir),
+				new RegExp(key)
+			);
+		}
+	}
 });
 
 function database() {

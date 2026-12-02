@@ -182,9 +182,11 @@ function approvedPolicy(env, configDir) {
 export function sellerSettings(env, configDir) {
 	const file = resolve(configDir, 'seller-defaults.json');
 	const defaults = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
-	const fields = ['SELLER_LEGAL_NAME', 'SELLER_ADDRESS', 'SELLER_JURISDICTION', 'SUPPORT_EMAIL'];
 	return {
-		...Object.fromEntries(fields.map((key) => [key, env[key]?.trim() || defaults[key]])),
+		SELLER_LEGAL_NAME: env.SELLER_LEGAL_NAME,
+		SELLER_ADDRESS: env.SELLER_ADDRESS,
+		SELLER_JURISDICTION: env.SELLER_JURISDICTION,
+		SUPPORT_EMAIL: env.SUPPORT_EMAIL?.trim() || defaults.SUPPORT_EMAIL,
 		BACKUP_PURGE_DAYS: env.BACKUP_PURGE_DAYS
 	};
 }
@@ -207,6 +209,7 @@ export function legalConfig(env) {
 	return {
 		SELLER_LEGAL_NAME: value('SELLER_LEGAL_NAME', textField(200)),
 		SELLER_ADDRESS: value('SELLER_ADDRESS', textField(500, true)),
+		SELLER_JURISDICTION: value('SELLER_JURISDICTION', textField(200)),
 		SUPPORT_EMAIL: value('SUPPORT_EMAIL', (text) => {
 			const [local, domain, extra] = text.split('@');
 			if (
@@ -242,9 +245,7 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 	const secrets = {};
 	if (!enabled) return { enabled, api, console, secrets };
 
-	const seller = sellerSettings(env, configDir);
-	Object.assign(secrets, legalConfig(seller));
-	if (!seller.SELLER_JURISDICTION?.trim()) throw new Error('Billing requires SELLER_JURISDICTION.');
+	Object.assign(secrets, legalConfig(sellerSettings(env, configDir)));
 	if (target !== 'staging') throw new Error('Billing is restricted to staging.');
 	if (!env.STORAGE_SERVICE) throw new Error('Billing requires STORAGE_SERVICE.');
 	if (meter) throw new Error('Meter delivery requires invoice hold and reconciliation.');
