@@ -438,8 +438,8 @@ async fn checkout_locked(
 /// whether the session was just created or recovered. A failed mark loses
 /// the count, never the checkout.
 async fn count_checkout(lease: &db::Lease<'_, impl Db>, env: &Env, session: &str, plan: &str) {
-    // The mark is only taken while self-serve is on, so a later switch-on
-    // still counts a session it never counted.
+    // The mark is only taken while self-serve is on: a session from before
+    // the switch-on is counted if checkout is asked for it again.
     if super::self_serve(env) && lease.mark_checkout_counted(session).await.unwrap_or(false) {
         crate::funnel::count(env, crate::funnel::Step::CheckoutStart, Some(plan));
     }

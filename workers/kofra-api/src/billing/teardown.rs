@@ -85,7 +85,7 @@ pub(crate) async fn journey(
 ) -> BillingResult<serde_json::Value> {
     let stripe = stripe_config(env)?;
     if stripe.live {
-        return Err(Fault::Conflict);
+        return Err(Fault::BadConfig("test-mode Stripe keys"));
     }
     let journey = format!(
         "{}_%@{}",
@@ -109,50 +109,53 @@ pub(crate) async fn journey(
             continue;
         }
         let lease = db::Lease::acquire(database, workspace).await?;
-        let row = db::account(database, workspace)
-            .await?
-            .ok_or(Fault::Unavailable)?;
-        let mut subscriptions: Vec<String> = row.opt_text("subscription_id")?.into_iter().collect();
-        if let Some(id) = row.opt_text("checkout_id")? {
-            let session = super::sessions::get_checkout(&stripe, &id).await?;
-            if session.client_reference_id.as_deref() != Some(workspace.as_str()) {
-                return Err(Fault::Unavailable);
-            }
-            if session.status == "open" {
-                let expired: super::sessions::Checkout = stripe
-                    .post(&format!("/checkout/sessions/{id}/expire"), &[], None)
-                    .await?;
-                if expired.status != "expired" {
+        let cleared = async {
+            let row = db::account(database, workspace)
+                .await?
+                .ok_or(Fault::Unavailable)?;
+            let mut subscriptions: Vec<String> =
+                row.opt_text("subscription_id")?.into_iter().collect();
+            if let Some(id) = row.opt_text("checkout_id")? {
+                let session = super::sessions::get_checkout(&stripe, &id).await?;
+                if session.client_reference_id.as_deref() != Some(workspace.as_str()) {
                     return Err(Fault::Unavailable);
                 }
+                if session.status == "open" {
+                    let expired: super::sessions::Checkout = stripe
+                        .post(&format!("/checkout/sessions/{id}/expire"), &[], None)
+                        .await?;
+                    if expired.status != "expired" {
+                        return Err(Fault::Unavailable);
+                    }
+                }
+                if let Some(sub) = session.subscription
+                    && !subscriptions.contains(&sub)
+                {
+                    subscriptions.push(sub);
+                }
             }
-            if let Some(sub) = session.subscription
-                && !subscriptions.contains(&sub)
-            {
-                subscriptions.push(sub);
+            let mut ended = 0_u64;
+            for sub in &subscriptions {
+                if end_subscription(&stripe, sub).await? {
+                    ended += 1;
+                }
             }
-        }
-        for sub in &subscriptions {
-            if end_subscription(&stripe, sub).await? {
-                ended_count += 1;
-            }
-        }
-        let fenced = |workspace: &str| {
             let mut args = guard(workspace);
             args.push(Value::from(lease.token()));
             args.push(Value::from(super::now()));
-            args
-        };
-        let statements: Vec<Stmt> = deletes()
-            .map(|sql| Stmt::new(sql, fenced(workspace)))
-            .collect();
-        let results = database.batch(&statements).await?;
-        // The last statement deletes the account (and with it the lease).
-        if results.last().is_none_or(|done| done.changes != 1) {
-            return Err(Fault::Conflict);
+            let statements: Vec<Stmt> = deletes().map(|sql| Stmt::new(sql, args.clone())).collect();
+            let results = database.batch(&statements).await?;
+            // The last statement deletes the account (and with it the lease).
+            if results.last().is_none_or(|done| done.changes != 1) {
+                return Err(Fault::Conflict);
+            }
+            Ok((ended, results.iter().map(|done| done.changes).sum::<u64>()))
         }
-        deleted += results.iter().map(|done| done.changes).sum::<u64>();
-        drop(lease);
+        .await;
+        // Releases the lease on every path (a no-op once the row is gone).
+        let (ended, rows) = lease.finish(cleared).await?;
+        ended_count += ended;
+        deleted += rows;
     }
     Ok(json!({ "subscriptions_ended": ended_count, "billing_rows_deleted": deleted }))
 }

@@ -121,9 +121,13 @@ pub async fn handle(env: &Env, db: &Rc<D1Db>, method: &str, body: &[u8]) -> Resu
             let _ = kofra_store::fixture::record(&**db, &audit("succeeded", 200)).await;
             reply(200, &counts, &request_id)
         }
-        Err(crate::billing::Fault::Conflict) => {
+        Err(crate::billing::Fault::BadConfig(_)) => {
             let _ = kofra_store::fixture::record(&**db, &audit("refused", 409)).await;
             code(409, "live_billing", &request_id)
+        }
+        Err(crate::billing::Fault::Conflict) => {
+            let _ = kofra_store::fixture::record(&**db, &audit("refused", 409)).await;
+            code(409, "fixture_changed", &request_id)
         }
         Err(_) => {
             let _ = kofra_store::fixture::record(&**db, &audit("failed", 503)).await;

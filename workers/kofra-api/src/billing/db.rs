@@ -92,10 +92,15 @@ impl<'a, D: Db> Lease<'a, D> {
             ],
         )
         .await?;
-        done.rows
-            .first()
-            .map(|row| row.opt_text("plan").map_err(Into::into))
-            .transpose()
+        match done.rows.first() {
+            Some(row) => Ok(Some(row.opt_text("plan")?)),
+            // Nothing to count, or the lease was lost: a lost lease fails the
+            // delivery, so Stripe retries it instead of the count being lost.
+            None => self
+                .update("lease_until = lease_until", vec![])
+                .await
+                .map(|()| None),
+        }
     }
 
     pub async fn reserve_checkout(&self, args: Vec<Value>) -> BillingResult<bool> {
