@@ -302,6 +302,21 @@ function privateRecord(path) {
 	}
 }
 
+export function webhookEndpoint(env) {
+	const url = URL.parse(env.STRIPE_WEBHOOK_ORIGIN ?? '');
+	if (
+		url?.protocol !== 'https:' ||
+		url.username ||
+		url.password ||
+		url.port ||
+		url.pathname !== '/' ||
+		url.search ||
+		url.hash
+	)
+		throw new Error('Set STRIPE_WEBHOOK_ORIGIN to the approved HTTPS origin for delivery.');
+	return new URL('/webhooks/stripe', url).href;
+}
+
 async function main(args, env) {
 	if (args.length === 0 || (args.length === 1 && args[0] === '--plan')) {
 		const plan = provisioningPlan(env);
@@ -320,18 +335,7 @@ async function main(args, env) {
 		!objectId(account, 'acct_')
 	)
 		throw new Error('Set STRIPE_ACCOUNT_ID and a STRIPE_PROVISIONING_KEY for the requested mode.');
-	const url = URL.parse(env.CONSOLE_ORIGIN ?? '');
-	if (
-		url?.protocol !== 'https:' ||
-		url.username ||
-		url.password ||
-		url.port ||
-		url.pathname !== '/' ||
-		url.search ||
-		url.hash
-	)
-		throw new Error('Set CONSOLE_ORIGIN to the protected release console HTTPS origin.');
-	const endpoint = new URL('/webhooks/stripe', url).href;
+	const endpoint = webhookEndpoint(env);
 	const prior = privateRecord(path);
 	if (prior && (prior.account !== account || prior.mode !== mode || prior.endpoint !== endpoint))
 		throw new Error('Use a separate receipt for each Stripe account, mode and endpoint.');

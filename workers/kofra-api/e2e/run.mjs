@@ -251,6 +251,9 @@ test(
 
 test('billing flag off leaves both entry points dark with the base schema', async () => {
 	for (const prefix of ['', '/public']) {
+		const hook = await call('POST', `${prefix}/webhooks/stripe`);
+		assert.equal(hook.status, 404);
+		assert.equal(hook.json.code, 'not_found');
 		for (const [method, endpoint] of [
 			['GET', 'state'],
 			['POST', 'checkout'],

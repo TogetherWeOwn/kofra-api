@@ -449,7 +449,13 @@ async fn answer(
     let path = req.url()?.path().to_owned();
     let target = route::target(ingress, &path);
     *operation = route::operation(target, &req.inner().method().to_ascii_uppercase(), &path);
-    if target == Target::NotFound || (target == Target::Billing && !billing::enabled(&env)) {
+    let billing_closed = target == Target::Billing
+        && (!billing::enabled(&env)
+            || (ingress == Ingress::Public
+                && !env
+                    .var("KOFRA_ENV")
+                    .is_ok_and(|v| v.to_string() == "staging")));
+    if target == Target::NotFound || billing_closed {
         return problem("not_found", None);
     }
     if target == Target::Operator
