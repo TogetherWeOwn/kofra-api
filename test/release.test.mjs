@@ -1,3 +1,4 @@
+import { consoleHasOpenSignup, signupConfig } from '../tools/release/signup.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -596,6 +597,72 @@ test('the self-serve flag needs billing and is checked', (t) => {
 	assert.equal(off.result.status, 0, off.result.stderr);
 	assert.equal(off.api.vars.SELF_SERVE_ENABLED, 'false');
 	assert.equal(off.console.vars.SELF_SERVE, 'off');
+});
+
+test('open sign-up is released only with Turnstile, a daily cap and self-serve', (t) => {
+	const siteKey = `0x${'A'.repeat(22)}`;
+	const secret = `0x${'B'.repeat(30)}`;
+	const open = {
+		SIGNUP_MODE: 'open',
+		TURNSTILE_SITE_KEY: siteKey,
+		TURNSTILE_SECRET: secret,
+		SIGNUP_DAILY_CAP: '200'
+	};
+	assert.deepEqual(signupConfig(open, { selfServe: true }), {
+		siteKey,
+		secret,
+		dailyCap: '200'
+	});
+	assert.equal(signupConfig({}, { selfServe: true }), null);
+	assert.equal(signupConfig({ ...open, SIGNUP_MODE: 'invite' }, { selfServe: false }), null);
+	for (const [settings, message] of [
+		[{ ...open, SIGNUP_DAILY_CAP: '' }, /SIGNUP_DAILY_CAP/],
+		[{ ...open, SIGNUP_DAILY_CAP: '0' }, /SIGNUP_DAILY_CAP/],
+		[{ ...open, SIGNUP_DAILY_CAP: '10001' }, /SIGNUP_DAILY_CAP/],
+		[{ ...open, TURNSTILE_SECRET: '' }, /TURNSTILE_SECRET/],
+		[{ ...open, TURNSTILE_SITE_KEY: 'key' }, /TURNSTILE_SITE_KEY/],
+		[{ ...open, TURNSTILE_SECRET: siteKey }, /must differ/],
+		[{ SIGNUP_MODE: 'public' }, /SIGNUP_MODE/],
+		[{ ...open, TURNSTILE_SITE_KEY: '1x00000000000000000000AA' }, /TURNSTILE_SITE_KEY/],
+		[{ ...open, TURNSTILE_SECRET: '1x0000000000000000000000000000000AA' }, /TURNSTILE_SECRET/]
+	]) {
+		assert.throws(() => signupConfig(settings, { selfServe: true }), message);
+	}
+	// The console bundle must carry the open sign-up form (Turnstile, signup action).
+	const bundle = mkdtempSync(join(tmpdir(), 'kofra-console-'));
+	t.after(() => rmSync(bundle, { recursive: true }));
+	mkdirSync(join(bundle, 'worker/chunks'), { recursive: true });
+	writeFileSync(join(bundle, 'worker/chunks/a.js'), 'const form = "<form>invite only</form>";');
+	assert.equal(consoleHasOpenSignup(bundle), false);
+	writeFileSync(
+		join(bundle, 'worker/chunks/b.js'),
+		'const w = `<div class="cf-turnstile" data-sitekey="x" data-action="signup"></div>`;'
+	);
+	assert.equal(consoleHasOpenSignup(bundle), true);
+	// The site key is at most 100 characters, as the console reads it.
+	const longest = `0x${'K'.repeat(98)}`;
+	assert.equal(
+		signupConfig({ ...open, TURNSTILE_SITE_KEY: longest }, { selfServe: true }).siteKey,
+		longest
+	);
+	assert.throws(
+		() => signupConfig({ ...open, TURNSTILE_SITE_KEY: `${longest}K` }, { selfServe: true }),
+		/TURNSTILE_SITE_KEY/
+	);
+	// Without the self-serve path the console has no open form: refused.
+	assert.throws(() => signupConfig(open, { selfServe: false }), /requires SELF_SERVE_ENABLED/);
+	const refused = release(t, 'staging', [], open);
+	assert.equal(refused.result.status, 1);
+	assert.match(refused.result.stderr, /SIGNUP_MODE=open requires SELF_SERVE_ENABLED/);
+	assert.ok(!refused.result.stderr.includes(secret));
+	// Unset, sign-up stays invite-only and the console shows no challenge.
+	const invite = release(t, 'staging', [], { TURNSTILE_SECRET: secret, SIGNUP_DAILY_CAP: '5' });
+	assert.equal(invite.result.status, 0, invite.result.stderr);
+	assert.equal(invite.api.vars.SIGNUP_MODE, 'invite');
+	assert.equal(invite.api.vars.SIGNUP_DAILY_CAP, undefined);
+	assert.equal(invite.api.vars.MAIL_OTHERS, 'outbox');
+	assert.equal(invite.console.vars.TURNSTILE_SITE_KEY, '');
+	assert.equal(invite.readUploadedSecrets().TURNSTILE_SECRET, undefined);
 });
 
 test('sign-up release binds the site and reports whether the acceptance schema exists', (t) => {

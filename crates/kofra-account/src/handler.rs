@@ -162,6 +162,8 @@ fn no_body(req: &Request) -> Result<(), AccountError> {
 struct Signup {
     invite: Option<String>,
     legal_version: Option<String>,
+    /// The browser's Turnstile token, for open sign-up without an invite.
+    turnstile: Option<String>,
     email: String,
     name: String,
     password: String,
@@ -332,11 +334,14 @@ async fn route<P: Ports>(acc: &Accounts<P>, req: &Request) -> Result<Response, A
         ("POST", ["signup"]) => {
             let b: Signup = body(req)?;
             acc.signup(
-                b.invite.as_deref(),
-                &b.email,
-                &b.name,
-                &b.password,
-                b.legal_version.as_deref(),
+                &crate::service::Signup {
+                    invite: b.invite.as_deref(),
+                    email: &b.email,
+                    name: &b.name,
+                    password: &b.password,
+                    legal_version: b.legal_version.as_deref(),
+                    captcha: b.turnstile.as_deref(),
+                },
                 &c,
             )
             .await?;

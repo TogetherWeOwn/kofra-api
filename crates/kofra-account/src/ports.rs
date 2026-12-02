@@ -477,6 +477,24 @@ pub trait BreachCheck {
     async fn breached(&self, password: &str) -> PortResult<bool>;
 }
 
+/// The sign-up challenge: Cloudflare Turnstile's server-side check in the
+/// shell. Only open sign-up without an invite asks it.
+pub trait Captcha {
+    /// Whether `token`, from the browser's challenge, passes (once) for a
+    /// sign-up from `ip`. An error means the check could not run; the
+    /// service then refuses the sign-up.
+    async fn passed(&self, token: &str, ip: Option<&str>) -> PortResult<bool>;
+}
+
+/// A challenge no token passes: for a service without open sign-up.
+pub struct NoCaptcha;
+
+impl Captcha for NoCaptcha {
+    async fn passed(&self, _token: &str, _ip: Option<&str>) -> PortResult<bool> {
+        Ok(false)
+    }
+}
+
 /// The clock and the random source. The random source must be
 /// cryptographically secure (`crypto.getRandomValues` in the shell).
 pub trait Env {
@@ -498,6 +516,8 @@ pub trait Ports {
     type Throttle: Throttle;
     /// The breach check.
     type Breach: BreachCheck;
+    /// The sign-up challenge.
+    type Captcha: Captcha;
     /// Clock and randomness.
     type Env: Env;
     /// The database.
@@ -510,6 +530,8 @@ pub trait Ports {
     fn throttle(&self) -> &Self::Throttle;
     /// The breach check.
     fn breach(&self) -> &Self::Breach;
+    /// The sign-up challenge.
+    fn captcha(&self) -> &Self::Captcha;
     /// Clock and randomness.
     fn env(&self) -> &Self::Env;
 }

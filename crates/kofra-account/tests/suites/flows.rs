@@ -18,6 +18,8 @@ const MINUTE: u64 = 60_000;
 
 struct Harness {
     acc: Accounts<TestPorts>,
+    /// Open sign-up: requests without an invite get a passing challenge.
+    open: bool,
 }
 
 struct Answer {
@@ -41,16 +43,47 @@ impl Answer {
     }
 }
 
+/// In open mode, a sign-up without an invite gets a fresh passing challenge
+/// token unless the test sets `turnstile` itself (`null` sends none). Other
+/// modes send the body as written.
+fn with_challenge(open: bool, path: &str, mut body: Value) -> Value {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if open
+        && path == "signup"
+        && let Some(map) = body.as_object_mut()
+        && map.get("invite").is_none_or(Value::is_null)
+    {
+        match map.get("turnstile") {
+            None => {
+                let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                map.insert("turnstile".to_owned(), json!(format!("pass-{n}")));
+            }
+            Some(Value::Null) => {
+                map.remove("turnstile");
+            }
+            Some(_) => {}
+        }
+    }
+    body
+}
+
 fn addr(local: &str) -> String {
     format!("{local}{}example.com", '@')
 }
 
 impl Harness {
     fn new(mode: SignupMode) -> Self {
+        Self::with_cap(mode, 1_000)
+    }
+
+    fn with_cap(mode: SignupMode, open_signup_daily_cap: u32) -> Self {
         let mut config = Config::new("https://console.example.com");
         config.signup = mode;
+        config.open_signup_daily_cap = open_signup_daily_cap;
         Self {
             acc: Accounts::new(TestPorts::new(T0), &[42; 32], config),
+            open: mode == SignupMode::Open,
         }
     }
 
@@ -96,6 +129,7 @@ impl Harness {
             path: format!("/account/v1/{path}"),
             headers,
             body: body
+                .map(|b| with_challenge(self.open, path, b))
                 .map(|b| serde_json::to_vec(&b).unwrap())
                 .unwrap_or_default(),
             from_console: console,
@@ -119,6 +153,7 @@ impl Harness {
             path: format!("/account/v1/{path}"),
             headers: vec![("Kofra-Client-IP".to_owned(), ip.to_owned())],
             body: body
+                .map(|b| with_challenge(self.open, path, b))
                 .map(|b| serde_json::to_vec(&b).unwrap())
                 .unwrap_or_default(),
             from_console: true,
@@ -339,6 +374,116 @@ fn invite_sign_up_needs_a_matching_unused_invite() {
 }
 
 #[test]
+fn open_sign_up_without_an_invite_needs_a_fresh_passed_challenge() {
+    let h = Harness::new(SignupMode::Open);
+    let body = |local: &str, turnstile: Value| {
+        Some(json!({"email": addr(local), "name": "Ada", "password": PW, "turnstile": turnstile}))
+    };
+    let none = h.call("POST", "signup", None, body("a", Value::Null));
+    assert_eq!((none.status, none.code()), (400, "captcha_failed"));
+    let failed = h.call("POST", "signup", None, body("a", json!("fail-1")));
+    assert_eq!((failed.status, failed.code()), (400, "captcha_failed"));
+    let long = h.call("POST", "signup", None, body("a", json!(format!("pass-{}", "x".repeat(2048)))));
+    assert_eq!(long.code(), "captcha_failed", "an oversized token is not passed on");
+    assert!(h.ports().mailer.last_to(&addr("a")).is_none(), "no account, no mail");
+    let ok = h.call("POST", "signup", None, body("a", json!("pass-open-1")));
+    assert_eq!(ok.status, 202);
+    // The check is asked with the client's address.
+    let seen = h.ports().captcha.seen.borrow().last().cloned().unwrap();
+    assert_eq!(seen, ("pass-open-1".to_owned(), Some("203.0.113.9".to_owned())));
+    let reused = h.call("POST", "signup", None, body("b", json!("pass-open-1")));
+    assert_eq!(reused.code(), "captcha_failed", "a token passes once");
+    // Even when the verifier passes a used token again, it admits one sign-up.
+    h.ports().captcha.replay.set(true);
+    let first = h.call("POST", "signup", None, body("c", json!("pass-open-2")));
+    assert_eq!(first.status, 202);
+    let again = h.call("POST", "signup", None, body("d", json!("pass-open-2")));
+    assert_eq!(again.code(), "captcha_failed", "a replayed token is claimed once");
+    // Also across a window boundary: one second before an hour starts and
+    // two seconds after.
+    let now = h.ports().env.now.get();
+    h.advance(60 * MINUTE - now % (60 * MINUTE) - 1_000);
+    let before = h.call("POST", "signup", None, body("e", json!("pass-edge")));
+    assert_eq!(before.status, 202);
+    h.advance(3_000);
+    let after = h.call("POST", "signup", None, body("f", json!("pass-edge")));
+    assert_eq!(after.code(), "captcha_failed", "the claim holds across the boundary");
+    // And across a half-hour boundary, where only the unshifted window holds it.
+    let now = h.ports().env.now.get();
+    let into = now % (60 * MINUTE);
+    h.advance((90 * MINUTE - 1_000 - into) % (60 * MINUTE));
+    let before = h.call("POST", "signup", None, body("g", json!("pass-half")));
+    assert_eq!(before.status, 202);
+    h.advance(3_000);
+    let after = h.call("POST", "signup", None, body("h", json!("pass-half")));
+    assert_eq!(after.code(), "captcha_failed", "the claim holds across the half hour");
+    h.ports().captcha.replay.set(false);
+    h.ports().captcha.fail.set(true);
+    let down = h.call("POST", "signup", None, body("b", json!("pass-open-3")));
+    assert_eq!(down.status, 503, "no check, no sign-up");
+}
+
+#[test]
+fn open_sign_up_checks_a_sent_invite_and_fixtures_still_need_one() {
+    let h = Harness::new(SignupMode::Open);
+    // A made-up invite never skips the challenge.
+    let bogus = h.call(
+        "POST",
+        "signup",
+        None,
+        Some(json!({"invite": "x".repeat(43), "email": addr("eve"), "name": "Eve", "password": PW})),
+    );
+    assert_eq!(bogus.code(), "invite_invalid");
+    // A real invite stands in for the challenge.
+    let email = addr("ada");
+    let inv = h.invite(&email);
+    let before = h.ports().captcha.seen.borrow().len();
+    let ok = h.call(
+        "POST",
+        "signup",
+        None,
+        Some(json!({"invite": inv, "email": email, "name": "Ada", "password": PW})),
+    );
+    assert_eq!(ok.status, 202);
+    assert_eq!(h.ports().captcha.seen.borrow().len(), before);
+    let fixture = format!("smoke-1{}{}", '@', kofra_account::email::FIXTURE_DOMAIN);
+    let marked = h.call(
+        "POST",
+        "signup",
+        None,
+        Some(json!({"email": fixture, "name": "Smoke", "password": PW, "turnstile": "pass-fixture"})),
+    );
+    assert_eq!(marked.code(), "invite_invalid");
+}
+
+#[test]
+fn open_sign_up_stops_at_the_daily_cap() {
+    let h = Harness::with_cap(SignupMode::Open, 2);
+    let signup = |local: &str| {
+        h.call(
+            "POST",
+            "signup",
+            None,
+            Some(json!({"email": addr(local), "name": "N", "password": PW})),
+        )
+    };
+    assert_eq!(signup("a").status, 202);
+    assert_eq!(signup("b").status, 202);
+    let third = signup("c");
+    assert_eq!((third.status, third.code()), (429, "rate_limited"));
+    h.advance(24 * 60 * MINUTE);
+    assert_eq!(signup("d").status, 202, "a new day, a new allowance");
+    let closed = Harness::with_cap(SignupMode::Open, 0);
+    let none = closed.call(
+        "POST",
+        "signup",
+        None,
+        Some(json!({"email": addr("a"), "name": "N", "password": PW})),
+    );
+    assert_eq!(none.code(), "rate_limited", "a cap of 0 opens nothing");
+}
+
+#[test]
 fn sign_up_does_not_reveal_existing_accounts() {
     let h = Harness::new(SignupMode::Open);
     let email = addr("ada");
@@ -429,27 +574,59 @@ fn verification_confirms_once_and_resolve_asks_for_a_workspace() {
 }
 
 #[test]
-fn unverified_users_are_held_at_verification() {
+fn open_sign_up_holds_unconfirmed_accounts_at_sign_in() {
     let h = Harness::new(SignupMode::Open);
-    let email = addr("ada");
+    // A known address (confirmed, its own password) and a new one.
+    let known = addr("known");
     h.call(
         "POST",
         "signup",
         None,
-        Some(json!({"email": email, "name": "Ada", "password": PW})),
+        Some(json!({"email": known, "name": "K", "password": PW})),
     );
+    let link = h.mailed_token(&known);
+    let v = h.call("POST", "email/verify", None, Some(json!({"token": link, "password": PW})));
+    assert!(v.status < 300, "{}", v.body);
+    let other = "another long password for a stranger";
+    for email in [known.clone(), addr("new")] {
+        let s = h.call(
+            "POST",
+            "signup",
+            None,
+            Some(json!({"email": email, "name": "Eve", "password": other})),
+        );
+        assert_eq!(s.status, 202);
+        // Signing in with the sign-up's password answers the same for both.
+        let l = h.call(
+            "POST",
+            "login/password",
+            None,
+            Some(json!({"email": email, "password": other})),
+        );
+        assert_eq!((l.status, l.code()), (401, "invalid_credentials"), "{email}");
+    }
+}
+
+#[test]
+fn unverified_users_are_held_at_verification() {
+    let h = Harness::new(SignupMode::Invite);
+    let email = addr("ada");
+    let invite = h.invite(&email);
+    h.call(
+        "POST",
+        "signup",
+        None,
+        Some(json!({"email": email, "name": "Ada", "password": PW, "invite": invite})),
+    );
+    // An unconfirmed account cannot sign in, in any mode, with the answer
+    // of a wrong password.
     let l = h.call(
         "POST",
         "login/password",
         None,
         Some(json!({"email": email, "password": PW})),
     );
-    assert_eq!(l.status, 200);
-    let s = l.token();
-    let r = h.call("POST", "session/resolve", Some(&s), None);
-    assert_eq!(r.body["needs"], "verify_email");
-    let w = h.call("POST", "workspaces", Some(&s), Some(json!({"name": "W"})));
-    assert_eq!(w.code(), "email_unverified");
+    assert_eq!((l.status, l.code()), (401, "invalid_credentials"));
     let resend = h.call("POST", "email/resend", None, Some(json!({"email": email})));
     assert_eq!(resend.status, 202);
 }
@@ -1080,16 +1257,17 @@ fn totp_off_voids_recovery_codes_and_other_sessions() {
 
 #[test]
 fn confirming_the_address_signs_nobody_in_and_ends_earlier_sessions() {
-    let h = Harness::new(SignupMode::Open);
+    let h = Harness::new(SignupMode::Invite);
     let email = addr("ada");
-    // Someone signs up with this address and signs in before confirming.
+    let invite = h.invite(&email);
+    // Someone signs up with this address; an unconfirmed account has no
+    // session (sign-in refuses it), so confirming ends nothing.
     h.call(
         "POST",
         "signup",
         None,
-        Some(json!({"email": email, "name": "Ada", "password": PW})),
+        Some(json!({"email": email, "name": "Ada", "password": PW, "invite": invite})),
     );
-    let early = h.login(&email);
     h.call("POST", "email/resend", None, Some(json!({"email": email})));
     let second_link = h.mailed_token(&email);
     let first_link = {
@@ -1107,10 +1285,8 @@ fn confirming_the_address_signs_nobody_in_and_ends_earlier_sessions() {
     );
     assert_eq!(v.body, json!({"state": "verified", "what": "address"}));
     assert!(v.body.get("session").is_none(), "a link is never a sign-in");
-    assert_eq!(
-        h.call("POST", "session/resolve", Some(&early), None).code(),
-        "session_invalid"
-    );
+    // Confirmed now: the password signs in.
+    h.login(&email);
     let other = h.call(
         "POST",
         "email/verify",

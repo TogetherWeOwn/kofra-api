@@ -15,8 +15,9 @@ use crate::{
         WorkspaceState,
     },
     ports::{
-        BreachCheck, CreatePrincipal, CreateTenant, DeletePasskey, Env, InsertPasskey, InsertUser,
-        Mail, Mailer, PortError, PortResult, Ports, Store, Tenancy, TenancyError, Throttle,
+        BreachCheck, Captcha, CreatePrincipal, CreateTenant, DeletePasskey, Env, InsertPasskey,
+        InsertUser, Mail, Mailer, PortError, PortResult, Ports, Store, Tenancy, TenancyError,
+        Throttle,
     },
 };
 
@@ -1047,6 +1048,31 @@ impl BreachCheck for MemoryBreach {
     }
 }
 
+/// A challenge for tests: a token passes when it starts with `pass-` and was
+/// not used before (a real token passes once).
+#[derive(Default)]
+pub struct MemoryCaptcha {
+    /// Every token asked about, with its client address.
+    pub seen: RefCell<Vec<(String, Option<String>)>>,
+    /// When set, the check fails (the service must then refuse).
+    pub fail: Cell<bool>,
+    /// When set, a used token passes again, as Turnstile's eventually
+    /// consistent replay check can let it.
+    pub replay: Cell<bool>,
+}
+
+impl Captcha for MemoryCaptcha {
+    async fn passed(&self, token: &str, ip: Option<&str>) -> PortResult<bool> {
+        if self.fail.get() {
+            return Err(PortError::Unavailable { retry_after: 1 });
+        }
+        let mut seen = self.seen.borrow_mut();
+        let fresh = self.replay.get() || !seen.iter().any(|(t, _)| t == token);
+        seen.push((token.to_owned(), ip.map(str::to_owned)));
+        Ok(fresh && token.starts_with("pass-"))
+    }
+}
+
 /// A settable clock and a deterministic random source.
 pub struct TestEnv {
     /// Now, Unix ms.
@@ -1096,6 +1122,8 @@ pub struct MemoryPorts {
     pub throttle: MemoryThrottle,
     /// Breach list.
     pub breach: MemoryBreach,
+    /// Sign-up challenge.
+    pub captcha: MemoryCaptcha,
     /// Clock and randomness.
     pub env: TestEnv,
 }
@@ -1109,6 +1137,7 @@ impl MemoryPorts {
             tenancy: StubTenancy::default(),
             throttle: MemoryThrottle::default(),
             breach: MemoryBreach::default(),
+            captcha: MemoryCaptcha::default(),
             env: TestEnv::new(now_ms),
         }
     }
@@ -1120,6 +1149,7 @@ impl Ports for MemoryPorts {
     type Tenancy = StubTenancy;
     type Throttle = MemoryThrottle;
     type Breach = MemoryBreach;
+    type Captcha = MemoryCaptcha;
     type Env = TestEnv;
 
     fn store(&self) -> &MemoryStore {
@@ -1136,6 +1166,9 @@ impl Ports for MemoryPorts {
     }
     fn breach(&self) -> &MemoryBreach {
         &self.breach
+    }
+    fn captcha(&self) -> &MemoryCaptcha {
+        &self.captcha
     }
     fn env(&self) -> &TestEnv {
         &self.env

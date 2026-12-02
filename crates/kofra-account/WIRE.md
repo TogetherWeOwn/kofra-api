@@ -30,6 +30,7 @@ ingress). Refused on the public host. JSON in, JSON out. Times are RFC 3339 UTC.
 | `passkey_invalid` | 401 | a passkey ceremony failed (any check); the person may try again |
 | `step_required` | 403 | the action needs a sign-in step in the last 10 minutes: send the user to `/confirm-identity` |
 | `signup_closed` | 403 | sign-up is closed |
+| `captcha_failed` | 400 | open sign-up without an invite: the Turnstile token is missing, used or not passed |
 | `invite_invalid` | 403 | the invite is unknown, used, expired or for another address |
 | `token_invalid` | 400 | an e-mail link token is unknown, used or expired |
 | `email_unverified` | 403 | the e-mail address must be confirmed first |
@@ -86,7 +87,7 @@ interface SecurityEvent { at: string; kind: string; user_agent: string; country:
 
 | Method and path | Session | Body | Answer |
 |---|---|---|---|
-| `POST /account/v1/signup` | none | `{ invite?: string, email, name, password, legal_version?: string }` | `202 { "state": "verify_email" }` whether or not the address had an account |
+| `POST /account/v1/signup` | none | `{ invite?: string, email, name, password, legal_version?: string, turnstile?: string }` (`turnstile`: the browser's Turnstile token for the `signup` action, required in open mode without an invite and used once, even when the sign-up then fails for another reason (a weak password, the daily cap), so a retry needs a new token; at most 2,048 characters. A fixture address always needs an operator smoke invite instead. In open mode without an invite: `400 captcha_failed` for a missing, used or failed token, `429 rate_limited` once the daily cap is reached, and `503 service_unavailable` with `Retry-After` while the check cannot run) | `202 { "state": "verify_email" }` whether or not the address had an account |
 | `POST /account/v1/email/resend` | none | `{ email }` | `202 {}` always |
 | `POST /account/v1/email/verify` | none | `{ token, password? }` (`password` is required for a sign-up link: the person who confirms must know the account's password) | `200 { "state": "verified", "what": "address" \| "email_changed" }`. A link never signs anyone in: after a sign-up link, send the person to sign in. The first confirmation ends every session of the account and voids the other confirmation links. A wrong or missing password answers `invalid_credentials` and leaves the link usable. |
 | `POST /account/v1/login/password` | none | `{ email, password }` | `200 SignInAnswer` |

@@ -27,6 +27,8 @@ pub enum Code {
     SignupClosed,
     /// The invite cannot be used.
     InviteInvalid,
+    /// The sign-up challenge (Turnstile) was missing or not passed.
+    CaptchaFailed,
     /// An e-mail link token cannot be used.
     TokenInvalid,
     /// The e-mail address is not confirmed yet.
@@ -60,6 +62,7 @@ impl Code {
             Self::StepRequired => "step_required",
             Self::SignupClosed => "signup_closed",
             Self::InviteInvalid => "invite_invalid",
+            Self::CaptchaFailed => "captcha_failed",
             Self::TokenInvalid => "token_invalid",
             Self::EmailUnverified => "email_unverified",
             Self::AlreadyEnabled => "already_enabled",
@@ -74,7 +77,7 @@ impl Code {
     /// The HTTP status.
     pub fn status(self) -> u16 {
         match self {
-            Self::InvalidRequest | Self::TokenInvalid => 400,
+            Self::InvalidRequest | Self::TokenInvalid | Self::CaptchaFailed => 400,
             Self::InvalidCredentials
             | Self::CodeInvalid
             | Self::SessionInvalid
@@ -106,6 +109,7 @@ impl Code {
             Self::StepRequired => "Confirm it's you",
             Self::SignupClosed => "Sign-up is closed",
             Self::InviteInvalid => "Invite cannot be used",
+            Self::CaptchaFailed => "Sign-up check not passed",
             Self::TokenInvalid => "Link has expired or was used",
             Self::EmailUnverified => "Email address not confirmed",
             Self::AlreadyEnabled => "Already set up",

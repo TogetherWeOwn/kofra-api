@@ -27,7 +27,7 @@ use crate::{
     },
     password,
     ports::{
-        BreachCheck, CreateTenant, Env, InsertUser, Mail, Mailer, Ports, Store, Tenancy,
+        BreachCheck, Captcha, CreateTenant, Env, InsertUser, Mail, Mailer, Ports, Store, Tenancy,
         TenancyError, Throttle,
     },
     recovery, totp,
@@ -36,6 +36,8 @@ use crate::{
 const MINUTE: u64 = 60_000;
 const HOUR: u64 = 60 * MINUTE;
 const DAY: u64 = 24 * HOUR;
+/// The longest sign-up challenge token passed on (Turnstile's are shorter).
+const MAX_CAPTCHA_TOKEN: usize = 2048;
 
 /// Absolute life of a signed-in session.
 pub const SESSION_ABSOLUTE_MS: u64 = 30 * DAY;
@@ -86,6 +88,9 @@ pub struct Config {
     pub signup_plan: String,
     /// Where a new tenant's data lives.
     pub jurisdiction: String,
+    /// In [`SignupMode::Open`], how many sign-ups without an invite are
+    /// accepted per day across the whole service. `0` accepts none.
+    pub open_signup_daily_cap: u32,
 }
 
 impl Config {
@@ -102,8 +107,26 @@ impl Config {
             max_owned_workspaces: 2,
             signup_plan: "free".to_owned(),
             jurisdiction: "us".to_owned(),
+            open_signup_daily_cap: 0,
         }
     }
+}
+
+/// A sign-up form, as `POST /signup` receives it.
+#[derive(Debug, Clone, Copy)]
+pub struct Signup<'a> {
+    /// The invite token, if any.
+    pub invite: Option<&'a str>,
+    /// The address as typed.
+    pub email: &'a str,
+    /// The name as typed.
+    pub name: &'a str,
+    /// The new password.
+    pub password: &'a str,
+    /// The legal documents' version accepted (`YYYY-MM-DD`), if any.
+    pub legal_version: Option<&'a str>,
+    /// The browser's sign-up challenge token (Turnstile), if any.
+    pub captcha: Option<&'a str>,
 }
 
 /// Facts about the browser request, passed by the console. Used for
@@ -646,15 +669,15 @@ impl<P: Ports> Accounts<P> {
     // ----- sign-up and e-mail -------------------------------------------
 
     /// `POST /signup`.
-    pub async fn signup(
-        &self,
-        invite: Option<&str>,
-        email_in: &str,
-        name: &str,
-        pw: &str,
-        legal_version: Option<&str>,
-        client: &Client,
-    ) -> Result<()> {
+    pub async fn signup(&self, form: &Signup<'_>, client: &Client) -> Result<()> {
+        let Signup {
+            invite,
+            email: email_in,
+            name,
+            password: pw,
+            legal_version,
+            captcha,
+        } = *form;
         if self.config.signup == SignupMode::Closed {
             return Err(Code::SignupClosed.into());
         }
@@ -673,9 +696,10 @@ impl<P: Ports> Accounts<P> {
         let now = self.now();
         // A release smoke fixture's address (its test mark) needs an invite
         // for that address in every sign-up mode: only the operator mints
-        // them, so no one else can create a marked account.
+        // them, so no one else can create a marked account. In open mode an
+        // invite that is sent is checked too, never just ignored.
         let fixture = email::is_fixture(&email.key);
-        let needs_invite = self.config.signup == SignupMode::Invite || fixture;
+        let needs_invite = self.config.signup == SignupMode::Invite || fixture || invite.is_some();
         let invite_hash = match (needs_invite, invite) {
             (true, None) => return Err(Code::InviteInvalid.into()),
             (true, Some(t)) => {
@@ -699,17 +723,63 @@ impl<P: Ports> Accounts<P> {
             }
             _ => None,
         };
+        if self.config.signup == SignupMode::Open && invite_hash.is_none() {
+            // Open sign-up without an invite: the browser's Turnstile
+            // challenge must pass, and a daily cap bounds what a farm of
+            // solved challenges can open. Both fail closed.
+            let token = captcha
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && t.len() <= MAX_CAPTCHA_TOKEN)
+                .ok_or(Code::CaptchaFailed)?;
+            if !self
+                .ports
+                .captcha()
+                .passed(token, client.ip.as_deref())
+                .await?
+            {
+                return Err(Code::CaptchaFailed.into());
+            }
+            // Turnstile's own single-use check converges eventually: a token
+            // is claimed here, once, before it can admit a sign-up. Two fixed
+            // windows half an hour apart: two uses within a token's lifetime
+            // (5 minutes) always fall in the same window of one of them.
+            let claim = codec::b64url(&crypto::sha256(token.as_bytes()));
+            let now = self.now();
+            for (n, offset) in [(0, 0), (1, 30 * MINUTE)] {
+                let taken = self
+                    .ports
+                    .throttle()
+                    .hit(
+                        &format!("signup:captcha:{n}:{claim}"),
+                        1,
+                        HOUR,
+                        now + offset,
+                    )
+                    .await?;
+                if taken.is_some() {
+                    return Err(Code::CaptchaFailed.into());
+                }
+            }
+        }
         self.check_new_password(pw, &email.key, &name).await?;
+        if self.config.signup == SignupMode::Open && invite_hash.is_none() {
+            // Charged only for a sign-up that can go through, and before the
+            // address lookup, so new and known addresses meet the same gate.
+            self.limit("signup:open:day", self.config.open_signup_daily_cap, DAY)
+                .await?;
+        }
+        // Counted for every address, so a known and a new one do the same
+        // writes; only a known one's mail uses the answer.
+        let mail_allowed = self
+            .within(&format!("signup:mail:{}", email.key), 3, HOUR)
+            .await?;
         if let Some(existing) = store.user_by_email(&email.key).await? {
             // The same work as a new account (Argon2, two writes), so that
             // timing does not tell.
             let _ = self.hash_password(pw)?;
             store.equalise().await?;
             store.equalise().await?;
-            if self
-                .within(&format!("signup:mail:{}", email.key), 3, HOUR)
-                .await?
-            {
+            if mail_allowed {
                 let url = format!("{}/sign-in", self.config.console_origin);
                 self.send(mail::already_registered(
                     &existing.email,
@@ -887,11 +957,23 @@ impl<P: Ports> Accounts<P> {
             None => None,
         };
         let Some(user) = user else {
-            // Same work as for a known address.
+            // Same work as for a known address: the hash, and one write in
+            // place of its failed sign-in event.
             let _ = password::verify(pw, password::DUMMY_HASH);
+            self.ports.store().equalise().await?;
             return Err(invalid_credentials());
         };
         if !password::verify(pw, &user.password_hash) {
+            self.event(&user.id, EventKind::SignInFailed, client)
+                .await?;
+            return Err(invalid_credentials());
+        }
+        // Anyone could have created this account for an address they do not
+        // own (open sign-up, then perhaps a switch back to invites): until the
+        // address is confirmed it cannot sign in, in any mode, with the answer
+        // of a wrong password, so a sign-in after a sign-up never tells
+        // whether the address already had an account.
+        if user.email_verified_at.is_none() {
             self.event(&user.id, EventKind::SignInFailed, client)
                 .await?;
             return Err(invalid_credentials());

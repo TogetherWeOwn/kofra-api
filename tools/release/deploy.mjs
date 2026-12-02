@@ -4,6 +4,7 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseScope } from '../../workers/kofra-api/cost-telemetry/analytics.mjs';
 import { billingConfig, billingMigrations, migrationName, selfServeConfig } from './billing.mjs';
+import { consoleHasOpenSignup, signupConfig } from './signup.mjs';
 
 class ReleaseError extends Error {}
 
@@ -138,6 +139,14 @@ async function main() {
 	} catch (error) {
 		throw new ReleaseError(error.message);
 	}
+	let turnstile;
+	try {
+		turnstile = signupConfig(process.env, { selfServe });
+	} catch (error) {
+		throw new ReleaseError(error.message);
+	}
+	if (turnstile && !consoleHasOpenSignup(resolve('release-bundle/console')))
+		throw new ReleaseError('SIGNUP_MODE=open requires a console bundle with the open sign-up form');
 	const apiSecrets = {
 		...billing.secrets,
 		ACCOUNT_SECRET_KEY: setting('ACCOUNT_SECRET_KEY', hexKey),
@@ -217,10 +226,11 @@ async function main() {
 			TOKEN_CANARY_ENABLED: canary ? 'true' : 'false',
 			CONSOLE_ORIGIN: consoleOrigin,
 			S3_ENDPOINT: endpoint,
-			SIGNUP_MODE: 'invite',
+			SIGNUP_MODE: turnstile ? 'open' : 'invite',
+			...(turnstile && { SIGNUP_DAILY_CAP: turnstile.dailyCap }),
 			BREACH_CHECK: 'on',
 			MAIL_MODE: 'send',
-			MAIL_OTHERS: production ? 'log' : 'outbox',
+			MAIL_OTHERS: turnstile && production ? 'send' : production ? 'log' : 'outbox',
 			MAIL_FROM: from,
 			STORAGE_PLANE: services.length ? 'mgmt' : 'stub',
 			SELF_SERVE_ENABLED: selfServe ? 'true' : 'false',
@@ -269,6 +279,7 @@ async function main() {
 		vars: {
 			CONSOLE_DATA: 'live',
 			SELF_SERVE: selfServe ? 'on' : 'off',
+			TURNSTILE_SITE_KEY: turnstile ? turnstile.siteKey : '',
 			BILLING: 'off',
 			STRIPE_PRICE_ID: '',
 			STRIPE_PORTAL_CUSTOMER: '',
@@ -507,6 +518,7 @@ async function main() {
 		// Always written: Wrangler keeps an existing secret that a deploy omits,
 		// so an unset hash must overwrite the old one to turn the interface off.
 		OPERATOR_TOKEN_SHA256: operatorTokenHash || 'off',
+		...(turnstile && { TURNSTILE_SECRET: turnstile.secret }),
 		...(canary && { TOKEN_CANARY_CONFIG: JSON.stringify(canary) })
 	};
 	deploy(
