@@ -12,6 +12,7 @@ mod notices;
 mod policy;
 mod sessions;
 mod stripe;
+pub(crate) mod teardown;
 mod usage;
 mod webhook;
 
@@ -65,7 +66,7 @@ const PORTAL: &str = "/billing/v1/portal";
 const CANCEL: &str = "/billing/v1/cancel";
 const WITHDRAW: &str = "/billing/v1/withdraw";
 const WEBHOOK: &str = "/billing/v1/webhook";
-const FIRST_PUT: &str = "/billing/v1/first-put";
+pub(super) const FIRST_PUT: &str = "/billing/v1/first-put";
 pub(super) const STAGING_WEBHOOK: &str = "/webhooks/stripe";
 
 pub(super) fn routed(path: &str) -> bool {
@@ -282,7 +283,8 @@ pub(super) async fn handle(
         use kofra_store::operator::Fixture;
         match kofra_store::operator::fixture_kind(&**db, &workspace).await {
             Ok(Fixture::None) => {}
-            Ok(Fixture::Journey) if stripe_config(env).is_ok_and(|stripe| !stripe.live) => {}
+            Ok(Fixture::Journey)
+                if self_serve(env) && stripe_config(env).is_ok_and(|stripe| !stripe.live) => {}
             Ok(Fixture::Smoke | Fixture::Journey) => return problem("account_read_only", None),
             Err(_) => return problem("service_unavailable", Some(5)),
         }
@@ -455,17 +457,18 @@ async fn first_put(
     if usage.object_count == 0 {
         return Ok(json!({ "stored": false }));
     }
-    if let Some(row) = &account
-        && row.opt_text("subscription_id")?.is_some()
-    {
+    if account.is_some() {
+        // Only a verified payment counts: the mark and the plan come from the
+        // one conditional update that wins.
         let marked = db::run(
             db,
             "UPDATE billing_accounts SET first_put_at = ?2
-             WHERE workspace_id = ?1 AND first_put_at IS NULL AND subscription_id IS NOT NULL",
+             WHERE workspace_id = ?1 AND first_put_at IS NULL AND payment_verified = 1
+             RETURNING plan",
             vec![workspace.into(), now().into()],
         )
         .await?;
-        if marked.changes == 1 {
+        if let Some(row) = marked.rows.first() {
             crate::funnel::count(
                 env,
                 crate::funnel::Step::FirstPut,

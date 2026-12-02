@@ -582,22 +582,20 @@ test('the operator token hash is uploaded as a secret and checked', (t) => {
 	}
 });
 
-test('the self-serve flag turns on the price list and onboarding together', (t) => {
-	const { result, api, console } = release(t, 'staging', [], { SELF_SERVE_ENABLED: 'true' });
-	assert.equal(result.status, 0, result.stderr);
-	assert.equal(api.vars.SELF_SERVE_ENABLED, 'true');
-	assert.equal(console.vars.SELF_SERVE, 'on');
-	// Sign-up is its own setting: the flag never opens it.
-	assert.equal(api.vars.SIGNUP_MODE, 'invite');
-	assert.deepEqual(api.analytics_engine_datasets.at(-1), {
-		binding: 'FUNNEL',
-		dataset: 'kofra_funnel_staging'
-	});
+test('the self-serve flag needs billing and is checked', (t) => {
+	// Billing is off in this release: there is nothing to sell, so it is refused.
+	const refused = release(t, 'staging', [], { SELF_SERVE_ENABLED: 'true' });
+	assert.equal(refused.result.status, 1);
+	assert.match(refused.result.stderr, /SELF_SERVE_ENABLED requires billing/);
 	for (const bad of ['on', 'TRUE', '1']) {
-		const refused = release(t, 'staging', [], { SELF_SERVE_ENABLED: bad });
-		assert.equal(refused.result.status, 1);
-		assert.match(refused.result.stderr, /Invalid setting SELF_SERVE_ENABLED/);
+		const invalid = release(t, 'staging', [], { SELF_SERVE_ENABLED: bad });
+		assert.equal(invalid.result.status, 1);
+		assert.match(invalid.result.stderr, /Invalid setting SELF_SERVE_ENABLED/);
 	}
+	const off = release(t, 'staging', [], { SELF_SERVE_ENABLED: 'false' });
+	assert.equal(off.result.status, 0, off.result.stderr);
+	assert.equal(off.api.vars.SELF_SERVE_ENABLED, 'false');
+	assert.equal(off.console.vars.SELF_SERVE, 'off');
 });
 
 test('sign-up release binds the site and reports whether the acceptance schema exists', (t) => {

@@ -16,6 +16,11 @@ impl Stripe {
         self.call(path, None, None).await
     }
 
+    /// `DELETE`: used only to end a journey fixture's test-mode subscription.
+    pub(super) async fn delete<T: DeserializeOwned>(&self, path: &str) -> BillingResult<T> {
+        self.send(Method::Delete, path, None, None).await
+    }
+
     pub(super) async fn post<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -31,6 +36,21 @@ impl Stripe {
         fields: Option<&[(&str, &str)]>,
         idempotency: Option<&str>,
     ) -> BillingResult<T> {
+        let method = if fields.is_some() {
+            Method::Post
+        } else {
+            Method::Get
+        };
+        self.send(method, path, fields, idempotency).await
+    }
+
+    async fn send<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        fields: Option<&[(&str, &str)]>,
+        idempotency: Option<&str>,
+    ) -> BillingResult<T> {
         let headers = Headers::new();
         headers.set("Authorization", &format!("Bearer {}", self.key))?;
         headers.set("Stripe-Version", "2026-11-18.endive")?;
@@ -38,13 +58,13 @@ impl Stripe {
             headers.set("Idempotency-Key", key)?;
         }
         let mut init = RequestInit::new();
-        init.with_redirect(RequestRedirect::Manual);
+        init.with_redirect(RequestRedirect::Manual)
+            .with_method(method);
         if let Some(fields) = fields {
             headers.set("Content-Type", "application/x-www-form-urlencoded")?;
             let mut form = Url::parse("https://example.com").map_err(|_| Fault::Unavailable)?;
             form.query_pairs_mut().extend_pairs(fields.iter().copied());
-            init.with_method(Method::Post)
-                .with_body(Some(form.query().unwrap_or("").into()));
+            init.with_body(Some(form.query().unwrap_or("").into()));
         }
         init.with_headers(headers);
         let url = format!("https://api.stripe.com/v1{path}");

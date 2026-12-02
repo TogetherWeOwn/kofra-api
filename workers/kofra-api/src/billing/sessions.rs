@@ -309,6 +309,8 @@ async fn checkout_locked(
         )?;
         if session.status == "open" && row.text("plan")? == plan.id {
             require_consent(lease.db, &row.text("attempt_id")?, selection).await?;
+            // A session whose create answer was lost is counted here.
+            count_checkout(lease, env, &session.id, &plan.id).await;
             return checkout_link(session);
         }
         if session.status != "expired" {
@@ -425,15 +427,20 @@ async fn checkout_locked(
     )
     .await?;
     session.check(stripe, &customer, lease.workspace, &attempt)?;
-    // Stripe answers a retried create with the session it already made.
-    let new_session = row.opt_text("checkout_id")?.as_deref() != Some(session.id.as_str());
     lease
         .update("checkout_id = ?4", vec![(&session.id).into()])
         .await?;
-    if new_session {
-        crate::funnel::count(env, crate::funnel::Step::CheckoutStart, Some(&plan_id));
-    }
+    count_checkout(lease, env, &session.id, &plan_id).await;
     checkout_link(session)
+}
+
+/// Counts the funnel's `checkout_start` for `session` once (a fenced mark),
+/// whether the session was just created or recovered. A failed mark loses
+/// the count, never the checkout.
+async fn count_checkout(lease: &db::Lease<'_, impl Db>, env: &Env, session: &str, plan: &str) {
+    if lease.mark_checkout_counted(session).await.unwrap_or(false) {
+        crate::funnel::count(env, crate::funnel::Step::CheckoutStart, Some(plan));
+    }
 }
 
 #[derive(Deserialize)]

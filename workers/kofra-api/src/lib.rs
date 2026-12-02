@@ -34,6 +34,7 @@ pub mod d1;
 pub mod env;
 mod fixture_erase;
 mod funnel;
+mod journey_teardown;
 pub mod mail;
 mod operator;
 pub mod route;
@@ -119,7 +120,11 @@ impl kofra_api_core::ports::Ports for ApiPorts {
         use kofra_store::operator::Fixture;
         match kofra_store::operator::fixture_kind(&*self.db, workspace).await {
             Ok(Fixture::None) => {}
-            Ok(Fixture::Journey) if self.billing.is_some() => {}
+            Ok(Fixture::Journey)
+                if self
+                    .billing
+                    .as_ref()
+                    .is_some_and(|(_, env)| billing::self_serve(env)) => {}
             Ok(Fixture::Smoke | Fixture::Journey) => {
                 return Err(Problem::new("account_read_only")
                     .detail("A release smoke fixture cannot issue upload keys."));
@@ -461,7 +466,11 @@ async fn answer(
                 && !env
                     .var("KOFRA_ENV")
                     .is_ok_and(|v| v.to_string() == "staging")));
-    let plans_closed = target == Target::Plans && !billing::self_serve(&env);
+    // Both self-serve routes are dark while the flag is off, before any
+    // configuration or body read.
+    let plans_closed = (target == Target::Plans
+        || (target == Target::Billing && path == billing::FIRST_PUT))
+        && !billing::self_serve(&env);
     if target == Target::NotFound || billing_closed || plans_closed {
         return problem("not_found", None);
     }
@@ -544,6 +553,12 @@ async fn answer(
             Some(result) => result,
             None => problem("service_unavailable", Some(5)),
         },
+        Target::Operator if p.path == journey_teardown::PATH => {
+            match with_deadline(journey_teardown::handle(&env, &db, &p.method, &p.body)).await {
+                Some(result) => result,
+                None => problem("service_unavailable", Some(5)),
+            }
+        }
         Target::Operator if p.path == fixture_erase::PATH => {
             // The real storage plane only: the stub would list a fixture's
             // tenant as empty.
@@ -575,10 +590,23 @@ async fn answer(
                 response.headers_mut().set("Allow", "GET")?;
                 return Ok(response);
             }
-            match with_deadline(billing::plans(&env, &db)).await {
-                Some(result) => result,
-                None => problem("service_unavailable", Some(5)),
+            // One answer per colo for its `max-age`: the public list costs no
+            // database read per request. Cache errors only skip the cache.
+            let cache = worker::Cache::default();
+            let key = format!("https://{}{}", route::PLANS_CACHE_HOST, route::PLANS);
+            if let Ok(Some(hit)) = cache.get(key.as_str(), false).await {
+                return Ok(hit);
             }
+            let mut response = match with_deadline(billing::plans(&env, &db)).await {
+                Some(result) => result?,
+                None => return problem("service_unavailable", Some(5)),
+            };
+            if response.status_code() == 200
+                && let Ok(copy) = response.cloned()
+            {
+                let _ = cache.put(key.as_str(), copy).await;
+            }
+            Ok(response)
         }
         Target::Operator => match with_deadline(operator::handle(&db, &s, p)).await {
             Some(result) => result,

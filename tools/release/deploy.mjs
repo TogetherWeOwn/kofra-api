@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseScope } from '../../workers/kofra-api/cost-telemetry/analytics.mjs';
-import { billingConfig, billingMigrations, migrationName } from './billing.mjs';
+import { billingConfig, billingMigrations, migrationName, selfServeConfig } from './billing.mjs';
 
 class ReleaseError extends Error {}
 
@@ -79,9 +79,6 @@ async function main() {
 	const observabilityEnabled =
 		setting('WORKERS_OBSERVABILITY_ENABLED', /^(?:true|false)?$/) === 'true';
 	const observabilityOff = { enabled: false, redact_query_string: true };
-	// The self-serve purchase path: the public price list, the console's
-	// onboarding page and the first-upload check. Sign-up stays as configured.
-	const selfServe = setting('SELF_SERVE_ENABLED', /^(?:true|false)?$/) === 'true';
 	if (telemetrySchemaOnly && (!production || telemetryEnabled))
 		throw new ReleaseError('The telemetry schema release requires production with telemetry off');
 
@@ -130,6 +127,14 @@ async function main() {
 	let billing;
 	try {
 		billing = billingConfig(target, process.env);
+	} catch (error) {
+		throw new ReleaseError(error.message);
+	}
+	// The self-serve purchase path: the public price list, the console's
+	// onboarding page and the first-upload check. Sign-up stays as configured.
+	let selfServe;
+	try {
+		selfServe = selfServeConfig(process.env, billing);
 	} catch (error) {
 		throw new ReleaseError(error.message);
 	}

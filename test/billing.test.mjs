@@ -9,6 +9,7 @@ import {
 	billingConfig,
 	billingMigrations,
 	legalConfig,
+	selfServeConfig,
 	sellerSettings,
 	migrationName
 } from '../tools/release/billing.mjs';
@@ -142,20 +143,99 @@ test('pending billing schema applies after the release schema and isolates billi
 	assert.equal(db.prepare('SELECT count(*) AS n FROM billing_webhook_events').get().n, 1);
 });
 
+test('self-serve is off by default and needs billing on', () => {
+	assert.equal(selfServeConfig({}, { enabled: false }), false);
+	assert.equal(selfServeConfig({ SELF_SERVE_ENABLED: 'false' }, { enabled: true }), false);
+	assert.equal(selfServeConfig({ SELF_SERVE_ENABLED: 'true' }, { enabled: true }), true);
+	assert.throws(
+		() => selfServeConfig({ SELF_SERVE_ENABLED: 'true' }, { enabled: false }),
+		/requires billing/
+	);
+	assert.throws(() => selfServeConfig({ SELF_SERVE_ENABLED: 'yes' }, { enabled: true }), /Invalid/);
+});
+
 test('a paid workspace is marked with its first upload once', () => {
 	const db = database();
 	db.exec(readFileSync('migrations/pending/0010_funnel_first_put.sql', 'utf8'));
 	// The statement in src/billing/mod.rs (`first_put`).
 	const mark = db.prepare(`UPDATE billing_accounts SET first_put_at = ?2
-		WHERE workspace_id = ?1 AND first_put_at IS NULL AND subscription_id IS NOT NULL`);
-	assert.equal(mark.run('ws_one', 10).changes, 0, 'not paid: nothing to count');
-	db.exec(
-		"UPDATE billing_accounts SET subscription_id = 'sub_fixture' WHERE workspace_id = 'ws_one'"
-	);
-	assert.equal(mark.run('ws_one', 11).changes, 1);
-	assert.equal(mark.run('ws_one', 12).changes, 0, 'counted once');
+		WHERE workspace_id = ?1 AND first_put_at IS NULL AND payment_verified = 1 RETURNING plan`);
+	const marks = (at) => mark.all('ws_one', at).length;
+	assert.equal(marks(10), 0, 'not paid: nothing to count');
+	db.exec("UPDATE billing_accounts SET subscription_id = 'sub_one' WHERE workspace_id = 'ws_one'");
+	assert.equal(marks(10), 0, 'linked but unpaid: nothing to count');
+	db.exec("UPDATE billing_accounts SET payment_verified = 1 WHERE workspace_id = 'ws_one'");
+	assert.equal(marks(11), 1);
+	assert.equal(marks(12), 0, 'counted once');
 	const row = db.prepare("SELECT first_put_at FROM billing_accounts WHERE workspace_id = 'ws_one'");
 	assert.equal(row.get().first_put_at, 11);
+	// The paid mark (src/billing/db.rs, here without its lease fence): once per
+	// subscription, and only when it is active with a verified payment.
+	const paid = db.prepare(`UPDATE billing_accounts SET funnel_paid_for = subscription_id
+		WHERE workspace_id = 'ws_one' AND status = 'active' AND payment_verified = 1
+		  AND subscription_id IS NOT NULL AND funnel_paid_for IS NOT subscription_id`);
+	assert.equal(paid.run().changes, 0, 'not active yet');
+	db.exec("UPDATE billing_accounts SET status = 'active' WHERE workspace_id = 'ws_one'");
+	assert.equal(paid.run().changes, 1);
+	assert.equal(paid.run().changes, 0, 'counted once');
+	db.exec("UPDATE billing_accounts SET subscription_id = 'sub_two' WHERE workspace_id = 'ws_one'");
+	assert.equal(paid.run().changes, 1, 'a new subscription counts again');
+	// The checkout mark: once per session.
+	const checkout = db.prepare(`UPDATE billing_accounts SET funnel_checkout_for = ?1
+		WHERE workspace_id = 'ws_one' AND funnel_checkout_for IS NOT ?1`);
+	assert.equal(checkout.run('cs_test_a').changes, 1);
+	assert.equal(checkout.run('cs_test_a').changes, 0, 'a recovered session counts once');
+	assert.equal(checkout.run('cs_test_b').changes, 1);
+});
+
+test('journey teardown deletes only a journey-only workspace billing records', () => {
+	const db = database();
+	db.exec(readFileSync('migrations/pending/0010_funnel_first_put.sql', 'utf8'));
+	const at = (local) => `${local}${'@'}fixtures.kofra.invalid`;
+	db.exec(`
+		INSERT INTO account_users (id, email, email_key, name, password_hash, email_verified_at, epoch, created_at, updated_at)
+		VALUES ('usr_j', '${at('journey-1')}', '${at('journey-1')}', 'J', 'x', 1, 0, 1, 1),
+		       ('usr_s', '${at('smoke-1')}', '${at('smoke-1')}', 'S', 'x', 1, 0, 1, 1);
+		INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
+		VALUES ('ws_one', 'usr_j', 'owner', 'active', 1), ('ws_two', 'usr_j', 'owner', 'active', 1),
+		       ('ws_two', 'usr_s', 'viewer', 'active', 1);
+		INSERT INTO billing_accounts (workspace_id, customer_id) VALUES ('ws_two', 'cus_two');
+	`);
+	for (const ws of ['ws_one', 'ws_two'])
+		db.exec(`
+			INSERT INTO billing_checkout_consent VALUES ('att_${ws}', '${ws}', 'usr_j', 'storage', 'r', '{}', 0, 'other', 1);
+			INSERT INTO billing_storage_daily VALUES ('${ws}', 86400, 1);
+			INSERT INTO billing_lifecycle_jobs (workspace_id, subscription_id, kind, due_at) VALUES ('${ws}', 'sub_x', 'notice', 1);
+			INSERT INTO billing_usage_periods (workspace_id, start_at, end_at, customer_id, subscription_id, plan, plan_snapshot, download_meter_id)
+			VALUES ('${ws}', 0, 86400, 'cus', 'sub_x', 'storage', '{}', 'mtr');
+			INSERT INTO billing_meter_reports VALUES ('mr_${ws}', '${ws}', 0, 'download', 'e', 1, 1, 'cus');
+			INSERT INTO billing_meter_delivery VALUES ('mr_${ws}', 1, 1, NULL);
+		`);
+	// The statements of src/billing/journey-teardown.sql, split as teardown.rs splits them.
+	const deletes = readFileSync('workers/kofra-api/src/billing/journey-teardown.sql', 'utf8')
+		.split(';\n')
+		.map((part) =>
+			part
+				.split('\n')
+				.filter((line) => !line.startsWith('--'))
+				.join('\n')
+		)
+		.filter((sql) => sql.trim());
+	assert.equal(deletes.length, 8);
+	const pattern = 'journey-_%@fixtures.kofra.invalid';
+	const left = (ws) =>
+		db
+			.prepare(
+				`SELECT (SELECT count(*) FROM billing_accounts WHERE workspace_id = ?1)
+				 + (SELECT count(*) FROM billing_checkout_consent WHERE workspace_id = ?1)
+				 + (SELECT count(*) FROM billing_meter_reports WHERE workspace_id = ?1) AS n`
+			)
+			.get(ws).n;
+	for (const ws of ['ws_one', 'ws_two'])
+		for (const sql of deletes) db.prepare(sql).run(ws, pattern);
+	assert.equal(left('ws_one'), 0, 'journey-only workspace: every record deleted');
+	assert.equal(left('ws_two'), 3, 'a smoke member keeps the records');
+	assert.equal(db.prepare('SELECT count(*) AS n FROM billing_meter_delivery').get().n, 1);
 });
 
 test('the 51st Founders purchase waits until an active subscription ends', () => {

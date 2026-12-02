@@ -6,7 +6,8 @@
 //! applies, and nothing else: no workspace, user, address, IP, session or
 //! amount. The dataset holds no personal data, so a daily count is all it
 //! can answer. Without the binding a count is a no-op, and a failed write is
-//! dropped: a count is never worth failing the request it describes.
+//! dropped: a count is never worth failing the request it describes. Nothing
+//! is counted while `SELF_SERVE_ENABLED` is off.
 
 use worker::{AnalyticsEngineDataPointBuilder, Env};
 
@@ -52,6 +53,10 @@ fn plan_blob(plan: Option<&str>) -> &str {
 
 /// Counts one `step` (for `plan`, when it has one).
 pub fn count(env: &Env, step: Step, plan: Option<&str>) {
+    // Counted only while the self-serve path is on.
+    if crate::billing_variable(env, "SELF_SERVE_ENABLED").as_deref() != Some("true") {
+        return;
+    }
     let Ok(dataset) = env.analytics_engine(BINDING) else {
         return;
     };

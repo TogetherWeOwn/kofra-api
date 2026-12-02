@@ -147,4 +147,17 @@ fn a_workspace_is_marked_by_any_fixture_member() {
         &[Value::from(T0)],
     );
     assert_eq!(kind("ws_journey"), operator::Fixture::Smoke);
+    // A bare prefix is not a journey fixture (as in `email::is_journey`).
+    user("usr_bare", &at("journey-", FIXTURE_DOMAIN));
+    workspace("ws_bare", "usr_bare");
+    assert_eq!(kind("ws_bare"), operator::Fixture::Smoke);
+    // A real member next to a journey fixture: the stricter mark.
+    user("usr_journey_2", &at("journey-2", FIXTURE_DOMAIN));
+    workspace("ws_mixed", "usr_real");
+    db.exec(
+        "INSERT INTO api_members (workspace_id, user_id, role, status, created_at) \
+         VALUES ('ws_mixed', 'usr_journey_2', 'viewer', 'active', ?1)",
+        &[Value::from(T0)],
+    );
+    assert_eq!(kind("ws_mixed"), operator::Fixture::Smoke);
 }

@@ -72,6 +72,31 @@ impl<'a, D: Db> Lease<'a, D> {
         }
     }
 
+    /// Marks `session` as counted for the funnel's `checkout_start`: true only
+    /// the first time, so a retried or recovered session counts once.
+    pub async fn mark_checkout_counted(&self, session: &str) -> BillingResult<bool> {
+        self.fenced(
+            "UPDATE billing_accounts SET funnel_checkout_for = ?4
+             WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3
+               AND funnel_checkout_for IS NOT ?4",
+            vec![session.into()],
+        )
+        .await
+    }
+
+    /// Marks the current subscription as counted for the funnel's `paid`: true
+    /// only the first time it is active with a verified payment.
+    pub async fn mark_paid_counted(&self) -> BillingResult<bool> {
+        self.fenced(
+            "UPDATE billing_accounts SET funnel_paid_for = subscription_id
+             WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3
+               AND status = 'active' AND payment_verified = 1
+               AND subscription_id IS NOT NULL AND funnel_paid_for IS NOT subscription_id",
+            vec![],
+        )
+        .await
+    }
+
     pub async fn reserve_checkout(&self, args: Vec<Value>) -> BillingResult<bool> {
         self.fenced(include_str!("reserve-checkout.sql"), args)
             .await
