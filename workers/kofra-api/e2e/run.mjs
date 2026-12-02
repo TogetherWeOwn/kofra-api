@@ -318,7 +318,7 @@ test(
 );
 
 test(
-	'an operator smoke invite signs up one verified, mail-less, zero-quota fixture',
+	'an operator smoke invite signs up one verified, mail-less, read-only fixture',
 	{ skip: !OPERATOR_ON || !OPERATOR_TOKEN },
 	async (t) => {
 		const email = fixtureAt('smoke');
@@ -491,6 +491,10 @@ test(
 				assert.deepEqual(r.json.workspaces, [me.workspaces[0].id]);
 				assert.equal(r.json.storage.buckets, 0);
 				assert.equal(r.json.storage.keys_left, 0);
+				if (!EXTERNAL) {
+					assert.equal(r.json.storage.tenants_retained, 0);
+					assert.deepEqual(r.json.storage.smoke_tenants, { before: 1, after: 0 });
+				}
 				const counts = Object.fromEntries(r.json.tables.map((x) => [x.table, x]));
 				for (const table of [
 					'account_users',

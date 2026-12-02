@@ -790,7 +790,11 @@ struct Held {
 /// Lists every tenant before anything is changed. Reads only.
 /// Without a storage plane (`None`), only a fixture without tenants is
 /// listed, as holding nothing.
-async fn held<S: Storage>(storage: Option<&S>, f: &Fixture) -> Result<Held, Option<Refused>> {
+async fn held<S: Storage>(
+    storage: Option<&S>,
+    f: &Fixture,
+    erased: &std::collections::BTreeSet<&str>,
+) -> Result<Held, Option<Refused>> {
     let mut out = Held {
         buckets: 0,
         keys: Vec::new(),
@@ -802,7 +806,7 @@ async fn held<S: Storage>(storage: Option<&S>, f: &Fixture) -> Result<Held, Opti
             Err(None)
         };
     };
-    for (ws, tenant) in tenants(f) {
+    for (ws, tenant) in tenants(f).filter(|(workspace, _)| !erased.contains(workspace)) {
         out.buckets += storage
             .buckets(tenant, None, 1)
             .await
@@ -1017,7 +1021,30 @@ pub async fn run<D: Db, S: Storage, E: Env>(
         Err(DbError::Constraint(_)) => return refuse(Some(user), not_erasable).await,
         Err(_) => return unavailable(),
     }
-    let found = match held(storage, &f).await {
+    // Isolated smoke tenants have no storage credentials. Erase them by
+    // workspace reference first, including if provisioning lost its reply.
+    // Repeating after an ambiguous error cannot get stuck listing a tenant
+    // that the previous erase already removed.
+    let mut tenants_retained = tenants(&f).count();
+    let mut tenants_before = None;
+    let mut erased = std::collections::BTreeSet::new();
+    if let Some(storage) = storage {
+        for workspace in &f.workspaces {
+            match storage
+                .erase_smoke_tenant(&workspace.id, workspace.tenant_id.as_deref())
+                .await
+            {
+                Ok(Some(before @ 0..=1)) => {
+                    *tenants_before.get_or_insert(0_u64) += u64::from(before);
+                    tenants_retained -= usize::from(workspace.tenant_id.is_some());
+                    erased.insert(workspace.id.as_str());
+                }
+                Ok(None) => {}
+                _ => return unavailable(),
+            }
+        }
+    }
+    let found = match held(storage, &f, &erased).await {
         Ok(h) if h.buckets > 0 => {
             return refuse(Some(user), Refused(409, "fixture_storage_not_empty")).await;
         }
@@ -1047,6 +1074,9 @@ pub async fn run<D: Db, S: Storage, E: Env>(
     };
     let mut keys_revoked = 0;
     for (ws, key) in pending.iter().take(REVOKES_PER_REQUEST) {
+        if erased.contains(ws.as_str()) {
+            return unavailable();
+        }
         let Some(tenant) = tenants(&f).find(|(w, _)| w == ws).map(|(_, t)| t) else {
             continue;
         };
@@ -1060,7 +1090,7 @@ pub async fn run<D: Db, S: Storage, E: Env>(
     }
     // Nothing may be left before the rows go: after the drain, with every
     // workspace closed, storage can no longer change.
-    let left = match held(storage, &f).await {
+    let left = match held(storage, &f, &erased).await {
         Ok(h) => h,
         Err(_) => return unavailable(),
     };
@@ -1099,11 +1129,14 @@ pub async fn run<D: Db, S: Storage, E: Env>(
             "keys_revoked": keys_revoked,
             "keys_left": 0,
             "buckets": 0,
-            "tenants_retained": tenants(&f).count(),
+            "tenants_retained": tenants_retained,
         },
         "tables": table_counts(&before, Some(&after)),
         "complete": complete,
     });
+    if let Some(before) = tenants_before {
+        body["storage"]["smoke_tenants"] = serde_json::json!({ "before": before, "after": 0 });
+    }
     if complete {
         return Reply { status: 200, body };
     }

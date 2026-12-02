@@ -56,7 +56,10 @@ impl Request {
                     && template.split_once("{t}").is_some_and(|(prefix, suffix)| {
                         path.strip_prefix(prefix)
                             .and_then(|tail| tail.strip_suffix(suffix))
-                            .is_some_and(mgmt_types::ids::valid_tenant_id)
+                            .is_some_and(|id| {
+                                mgmt_types::ids::valid_tenant_id(id)
+                                    || mgmt_types::ids::valid_smoke_tenant_id(id)
+                            })
                     })
             })
     }

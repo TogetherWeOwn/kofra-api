@@ -168,6 +168,14 @@ impl Storage for StoragePlane {
         plane!(self, p => p.tenant_reach(tenant).await)
     }
 
+    async fn erase_smoke_tenant(
+        &self,
+        workspace: &str,
+        tenant: Option<&str>,
+    ) -> Result<Option<u8>, StorageError> {
+        plane!(self, p => p.erase_smoke_tenant(workspace, tenant).await)
+    }
+
     async fn delete_tenant(&self, acting: Acting<'_>) -> Result<t::Deletion, StorageError> {
         plane!(self, p => p.delete_tenant(acting).await)
     }
@@ -498,6 +506,7 @@ mod tests {
         let req = CreateTenant {
             external_ref: "ws_x".into(),
             idempotency_key: "ws_x".into(),
+            smoke_fixture: false,
             plan: "free".into(),
             jurisdiction: "us".into(),
         };

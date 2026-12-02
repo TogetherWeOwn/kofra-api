@@ -11,6 +11,9 @@ on:
       staging_run:
         description: Successful staging run to promote to production
         type: string
+      smoke_recover:
+        description: Earlier run ID and attempt for fixture cleanup (run-id:attempt)
+        type: string
       telemetry_schema:
         description: Apply only the reviewed production cost telemetry migration
         type: boolean
@@ -155,6 +158,7 @@ jobs:
           package-manager-cache: false
       - run: pnpm install --frozen-lockfile
       - name: Check signed-in smoke configuration
+        if: vars.CONSOLE_SMOKE_EPHEMERAL != 'true'
         env:
           CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
           CONSOLE_SMOKE_REQUIRED: ${{ vars.CONSOLE_SMOKE_REQUIRED }}
@@ -164,6 +168,19 @@ jobs:
           CONSOLE_SMOKE_ACCESS_ID: ${{ secrets.CONSOLE_SMOKE_ACCESS_ID }}
           CONSOLE_SMOKE_ACCESS_SECRET: ${{ secrets.CONSOLE_SMOKE_ACCESS_SECRET }}
         run: node tools/release/usage-smoke.mjs --check-config
+      - name: Check ephemeral smoke configuration
+        if: vars.CONSOLE_SMOKE_EPHEMERAL == 'true' && inputs.telemetry_schema == false && inputs.signup_legal_schema == false && inputs.audit_retention_schema == false
+        env:
+          PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
+          CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
+          CONSOLE_SMOKE_PAGES_FILE: release-bundle/console-smoke-pages.json
+          CONSOLE_SMOKE_ACCESS_ID: ${{ secrets.CONSOLE_SMOKE_ACCESS_ID }}
+          CONSOLE_SMOKE_ACCESS_SECRET: ${{ secrets.CONSOLE_SMOKE_ACCESS_SECRET }}
+          CONSOLE_SMOKE_OPERATOR_TOKEN: ${{ secrets.CONSOLE_SMOKE_OPERATOR_TOKEN }}
+          CONSOLE_SMOKE_RECOVER_RUN: ${{ inputs.smoke_recover }}
+          OPERATOR_TOKEN_SHA256: ${{ secrets.OPERATOR_TOKEN_SHA256 }}
+          STORAGE_SERVICE: ${{ secrets.STORAGE_SERVICE }}
+        run: node tools/release/fixture-smoke.mjs --check-config
       - name: Apply the database schema and deploy
         env:
           TARGET: ${{ inputs.target }}
@@ -182,7 +199,7 @@ jobs:
           TOKEN_CANARY_CONFIG: ${{ secrets.TOKEN_CANARY_CONFIG }}
           CONSOLE_SMOKE_WORKSPACE: ${{ secrets.CONSOLE_SMOKE_WORKSPACE }}
           OPERATOR_TOKEN_SHA256: ${{ secrets.OPERATOR_TOKEN_SHA256 }}
-          CONSOLE_SMOKE_REQUIRED: ${{ vars.CONSOLE_SMOKE_REQUIRED }}
+          CONSOLE_SMOKE_REQUIRED: ${{ vars.CONSOLE_SMOKE_EPHEMERAL != 'true' && vars.CONSOLE_SMOKE_REQUIRED || '' }}
           D1_DATABASE_NAME: ${{ secrets.D1_DATABASE_NAME }}
           D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
           S3_ENDPOINT: ${{ vars.S3_ENDPOINT }}
@@ -257,6 +274,7 @@ jobs:
           console.log('The staging console redirects unsigned requests to Access.');
           JS
       - name: Check signed-in console pages
+        if: vars.CONSOLE_SMOKE_EPHEMERAL != 'true'
         env:
           CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
           CONSOLE_SMOKE_REQUIRED: ${{ vars.CONSOLE_SMOKE_REQUIRED }}
@@ -266,3 +284,22 @@ jobs:
           CONSOLE_SMOKE_ACCESS_ID: ${{ secrets.CONSOLE_SMOKE_ACCESS_ID }}
           CONSOLE_SMOKE_ACCESS_SECRET: ${{ secrets.CONSOLE_SMOKE_ACCESS_SECRET }}
         run: node tools/release/usage-smoke.mjs
+      - name: Check signed-in console and public API
+        id: fixture_smoke
+        if: vars.CONSOLE_SMOKE_EPHEMERAL == 'true' && inputs.telemetry_schema == false && inputs.signup_legal_schema == false && inputs.audit_retention_schema == false
+        env:
+          PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
+          CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
+          CONSOLE_SMOKE_PAGES_FILE: release-bundle/console-smoke-pages.json
+          CONSOLE_SMOKE_ACCESS_ID: ${{ secrets.CONSOLE_SMOKE_ACCESS_ID }}
+          CONSOLE_SMOKE_ACCESS_SECRET: ${{ secrets.CONSOLE_SMOKE_ACCESS_SECRET }}
+          CONSOLE_SMOKE_OPERATOR_TOKEN: ${{ secrets.CONSOLE_SMOKE_OPERATOR_TOKEN }}
+          CONSOLE_SMOKE_RECOVER_RUN: ${{ inputs.smoke_recover }}
+        run: node tools/release/fixture-smoke.mjs --run
+      - name: Erase release smoke fixture
+        if: always() && (steps.fixture_smoke.outcome == 'success' || steps.fixture_smoke.outcome == 'failure' || steps.fixture_smoke.outcome == 'cancelled')
+        env:
+          PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
+          CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
+          CONSOLE_SMOKE_OPERATOR_TOKEN: ${{ secrets.CONSOLE_SMOKE_OPERATOR_TOKEN }}
+        run: node tools/release/fixture-smoke.mjs --erase

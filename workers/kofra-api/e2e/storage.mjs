@@ -3,6 +3,14 @@
 import { fixtureTokens } from './tests/storage-tokens.mjs';
 
 const tenants = new Map();
+const smokeRef = /^smoke-ws_[0-9abcdefghjkmnpqrstvwxyz]{26}$/;
+const smokeLimits = {
+	storage_bytes: 1,
+	upload_24h_bytes: 0,
+	download_allowance_bytes: 0,
+	active_keys: 0
+};
+let nextTenant = 0n;
 const firstTenant = 0x1a2b3c4d5e6f7a8bn;
 const bucketId = 'b_00aa11bb22cc33dd';
 let nextKey = 1;
@@ -19,37 +27,53 @@ export default {
 			return missing();
 		}
 		const opening = method === 'POST' && url.pathname === '/v1/tenants';
+		const erasing = method === 'POST' && url.pathname === '/v1/smoke-tenants/erase';
 		const creatingKey =
 			method === 'POST' && /^\/v1\/tenants\/t_[0-9a-f]{16}\/keys$/.test(url.pathname);
 		const keyBody = creatingKey ? await request.json() : null;
-		const confirmed = opening || keyBody?.grants?.some((grant) => grant.access === 'rw');
+		const confirmed = opening || erasing || keyBody?.grants?.some((grant) => grant.access === 'rw');
 		const expected = confirmed ? fixtureTokens.confirmed : fixtureTokens.standard;
 		if (headers.get('Authorization') !== `Bearer ${expected}`) {
 			return refusal(403, 'insufficient_scope');
 		}
+		if (erasing) {
+			const body = await request.json();
+			if (!smokeRef.test(body.external_ref) || headers.get('Idempotency-Key') !== body.external_ref)
+				return refusal(400, 'bad_request');
+			const id = `t_smoke_${body.external_ref.slice('smoke-ws_'.length)}`;
+			return json({ before: Number(tenants.delete(id)), after: 0 });
+		}
 		if (opening) {
 			const body = await request.json();
+			const smoke = smokeRef.test(body.external_ref);
+			const fieldsValid = smoke
+				? Object.keys(body).join() === 'external_ref,limits' &&
+					JSON.stringify(body.limits) === JSON.stringify(smokeLimits)
+				: Object.keys(body).join() === 'external_ref' && /^ws_[a-z0-9]+$/.test(body.external_ref);
 			if (
-				Object.keys(body).join() !== 'external_ref' ||
-				!/^ws_[a-z0-9]+$/.test(body.external_ref) ||
+				!fieldsValid ||
 				headers.get('Idempotency-Key') !== body.external_ref ||
 				headers.has('Kofra-Acting-Owner-Ref')
 			)
 				return refusal(400, 'bad_request');
 			const existing = [...tenants.values()].find((t) => t.ref === body.external_ref);
 			if (existing) return json(existing.wire);
-			const id = `t_${(firstTenant + BigInt(tenants.size)).toString(16)}`;
+			const id = smoke
+				? `t_smoke_${body.external_ref.slice('smoke-ws_'.length)}`
+				: `t_${(firstTenant + nextTenant++).toString(16)}`;
 			const wire = {
 				id,
 				state: 'active',
-				access: 'full',
+				access: smoke ? 'read_only' : 'full',
 				created_at_ms: 1763800000000,
-				limits: {
-					storage_bytes: 10737418240,
-					upload_24h_bytes: null,
-					download_allowance_bytes: null,
-					active_keys: 20
-				},
+				limits: smoke
+					? smokeLimits
+					: {
+							storage_bytes: 10737418240,
+							upload_24h_bytes: null,
+							download_allowance_bytes: null,
+							active_keys: 20
+						},
 				suspension: null,
 				deletion: null
 			};
@@ -57,10 +81,15 @@ export default {
 			return json(wire, 201);
 		}
 
-		const match = /^\/v1\/tenants\/(t_[0-9a-f]{16})(\/.*)?$/.exec(url.pathname);
+		const match =
+			/^\/v1\/tenants\/(t_(?:[0-9a-f]{16}|smoke_[0-9abcdefghjkmnpqrstvwxyz]{26}))(\/.*)?$/.exec(
+				url.pathname
+			);
 		if (!match) return missing();
 		const tenant = tenants.get(match[1]);
 		if (!tenant) return refusal(404, 'tenant_not_found');
+		if (tenant.wire.access === 'read_only' && method !== 'GET')
+			return refusal(409, 'tenant_read_only');
 		const route = match[2] ?? '';
 		if (method === 'GET' && !route) return json(tenant.wire);
 		if (method === 'GET' && route === '/buckets') {

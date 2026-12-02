@@ -1530,11 +1530,24 @@ impl<P: Ports> Accounts<P> {
         {
             return Ok(Provisioned::Pending);
         }
+        let owners = store.owners(workspace_id).await?;
+        if owners.is_empty() {
+            return Ok(Provisioned::Pending);
+        }
+        let mut smoke_fixture = false;
+        for owner in owners {
+            let Some(user) = store.user(&owner).await? else {
+                return Ok(Provisioned::Pending);
+            };
+            smoke_fixture |= email::is_fixture(&user.email_key);
+        }
+
         let tenancy = self.ports.tenancy();
         let tenant_id = match tenancy
             .create_tenant(&CreateTenant {
                 external_ref: workspace_id.to_owned(),
                 idempotency_key: workspace_id.to_owned(),
+                smoke_fixture,
                 plan: self.config.signup_plan.clone(),
                 jurisdiction: self.config.jurisdiction.clone(),
             })

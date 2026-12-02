@@ -49,7 +49,16 @@ unknown request fields refused.
 
 ## Signed-in release checks
 
-Use a new, empty workspace with an active synthetic Owner and no storage keys or billing account.
+Set `CONSOLE_SMOKE_EPHEMERAL=true` in the protected release environment once its storage
+management service supports smoke tenants. Set its dedicated console Access service token
+and `CONSOLE_SMOKE_OPERATOR_TOKEN` to the bearer that matches `OPERATOR_TOKEN_SHA256`.
+The release mints a test invite, signs up through the console, creates a read-only workspace,
+loads the signed-in pages, and verifies a scoped API token before and after revocation.
+Cleanup runs even when a check fails and verifies the account and storage counts. To retry
+an interrupted cleanup, pass the previous Actions run ID and attempt as `smoke_recover`
+on the next release for the same environment, with the same operator token.
+
+For a release using the standing fixture configuration, use a new, empty workspace with an active synthetic Owner and no storage keys or billing account.
 Set `CONSOLE_SMOKE_WORKSPACE` to its ID in the protected release environment's secrets. The API
 refuses new or widened upload keys for that workspace, keeping its storage at zero bytes while the
 console still reads real storage. Keep this setting enabled for the lifetime of the fixture.

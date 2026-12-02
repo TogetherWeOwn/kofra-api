@@ -428,6 +428,8 @@ pub struct CreateTenant {
     pub external_ref: String,
     /// The same workspace ID, so a retry returns the same tenant.
     pub idempotency_key: String,
+    /// The workspace belongs to an operator-invited smoke account.
+    pub smoke_fixture: bool,
     /// The plan whose limits apply (the free allowance at sign-up).
     pub plan: String,
     /// Where the data lives.
