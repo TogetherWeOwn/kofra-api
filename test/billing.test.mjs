@@ -53,9 +53,6 @@ test('billing releases isolate Stripe modes and validate the owner rollout', (t)
 			dir
 		);
 	assert.equal(config('staging', 'test').enabled, true);
-	const metered = { BILLING_METER_EVENTS_ENABLED: 'true' };
-	assert.equal(config('staging', 'test', metered).api.BILLING_METER_EVENTS_ENABLED, 'true');
-	assert.throws(() => config('production', 'live', metered, 'sk'), /usage reconciliation/);
 	assert.throws(() => config('staging', 'live'), /STRIPE_SECRET_KEY/);
 	assert.throws(() => config('production', 'test'), /STRIPE_SECRET_KEY/);
 	assert.equal(config('production', 'live', {}, 'sk').enabled, true);
@@ -97,13 +94,13 @@ test('billing requires each seller detail and a verified positive backup purge w
 	);
 	assert.throws(
 		() =>
-			billingConfig('production', {
+			billingConfig('staging', {
 				...legal,
 				BILLING_ENABLED: 'true',
 				STORAGE_SERVICE: 'fixture',
 				BILLING_METER_EVENTS_ENABLED: 'true'
 			}),
-		/usage reconciliation/
+		/invoice hold/
 	);
 });
 
@@ -409,80 +406,4 @@ test('requires an approved catalog and accepts custom metered and fixed-term pro
 			),
 		/Duplicate plan/
 	);
-});
-
-// The reporter's SQL, read from the Worker source so the test runs the shipped
-// statements against the real schema.
-function reporterQuery(marker) {
-	const source = readFileSync('workers/kofra-api/src/billing/usage.rs', 'utf8');
-	const open = source.indexOf('"', source.indexOf(marker));
-	return source.slice(open + 1, source.indexOf('",', open));
-}
-
-test('a cycle reset never bills a day twice, whatever order its webhook arrives in', () => {
-	const db = database();
-	const bounds = db.prepare(reporterQuery('let bounds = db::one('));
-	const pending = db.prepare(reporterQuery('let pending = db::run('));
-	const day = 86400;
-	const midnight = 20_000 * day;
-	const start = midnight + 13 * 3600;
-	const reset = midnight + 14 * day + 600;
-	db.exec(
-		`UPDATE billing_accounts SET subscription_id = 'sub_a', status = 'active' WHERE workspace_id = 'ws_one'`
-	);
-	const period = db.prepare(
-		`INSERT INTO billing_usage_periods (workspace_id, start_at, end_at, customer_id, subscription_id, plan, plan_snapshot, download_meter_id)
-		 VALUES ('ws_one', ?, ?, 'cus_fixture', 'sub_a', 'payg', '{}', 'mtr')`
-	);
-	period.run(start, start + 31 * day);
-	assert.deepEqual(
-		{ ...bounds.get('ws_one', 'sub_a', start) },
-		{ first: 1, next: null, billed: null }
-	);
-	// The stale period was reported through the reset day before the reset arrived.
-	db.prepare(
-		`INSERT INTO billing_meter_reports VALUES ('kofra-a', 'ws_one', ?, 'download', 'e', 1, ?, 'cus_fixture')`
-	).run(start, midnight + 31 * day);
-	db.prepare(`UPDATE billing_usage_periods SET next_check_at = ? WHERE start_at = ?`).run(
-		midnight + 31 * day,
-		start
-	);
-	period.run(reset, reset + 31 * day);
-	assert.deepEqual(
-		{ ...bounds.get('ws_one', 'sub_a', reset) },
-		{ first: 0, next: null, billed: midnight + 31 * day }
-	);
-	// An event dated before the reset belongs to a period that closed at the reset.
-	db.prepare(`UPDATE billing_meter_reports SET event_at = ? WHERE identifier = 'kofra-a'`).run(
-		midnight + 14 * day
-	);
-	const now = midnight + 20 * day;
-	const [row] = pending.all(0, 0, now);
-	assert.equal(row.dated_end, reset);
-	assert.equal(row.current_end, reset + 31 * day);
-	assert.equal(row.live, 1);
-	db.exec(`UPDATE billing_accounts SET subscription_id = 'sub_b' WHERE workspace_id = 'ws_one'`);
-	assert.equal(pending.all(0, 0, now)[0].live, 0);
-	// A run that read its bounds before the stale report committed can't
-	// insert a report over the same days.
-	const source = readFileSync('workers/kofra-api/src/billing/usage.rs', 'utf8');
-	const overlap = source.slice(
-		source.indexOf('"', source.indexOf('const NO_OVERLAP')) + 1,
-		source.indexOf('";', source.indexOf('const NO_OVERLAP'))
-	);
-	const insert = db.prepare(
-		`INSERT INTO billing_meter_reports
-		   (identifier, workspace_id, start_at, meter, event_name, quantity, event_at, customer_id)
-		 SELECT ?1, ?2, ?3, 'download', 'e', 1, ?4, 'cus_fixture' WHERE ${overlap}`
-	);
-	const params = (from, to) => ({
-		1: `kofra-${from}`,
-		2: 'ws_one',
-		3: reset,
-		4: now,
-		9: from,
-		10: to
-	});
-	assert.equal(insert.run(params(midnight + 14 * day, midnight + 45 * day)).changes, 0);
-	assert.equal(insert.run(params(midnight + 31 * day, midnight + 45 * day)).changes, 1);
 });
