@@ -64,26 +64,44 @@ fn full_days(start: i64, end: i64) -> Option<usize> {
     usize::try_from(duration / DAY).ok()
 }
 
-/// The UTC days a Stripe billing period `[start, end)` is billed for, and the
-/// meter event time, once those days have ended at `time`.
+/// The UTC days a Stripe billing period `[start, end)` is billed for, once
+/// they have all ended at `time`.
 ///
 /// Stripe starts a period at the Checkout instant, so it rarely falls on
-/// midnight. A period is billed for the days from the one it starts in up to
-/// the one it ends in, excluded: consecutive periods share their boundary, so
-/// each day is billed once. The report runs once the last of those days has
-/// ended, normally before the period itself ends.
+/// midnight. A renewal period is billed for the days from the one it starts in
+/// up to the one it ends in, excluded: consecutive periods share their
+/// boundary, so each day is billed once. A subscription's `first` period starts
+/// at the next midnight instead, so the part of the Checkout day before the
+/// subscription is never billed and needs no snapshot. The report runs once the
+/// last day has ended, normally before the period itself ends.
 ///
 /// Stripe computes a renewal invoice's metered lines when it creates the
-/// invoice and ignores events dated in a period that has already ended. The
-/// event therefore carries the report time: a timely report is billed on the
-/// period's own invoice and a late one on the next, never dropped.
-fn report_window(start: i64, end: i64, time: i64) -> Option<((i64, i64), i64)> {
-    let days = (start - start.rem_euclid(DAY), end - end.rem_euclid(DAY));
+/// invoice and ignores events dated in a period that has already ended, so
+/// [`deliver`] dates each attempt when it sends it: a timely report is billed
+/// on the period's own invoice and a late one on the next, never dropped.
+///
+/// A period that a later one overlaps, after a billing cycle reset or an
+/// immediate cancellation and a new subscription, stops at the day the `next`
+/// period starts in, so no day is billed twice.
+fn report_window(
+    start: i64,
+    end: i64,
+    first: bool,
+    next: Option<i64>,
+    time: i64,
+) -> Option<(i64, i64)> {
+    let floor = |at: i64| at - at.rem_euclid(DAY);
+    let from = if first && floor(start) != start {
+        floor(start) + DAY
+    } else {
+        floor(start)
+    };
+    let days = (from, next.map_or(floor(end), |next| floor(end.min(next))));
     if start >= end || days.1 > time {
         return None;
     }
     full_days(days.0, days.1)?;
-    Some((days, time))
+    Some(days)
 }
 
 async fn traffic(storage: &StoragePlane, tenant: &str, start: i64, end: i64) -> Option<Traffic> {
@@ -283,7 +301,9 @@ pub(super) async fn report(
         .await?;
     }
     let pending = db::run(db,
-        "SELECT r.* FROM billing_meter_reports AS r LEFT JOIN billing_meter_delivery AS d ON r.identifier = d.identifier
+        "SELECT r.*, p.end_at AS period_end FROM billing_meter_reports AS r
+         JOIN billing_usage_periods AS p ON p.workspace_id = r.workspace_id AND p.start_at = r.start_at
+         LEFT JOIN billing_meter_delivery AS d ON r.identifier = d.identifier
          WHERE r.event_at > ?1 AND d.accepted_at IS NULL
            AND (d.first_attempt_at IS NULL OR d.first_attempt_at > ?2)
          ORDER BY coalesce(d.last_attempt_at, 0), r.event_at, r.identifier LIMIT 8",
@@ -348,7 +368,30 @@ async fn enqueue(
     let end = row.i64("end_at")?;
     let workspace = row.text("workspace_id")?;
     let customer = row.text("customer_id")?;
-    let Some((days, event_at)) = report_window(start, end, now()) else {
+    let first = db::run(
+        db,
+        "SELECT 1 FROM billing_usage_periods
+         WHERE workspace_id = ?1 AND subscription_id = ?2 AND end_at = ?3 LIMIT 1",
+        vec![
+            (&workspace).into(),
+            row.text("subscription_id")?.into(),
+            start.into(),
+        ],
+    )
+    .await?
+    .rows
+    .is_empty();
+    let next = db::one(
+        db,
+        "SELECT min(start_at) AS next FROM billing_usage_periods WHERE workspace_id = ?1 AND start_at > ?2",
+        vec![(&workspace).into(), start.into()],
+    )
+    .await?
+    .ok_or(Fault::Unavailable)?
+    .opt_u64("next")?
+    .and_then(|next| i64::try_from(next).ok());
+    let time = now();
+    let Some(days) = report_window(start, end, first, next, time) else {
         return Ok(());
     };
     let Some(traffic) = traffic(storage, &row.text("tenant_id")?, days.0, days.1).await else {
@@ -379,7 +422,7 @@ async fn enqueue(
              ON CONFLICT(workspace_id, start_at, meter) DO NOTHING",
             vec![format!("kofra-{workspace}-{start}-{meter}").into(), (&workspace).into(), start.into(),
               meter.into(), event.into(), i64::try_from(quantity).map_err(|_| Fault::Unavailable)?.into(),
-              event_at.into(), (&customer).into()],
+              time.into(), (&customer).into()],
         ))
     }).collect::<BillingResult<Vec<_>>>()?;
     db.batch(&statements).await?;
@@ -405,7 +448,21 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
     {
         return Ok(());
     }
-    let timestamp = row.i64("event_at")?.to_string();
+    // A retry keeps its time, and so its idempotent replay, while the period it
+    // was dated in is open. After that Stripe would accept the event without
+    // billing it, so the retry is dated now and billed on the next invoice. If
+    // the earlier attempt did arrive, Stripe refuses the repeated identifier.
+    let mut event_at = row.i64("event_at")?;
+    if event_at < row.i64("period_end")? && time >= row.i64("period_end")? {
+        event_at = time;
+        db::run(
+            db,
+            "UPDATE billing_meter_reports SET event_at = ?2 WHERE identifier = ?1",
+            vec![(&identifier).into(), event_at.into()],
+        )
+        .await?;
+    }
+    let timestamp = event_at.to_string();
     let quantity = row.i64("quantity")?.to_string();
     let event = row.text("event_name")?;
     let customer = row.text("customer_id")?;
@@ -419,7 +476,7 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
                 ("payload[stripe_customer_id]", &customer),
                 ("payload[value]", &quantity),
             ],
-            Some(&identifier),
+            Some(&format!("{identifier}-{timestamp}")),
         )
         .await?;
     if answer["identifier"] != identifier || answer["livemode"] != stripe.live {
@@ -476,30 +533,56 @@ mod tests {
         let start = midnight + 13 * 3600 + 37 * 60;
         let end = start + 31 * DAY;
         let last = midnight + 31 * DAY;
-        assert_eq!(report_window(start, end, last - 1), None);
+        // The first period skips the Checkout day; a renewal includes its first day.
+        assert_eq!(report_window(start, end, true, None, last - 1), None);
         assert_eq!(
-            report_window(start, end, last + 60),
-            Some(((midnight, last), last + 60))
+            report_window(start, end, true, None, last),
+            Some((midnight + DAY, last))
         );
-        // A late report is dated now and billed on the next invoice.
         assert_eq!(
-            report_window(start, end, end + DAY),
-            Some(((midnight, last), end + DAY))
+            report_window(start, end, false, None, end + DAY),
+            Some((midnight, last))
         );
         // The next period starts on the day this one left out.
-        let next = report_window(end, end + 30 * DAY, end + 31 * DAY).unwrap();
-        assert_eq!(next.0, (last, last + 30 * DAY));
-        // An aligned period reports as soon as it ends.
         assert_eq!(
-            report_window(midnight, last, last),
-            Some(((midnight, last), last))
+            report_window(end, end + 30 * DAY, false, None, end + 31 * DAY),
+            Some((last, last + 30 * DAY))
         );
+        // An aligned period reports as soon as it ends, first or not.
+        for first in [true, false] {
+            assert_eq!(
+                report_window(midnight, last, first, None, last),
+                Some((midnight, last))
+            );
+        }
         // Less than one full day, or more than 31, is never reported.
-        assert_eq!(report_window(start, start + 3600, start + DAY), None);
         assert_eq!(
-            report_window(start, start + 32 * DAY, start + 40 * DAY),
+            report_window(start, start + DAY, true, None, start + 2 * DAY),
             None
         );
-        assert_eq!(report_window(end, start, end + DAY), None);
+        assert_eq!(
+            report_window(start, start + 3600, false, None, start + DAY),
+            None
+        );
+        assert_eq!(
+            report_window(start, start + 32 * DAY, false, None, start + 40 * DAY),
+            None
+        );
+        assert_eq!(report_window(end, start, false, None, end + DAY), None);
+        // A billing cycle reset on day 14 cuts the stale period at that day.
+        let reset = midnight + 14 * DAY + 600;
+        assert_eq!(
+            report_window(start, end, false, Some(reset), end),
+            Some((midnight, midnight + 14 * DAY))
+        );
+        assert_eq!(
+            report_window(reset, reset + 31 * DAY, true, None, reset + 31 * DAY),
+            Some((midnight + 15 * DAY, midnight + 45 * DAY))
+        );
+        // A normal renewal leaves the days unchanged.
+        assert_eq!(
+            report_window(start, end, false, Some(end), end),
+            Some((midnight, last))
+        );
     }
 }
