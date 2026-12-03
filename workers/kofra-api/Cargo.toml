@@ -27,7 +27,7 @@ sha2 = "0.10"
 worker = { version = "=0.8.7", features = ["d1"] }
 
 [dev-dependencies]
-pollster = "0.4"
+pollster = "1.0"
 
 [lints]
 workspace = true
