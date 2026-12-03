@@ -53,6 +53,9 @@ test('billing releases isolate Stripe modes and validate the owner rollout', (t)
 			dir
 		);
 	assert.equal(config('staging', 'test').enabled, true);
+	const metered = { BILLING_METER_EVENTS_ENABLED: 'true' };
+	assert.equal(config('staging', 'test', metered).api.BILLING_METER_EVENTS_ENABLED, 'true');
+	assert.throws(() => config('production', 'live', metered, 'sk'), /usage reconciliation/);
 	assert.throws(() => config('staging', 'live'), /STRIPE_SECRET_KEY/);
 	assert.throws(() => config('production', 'test'), /STRIPE_SECRET_KEY/);
 	assert.equal(config('production', 'live', {}, 'sk').enabled, true);
@@ -94,13 +97,13 @@ test('billing requires each seller detail and a verified positive backup purge w
 	);
 	assert.throws(
 		() =>
-			billingConfig('staging', {
+			billingConfig('production', {
 				...legal,
 				BILLING_ENABLED: 'true',
 				STORAGE_SERVICE: 'fixture',
 				BILLING_METER_EVENTS_ENABLED: 'true'
 			}),
-		/invoice hold/
+		/usage reconciliation/
 	);
 });
 

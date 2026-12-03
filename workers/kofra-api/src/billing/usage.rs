@@ -1,5 +1,5 @@
-//! Local usage estimates and sandbox meter delivery. A report requires one
-//! stored-byte snapshot and one final traffic row for every full UTC day.
+//! Local usage estimates and meter delivery. A report requires one stored-byte
+//! snapshot and one final traffic row for every UTC day its period covers.
 use std::collections::BTreeMap;
 
 use kofra_api_core::ports::Storage as _;
@@ -62,6 +62,28 @@ fn full_days(start: i64, end: i64) -> Option<usize> {
         return None;
     }
     usize::try_from(duration / DAY).ok()
+}
+
+/// The UTC days a Stripe billing period `[start, end)` is billed for, and the
+/// meter event time, once those days have ended at `time`.
+///
+/// Stripe starts a period at the Checkout instant, so it rarely falls on
+/// midnight. A period is billed for the days from the one it starts in up to
+/// the one it ends in, excluded: consecutive periods share their boundary, so
+/// each day is billed once. The report runs once the last of those days has
+/// ended, normally before the period itself ends.
+///
+/// Stripe computes a renewal invoice's metered lines when it creates the
+/// invoice and ignores events dated in a period that has already ended. The
+/// event therefore carries the report time: a timely report is billed on the
+/// period's own invoice and a late one on the next, never dropped.
+fn report_window(start: i64, end: i64, time: i64) -> Option<((i64, i64), i64)> {
+    let days = (start - start.rem_euclid(DAY), end - end.rem_euclid(DAY));
+    if start >= end || days.1 > time {
+        return None;
+    }
+    full_days(days.0, days.1)?;
+    Some((days, time))
 }
 
 async fn traffic(storage: &StoragePlane, tenant: &str, start: i64, end: i64) -> Option<Traffic> {
@@ -235,8 +257,7 @@ pub(super) async fn report(
         db,
         "SELECT w.tenant_id, p.* FROM billing_usage_periods AS p
          JOIN api_workspaces AS w ON w.id = p.workspace_id AND w.state = 'active'
-         WHERE p.end_at <= ?1 AND p.end_at > ?2
-           AND p.start_at % 86400 = 0 AND p.end_at % 86400 = 0
+         WHERE p.end_at - p.end_at % 86400 <= ?1 AND p.end_at > ?2
            AND p.next_check_at <= ?1
            AND NOT EXISTS (SELECT 1 FROM billing_meter_reports AS r
                WHERE r.workspace_id = p.workspace_id AND r.start_at = p.start_at)
@@ -327,10 +348,13 @@ async fn enqueue(
     let end = row.i64("end_at")?;
     let workspace = row.text("workspace_id")?;
     let customer = row.text("customer_id")?;
-    let Some(traffic) = traffic(storage, &row.text("tenant_id")?, start, end).await else {
+    let Some((days, event_at)) = report_window(start, end, now()) else {
         return Ok(());
     };
-    let Some(measured) = measure(db, &workspace, start, end, traffic).await? else {
+    let Some(traffic) = traffic(storage, &row.text("tenant_id")?, days.0, days.1).await else {
+        return Ok(());
+    };
+    let Some(measured) = measure(db, &workspace, days.0, days.1, traffic).await? else {
         return Ok(());
     };
     let plan = Plan::from_row(row)?;
@@ -355,7 +379,7 @@ async fn enqueue(
              ON CONFLICT(workspace_id, start_at, meter) DO NOTHING",
             vec![format!("kofra-{workspace}-{start}-{meter}").into(), (&workspace).into(), start.into(),
               meter.into(), event.into(), i64::try_from(quantity).map_err(|_| Fault::Unavailable)?.into(),
-              (end - 1).into(), (&customer).into()],
+              event_at.into(), (&customer).into()],
         ))
     }).collect::<BillingResult<Vec<_>>>()?;
     db.batch(&statements).await?;
@@ -443,5 +467,39 @@ mod tests {
         let start = 20_000 * DAY;
         assert_eq!(full_days(start, start + 31 * DAY), Some(31));
         assert_eq!(full_days(start + 3600, start + 31 * DAY + 3600), None);
+    }
+
+    #[test]
+    fn a_checkout_period_is_billed_for_the_utc_days_it_covers_once_they_end() {
+        let midnight = 20_000 * DAY;
+        // A Checkout at 13:37 UTC renews at 13:37 a month later.
+        let start = midnight + 13 * 3600 + 37 * 60;
+        let end = start + 31 * DAY;
+        let last = midnight + 31 * DAY;
+        assert_eq!(report_window(start, end, last - 1), None);
+        assert_eq!(
+            report_window(start, end, last + 60),
+            Some(((midnight, last), last + 60))
+        );
+        // A late report is dated now and billed on the next invoice.
+        assert_eq!(
+            report_window(start, end, end + DAY),
+            Some(((midnight, last), end + DAY))
+        );
+        // The next period starts on the day this one left out.
+        let next = report_window(end, end + 30 * DAY, end + 31 * DAY).unwrap();
+        assert_eq!(next.0, (last, last + 30 * DAY));
+        // An aligned period reports as soon as it ends.
+        assert_eq!(
+            report_window(midnight, last, last),
+            Some(((midnight, last), last))
+        );
+        // Less than one full day, or more than 31, is never reported.
+        assert_eq!(report_window(start, start + 3600, start + DAY), None);
+        assert_eq!(
+            report_window(start, start + 32 * DAY, start + 40 * DAY),
+            None
+        );
+        assert_eq!(report_window(end, start, end + DAY), None);
     }
 }

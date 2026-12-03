@@ -315,7 +315,10 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 	if (target !== 'staging' && target !== 'production')
 		throw new Error('Invalid billing release environment.');
 	if (!env.STORAGE_SERVICE) throw new Error('Billing requires STORAGE_SERVICE.');
-	if (meter) throw new Error('Meter delivery requires invoice hold and reconciliation.');
+	// Stripe bills a meter event only while its period is open, so delivery is proven
+	// in the staging sandbox first. Production metering waits for reconciliation.
+	if (meter && target === 'production')
+		throw new Error('Production meter delivery requires usage reconciliation.');
 	stripeStatementDescriptor(secrets);
 	const catalog = approvedCatalog(env.KOFRA_BILLING_CATALOG);
 	const costs = costPolicy(env);
