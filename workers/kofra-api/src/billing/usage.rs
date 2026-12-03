@@ -15,6 +15,10 @@ use crate::StoragePlane;
 const DAY: i64 = 86_400;
 const MB: u128 = 1_000_000;
 const MAX_SAFE_INT: u64 = (1 << 53) - 1;
+/// No meter event is sent this close to the end of the period it is dated in.
+const CLOSE_HOLD_SECS: i64 = 300;
+/// A meter event request is abandoned after this long, well inside the hold.
+const SEND_DEADLINE_SECS: u64 = 60;
 
 pub(super) async fn current(storage: &StoragePlane, tenant: &str) -> Option<Usage> {
     if matches!(storage, StoragePlane::Stub(_)) {
@@ -467,12 +471,17 @@ async fn enqueue(
               time.into(), (&customer).into()],
         ))
     }).collect::<BillingResult<Vec<_>>>()?;
-    let mut statements = statements;
-    statements.push(Stmt::new(
-        "UPDATE billing_usage_periods SET next_check_at = ?3 WHERE workspace_id = ?1 AND start_at = ?2",
+    // The watermark is written in the same transaction, before the reports and
+    // only while none exists, so a competing run that lost the race can't move
+    // it.
+    let mut batch = vec![Stmt::new(
+        "UPDATE billing_usage_periods SET next_check_at = ?3
+         WHERE workspace_id = ?1 AND start_at = ?2 AND NOT EXISTS (
+           SELECT 1 FROM billing_meter_reports AS r WHERE r.workspace_id = ?1 AND r.start_at = ?2)",
         vec![(&workspace).into(), start.into(), days.1.into()],
-    ));
-    db.batch(&statements).await?;
+    )];
+    batch.extend(statements);
+    db.batch(&batch).await?;
     Ok(())
 }
 
@@ -486,7 +495,7 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
         .and_then(|end| i64::try_from(end).ok());
     // Nothing is sent in the last minutes of that period, so an event can't
     // reach Stripe dated in a period that closed while it was in flight.
-    if dated_end.is_some_and(|end| (end - 300..end).contains(&time)) {
+    if dated_end.is_some_and(|end| (end - CLOSE_HOLD_SECS..end).contains(&time)) {
         return Ok(());
     }
     let delivery = db::one(
@@ -505,25 +514,26 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
     {
         return Ok(());
     }
+    // Only the workspace's live subscription is billed: an ended or replaced
+    // subscription has no next invoice of its own, and a late event would land
+    // on another subscription's. Such an event is left for reconciliation.
+    if row.opt_u64("live")? != Some(1) {
+        worker::console_error!("cron: billing usage left for reconciliation");
+        return db::run(
+            db,
+            "UPDATE billing_meter_delivery SET first_attempt_at = ?2 WHERE identifier = ?1",
+            vec![(&identifier).into(), (time - 23 * 3600).into()],
+        )
+        .await
+        .map(|_| ());
+    }
     // A retry keeps its time, and so its idempotent replay, while the period it
     // is dated in is open. After that Stripe would accept the event without
     // billing it, so the retry is dated now and billed on the subscription's
     // next invoice. If the earlier attempt did arrive, Stripe refuses the
-    // repeated identifier until the 23-hour cut-off. An ended or replaced
-    // subscription has no next invoice of its own: the event is left for
-    // reconciliation rather than billed on another subscription.
+    // repeated identifier until the 23-hour cut-off.
     let mut event_at = row.i64("event_at")?;
     if dated_end.is_some_and(|end| time >= end) {
-        if row.opt_u64("live")? != Some(1) {
-            worker::console_error!("cron: billing usage left for reconciliation");
-            return db::run(
-                db,
-                "UPDATE billing_meter_delivery SET first_attempt_at = ?2 WHERE identifier = ?1",
-                vec![(&identifier).into(), (time - 23 * 3600).into()],
-            )
-            .await
-            .map(|_| ());
-        }
         event_at = time;
         db::run(
             db,
@@ -536,19 +546,22 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
     let quantity = row.i64("quantity")?.to_string();
     let event = row.text("event_name")?;
     let customer = row.text("customer_id")?;
-    let answer: serde_json::Value = stripe
-        .post(
-            "/billing/meter_events",
-            &[
-                ("identifier", &identifier),
-                ("timestamp", &timestamp),
-                ("event_name", &event),
-                ("payload[stripe_customer_id]", &customer),
-                ("payload[value]", &quantity),
-            ],
-            Some(&format!("{identifier}-{timestamp}")),
-        )
-        .await?;
+    let key = format!("{identifier}-{timestamp}");
+    let fields = [
+        ("identifier", identifier.as_str()),
+        ("timestamp", &timestamp),
+        ("event_name", &event),
+        ("payload[stripe_customer_id]", &customer),
+        ("payload[value]", &quantity),
+    ];
+    // Abandon the request well inside the hold before the period closes, so
+    // Stripe either receives it while the period is open or not at all.
+    let send = stripe.post::<serde_json::Value>("/billing/meter_events", &fields, Some(&key));
+    let timer = worker::Delay::from(std::time::Duration::from_secs(SEND_DEADLINE_SECS));
+    let answer = match futures_util::future::select(Box::pin(send), Box::pin(timer)).await {
+        futures_util::future::Either::Left((answer, _)) => answer?,
+        futures_util::future::Either::Right(_) => return Err(Fault::Unavailable),
+    };
     if answer["identifier"] != identifier || answer["livemode"] != stripe.live {
         return Err(Fault::Unavailable);
     }
