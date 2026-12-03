@@ -89,6 +89,27 @@ storage fixture, and Stripe test mode for a one-year prepaid plan.
 | 20:05:53          | Full refund                   | Pass   | Stripe reported a successful refund for the full paid invoice amount.                                                                          |
 | 20:09:14          | Signed failed invoice webhook | Pass   | After a Stripe resend, staging marked `invoice.payment_failed` processed, stored the failure timestamp, and queued the payment-failure notice. |
 
+## Metered usage
+
+Pay-as-you-go storage and extra downloads are billed through Stripe meter events.
+Stripe sets an invoice's metered lines when it creates the invoice. An event dated in a
+period that has already ended is accepted but never invoiced, even while the draft is
+held. The Worker therefore reports a period once its last full UTC day has ended,
+normally hours before the period ends.
+
+- A subscription's first period starts billing at the first UTC midnight after
+  Checkout. Later periods cover the UTC days from the day they start to the day
+  they end, so each day is billed once.
+- Nothing is sent in the last five minutes of a period. A late event is dated when
+  it is sent and billed on the subscription's next invoice.
+- An event for an ended or replaced subscription is logged and left for
+  reconciliation.
+- A report never covers a day an earlier report covered, even after a billing cycle
+  reset.
+
+Staging may set `BILLING_METER_EVENTS_ENABLED=true`. Production refuses it until usage
+reconciliation compares the reports with Stripe's meter summaries.
+
 ## Production release with billing off
 
 Release the exact staging artifact with `BILLING_ENABLED=false`. Apply the billing
