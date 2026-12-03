@@ -320,13 +320,23 @@ pub(super) async fn report(
     let pending = db::run(db,
         "SELECT r.*,
            (SELECT min(at) FROM (
-              SELECT q.end_at AS at FROM billing_usage_periods AS q
-               WHERE q.workspace_id = r.workspace_id AND q.subscription_id = p.subscription_id
-                 AND q.end_at > r.event_at
+              SELECT end_at AS at FROM (
+                SELECT q.end_at FROM billing_usage_periods AS q
+                 WHERE q.workspace_id = r.workspace_id AND q.subscription_id = p.subscription_id
+                   AND q.start_at <= r.event_at ORDER BY q.start_at DESC LIMIT 1)
               UNION ALL
               SELECT q.start_at FROM billing_usage_periods AS q
                WHERE q.workspace_id = r.workspace_id AND q.subscription_id = p.subscription_id
                  AND q.start_at > r.event_at)) AS dated_end,
+           (SELECT min(at) FROM (
+              SELECT end_at AS at FROM (
+                SELECT q.end_at FROM billing_usage_periods AS q
+                 WHERE q.workspace_id = r.workspace_id AND q.subscription_id = p.subscription_id
+                   AND q.start_at <= ?3 ORDER BY q.start_at DESC LIMIT 1)
+              UNION ALL
+              SELECT q.start_at FROM billing_usage_periods AS q
+               WHERE q.workspace_id = r.workspace_id AND q.subscription_id = p.subscription_id
+                 AND q.start_at > ?3)) AS current_end,
            a.subscription_id = p.subscription_id AND a.status IN ('active', 'past_due') AS live
          FROM billing_meter_reports AS r
          JOIN billing_usage_periods AS p ON p.workspace_id = r.workspace_id AND p.start_at = r.start_at
@@ -335,7 +345,7 @@ pub(super) async fn report(
          WHERE r.event_at > ?1 AND d.accepted_at IS NULL
            AND (d.first_attempt_at IS NULL OR d.first_attempt_at > ?2)
          ORDER BY coalesce(d.last_attempt_at, 0), r.event_at, r.identifier LIMIT 8",
-        vec![(time - 34 * DAY).into(), (time - 23 * 3600).into()]).await?.rows;
+        vec![(time - 34 * DAY).into(), (time - 23 * 3600).into(), time.into()]).await?.rows;
     for row in pending {
         if deliver(db, &stripe, &row).await.is_err() {
             worker::console_error!("cron: billing meter event delivery failed");
@@ -460,25 +470,49 @@ async fn enqueue(
         }
         events.push(("storage", meter, storage_mb));
     }
+    // Every write of this report is conditional, in one transaction, on no
+    // other reported period of the workspace covering any of these days, so two
+    // overlapping runs can't both bill a day. `?2`, `?3`: workspace and period
+    // start. `?9`, `?10`: the report's days.
+    const NO_OVERLAP: &str = "NOT EXISTS (
+        SELECT 1 FROM billing_usage_periods AS y
+        WHERE y.workspace_id = ?2 AND y.start_at <> ?3
+          AND y.next_check_at > ?9 AND y.start_at - y.start_at % 86400 < ?10
+          AND EXISTS (SELECT 1 FROM billing_meter_reports AS r
+                      WHERE r.workspace_id = y.workspace_id AND r.start_at = y.start_at))";
     let statements = events.into_iter().map(|(meter, event, quantity)| {
         Ok(Stmt::new(
-            "INSERT INTO billing_meter_reports
+            format!("INSERT INTO billing_meter_reports
               (identifier, workspace_id, start_at, meter, event_name, quantity, event_at, customer_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(workspace_id, start_at, meter) DO NOTHING",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE {NO_OVERLAP}
+             ON CONFLICT(workspace_id, start_at, meter) DO NOTHING"),
             vec![format!("kofra-{workspace}-{start}-{meter}").into(), (&workspace).into(), start.into(),
               meter.into(), event.into(), i64::try_from(quantity).map_err(|_| Fault::Unavailable)?.into(),
-              time.into(), (&customer).into()],
+              time.into(), (&customer).into(), days.0.into(), days.1.into()],
         ))
     }).collect::<BillingResult<Vec<_>>>()?;
-    // The watermark is written in the same transaction, before the reports and
-    // only while none exists, so a competing run that lost the race can't move
+    // The watermark is written first, under the same condition and only while
+    // no report exists for this period, so a run that lost the race can't move
     // it.
     let mut batch = vec![Stmt::new(
-        "UPDATE billing_usage_periods SET next_check_at = ?3
-         WHERE workspace_id = ?1 AND start_at = ?2 AND NOT EXISTS (
-           SELECT 1 FROM billing_meter_reports AS r WHERE r.workspace_id = ?1 AND r.start_at = ?2)",
-        vec![(&workspace).into(), start.into(), days.1.into()],
+        format!(
+            "UPDATE billing_usage_periods SET next_check_at = ?1
+         WHERE workspace_id = ?2 AND start_at = ?3 AND NOT EXISTS (
+           SELECT 1 FROM billing_meter_reports AS r WHERE r.workspace_id = ?2 AND r.start_at = ?3)
+           AND {NO_OVERLAP}"
+        ),
+        vec![
+            days.1.into(),
+            (&workspace).into(),
+            start.into(),
+            kofra_store::Value::Null,
+            kofra_store::Value::Null,
+            kofra_store::Value::Null,
+            kofra_store::Value::Null,
+            kofra_store::Value::Null,
+            days.0.into(),
+            days.1.into(),
+        ],
     )];
     batch.extend(statements);
     db.batch(&batch).await?;
@@ -493,9 +527,17 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
     let dated_end = row
         .opt_u64("dated_end")?
         .and_then(|end| i64::try_from(end).ok());
-    // Nothing is sent in the last minutes of that period, so an event can't
+    // The end of the subscription period open now: a re-dated event lands in it.
+    let current_end = row
+        .opt_u64("current_end")?
+        .and_then(|end| i64::try_from(end).ok());
+    // Nothing is sent in the last minutes of either period, so an event can't
     // reach Stripe dated in a period that closed while it was in flight.
-    if dated_end.is_some_and(|end| (end - CLOSE_HOLD_SECS..end).contains(&time)) {
+    if [dated_end, current_end]
+        .into_iter()
+        .flatten()
+        .any(|end| (end - CLOSE_HOLD_SECS..end).contains(&time))
+    {
         return Ok(());
     }
     let delivery = db::one(

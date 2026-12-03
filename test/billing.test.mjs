@@ -456,9 +456,33 @@ test('a cycle reset never bills a day twice, whatever order its webhook arrives 
 	db.prepare(`UPDATE billing_meter_reports SET event_at = ? WHERE identifier = 'kofra-a'`).run(
 		midnight + 14 * day
 	);
-	const [row] = pending.all(0, 0);
+	const now = midnight + 20 * day;
+	const [row] = pending.all(0, 0, now);
 	assert.equal(row.dated_end, reset);
+	assert.equal(row.current_end, reset + 31 * day);
 	assert.equal(row.live, 1);
 	db.exec(`UPDATE billing_accounts SET subscription_id = 'sub_b' WHERE workspace_id = 'ws_one'`);
-	assert.equal(pending.all(0, 0)[0].live, 0);
+	assert.equal(pending.all(0, 0, now)[0].live, 0);
+	// A run that read its bounds before the stale report committed can't
+	// insert a report over the same days.
+	const source = readFileSync('workers/kofra-api/src/billing/usage.rs', 'utf8');
+	const overlap = source.slice(
+		source.indexOf('"', source.indexOf('const NO_OVERLAP')) + 1,
+		source.indexOf('";', source.indexOf('const NO_OVERLAP'))
+	);
+	const insert = db.prepare(
+		`INSERT INTO billing_meter_reports
+		   (identifier, workspace_id, start_at, meter, event_name, quantity, event_at, customer_id)
+		 SELECT ?1, ?2, ?3, 'download', 'e', 1, ?4, 'cus_fixture' WHERE ${overlap}`
+	);
+	const params = (from, to) => ({
+		1: `kofra-${from}`,
+		2: 'ws_one',
+		3: reset,
+		4: now,
+		9: from,
+		10: to
+	});
+	assert.equal(insert.run(params(midnight + 14 * day, midnight + 45 * day)).changes, 0);
+	assert.equal(insert.run(params(midnight + 31 * day, midnight + 45 * day)).changes, 1);
 });
