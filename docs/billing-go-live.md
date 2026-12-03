@@ -98,8 +98,7 @@ held. The Worker therefore reports a period once its last full UTC day has ended
 normally hours before the period ends.
 
 - A subscription's first period starts billing at the first UTC midnight after
-  Checkout. Later periods cover the UTC days from the day they start up to, but not
-  including, the day they end. The next period bills that day, so each day is billed once.
+  Checkout. Later periods cover the UTC days from the day they start up to, but not including, the day they end. On renewal the next period bills that day, so each day is billed once. When a subscription ends, its last partial day is not billed.
 - Nothing is sent in the last five minutes of a period. A late event is dated when
   it is sent and billed on the subscription's next invoice.
 - An event for an ended or replaced subscription is logged and left for
