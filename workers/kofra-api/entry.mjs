@@ -15,8 +15,42 @@ import { countError, served } from './request-log.mjs';
 const MARK = 'KOFRA_CONSOLE_INGRESS';
 function consoleIngress() {}
 
+const HTTP_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
+
+function scrubIngressSpan(ctx, method, route = 'unrouted') {
+	const rootSpan = ctx.tracing?.getActiveSpan();
+	// Overwrite the native HTTP attributes before dispatch. Workers also
+	// derives its transaction name from the URL, so use a fixed URL and path.
+	rootSpan?.setAttributes({
+		'http.route': route,
+		'http.request.method': HTTP_METHODS.has(method) ? method : 'OTHER',
+		'url.full': 'https://redacted.example.invalid/redacted',
+		'url.path': '/redacted',
+		'url.query': '',
+		'server.address': '',
+		'http.request.header.accept': '',
+		'http.request.header.accept-encoding': '',
+		'http.request.header.accept-language': '',
+		'http.request.header.content-length': '',
+		'http.request.header.content-type': '',
+		'user_agent.original': '',
+		'user_agent.os.name': '',
+		'user_agent.os.version': '',
+		'user_agent.browser.name': '',
+		'user_agent.browser.major_version': '',
+		'user_agent.browser.version': '',
+		'user_agent.engine.name': '',
+		'user_agent.engine.version': '',
+		'user_agent.device.type': '',
+		'user_agent.device.vendor': '',
+		'user_agent.device.model': ''
+	});
+	return rootSpan;
+}
+
 export default class extends WorkerEntrypoint {
 	fetch(request) {
+		const rootSpan = scrubIngressSpan(this.ctx, request.method);
 		const { KOFRA_ENV: stage, PUBLIC_API_HOST: host } = this.env;
 		const handle = () => {
 			// Wrangler leaves an existing custom domain attached when a deploy
@@ -29,7 +63,7 @@ export default class extends WorkerEntrypoint {
 			}
 			return new Api(this.ctx, this.env).fetch(request);
 		};
-		return served(request, 'public', handle, { errors: this.env.WORKER_ERRORS });
+		return served(request, 'public', handle, { errors: this.env.WORKER_ERRORS, rootSpan });
 	}
 
 	async scheduled(event) {
@@ -46,6 +80,7 @@ export default class extends WorkerEntrypoint {
 // Only an explicit private service binding can reach this operator report.
 export class CostTelemetry extends WorkerEntrypoint {
 	async fetch(request) {
+		scrubIngressSpan(this.ctx, request.method, 'cost_report');
 		const response = await serveCostReport(request, this.env);
 		if (response.status >= 400)
 			countError(
@@ -61,6 +96,7 @@ export class CostTelemetry extends WorkerEntrypoint {
 
 export class Console extends WorkerEntrypoint {
 	fetch(request) {
+		const rootSpan = scrubIngressSpan(this.ctx, request.method);
 		const env = new Proxy(this.env, {
 			get: (target, key) => (key === MARK ? consoleIngress : Reflect.get(target, key)),
 			has: (target, key) => key === MARK || Reflect.has(target, key)
@@ -69,7 +105,8 @@ export class Console extends WorkerEntrypoint {
 		// must be re-instantiated after a fatal error is, as for the default
 		// entry point.
 		return served(request, 'console', () => new Api(this.ctx, env).fetch(request), {
-			errors: this.env.WORKER_ERRORS
+			errors: this.env.WORKER_ERRORS,
+			rootSpan
 		});
 	}
 }
