@@ -7,10 +7,7 @@
 //! WebAssembly. The parameters live in the PHC string, so they can be raised
 //! later.
 
-use argon2::{
-    Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version,
-    password_hash::SaltString,
-};
+use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use unicode_normalization::UnicodeNormalization;
 
 /// NFKC, as NIST SP 800-63B asks, so that the same passphrase typed on two
@@ -88,9 +85,8 @@ fn argon2() -> Option<Argon2<'static>> {
 /// Hashes a password with a 16-byte salt. `None` only if the parameters are
 /// invalid, which a test rules out.
 pub fn hash(password: &str, salt: [u8; 16]) -> Option<String> {
-    let salt = SaltString::encode_b64(&salt).ok()?;
     let h = argon2()?
-        .hash_password(normal(password).as_bytes(), &salt)
+        .hash_password_with_salt(normal(password).as_bytes(), &salt)
         .ok()?;
     Some(h.to_string())
 }
@@ -154,6 +150,16 @@ mod tests {
         assert!(!verify("correct horse batterY", &h));
         assert!(!verify("correct horse battery", "not a hash"));
         assert!(!needs_rehash(&h));
+    }
+
+    #[test]
+    fn legacy_argon2_hash_still_verifies() {
+        // Generated with argon2 0.5.3 and a synthetic password and salt.
+        let legacy = "$argon2id$v=19$m=19456,t=2,p=1$BQUFBQUFBQUFBQUFBQUFBQ$MuODJCZaYwGew0l3YIITtLlspziCcfkttc0sHpean2w";
+        let password = "synthetic legacy passphrase";
+        assert!(verify(password, legacy));
+        assert!(!needs_rehash(legacy));
+        assert_eq!(hash(password, [5; 16]).as_deref(), Some(legacy));
     }
 
     #[test]
