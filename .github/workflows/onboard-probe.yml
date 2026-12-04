@@ -1,0 +1,94 @@
+name: Onboarding probe
+
+# Times a new customer's path from opening an invite link to the first signed API request,
+# through the deployed console and API, with release smoke fixtures that are erased afterwards.
+# Runs only where the release's ephemeral fixture smoke is configured.
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Environment to probe
+        type: choice
+        options: [production, staging]
+        default: production
+      samples:
+        description: Samples in this run (1 to 8)
+        type: string
+        default: '5'
+      recover:
+        description: Earlier probe run ID and attempt whose fixtures to erase (run-id:attempt)
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: onboard-probe-${{ inputs.target || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: Probe ${{ inputs.target || 'production' }}
+    runs-on: ubuntu-latest
+    # No sample starts after 10 minutes; the last one may wait 3 minutes for its workspace and
+    # its erase drain may take longer. Anything left goes to the erase job.
+    timeout-minutes: 40
+    environment: ${{ inputs.target || 'production' }}
+    outputs:
+      started: ${{ steps.mark.outputs.started }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      # Recorded before any fixture can exist, so cleanup runs for this run even if the switch is
+      # turned off meanwhile or this job fails or times out.
+      - name: Mark that this run may create fixtures
+        id: mark
+        if: vars.CONSOLE_SMOKE_EPHEMERAL == 'true'
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - name: Time invite to first API request
+        id: probe
+        if: vars.CONSOLE_SMOKE_EPHEMERAL == 'true'
+        env:
+          PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
+          CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
+          CONSOLE_SMOKE_ACCESS_ID: ${{ secrets.CONSOLE_SMOKE_ACCESS_ID }}
+          CONSOLE_SMOKE_ACCESS_SECRET: ${{ secrets.CONSOLE_SMOKE_ACCESS_SECRET }}
+          CONSOLE_SMOKE_OPERATOR_TOKEN: ${{ secrets.CONSOLE_SMOKE_OPERATOR_TOKEN }}
+          ONBOARD_PROBE_SAMPLES: ${{ inputs.samples || '3' }}
+          ONBOARD_PROBE_BUDGET_MS: ${{ vars.ONBOARD_PROBE_BUDGET_MS }}
+          ONBOARD_PROBE_RECOVER_RUN: ${{ inputs.recover }}
+        run: node tools/release/onboard-probe.mjs --run
+
+  # A separate job with its own time limit: cleanup still runs when the probe job times out, and
+  # a requested recovery runs even while new probes are switched off.
+  erase:
+    name: Erase probe fixtures (${{ inputs.target || 'production' }})
+    needs: probe
+    # Environment variables are not available to a job-level `if`: the step checks the switch.
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ${{ inputs.target || 'production' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Erase this run's fixtures and any recovered run's
+        if: needs.probe.outputs.started == 'true' || vars.CONSOLE_SMOKE_EPHEMERAL == 'true' || inputs.recover
+        env:
+          PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
+          CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
+          CONSOLE_SMOKE_OPERATOR_TOKEN: ${{ secrets.CONSOLE_SMOKE_OPERATOR_TOKEN }}
+          ONBOARD_PROBE_RECOVER_RUN: ${{ inputs.recover }}
+        run: node tools/release/onboard-probe.mjs --erase

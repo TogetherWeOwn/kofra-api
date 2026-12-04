@@ -9,7 +9,9 @@
 // The operator token comes from the environment (or `--token-file`, a file
 // readable by its owner only), never from the command line. The link is
 // written to a new file readable by its owner only (mode 0600), never to the
-// terminal or a log. `--smoke` mints an invite for a release smoke fixture
+// terminal or a log. The account made with the link is confirmed at once (no
+// confirmation mail to wait for), so send the link only to that address.
+// `--smoke` mints an invite for a release smoke fixture
 // (an address in the reserved fixture domain, generated when none is given):
 // the account it creates is verified at once, gets no mail, cannot issue
 // upload keys and is never billed. Prints the invite ID, its expiry and, for
@@ -133,7 +135,10 @@ writeSync(fd, `${minted.url}\n`);
 closeSync(fd);
 console.log(
 	`invite ${minted.id} written to ${file}; expires ${minted.expires}` +
-		(smoke ? `; fixture ${minted.email}` : '')
+		(smoke ? `; fixture ${minted.email}` : '') +
+		(!smoke && !minted.id.startsWith('inv_conf_')
+			? '; this API still mails a confirmation link after sign-up'
+			: '')
 );
 
 /** The answer's fields, checked and formatted; `null` if any is off. */
@@ -142,7 +147,8 @@ function wellFormed(body) {
 	const id = body.id;
 	if (
 		typeof id !== 'string' ||
-		!new RegExp(`^${smoke ? 'inv_smoke_' : 'inv_'}[0-9a-hjkmnp-tv-z]{26}$`).test(id)
+		// A customer invite from an API before confirming invites is plain `inv_`.
+		!new RegExp(`^${smoke ? 'inv_smoke_' : 'inv_(?:conf_)?'}[0-9a-hjkmnp-tv-z]{26}$`).test(id)
 	)
 		return null;
 	// Expires in the future and within the longest lifetime (30 days).

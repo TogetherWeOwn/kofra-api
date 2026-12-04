@@ -2,7 +2,7 @@
 // API's `Console` entry point over a service binding, `/public/*` to its
 // default (public) entry point, and offers two test hooks on the shared
 // local database: the newest message in the mail outbox for an address,
-// and an invite insert (the operator script's job when deployed).
+// and an invite insert (as the operator interface mints a customer invite).
 export default {
 	async fetch(request, env) {
 		const url = new URL(request.url);
@@ -41,7 +41,7 @@ export default {
 				'INSERT INTO account_invites (id, token_hash, email_key, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)'
 			)
 				.bind(
-					`inv_${crypto.randomUUID().replaceAll('-', '')}`,
+					`inv_conf_${crypto.randomUUID().replaceAll('-', '')}`,
 					hash.buffer,
 					email.trim().toLowerCase(),
 					now,

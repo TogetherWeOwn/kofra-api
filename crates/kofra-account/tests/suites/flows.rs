@@ -176,7 +176,7 @@ impl Harness {
         let prefix = if kofra_account::email::is_fixture(email) {
             kofra_account::email::SMOKE_INVITE_PREFIX
         } else {
-            "inv_"
+            kofra_account::email::CONFIRMING_INVITE_PREFIX
         };
         self.invite_with_id(email, &format!("{prefix}{email}"))
     }
@@ -205,8 +205,8 @@ impl Harness {
         m.text[i..].split_whitespace().next().unwrap().to_owned()
     }
 
-    /// Signs up through an invite, confirms the address, and returns the
-    /// signed-in session token.
+    /// Signs up through an invite, which confirms the address, and returns
+    /// the signed-in session token.
     fn signed_up(&self, local: &str) -> String {
         let email = addr(local);
         let inv = self.invite(&email);
@@ -215,6 +215,20 @@ impl Harness {
             "signup",
             None,
             Some(json!({"invite": inv, "email": email, "name": "Ada Example", "password": PW})),
+        );
+        assert_eq!(a.status, 202, "{}", a.body);
+        self.login(&email)
+    }
+
+    /// Signs up without an invite (open sign-up), confirms the address with
+    /// the mailed link, and returns the signed-in session token.
+    fn signed_up_by_link(&self, local: &str) -> String {
+        let email = addr(local);
+        let a = self.call(
+            "POST",
+            "signup",
+            None,
+            Some(json!({"email": email, "name": "Ada Example", "password": PW})),
         );
         assert_eq!(a.status, 202, "{}", a.body);
         let t = self.mailed_token(&email);
@@ -356,14 +370,15 @@ fn invite_sign_up_needs_a_matching_unused_invite() {
         None,
         Some(json!({"invite": inv, "email": email, "name": "Ada", "password": PW})),
     );
+    // The answer is the same for every sign-up, but the invite for exactly
+    // this address confirms it: no confirmation mail, straight to sign-in.
     assert_eq!(ok.status, 202);
     assert_eq!(ok.body, json!({"state": "verify_email"}));
-    let mail = h.ports().mailer.last_to(&email).unwrap();
-    assert_eq!(mail.subject, "Confirm your email address");
-    assert!(
-        mail.text
-            .contains("https://console.example.com/verify?token=")
-    );
+    assert!(h.ports().mailer.last_to(&email).is_none());
+    let session = h.login(&email);
+    let me = h.call("POST", "session/resolve", Some(&session), None);
+    assert_eq!(me.status, 200, "{}", me.body);
+    assert_eq!(me.body["needs"], json!("workspace"), "{}", me.body);
     let again = h.call(
         "POST",
         "signup",
@@ -371,6 +386,30 @@ fn invite_sign_up_needs_a_matching_unused_invite() {
         Some(json!({"invite": inv, "email": email, "name": "Ada", "password": PW})),
     );
     assert_eq!(again.code(), "invite_invalid", "an invite works once");
+}
+
+#[test]
+fn an_invite_from_before_confirming_invites_still_needs_the_mailed_link() {
+    let h = Harness::new(SignupMode::Invite);
+    let email = addr("ada");
+    // Minted before invites carried their kind, or by direct SQL.
+    let legacy = h.invite_with_id(&email, "inv_0123456789abcdef0123456789abcdef");
+    let ok = h.call(
+        "POST",
+        "signup",
+        None,
+        Some(json!({"invite": legacy, "email": email, "name": "Ada", "password": PW})),
+    );
+    assert_eq!(ok.status, 202);
+    let mail = h.ports().mailer.last_to(&email).unwrap();
+    assert_eq!(mail.subject, "Confirm your email address");
+    let l = h.call(
+        "POST",
+        "login/password",
+        None,
+        Some(json!({"email": email, "password": PW})),
+    );
+    assert_eq!((l.status, l.code()), (401, "invalid_credentials"));
 }
 
 #[test]
@@ -551,8 +590,8 @@ fn unknown_fields_and_bad_bodies_are_refused() {
 
 #[test]
 fn verification_confirms_once_and_resolve_asks_for_a_workspace() {
-    let h = Harness::new(SignupMode::Invite);
-    let s = h.signed_up("ada");
+    let h = Harness::new(SignupMode::Open);
+    let s = h.signed_up_by_link("ada");
     let r = h.call("POST", "session/resolve", Some(&s), None);
     assert_eq!(r.status, 200);
     assert_eq!(r.body["needs"], "workspace");
@@ -609,14 +648,13 @@ fn open_sign_up_holds_unconfirmed_accounts_at_sign_in() {
 
 #[test]
 fn unverified_users_are_held_at_verification() {
-    let h = Harness::new(SignupMode::Invite);
+    let h = Harness::new(SignupMode::Open);
     let email = addr("ada");
-    let invite = h.invite(&email);
     h.call(
         "POST",
         "signup",
         None,
-        Some(json!({"email": email, "name": "Ada", "password": PW, "invite": invite})),
+        Some(json!({"email": email, "name": "Ada", "password": PW})),
     );
     // An unconfirmed account cannot sign in, in any mode, with the answer
     // of a wrong password.
@@ -1257,16 +1295,15 @@ fn totp_off_voids_recovery_codes_and_other_sessions() {
 
 #[test]
 fn confirming_the_address_signs_nobody_in_and_ends_earlier_sessions() {
-    let h = Harness::new(SignupMode::Invite);
+    let h = Harness::new(SignupMode::Open);
     let email = addr("ada");
-    let invite = h.invite(&email);
     // Someone signs up with this address; an unconfirmed account has no
     // session (sign-in refuses it), so confirming ends nothing.
     h.call(
         "POST",
         "signup",
         None,
-        Some(json!({"email": email, "name": "Ada", "password": PW, "invite": invite})),
+        Some(json!({"email": email, "name": "Ada", "password": PW})),
     );
     h.call("POST", "email/resend", None, Some(json!({"email": email})));
     let second_link = h.mailed_token(&email);
@@ -1372,7 +1409,7 @@ fn one_user_cannot_end_another_users_session() {
         let email = addr("bea");
         let (token, hash) = crypto::new_token([8; 32]);
         h2.ports().store.add_invite(InviteRecord {
-            id: "inv_2".into(),
+            id: "inv_conf_2".into(),
             token_hash: hash,
             email_key: email.clone(),
             created_at: T0,
@@ -1384,13 +1421,6 @@ fn one_user_cannot_end_another_users_session() {
             "signup",
             None,
             Some(json!({"invite": token, "email": email, "name": "Bea", "password": PW})),
-        );
-        let t = h2.mailed_token(&email);
-        h2.call(
-            "POST",
-            "email/verify",
-            None,
-            Some(json!({"token": t, "password": PW})),
         );
         h2.login(&email)
     };

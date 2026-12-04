@@ -176,7 +176,7 @@ test("a person's invite is minted with the token from an owner-only file", async
 					? [
 							201,
 							{
-								id: 'inv_0000000000000000000000000c',
+								id: 'inv_conf_0000000000000000000000000c',
 								email: person.toLowerCase(),
 								smoke: false,
 								url: LINK,
@@ -202,7 +202,7 @@ test("a person's invite is minted with the token from an owner-only file", async
 				assert.equal(readFileSync(out, 'utf8'), `${LINK}\n`);
 				// A person's address is not printed.
 				assert.ok(!r.stdout.toLowerCase().includes(person.toLowerCase()));
-				assert.match(r.stdout, /^invite inv_0000000000000000000000000c written/);
+				assert.match(r.stdout, /^invite inv_conf_0000000000000000000000000c written/);
 				// A token file others can read is refused before any request.
 				chmodSync(tokenFile, 0o640);
 				const shared = path.join(dir, 'shared');
@@ -296,6 +296,46 @@ test('a refused mint leaves no file, and the token never comes from argv', async
 			KOFRA_OPERATOR_TOKEN: TOKEN
 		});
 		assert.equal(remote.code, 2, 'plain HTTP only to this machine');
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});
+
+test('an invite from an API before confirming invites is kept, with a note that mail follows', async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), 'kofra-invite-'));
+	try {
+		const out = path.join(dir, 'link');
+		const tokenFile = path.join(dir, 'token');
+		writeFileSync(tokenFile, `${TOKEN}\n`, { mode: 0o600 });
+		const person = `ada${'@'}example.com`;
+		await withApi(
+			() => [
+				201,
+				{
+					id: 'inv_0000000000000000000000000d',
+					email: person,
+					smoke: false,
+					url: LINK,
+					expires_at_ms: Date.now() + 7 * 86_400_000
+				}
+			],
+			async (api) => {
+				const r = await run([
+					'--api',
+					api,
+					'--email',
+					person,
+					'--token-file',
+					tokenFile,
+					'--out',
+					out
+				]);
+				assert.equal(r.code, 0, r.stderr);
+				assert.equal(readFileSync(out, 'utf8'), `${LINK}\n`);
+				assert.match(r.stdout, /^invite inv_0000000000000000000000000d written/);
+				assert.match(r.stdout, /still mails a confirmation link/);
+			}
+		);
 	} finally {
 		rmSync(dir, { recursive: true });
 	}

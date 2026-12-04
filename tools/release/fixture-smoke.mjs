@@ -11,13 +11,16 @@ const pathId = '[0-9abcdefghjkmnpqrstvwxyz]{26}';
 const bearer = /^[A-Za-z0-9_.-]{24,256}$/;
 const browserSession = '__Host-kofra_session';
 
-class FixtureSmokeError extends Error {}
+export class FixtureSmokeError extends Error {}
 
-function assert(condition, message) {
+/** The API answered an erase but did not confirm it complete: retrying cannot make it so. */
+export class ErasureIncomplete extends FixtureSmokeError {}
+
+export function assert(condition, message) {
 	if (!condition) throw new FixtureSmokeError(message);
 }
 
-function expect(response, status, step) {
+export function expect(response, status, step) {
 	assert(
 		response.status === status,
 		`${step} returned HTTP ${response.status}, expected ${status}`
@@ -25,7 +28,7 @@ function expect(response, status, step) {
 	return response;
 }
 
-function config(env) {
+export function config(env) {
 	const api = `https://${env.PUBLIC_API_HOST}`;
 	const origin = env.CONSOLE_ORIGIN?.replace(/\/$/, '');
 	const token = env.CONSOLE_SMOKE_OPERATOR_TOKEN;
@@ -55,7 +58,7 @@ function fixtureAddress(token, run) {
 	return `smoke-${suffix.slice(0, 24)}@fixtures.kofra.invalid`;
 }
 
-function request(origin, fetch, path, headers, body) {
+export function request(origin, fetch, path, headers, body) {
 	return fetch(new URL(path, origin), {
 		method: body ? 'POST' : 'GET',
 		headers,
@@ -65,7 +68,7 @@ function request(origin, fetch, path, headers, body) {
 	});
 }
 
-function operator(settings, fetch, path, body) {
+export function operator(settings, fetch, path, body) {
 	return request(
 		settings.api,
 		fetch,
@@ -75,7 +78,7 @@ function operator(settings, fetch, path, body) {
 	);
 }
 
-function consoleClient(settings, env, fetch) {
+export function consoleClient(settings, env, fetch) {
 	const headers = new Headers({
 		'CF-Access-Client-Id': env.CONSOLE_SMOKE_ACCESS_ID,
 		'CF-Access-Client-Secret': env.CONSOLE_SMOKE_ACCESS_SECRET,
@@ -103,19 +106,51 @@ function consoleClient(settings, env, fetch) {
 	};
 }
 
-async function formToken(client, path, step) {
+export async function formToken(client, path, step) {
 	const response = expect(await client(path), 200, step);
 	const csrf = /name="_csrf"\s+value="([A-Za-z0-9_-]+)"/.exec(await response.text())?.[1];
 	assert(csrf, 'The fixture console form is missing a CSRF token');
 	return csrf;
 }
 
-function redirectTo(response, origin, path, step) {
+export function redirectTo(response, origin, path, step) {
 	expect(response, 303, step);
 	const location = response.headers.get('location');
 	const target = location && new URL(location, origin);
 	assert(target?.origin === origin && target.pathname === path, `${step} redirected unexpectedly`);
 	return target;
+}
+
+/**
+ * Signs up with an invite and ends signed in with a workspace. A console that signs an invited
+ * account in at once answers the sign-up with the signed-in page (`/start` when it has made the
+ * workspace itself); an older one sends it to `/verify`, and the fixture then signs in.
+ */
+export async function signUpWithInvite(client, settings, signup, form, mark = () => {}) {
+	const answer = await client(signup, form);
+	expect(answer, 303, 'Fixture sign-up');
+	const landed = new URL(answer.headers.get('location') ?? '', settings.origin);
+	assert(
+		landed.origin === settings.origin && ['/verify', '/', '/start'].includes(landed.pathname),
+		'Fixture sign-up redirected unexpectedly'
+	);
+	mark('signed_up');
+	if (landed.pathname === '/verify')
+		redirectTo(
+			await client('/sign-in?next=%2Fwelcome', { email: form.email, password: form.password }),
+			settings.origin,
+			'/welcome',
+			'Fixture sign-in'
+		);
+	mark('signed_in');
+	if (landed.pathname === '/start') return;
+	const _csrf = await formToken(client, '/welcome', 'Workspace form');
+	redirectTo(
+		await client('/welcome', { _csrf, name: form.name }),
+		settings.origin,
+		'/welcome',
+		'Create fixture workspace'
+	);
 }
 
 async function canary(client, settings, password, fetch) {
@@ -211,25 +246,12 @@ async function smoke(env, settings, pages, fetch) {
 	const signupPage = expect(await client(signup), 200, 'Fixture sign-up form');
 	const legalVersion =
 		/name="legal_version"\s+value="(\d{4}-\d{2}-\d{2})"/.exec(await signupPage.text())?.[1] ?? '';
-	redirectTo(
-		await client(signup, { email, password, name: 'Release smoke', legal_version: legalVersion }),
-		settings.origin,
-		'/verify',
-		'Fixture sign-up'
-	);
-	redirectTo(
-		await client('/sign-in?next=%2Fwelcome', { email, password }),
-		settings.origin,
-		'/welcome',
-		'Fixture sign-in'
-	);
-	const _csrf = await formToken(client, '/welcome', 'Workspace form');
-	redirectTo(
-		await client('/welcome', { _csrf, name: 'Release smoke' }),
-		settings.origin,
-		'/welcome',
-		'Create fixture workspace'
-	);
+	await signUpWithInvite(client, settings, signup, {
+		email,
+		password,
+		name: 'Release smoke',
+		legal_version: legalVersion
+	});
 	const rendered = await checkSignedInUsage(
 		{ ...env, CONSOLE_SMOKE_EMAIL: email, CONSOLE_SMOKE_PASSWORD: password },
 		fetch,
@@ -240,10 +262,21 @@ async function smoke(env, settings, pages, fetch) {
 }
 
 async function erase(settings, run, fetch) {
-	const email = fixtureAddress(settings.token, run);
+	await eraseFixture(settings, fixtureAddress(settings.token, run), fetch);
+}
+
+/** Erases one smoke fixture by address; an address with no fixture is already done. */
+export async function eraseFixture(settings, email, fetch) {
 	for (let attempt = 0; attempt < 8; attempt++) {
 		const response = await operator(settings, fetch, '/operator/v1/fixtures/erase', { email });
 		const body = await response.json();
+		// The Worker could not erase everything, or erased the rows but could not count them again:
+		// a repeat would answer 404 and hide that, so these are final.
+		if (
+			body?.error === 'fixture_erase_incomplete' ||
+			body?.error === 'fixture_erased_recount_unavailable'
+		)
+			throw new ErasureIncomplete(`Fixture erase answered ${body.error}`);
 		if (response.status === 404 && body.error === 'fixture_not_found') return;
 		if (response.status === 202) {
 			assert(
@@ -255,22 +288,22 @@ async function erase(settings, run, fetch) {
 		}
 		expect(response, 200, 'Erase smoke fixture');
 		const { tables, storage } = body;
-		assert(
+		if (!(
 			body.complete === true &&
-				Array.isArray(tables) &&
-				tables.length > 0 &&
-				tables.every(
-					({ table, before, after }) =>
-						/^[a-z_]+$/.test(table) && Number.isSafeInteger(before) && before >= 0 && after === 0
-				) &&
-				storage.buckets === 0 &&
-				storage.keys_left === 0 &&
-				storage.tenants_retained === 0 &&
-				(storage.smoke_tenants?.after === 0 ||
-					tables.some(({ table, before }) => table === 'api_workspaces' && before === 0) ||
-					tables.every(({ table }) => table === 'account_invites')),
-			'Fixture erase did not confirm zero account and storage counts'
-		);
+			Array.isArray(tables) &&
+			tables.length > 0 &&
+			tables.every(
+				({ table, before, after }) =>
+					/^[a-z_]+$/.test(table) && Number.isSafeInteger(before) && before >= 0 && after === 0
+			) &&
+			storage?.buckets === 0 &&
+			storage?.keys_left === 0 &&
+			storage?.tenants_retained === 0 &&
+			(storage?.smoke_tenants?.after === 0 ||
+				tables.some(({ table, before }) => table === 'api_workspaces' && before === 0) ||
+				tables.every(({ table }) => table === 'account_invites'))
+		))
+			throw new ErasureIncomplete('Fixture erase did not confirm zero account and storage counts');
 		for (const table of tables) console.log(`${table.table} ${table.before} -> ${table.after}`);
 		if (storage.smoke_tenants) {
 			assert(

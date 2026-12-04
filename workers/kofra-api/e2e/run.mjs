@@ -189,19 +189,6 @@ async function call(method, p, { session, body, token, base = BASE } = {}) {
 }
 
 /** The newest link token mailed to `to` (mail is delivered after the answer). */
-async function mailedToken(to) {
-	for (let i = 0; i < 40; i++) {
-		const r = await fetch(`${BASE}/__test/outbox?to=${encodeURIComponent(to)}`);
-		if (r.status === 200) {
-			const { text } = await r.json();
-			const m = /token=([A-Za-z0-9_-]{43})/.exec(text);
-			if (m) return m[1];
-		}
-		await new Promise((r) => setTimeout(r, 100));
-	}
-	throw new Error('no mail');
-}
-
 function b32decode(s) {
 	const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 	let bits = '';
@@ -579,7 +566,7 @@ test(
 	}
 );
 
-test('invite, sign-up, verification, workspace, API, two-step and recovery', async (t) => {
+test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 	const email = at('owner');
 	let session;
 	let me;
@@ -587,7 +574,7 @@ test('invite, sign-up, verification, workspace, API, two-step and recovery', asy
 	let secret;
 	let stepAtConfirm;
 
-	await t.test('sign-up with an invite sends a verification link', async () => {
+	await t.test('sign-up with an invite confirms the address', async () => {
 		const { token: invite } = await (
 			await fetch(`${BASE}/__test/invite`, { method: 'POST', body: JSON.stringify({ email }) })
 		).json();
@@ -607,18 +594,10 @@ test('invite, sign-up, verification, workspace, API, two-step and recovery', asy
 		assert.equal(again.status, 403);
 	});
 
-	await t.test('the link needs the password and never signs in', async () => {
-		const token = await mailedToken(email);
-		const wrong = await call('POST', '/account/v1/email/verify', {
-			body: { token, password: 'wrong password here' }
-		});
-		assert.equal(wrong.status, 401);
-		const r = await call('POST', '/account/v1/email/verify', { body: { token, password: PW } });
-		assert.equal(r.status, 200);
-		assert.equal(r.json.state, 'verified');
-		assert.ok(r.json.session === undefined, 'email verification returns no session');
-		const spent = await call('POST', '/account/v1/email/verify', { body: { token, password: PW } });
-		assert.equal(spent.status, 400);
+	await t.test('the invite stands in for the link: nothing is mailed', async () => {
+		await new Promise((r) => setTimeout(r, 300));
+		const r = await fetch(`${BASE}/__test/outbox?to=${encodeURIComponent(email)}`);
+		assert.equal(r.status, 404, 'an invited sign-up gets no confirmation mail');
 	});
 
 	await t.test('sign-in and workspace creation provision storage', async () => {

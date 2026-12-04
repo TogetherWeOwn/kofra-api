@@ -24,6 +24,12 @@ pub const FIXTURE_DOMAIN: &str = "fixtures.kofra.invalid";
 /// account.
 pub const SMOKE_INVITE_PREFIX: &str = "inv_smoke_";
 
+/// The ID prefix of a customer invite the operator interface minted for
+/// delivery to its address only (`inv_conf_<time ID body>`). Sign-up with
+/// such an invite for exactly its address confirms the address. Invites made
+/// before this prefix existed, or any other way, still need the mailed link.
+pub const CONFIRMING_INVITE_PREFIX: &str = "inv_conf_";
+
 /// Whether an address (a lookup key, or as typed) is a smoke fixture's:
 /// the part after its last `@` is exactly [`FIXTURE_DOMAIN`], ignoring case.
 pub fn is_fixture(address: &str) -> bool {

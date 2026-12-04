@@ -212,13 +212,15 @@ async fn mint(
     let mut id_random = [0_u8; 10];
     WorkerEnv.fill_random(&mut id_random);
     let invite = InviteRecord {
-        // A smoke invite's ID carries its kind: sign-up in the fixture domain
-        // accepts no other (`email::SMOKE_INVITE_PREFIX`).
+        // An invite's ID carries its kind: sign-up in the fixture domain
+        // accepts only a smoke invite (`email::SMOKE_INVITE_PREFIX`), and a
+        // customer invite, delivered to its address only, confirms it
+        // (`email::CONFIRMING_INVITE_PREFIX`).
         id: codec::time_id(
             if plan.smoke {
                 email::SMOKE_INVITE_PREFIX.trim_end_matches('_')
             } else {
-                "inv"
+                email::CONFIRMING_INVITE_PREFIX.trim_end_matches('_')
             },
             now,
             id_random,

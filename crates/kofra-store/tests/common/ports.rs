@@ -446,9 +446,13 @@ impl Store for SqlTestStore {
         self.inner.close_workspace(workspace_id).await
     }
 
-    async fn workspaces_setting_up(&self, limit: usize) -> PortResult<Vec<WorkspaceRecord>> {
+    async fn workspaces_setting_up(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> PortResult<Vec<WorkspaceRecord>> {
         self.check()?;
-        self.inner.workspaces_setting_up(limit).await
+        self.inner.workspaces_setting_up(now_ms, limit).await
     }
 
     async fn owners(&self, workspace_id: &str) -> PortResult<Vec<String>> {
