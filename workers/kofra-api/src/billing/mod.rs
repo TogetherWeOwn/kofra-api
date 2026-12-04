@@ -10,6 +10,7 @@ mod lifecycle;
 mod margin;
 mod notices;
 mod policy;
+pub(crate) mod reconcile;
 mod sessions;
 mod stripe;
 pub(crate) mod teardown;

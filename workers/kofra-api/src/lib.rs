@@ -653,7 +653,7 @@ async fn answer(
             }
             Ok(response)
         }
-        Target::Operator => match with_deadline(operator::handle(&db, &s, p)).await {
+        Target::Operator => match with_deadline(operator::handle(&db, &s, &env, p)).await {
             Some(result) => result,
             None => problem("service_unavailable", Some(5)),
         },
