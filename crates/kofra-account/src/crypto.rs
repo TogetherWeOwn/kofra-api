@@ -6,7 +6,7 @@
 //! about the recovery-code key.
 
 use aes_gcm::{
-    Aes256Gcm, Nonce,
+    Aes256Gcm,
     aead::{Aead, KeyInit, Payload},
 };
 use hkdf::Hkdf;
@@ -83,7 +83,7 @@ impl Keys {
         let cipher = Aes256Gcm::new((&self.seal).into());
         let aad = aad(purpose, user_id);
         let Ok(ct) = cipher.encrypt(
-            Nonce::from_slice(&nonce),
+            (&nonce).into(),
             Payload {
                 msg: plain,
                 aad: &aad,
@@ -108,7 +108,7 @@ impl Keys {
         let cipher = Aes256Gcm::new((&self.seal).into());
         cipher
             .decrypt(
-                Nonce::from_slice(nonce),
+                nonce.try_into().ok()?,
                 Payload {
                     msg: ct,
                     aad: &aad(purpose, user_id),
@@ -202,6 +202,23 @@ mod tests {
         assert_eq!(k.open("totp", "usr_a", &tampered), None);
         assert_eq!(Keys::derive(&[8; 32]).open("totp", "usr_a", &sealed), None);
         assert_eq!(k.open("totp", "usr_a", &[]), None);
+    }
+
+    #[test]
+    fn legacy_aes_gcm_ciphertext_still_opens() {
+        // Generated with aes-gcm 0.10.3 and a synthetic key and plaintext.
+        let sealed = [
+            1, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 36, 37, 98, 158, 93, 155, 155, 144, 156, 37, 39,
+            7, 196, 233, 111, 146, 54, 210, 105, 214, 151, 8, 207, 47, 81, 85, 89, 85, 209, 124,
+            189, 208, 115, 215, 230, 221, 87, 234, 63,
+        ];
+        let k = Keys::derive(&[7; 32]);
+        let plaintext = b"legacy synthetic secret";
+        assert_eq!(
+            k.open("totp", "usr_fixture", &sealed).as_deref(),
+            Some(plaintext.as_slice())
+        );
+        assert_eq!(k.seal("totp", "usr_fixture", plaintext, [9; 12]), sealed);
     }
 
     #[test]
