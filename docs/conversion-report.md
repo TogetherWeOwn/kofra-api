@@ -14,11 +14,12 @@ conversion reporting.
 
 Set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_ANALYTICS_TOKEN` in your environment
 with a Cloudflare Analytics Engine read-only token. Run the report from the
-repository root. Choose `production` or `staging` and use an inclusive start and
-exclusive end within the last 31 complete UTC days.
+repository root. Choose `production` or `staging`. Set `FROM_UTC` and `TO_UTC` to
+the inclusive start and exclusive end in `YYYY-MM-DD` format within the last
+31 complete UTC days.
 
 ```sh
-node tools/funnel-report.mjs production "$(date -u -d '7 days ago' +%F)" "$(date -u +%F)"
+node tools/funnel-report.mjs production "$FROM_UTC" "$TO_UTC"
 ```
 
 The JSON report includes daily and whole-window totals for each step.

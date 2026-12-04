@@ -69,8 +69,8 @@ FORMAT JSON`;
 			redirect: 'manual',
 			signal: AbortSignal.timeout(15_000)
 		}
-	).catch(() => {
-		throw new Error('Analytics Engine request failed');
+	).catch((cause) => {
+		throw new Error('Analytics Engine request failed', { cause });
 	});
 	if (!response.ok) throw new Error(`Analytics Engine returned HTTP ${response.status}`);
 	const result = await response.json().catch(() => {
