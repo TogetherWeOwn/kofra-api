@@ -53,8 +53,8 @@ use kofra_store::{
     account::{SqlStore, SqlThrottle},
     api::{SqlAudit, SqlDirectory, SqlIdempotency, SqlRate},
 };
-use worker::js_sys::Reflect;
-use worker::wasm_bindgen::JsValue;
+use worker::js_sys::{Function, Reflect};
+use worker::wasm_bindgen::{JsCast, JsValue};
 use worker::{Context, Env, Request, Response, Result, ScheduleContext, ScheduledEvent, event};
 
 use crate::{
@@ -190,6 +190,11 @@ fn settings(env: &Env) -> std::result::Result<Settings, BadSetting> {
         let v = Reflect::get(env, &JsValue::from_str(name)).ok()?;
         v.as_string()
     })
+}
+
+/// The outbound function supplied by the JS entry point.
+fn private_fetch_binding(env: &Env) -> Result<Function> {
+    Ok(Reflect::get(env, &JsValue::from_str("KOFRA_PRIVATE_FETCH"))?.dyn_into()?)
 }
 
 /// The operator interface's token hash: read here, with the other settings,
