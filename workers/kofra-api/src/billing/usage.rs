@@ -769,6 +769,10 @@ mod tests {
             ReportWindow::Empty
         );
         // An older period arriving later can make the opening day billable.
+        assert_eq!(
+            report_window(start, start + DAY, true, None, None, time),
+            ReportWindow::Retry
+        );
         let next_day_reset = same_day_reset + DAY;
         assert_eq!(
             report_window(start, end, true, Some(next_day_reset), None, time),

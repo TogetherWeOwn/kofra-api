@@ -136,8 +136,8 @@ normally hours before the period ends.
 - A report never covers a day an earlier report covered, even after a billing cycle
   reset.
 - The meter queue retires a period once its recorded bounds prove that no UTC
-  day is left to bill. Periods awaiting daily usage or an earlier webhook can
-  still be retried.
+  day is left for that period to bill. Periods awaiting daily usage or an earlier
+  webhook can still be retried.
 
 Staging may set `BILLING_METER_EVENTS_ENABLED=true`. Production meter delivery stays
 off until the live invoice reconciliation and activation review are complete.

@@ -450,10 +450,10 @@ test('requires an approved catalog and accepts custom metered and fixed-term pro
 
 // The reporter's SQL, read from the Worker source so the test runs the shipped
 // statements against the real schema.
-function reporterQuery(marker) {
+function reporterQuery(marker, end = '",') {
 	const source = readFileSync('workers/kofra-api/src/billing/usage.rs', 'utf8');
 	const open = source.indexOf('"', source.indexOf(marker));
-	return source.slice(open + 1, source.indexOf('",', open));
+	return source.slice(open + 1, source.indexOf(end, open));
 }
 
 test('a cycle reset never bills a day twice, whatever order its webhook arrives in', () => {
@@ -502,15 +502,11 @@ test('a cycle reset never bills a day twice, whatever order its webhook arrives 
 	assert.equal(pending.all(0, 0, now)[0].live, 0);
 	// A run that read its bounds before the stale report committed can't
 	// insert a report over the same days.
-	const source = readFileSync('workers/kofra-api/src/billing/usage.rs', 'utf8');
-	const overlap = source.slice(
-		source.indexOf('"', source.indexOf('const NO_OVERLAP')) + 1,
-		source.indexOf('";', source.indexOf('const NO_OVERLAP'))
-	);
+	const guard = reporterQuery('const CAN_ENQUEUE', '";');
 	const insert = db.prepare(
 		`INSERT INTO billing_meter_reports
 		   (identifier, workspace_id, start_at, meter, event_name, quantity, event_at, customer_id)
-		 SELECT ?1, ?2, ?3, 'download', 'e', 1, ?4, 'cus_fixture' WHERE ${overlap}`
+		 SELECT ?1, ?2, ?3, 'download', 'e', 1, ?4, 'cus_fixture' WHERE ${guard}`
 	);
 	const params = (from, to) => ({
 		1: `kofra-${from}`,
@@ -522,4 +518,32 @@ test('a cycle reset never bills a day twice, whatever order its webhook arrives 
 	});
 	assert.equal(insert.run(params(midnight + 14 * day, midnight + 45 * day)).changes, 0);
 	assert.equal(insert.run(params(midnight + 31 * day, midnight + 45 * day)).changes, 1);
+	const schedule = db.prepare(
+		reporterQuery('"UPDATE billing_usage_periods SET next_check_at = ?3')
+	);
+	assert.equal(schedule.run('ws_one', reset, -1).changes, 0);
+});
+
+test('a retired window cannot be retried or reported by a stale cron run', () => {
+	const db = database();
+	const due = db.prepare(reporterQuery('"SELECT w.tenant_id, p.*'));
+	const schedule = db.prepare(
+		reporterQuery('"UPDATE billing_usage_periods SET next_check_at = ?3')
+	);
+	const day = 86400;
+	const midnight = 20_000 * day;
+	const start = midnight - day + 3600;
+	const end = start + 3600;
+	db.prepare(
+		`INSERT INTO billing_usage_periods
+		 (workspace_id, start_at, end_at, customer_id, subscription_id, plan, plan_snapshot, download_meter_id)
+		 VALUES ('ws_one', ?, ?, 'cus_fixture', 'sub_a', 'payg', '{}', 'mtr')`
+	).run(start, end);
+
+	assert.equal(due.all(midnight, midnight - 34 * day, midnight + day).length, 1);
+	assert.equal(schedule.run('ws_one', start, -1).changes, 1);
+	assert.equal(schedule.run('ws_one', start, midnight + 3600).changes, 0);
+	assert.equal(due.all(midnight + day, midnight - 33 * day, midnight + 2 * day).length, 0);
+	const guard = db.prepare(`SELECT 1 WHERE ${reporterQuery('const CAN_ENQUEUE', '";')}`);
+	assert.equal(guard.get({ 2: 'ws_one', 3: start, 9: midnight - day, 10: midnight }), undefined);
 });
