@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
-  pull-requests: read
+  contents: read # Check out the sweep and its tests.
+  pull-requests: read # Check whether a test site's pull request is merged or closed.
 
 concurrency:
   group: test-site-sweep
@@ -15,6 +15,7 @@ concurrency:
 
 jobs:
   sweep:
+    name: Sweep expired test sites
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
