@@ -36,8 +36,8 @@ header value or body, because paths can contain bucket names and IDs and headers
 can contain credentials. The problem code, operation and serialized body length
 reach the line through internal response headers that the Worker removes. For
 other responses the log uses `Content-Length` when available. HEAD and bodyless
-responses count as zero. A thrown error or a Rust
-error is answered with `500 internal_error` and a request ID. Its line says
+responses count as zero. A thrown error or a Rust error is answered with
+`500 internal_error` and a request ID. Its line says
 `thrown` or `internal_error` and holds nothing of the error.
 
 A Rust panic after the handler has awaited something does not reach

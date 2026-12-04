@@ -13,6 +13,7 @@ import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { scanLine } from '../../../tools/f7/check.mjs';
 import { storageBindingVariables } from './tests/storage-tokens.mjs';
@@ -75,8 +76,10 @@ before(async () => {
 	state = mkdtempSync(path.join(tmpdir(), 'kofra-api-e2e-'));
 	writeFileSync(
 		apiConfig,
-		readFileSync(path.join(root, 'wrangler.toml'), 'utf8') +
-			'\n[[services]]\nbinding = "STORAGE_MGMT"\nservice = "kofra-api-e2e-storage"\n',
+		readFileSync(path.join(root, 'wrangler.toml'), 'utf8').replace(
+			'[observability]\nenabled = false',
+			'[observability]\nenabled = true'
+		) + '\n[[services]]\nbinding = "STORAGE_MGMT"\nservice = "kofra-api-e2e-storage"\n',
 		{ flag: 'wx' }
 	);
 	wroteConfig = true;
@@ -113,7 +116,11 @@ before(async () => {
 			'--inspector-port',
 			String(PORT + 550)
 		],
-		{ cwd: root, stdio: ['ignore', 'ignore', 'inherit'], env: { ...process.env, CI: '1' } }
+		{
+			cwd: root,
+			stdio: ['ignore', 'ignore', 'inherit'],
+			env: { ...process.env, CI: '1', X_LOCAL_OBSERVABILITY: 'true', X_LOCAL_EXPLORER: 'true' }
+		}
 	);
 	for (let i = 0; i < 240; i++) {
 		try {
@@ -219,6 +226,45 @@ function assertion(workspace, user, session) {
 		.digest();
 	return `kofra_cs_${payload}.${b64url(tag)}`;
 }
+
+test(
+	'the built Worker logs fixed response bytes without returning its internal header',
+	{ skip: !!EXTERNAL },
+	async () => {
+		for (const [prefix, entry] of [
+			['', 'console'],
+			['/public', 'public']
+		]) {
+			const response = await fetch(`${BASE}${prefix}/bytes-out-check`);
+			assert.equal(response.status, 404);
+			assert.equal(response.headers.has('Kofra-Body-Bytes'), false);
+			const id = response.headers.get('Kofra-Request-Id');
+			assert.ok(id);
+			const bytes = (await response.arrayBuffer()).byteLength;
+			assert.ok(bytes > 0);
+			let rows = [];
+			// The runtime delivers console logs to the local observer asynchronously.
+			// Wrangler prefixes the log arguments with the service name.
+			for (let attempt = 0; attempt < 50 && rows.length === 0; attempt++) {
+				const logs = await fetch(`${BASE}/cdn-cgi/local/explorer/api/local/observability/query`, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({
+						sql: `SELECT json_extract(message, '$[1].bytesOut'), json_extract(message, '$[1].entry')
+					      FROM logs WHERE json_extract(message, '$[1].requestId') = ? LIMIT 2`,
+						params: [id]
+					})
+				});
+				assert.equal(logs.status, 200);
+				({
+					result: { rows }
+				} = await logs.json());
+				if (rows.length === 0) await delay(100);
+			}
+			assert.deepEqual(rows, [[bytes, entry]]);
+		}
+	}
+);
 
 test(
 	'the cost report is absent on every ingress with the flag unset',
