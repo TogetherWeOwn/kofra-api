@@ -9,7 +9,9 @@
 // The operator token comes from the environment (or `--token-file`, a file
 // readable by its owner only), never from the command line. The link is
 // written to a new file readable by its owner only (mode 0600), never to the
-// terminal or a log. `--smoke` mints an invite for a release smoke fixture
+// terminal or a log. The account made with the link is confirmed at once (no
+// confirmation mail to wait for), so send the link only to that address.
+// `--smoke` mints an invite for a release smoke fixture
 // (an address in the reserved fixture domain, generated when none is given):
 // the account it creates is verified at once, gets no mail, cannot issue
 // upload keys and is never billed. Prints the invite ID, its expiry and, for

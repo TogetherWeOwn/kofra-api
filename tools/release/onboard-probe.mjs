@@ -1,0 +1,226 @@
+// Synthetic onboarding probe: how long a new customer takes from opening an invite link to their
+// first signed API request, through the real console and API. Each sample is a release smoke
+// fixture (operator invite, synthetic address, no mail, zero storage quota), erased afterwards.
+//
+//   node tools/release/onboard-probe.mjs --run      # ONBOARD_PROBE_SAMPLES samples (default 5)
+//   node tools/release/onboard-probe.mjs --erase    # erases this run's fixtures (and a recovered run's)
+//
+// Settings are the release fixture smoke's (PUBLIC_API_HOST, CONSOLE_ORIGIN, the Access client and
+// CONSOLE_SMOKE_OPERATOR_TOKEN, GITHUB_RUN_ID/ATTEMPT). ONBOARD_PROBE_BUDGET_MS (default 60000)
+// fails the run when the p95 of the total is above it. The report has timings only: no address,
+// token or response data.
+import { createHmac, randomBytes } from 'node:crypto';
+import { appendFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+import {
+	FixtureSmokeError,
+	assert,
+	config,
+	consoleClient,
+	eraseFixture,
+	expect,
+	formToken,
+	operator,
+	redirectTo,
+	request,
+	signUpWithInvite
+} from './fixture-smoke.mjs';
+
+const MAX_SAMPLES = 8; // the API allows 10 sign-ups per client address an hour
+const READY_TIMEOUT_MS = 180_000;
+const releaseRun = /^[1-9][0-9]{0,18}:[1-9][0-9]{0,5}$/;
+const STEPS = ['signed_up', 'signed_in', 'workspace_ready', 'first_api_call'];
+
+/** The synthetic address of sample `i` of probe run `run` (derived, so a later run can erase it). */
+export function probeAddress(token, run, i) {
+	assert(releaseRun.test(run) && Number.isSafeInteger(i) && i >= 0, 'Invalid probe sample');
+	const suffix = createHmac('sha256', token).update(`onboard-probe:v1:${run}:${i}`).digest('hex');
+	return `smoke-${suffix.slice(0, 24)}@fixtures.kofra.invalid`;
+}
+
+/** Nearest-rank percentile of `values` (milliseconds). */
+export function percentile(values, p) {
+	assert(values.length > 0, 'No samples');
+	const sorted = [...values].sort((a, b) => a - b);
+	return sorted[Math.min(sorted.length, Math.max(1, Math.ceil((p / 100) * sorted.length))) - 1];
+}
+
+function samples(env) {
+	const n = Number(env.ONBOARD_PROBE_SAMPLES || 5);
+	assert(Number.isSafeInteger(n) && n >= 1 && n <= MAX_SAMPLES, 'Invalid ONBOARD_PROBE_SAMPLES');
+	return n;
+}
+
+function budget(env) {
+	const ms = Number(env.ONBOARD_PROBE_BUDGET_MS || 60_000);
+	assert(Number.isSafeInteger(ms) && ms > 0, 'Invalid ONBOARD_PROBE_BUDGET_MS');
+	return ms;
+}
+
+/** Waits until Overview shows the workspace instead of the setting-up notice. */
+async function workspaceReady(client) {
+	const until = Date.now() + READY_TIMEOUT_MS;
+	for (;;) {
+		const page = await client('/');
+		if (page.status === 200 && !/workspace is being set up/i.test(await page.text())) return;
+		assert(page.status === 200, `Overview returned HTTP ${page.status} while setting up`);
+		assert(Date.now() < until, 'The workspace was not ready in time');
+		await delay(500);
+	}
+}
+
+/** Creates a read-only API token in the console and makes one signed API request with it. */
+async function firstApiCall(client, settings, password, fetch) {
+	const tokenForm = '/tokens/new';
+	if ((await client(tokenForm)).status === 303) {
+		const confirm = '/confirm-identity?next=%2Ftokens%2Fnew';
+		const _csrf = await formToken(client, confirm, 'Confirm identity form');
+		redirectTo(
+			await client(confirm, { _csrf, password }),
+			settings.origin,
+			tokenForm,
+			'Confirm identity'
+		);
+	}
+	const _csrf = await formToken(client, tokenForm, 'API token form');
+	const result = expect(
+		await client(tokenForm, {
+			_csrf,
+			name: 'Onboarding probe',
+			scopes: ['buckets:read'],
+			expiry: '30'
+		}),
+		200,
+		'Create API token'
+	);
+	const token = /<code\b[^>]*\bid="api-token"[^>]*>([A-Za-z0-9_.-]{24,256})<\/code>/.exec(
+		await result.text()
+	)?.[1];
+	assert(token, 'The console did not reveal the API token');
+	expect(
+		await request(settings.api, fetch, '/v1/buckets?limit=1', { authorization: `Bearer ${token}` }),
+		200,
+		'First signed API request'
+	);
+}
+
+/** One sample: milliseconds from opening the invite link to the end of each step. */
+async function sample(env, settings, i, fetch) {
+	const email = probeAddress(settings.token, settings.run, i);
+	const password = `A9!${randomBytes(30).toString('base64url')}`;
+	const minted = expect(
+		await operator(settings, fetch, '/operator/v1/invites', {
+			email,
+			smoke: true,
+			ttl_minutes: 10
+		}),
+		201,
+		'Mint probe invite'
+	);
+	const url = new URL((await minted.json()).url);
+	assert(
+		url.origin === settings.origin && url.pathname === '/signup',
+		'The probe invite did not match the console'
+	);
+	const client = consoleClient(settings, env, fetch);
+	const signup = url.pathname + url.search;
+	const at = {};
+	const opened = Date.now();
+	const mark = (step) => (at[step] = Date.now() - opened);
+	const page = expect(await client(signup), 200, 'Sign-up form');
+	const legalVersion =
+		/name="legal_version"\s+value="(\d{4}-\d{2}-\d{2})"/.exec(await page.text())?.[1] ?? '';
+	await signUpWithInvite(
+		client,
+		settings,
+		signup,
+		{ email, password, name: 'Onboarding probe', legal_version: legalVersion },
+		mark
+	);
+	await workspaceReady(client);
+	mark('workspace_ready');
+	await firstApiCall(client, settings, password, fetch);
+	mark('first_api_call');
+	return at;
+}
+
+/** The report: per-step p50/p95/max and whether the total p95 is within the budget. */
+export function report(results, budgetMs) {
+	const rows = STEPS.map((step) => {
+		const values = results.map((r) => r[step]);
+		return {
+			step,
+			p50: percentile(values, 50),
+			p95: percentile(values, 95),
+			max: Math.max(...values)
+		};
+	});
+	const total = rows.at(-1);
+	return {
+		samples: results.length,
+		rows,
+		p95_ms: total.p95,
+		budget_ms: budgetMs,
+		ok: total.p95 <= budgetMs
+	};
+}
+
+function markdown(r, target) {
+	const s = (ms) => (ms / 1000).toFixed(1);
+	return [
+		`### Onboarding probe (${target}): invite link to first signed API request`,
+		'',
+		`${r.samples} samples. p95 ${s(r.p95_ms)} s, budget ${s(r.budget_ms)} s: ${r.ok ? 'within' : 'OVER'}.`,
+		'',
+		'| Step (from opening the invite link) | p50 s | p95 s | max s |',
+		'| --- | ---: | ---: | ---: |',
+		...r.rows.map((row) => `| ${row.step} | ${s(row.p50)} | ${s(row.p95)} | ${s(row.max)} |`),
+		''
+	].join('\n');
+}
+
+export async function runOnboardProbe(env, mode, fetch = globalThis.fetch) {
+	const settings = config(env);
+	const n = samples(env);
+	if (mode === '--erase') {
+		const runs = [settings.run];
+		const previous = env.ONBOARD_PROBE_RECOVER_RUN;
+		if (previous) {
+			assert(releaseRun.test(previous), 'Invalid earlier probe run');
+			runs.push(previous);
+		}
+		for (const run of runs)
+			for (let i = 0; i < MAX_SAMPLES; i++)
+				await eraseFixture(settings, probeAddress(settings.token, run, i), fetch);
+		return;
+	}
+	assert(mode === '--run', 'Invalid probe mode');
+	assert(
+		env.CONSOLE_SMOKE_ACCESS_ID && env.CONSOLE_SMOKE_ACCESS_SECRET,
+		'Missing console Access token'
+	);
+	const results = [];
+	for (let i = 0; i < n; i++) {
+		const at = await sample(env, settings, i, fetch);
+		results.push(at);
+		console.log(JSON.stringify({ sample: i, ...at }));
+		// Each sample is erased at once, so a run never holds more than one fixture.
+		await eraseFixture(settings, probeAddress(settings.token, settings.run, i), fetch);
+	}
+	const r = report(results, budget(env));
+	console.log(JSON.stringify({ report: r }));
+	if (env.GITHUB_STEP_SUMMARY)
+		await appendFile(env.GITHUB_STEP_SUMMARY, markdown(r, new URL(settings.api).hostname));
+	assert(r.ok, `Onboarding p95 ${r.p95_ms} ms is over the ${r.budget_ms} ms budget`);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+	try {
+		await runOnboardProbe(process.env, process.argv[2]);
+	} catch (error) {
+		// Native network and parser errors can quote URLs, response data or headers.
+		console.error(error instanceof FixtureSmokeError ? error.message : 'Onboarding probe failed');
+		process.exitCode = 1;
+	}
+}

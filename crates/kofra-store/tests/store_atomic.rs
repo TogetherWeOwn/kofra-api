@@ -14,6 +14,7 @@ use kofra_account::{
         UserRecord, WorkspaceRecord, WorkspaceState,
     },
     ports::{DeletePasskey, InsertPasskey, InsertUser, Store},
+    service::{PROVISION_RETRY_MAX_MS, PROVISION_RETRY_MS, provision_backoff_ms},
 };
 use kofra_store::account::SqlStore;
 use pollster::block_on;
@@ -622,36 +623,52 @@ fn address_changes_refuse_a_taken_address_and_a_stale_epoch() {
     assert_eq!(u.epoch, 3);
 }
 
+fn add_setting_up(s: &S, id: &str, at: u64) {
+    let ws = WorkspaceRecord {
+        id: id.into(),
+        name: "W".into(),
+        tenant_id: None,
+        state: WorkspaceState::SettingUp,
+        provision_tried_at: None,
+        created_at: at,
+    };
+    let owner = MemberRecord {
+        workspace_id: id.into(),
+        user_id: "usr_b".into(),
+        role: Role::Owner,
+        active: true,
+        created_at: at,
+    };
+    assert!(block_on(s.store.insert_workspace(&ws, &owner, 100)).unwrap());
+}
+
+fn due(s: &S, now: u64, limit: usize) -> Vec<(String, Option<u64>)> {
+    block_on(s.store.workspaces_setting_up(now, limit))
+        .unwrap()
+        .into_iter()
+        .map(|w| (w.id, w.provision_tried_at))
+        .collect()
+}
+
 #[test]
-fn workspaces_still_setting_up_come_oldest_first_with_their_last_attempt() {
+fn workspaces_still_setting_up_come_newest_first_once_due() {
     let s = setup();
     for (id, at) in [("ws_b", T0 + 2), ("ws_a", T0 + 1), ("ws_c", T0 + 3)] {
-        let ws = WorkspaceRecord {
-            id: id.into(),
-            name: "W".into(),
-            tenant_id: None,
-            state: WorkspaceState::SettingUp,
-            provision_tried_at: None,
-            created_at: at,
-        };
-        let owner = MemberRecord {
-            workspace_id: id.into(),
-            user_id: "usr_b".into(),
-            role: Role::Owner,
-            active: true,
-            created_at: at,
-        };
-        assert!(block_on(s.store.insert_workspace(&ws, &owner, 5)).unwrap());
+        add_setting_up(&s, id, at);
     }
     assert!(block_on(s.store.claim_provisioning("ws_b", T0, T0 + 10)).unwrap());
     block_on(s.store.set_tenant("ws_c", "t_c")).unwrap();
-    let left = block_on(s.store.workspaces_setting_up(10)).unwrap();
-    let got: Vec<_> = left
-        .iter()
-        .map(|w| (w.id.as_str(), w.provision_tried_at))
-        .collect();
-    assert_eq!(got, vec![("ws_a", None), ("ws_b", Some(T0 + 10))]);
-    assert_eq!(block_on(s.store.workspaces_setting_up(1)).unwrap().len(), 1);
+    // ws_b was just tried: it waits PROVISION_RETRY_MS; ws_a never was.
+    assert_eq!(due(&s, T0 + 10, 10), vec![("ws_a".to_owned(), None)]);
+    let later = T0 + 10 + PROVISION_RETRY_MS;
+    assert_eq!(
+        due(&s, later, 10),
+        vec![
+            ("ws_b".to_owned(), Some(T0 + 10)),
+            ("ws_a".to_owned(), None)
+        ]
+    );
+    assert_eq!(due(&s, later, 1), vec![("ws_b".to_owned(), Some(T0 + 10))]);
     assert_eq!(
         block_on(s.store.owners("ws_a")).unwrap(),
         vec!["usr_b".to_owned()]
@@ -762,4 +779,42 @@ fn a_refused_workspace_insert_never_adds_to_an_existing_workspace() {
     s.unchanged(|| {
         assert!(block_on(s.store.insert_workspace(&again, &owner("usr_b"), 5)).is_err());
     });
+}
+
+#[test]
+fn stuck_workspaces_back_off_and_never_hold_back_a_new_one() {
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    let s = setup();
+    // Twelve workspaces a day old that failed their last attempt just now:
+    // each waits the longest backoff before its next try.
+    for i in 0..12 {
+        let id = format!("ws_old{i:02}");
+        add_setting_up(&s, &id, T0);
+        assert!(block_on(s.store.claim_provisioning(&id, T0 + DAY, T0 + DAY)).unwrap());
+    }
+    // A new workspace whose first attempt failed a moment later.
+    let new_at = T0 + DAY + 5_000;
+    add_setting_up(&s, "ws_new", new_at);
+    assert!(block_on(s.store.claim_provisioning("ws_new", new_at, new_at)).unwrap());
+    assert!(due(&s, new_at + PROVISION_RETRY_MS - 1, 10).is_empty());
+    assert_eq!(
+        due(&s, new_at + PROVISION_RETRY_MS, 10),
+        vec![("ws_new".to_owned(), Some(new_at))]
+    );
+    assert_eq!(provision_backoff_ms(DAY), PROVISION_RETRY_MAX_MS);
+    assert!(
+        due(&s, T0 + DAY + PROVISION_RETRY_MAX_MS - 1, 10)
+            .iter()
+            .all(|(id, _)| id == "ws_new")
+    );
+    // Once all are due, the newest still comes first within the limit.
+    let all = due(&s, T0 + DAY + PROVISION_RETRY_MAX_MS, 10);
+    assert_eq!(all.len(), 10);
+    assert_eq!(all[0].0, "ws_new");
+    // Backoff is half the age at the attempt, within its bounds.
+    assert_eq!(provision_backoff_ms(0), PROVISION_RETRY_MS);
+    assert_eq!(
+        provision_backoff_ms(10 * PROVISION_RETRY_MS),
+        5 * PROVISION_RETRY_MS
+    );
 }

@@ -473,25 +473,14 @@ impl Harness {
             None,
             Some(json!({"invite": token, "email": email, "name": "Ada", "password": PW})),
         );
-        let m = self.acc.ports().mailer.last_to(&email).unwrap();
-        let i = m.text.find("token=").unwrap() + 6;
-        let t = m.text[i..].split_whitespace().next().unwrap().to_owned();
-        {
-            let v = self.call(
-                "POST",
-                "email/verify",
-                None,
-                Some(json!({"token": t, "password": PW})),
-            );
-            assert_eq!(v.status, 200, "{}", v.body);
-            let l = self.call(
-                "POST",
-                "login/password",
-                None,
-                Some(json!({"email": email, "password": PW})),
-            );
-            l.token()
-        }
+        // The invite confirms the address.
+        let l = self.call(
+            "POST",
+            "login/password",
+            None,
+            Some(json!({"email": email, "password": PW})),
+        );
+        l.token()
     }
 
     fn stored_session(&self, token: &str) -> SessionRecord {
@@ -795,15 +784,6 @@ fn second_user(h: &Harness, local: &str) -> String {
         "signup",
         None,
         Some(json!({"invite": token, "email": email, "name": "Bea", "password": PW})),
-    );
-    let m = h.acc.ports().mailer.last_to(&email).unwrap();
-    let i = m.text.find("token=").unwrap() + 6;
-    let t = m.text[i..].split_whitespace().next().unwrap().to_owned();
-    h.call(
-        "POST",
-        "email/verify",
-        None,
-        Some(json!({"token": t, "password": PW})),
     );
     h.call(
         "POST",

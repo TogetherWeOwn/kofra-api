@@ -281,8 +281,15 @@ pub trait Store {
     async fn set_tenant(&self, workspace_id: &str, tenant_id: &str) -> PortResult<()>;
     /// Closes a workspace only while it is setting up, freeing its slot.
     async fn close_workspace(&self, workspace_id: &str) -> PortResult<()>;
-    /// Workspaces still setting up, oldest first, for the retry job.
-    async fn workspaces_setting_up(&self, limit: usize) -> PortResult<Vec<WorkspaceRecord>>;
+    /// Workspaces still setting up whose next attempt is due at `now_ms`,
+    /// newest first, for the retry job: never tried, or last tried at least
+    /// [`crate::service::provision_backoff_ms`] of the workspace's age at
+    /// that attempt ago.
+    async fn workspaces_setting_up(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> PortResult<Vec<WorkspaceRecord>>;
     /// Owners of a workspace with active memberships, for provisioning.
     async fn owners(&self, workspace_id: &str) -> PortResult<Vec<String>>;
 

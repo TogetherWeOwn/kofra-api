@@ -68,6 +68,18 @@ protected environment. After verifying the fixture, set `CONSOLE_SMOKE_REQUIRED=
 optional one-shot `TOKEN_CANARY_CONFIG` must target that workspace and uses a short-lived read-only
 API token to verify storage access and revocation.
 
+## Onboarding probe
+
+The `Onboarding probe` workflow (`tools/release/onboard-probe.mjs`) runs every six hours, and on
+demand, in each environment with `CONSOLE_SMOKE_EPHEMERAL=true`. It uses the same settings as the
+release fixture smoke. Each sample mints a test invite, opens the link, signs up, waits for the
+workspace, creates a read-only API token and makes one signed API request. The run summary reports
+p50, p95 and max for each step, timed from opening the invite link. The run fails when the total
+p95 is over `ONBOARD_PROBE_BUDGET_MS` (60 s by default). Each sample is erased as soon as it
+finishes, and a final step erases anything left. To retry an interrupted cleanup, pass the earlier
+run ID and attempt as `recover`. Test fixtures have zero storage quota, so the probe measures up to
+the first API request and stops before any upload.
+
 ## Working on it
 
 ```sh

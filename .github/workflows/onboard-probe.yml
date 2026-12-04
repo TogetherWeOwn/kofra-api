@@ -1,0 +1,63 @@
+name: Onboarding probe
+
+# Times a new customer's path from opening an invite link to the first signed API request,
+# through the deployed console and API, with release smoke fixtures that are erased afterwards.
+# Runs only where the release's ephemeral fixture smoke is configured.
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Environment to probe
+        type: choice
+        options: [production, staging]
+        default: production
+      samples:
+        description: Samples in this run (1 to 8)
+        type: string
+        default: '5'
+      recover:
+        description: Earlier probe run ID and attempt whose fixtures to erase (run-id:attempt)
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: onboard-probe-${{ inputs.target || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: Probe ${{ inputs.target || 'production' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ inputs.target || 'production' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Time invite to first API request
+        id: probe
+        if: vars.CONSOLE_SMOKE_EPHEMERAL == 'true'
+        env:
+          PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
+          CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
+          CONSOLE_SMOKE_ACCESS_ID: ${{ secrets.CONSOLE_SMOKE_ACCESS_ID }}
+          CONSOLE_SMOKE_ACCESS_SECRET: ${{ secrets.CONSOLE_SMOKE_ACCESS_SECRET }}
+          CONSOLE_SMOKE_OPERATOR_TOKEN: ${{ secrets.CONSOLE_SMOKE_OPERATOR_TOKEN }}
+          ONBOARD_PROBE_SAMPLES: ${{ inputs.samples || '3' }}
+        run: node tools/release/onboard-probe.mjs --run
+      - name: Erase probe fixtures
+        if: always() && (steps.probe.outcome == 'success' || steps.probe.outcome == 'failure' || steps.probe.outcome == 'cancelled')
+        env:
+          PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
+          CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
+          CONSOLE_SMOKE_OPERATOR_TOKEN: ${{ secrets.CONSOLE_SMOKE_OPERATOR_TOKEN }}
+          ONBOARD_PROBE_RECOVER_RUN: ${{ inputs.recover }}
+        run: node tools/release/onboard-probe.mjs --erase

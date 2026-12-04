@@ -706,16 +706,31 @@ impl Store for MemoryStore {
         Ok(())
     }
 
-    async fn workspaces_setting_up(&self, limit: usize) -> PortResult<Vec<WorkspaceRecord>> {
+    async fn workspaces_setting_up(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> PortResult<Vec<WorkspaceRecord>> {
         self.check()?;
         let mut v: Vec<WorkspaceRecord> = self
             .workspaces
             .borrow()
             .iter()
-            .filter(|w| w.state == WorkspaceState::SettingUp)
+            .filter(|w| {
+                w.state == WorkspaceState::SettingUp
+                    && w.provision_tried_at.is_none_or(|t| {
+                        let wait =
+                            crate::service::provision_backoff_ms(t.saturating_sub(w.created_at));
+                        t <= now_ms.saturating_sub(wait)
+                    })
+            })
             .cloned()
             .collect();
-        v.sort_by_key(|w| w.created_at);
+        v.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         v.truncate(limit);
         Ok(v)
     }

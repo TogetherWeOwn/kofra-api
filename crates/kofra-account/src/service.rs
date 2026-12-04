@@ -57,6 +57,16 @@ pub const RESET_TTL_MS: u64 = 30 * MINUTE;
 pub const EMAIL_CHANGE_TTL_MS: u64 = DAY;
 /// Provisioning of one workspace is tried at most this often.
 pub const PROVISION_RETRY_MS: u64 = MINUTE;
+/// The longest wait of the retry job between two attempts for one workspace.
+pub const PROVISION_RETRY_MAX_MS: u64 = HOUR;
+
+/// How long the retry job waits after a provisioning attempt made `age_ms`
+/// after the workspace was created: half that age, from
+/// [`PROVISION_RETRY_MS`] to [`PROVISION_RETRY_MAX_MS`]. A workspace that
+/// keeps failing is tried ever less often, so it cannot crowd out new ones.
+pub fn provision_backoff_ms(age_ms: u64) -> u64 {
+    (age_ms / 2).clamp(PROVISION_RETRY_MS, PROVISION_RETRY_MAX_MS)
+}
 /// Longest display name.
 pub const MAX_NAME_CHARS: usize = 100;
 
@@ -796,9 +806,10 @@ impl<P: Ports> Accounts<P> {
             email_key: email.key.clone(),
             name,
             password_hash: self.hash_password(pw)?,
-            // A fixture's address has no mailbox to confirm: the operator's
-            // invite for exactly this address stands in for the link.
-            email_verified_at: fixture.then_some(now),
+            // The operator's invite for exactly this address stands in for
+            // the confirmation link (a fixture's address has no mailbox at
+            // all): its holder goes straight on, with no mail to wait for.
+            email_verified_at: invite_hash.is_some().then_some(now),
             epoch: 0,
             created_at: now,
             updated_at: now,
@@ -814,6 +825,9 @@ impl<P: Ports> Accounts<P> {
         }
         if fixture {
             return Ok(());
+        }
+        if user.email_verified_at.is_some() {
+            return self.event(&user.id, EventKind::EmailVerified, client).await;
         }
         self.send_link(&user, Purpose::Verify, &user.email).await
     }
@@ -1648,9 +1662,15 @@ impl<P: Ports> Accounts<P> {
     }
 
     /// For the shell's cron: one attempt for up to `limit` workspaces still
-    /// setting up.
+    /// setting up whose next attempt is due ([`provision_backoff_ms`]),
+    /// newest first.
     pub async fn retry_provisioning(&self, limit: usize) -> Result<()> {
-        for w in self.ports.store().workspaces_setting_up(limit).await? {
+        let due = self
+            .ports
+            .store()
+            .workspaces_setting_up(self.now(), limit)
+            .await?;
+        for w in due {
             self.provision(&w.id).await?;
         }
         Ok(())

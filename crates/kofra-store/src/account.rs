@@ -1126,15 +1126,32 @@ impl<D: Db> Store for SqlStore<D> {
         .map(drop)
     }
 
-    async fn workspaces_setting_up(&self, limit: usize) -> PortResult<Vec<WorkspaceRecord>> {
+    async fn workspaces_setting_up(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> PortResult<Vec<WorkspaceRecord>> {
+        use kofra_account::service::{PROVISION_RETRY_MAX_MS, PROVISION_RETRY_MS};
+        // Due: never tried, or the wait after the last attempt is over. The
+        // wait is `provision_backoff_ms`: half the workspace's age at that
+        // attempt, clamped (`max`/`min` with several arguments are SQLite's
+        // scalar functions). Newest first, so old failures never hold back
+        // a new workspace.
         let d = self
             .run(
                 &format!(
                     "SELECT {WORKSPACE_COLS} FROM api_workspaces w \
                      LEFT JOIN account_provisioning p ON p.workspace_id = w.id \
-                     WHERE w.state = 'setting_up' ORDER BY w.created_at, w.id LIMIT ?1"
+                     WHERE w.state = 'setting_up' AND (p.tried_at IS NULL \
+                     OR p.tried_at + max(?3, min(max(p.tried_at - w.created_at, 0) / 2, ?4)) <= ?2) \
+                     ORDER BY w.created_at DESC, w.id LIMIT ?1"
                 ),
-                params![u64::try_from(limit).unwrap_or(u64::MAX)],
+                params![
+                    u64::try_from(limit).unwrap_or(u64::MAX),
+                    now_ms,
+                    PROVISION_RETRY_MS,
+                    PROVISION_RETRY_MAX_MS
+                ],
             )
             .await?;
         all(&d, workspace)
