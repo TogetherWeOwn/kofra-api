@@ -182,7 +182,7 @@ fn buckets() {
 
 #[test]
 fn bucket() {
-    let b = run(vec![lookup_photos(), step("bucket")], async |s| {
+    let b = run(vec![lookup_photos()], async |s| {
         s.bucket(TENANT, "photos").await
     })
     .unwrap();
