@@ -36,6 +36,8 @@ jobs:
     # its erase drain may take longer. Anything left goes to the erase job.
     timeout-minutes: 40
     environment: ${{ inputs.target || 'production' }}
+    outputs:
+      started: ${{ steps.mark.outputs.started }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,6 +46,12 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
+      # Recorded before any fixture can exist, so cleanup runs for this run even if the switch is
+      # turned off meanwhile or this job fails or times out.
+      - name: Mark that this run may create fixtures
+        id: mark
+        if: vars.CONSOLE_SMOKE_EPHEMERAL == 'true'
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
       - name: Time invite to first API request
         id: probe
         if: vars.CONSOLE_SMOKE_EPHEMERAL == 'true'
@@ -77,7 +85,7 @@ jobs:
           node-version-file: .node-version
           package-manager-cache: false
       - name: Erase this run's fixtures and any recovered run's
-        if: vars.CONSOLE_SMOKE_EPHEMERAL == 'true' || inputs.recover
+        if: needs.probe.outputs.started == 'true' || vars.CONSOLE_SMOKE_EPHEMERAL == 'true' || inputs.recover
         env:
           PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
           CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}

@@ -270,6 +270,13 @@ export async function eraseFixture(settings, email, fetch) {
 	for (let attempt = 0; attempt < 8; attempt++) {
 		const response = await operator(settings, fetch, '/operator/v1/fixtures/erase', { email });
 		const body = await response.json();
+		// The Worker could not erase everything, or erased the rows but could not count them again:
+		// a repeat would answer 404 and hide that, so these are final.
+		if (
+			body?.error === 'fixture_erase_incomplete' ||
+			body?.error === 'fixture_erased_recount_unavailable'
+		)
+			throw new ErasureIncomplete(`Fixture erase answered ${body.error}`);
 		if (response.status === 404 && body.error === 'fixture_not_found') return;
 		if (response.status === 202) {
 			assert(

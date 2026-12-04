@@ -251,3 +251,23 @@ test('an erase the API reports incomplete is not retried into a false success', 
 	);
 	assert.equal(calls, 1);
 });
+
+test("the Worker's incomplete-erase answers are final, never retried into a 404", async () => {
+	for (const [status, error] of [
+		[409, 'fixture_erase_incomplete'],
+		[503, 'fixture_erased_recount_unavailable']
+	]) {
+		let calls = 0;
+		const fetch = async () => {
+			calls++;
+			return calls === 1
+				? response({ error }, status)
+				: response({ error: 'fixture_not_found' }, 404);
+		};
+		await assert.rejects(
+			eraseAll({ api, token: operator }, ['kept@fixtures.kofra.invalid'], fetch, async () => {}),
+			/1 probe fixture\(s\) could not be erased/
+		);
+		assert.equal(calls, 1, error);
+	}
+});
