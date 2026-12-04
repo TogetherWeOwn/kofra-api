@@ -210,10 +210,11 @@ export function buildReport({
 		parsedRows
 			.filter(({ dataset }) => dataset === 'r2Operations')
 			.every(({ usage }) => usage.getObjectVolumesIncluded === true);
-	const readRates = r2ReadRates(r2ReadUsage, r2ReadCoverage);
-	const providerReadUsd = readRates.measured
-		? readRates.measured.usdPerGb * readRates.measured.responseGb
-		: null;
+	const { r2BucketGetUsdPerStreamedGb, ...readRates } = r2ReadRates(
+		r2ReadUsage,
+		r2ReadCoverage,
+		streamedObjectGb
+	);
 	const infrastructureListUsd =
 		storageUsd === null || activityUsd === null
 			? null
@@ -270,7 +271,7 @@ export function buildReport({
 			responseSamplePoints: downloadSamplePoints,
 			streamedObjectGb,
 			streamedObjectSamplePoints: streamedRows.reduce((sum, row) => sum + row.usage.rowCount, 0),
-			r2BucketGetUsdPerStreamedGb: divide(providerReadUsd, streamedObjectGb),
+			r2BucketGetUsdPerStreamedGb,
 			r2ReadRates: readRates,
 			readWorkerRate: readWorkerRate(readDayInPeriod ? readSample : null)
 		},

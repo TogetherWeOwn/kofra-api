@@ -462,6 +462,27 @@ test('reports marginal and list costs and allocates only covered storage', async
 	assert.ok(Math.abs(snapshot.storageRates.variableR2UsdPerTbMonth.total - 4.725) < 1e-9);
 });
 
+test('prices R2 GET attempts on streamed days with no R2 response bytes', async (t) => {
+	const { sql, env } = setup(t);
+	await collect(now, env, cloudflare(env));
+	const report = async () => (await serveCostReport(new Request(reportPath), env, now)).json();
+	const change = sql.prepare(`UPDATE cost_analytics_days
+		SET usage = json_set(usage, '$.resources.cache.r2StandardGetResponseBytes', 0)
+		WHERE dataset = 'r2Operations'`);
+	change.run();
+	const { downloads } = await report();
+	assert.equal(downloads.r2ReadRates.measured, null);
+	assert.ok(Math.abs(downloads.r2BucketGetUsdPerStreamedGb - 0.00072) < 1e-12);
+	sql
+		.prepare(
+			`UPDATE cost_analytics_days
+		SET usage = json_set(usage, '$.resources.cache.r2StandardGetRequests', 0)
+		WHERE dataset = 'r2Operations'`
+		)
+		.run();
+	assert.equal((await report()).downloads.r2BucketGetUsdPerStreamedGb, 0);
+});
+
 test('read rates require paired GET samples from the selected period', async (t) => {
 	const { env } = setup(t);
 	const getSamples = Array.from({ length: 30 }, (_, i) => [1e9, i % 2 ? 10 : 30, 1]);

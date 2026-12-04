@@ -100,7 +100,8 @@ Coverage for the two sources is tracked independently.
 GET operations and applicable retrieval fees by the streamed object volume for
 the same UTC range. It requires positive streamed volume and covered R2 GET
 analytics. Its numerator includes background GETs in the configured buckets.
-The per-R2-response-GB rate remains available separately in `r2ReadRates`.
+GET attempts remain priced when R2 returns no payload. The per-R2-response-GB
+rate in `r2ReadRates` requires positive R2 volume.
 
 A download Worker price requires paired observations of completed object GETs
 from production or isolated staging. Each sample must contain measured body bytes,
@@ -181,7 +182,8 @@ sign-up, storage or billing admission.
 2. Set the staging environment variable and run the protected staging release.
    Staging applies the telemetry migration from its own directory. Confirm
    collection for all 11 GraphQL datasets and both Analytics Engine download
-   aggregates when the storage fixture emits object body points. Check report coverage and the plan price. Authorize any report caller
+   aggregates when the storage fixture emits object body points. Check report
+   coverage and the plan price. Authorize any report caller
    before granting it the private binding.
 3. Keep the production flag off during the reviewed schema release. Take a
    backup and verify the isolated restore and rollback rehearsal. Run the
