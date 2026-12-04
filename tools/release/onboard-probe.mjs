@@ -14,6 +14,7 @@ import { appendFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import {
+	ErasureIncomplete,
 	FixtureSmokeError,
 	assert,
 	config,
@@ -58,8 +59,10 @@ export async function eraseAll(settings, addresses, fetch, pause = delay) {
 			try {
 				await eraseFixture(settings, email, fetch);
 				break;
-			} catch {
-				if (attempt >= ERASE_ATTEMPTS) {
+			} catch (error) {
+				// An erase the API answered as incomplete is final for this address; anything else
+				// (an outage, a busy drain) is tried again.
+				if (error instanceof ErasureIncomplete || attempt >= ERASE_ATTEMPTS) {
 					failed++;
 					break;
 				}

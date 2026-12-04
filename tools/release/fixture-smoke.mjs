@@ -13,6 +13,9 @@ const browserSession = '__Host-kofra_session';
 
 export class FixtureSmokeError extends Error {}
 
+/** The API answered an erase but did not confirm it complete: retrying cannot make it so. */
+export class ErasureIncomplete extends FixtureSmokeError {}
+
 export function assert(condition, message) {
 	if (!condition) throw new FixtureSmokeError(message);
 }
@@ -278,22 +281,22 @@ export async function eraseFixture(settings, email, fetch) {
 		}
 		expect(response, 200, 'Erase smoke fixture');
 		const { tables, storage } = body;
-		assert(
+		if (!(
 			body.complete === true &&
-				Array.isArray(tables) &&
-				tables.length > 0 &&
-				tables.every(
-					({ table, before, after }) =>
-						/^[a-z_]+$/.test(table) && Number.isSafeInteger(before) && before >= 0 && after === 0
-				) &&
-				storage.buckets === 0 &&
-				storage.keys_left === 0 &&
-				storage.tenants_retained === 0 &&
-				(storage.smoke_tenants?.after === 0 ||
-					tables.some(({ table, before }) => table === 'api_workspaces' && before === 0) ||
-					tables.every(({ table }) => table === 'account_invites')),
-			'Fixture erase did not confirm zero account and storage counts'
-		);
+			Array.isArray(tables) &&
+			tables.length > 0 &&
+			tables.every(
+				({ table, before, after }) =>
+					/^[a-z_]+$/.test(table) && Number.isSafeInteger(before) && before >= 0 && after === 0
+			) &&
+			storage?.buckets === 0 &&
+			storage?.keys_left === 0 &&
+			storage?.tenants_retained === 0 &&
+			(storage?.smoke_tenants?.after === 0 ||
+				tables.some(({ table, before }) => table === 'api_workspaces' && before === 0) ||
+				tables.every(({ table }) => table === 'account_invites'))
+		))
+			throw new ErasureIncomplete('Fixture erase did not confirm zero account and storage counts');
 		for (const table of tables) console.log(`${table.table} ${table.before} -> ${table.after}`);
 		if (storage.smoke_tenants) {
 			assert(

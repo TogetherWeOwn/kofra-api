@@ -230,3 +230,24 @@ test('a sign-up that lands on /start already has its workspace', async () => {
 	assert.deepEqual(seen, ['/signup?invite=abc']);
 	assert.deepEqual(marks, ['signed_up', 'signed_in']);
 });
+
+test('an erase the API reports incomplete is not retried into a false success', async () => {
+	const settings = { api, token: operator };
+	let calls = 0;
+	const fetch = async () => {
+		calls++;
+		// First answer: rows gone but a storage tenant retained; a retry would find nothing.
+		if (calls === 1)
+			return response({
+				complete: true,
+				tables: [{ table: 'api_workspaces', before: 1, after: 0 }],
+				storage: { buckets: 0, keys_left: 0, tenants_retained: 1 }
+			});
+		return response({ error: 'fixture_not_found' }, 404);
+	};
+	await assert.rejects(
+		eraseAll(settings, ['kept@fixtures.kofra.invalid'], fetch, async () => {}),
+		/1 probe fixture\(s\) could not be erased/
+	);
+	assert.equal(calls, 1);
+});
