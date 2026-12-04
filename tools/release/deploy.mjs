@@ -244,6 +244,7 @@ async function main() {
 		],
 		services,
 		worker_loaders: [{ binding: 'PRIVATE_FETCH' }],
+		version_metadata: { binding: 'API_VERSION' },
 		send_email: [{ name: 'EMAIL', allowed_sender_addresses: [from] }],
 		triggers: { crons: ['* * * * *'] },
 		vars: {

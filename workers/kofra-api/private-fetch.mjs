@@ -57,8 +57,10 @@ export async function privateFetch(env, request) {
 			: fetch(request);
 	}
 	try {
-		// Update the loader ID when changing the module.
-		const worker = env.PRIVATE_FETCH.get('kofra-api-outbound-v1', async () => ({
+		// A new deployed version may carry a different service binding target.
+		const version = env.API_VERSION?.id;
+		if (!version) throw new Error('Private outbound version unavailable');
+		const worker = env.PRIVATE_FETCH.get(`kofra-api-outbound:${version}`, async () => ({
 			compatibilityDate: '2026-11-19',
 			mainModule: 'outbound.js',
 			modules: { 'outbound.js': outboundModule },

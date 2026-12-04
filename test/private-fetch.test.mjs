@@ -5,7 +5,8 @@ import { privateFetch } from '../workers/kofra-api/private-fetch.mjs';
 
 function loader(fetch) {
 	return {
-		get(_id, configure) {
+		get(id, configure) {
+			assert.equal(id, 'kofra-api-outbound:fixture-version');
 			const config = configure();
 			return {
 				getEntrypoint() {
@@ -40,6 +41,7 @@ test('private fetch preserves the body, authorization and response without follo
 	});
 	const response = await privateFetch(
 		{
+			API_VERSION: { id: 'fixture-version' },
 			PRIVATE_FETCH: loader(async (outbound, init) => {
 				assert.equal(outbound.method, 'POST');
 				assert.equal(outbound.headers.get('Authorization'), 'Bearer fixture-token');
@@ -58,6 +60,7 @@ test('private fetch preserves the body, authorization and response without follo
 test('private fetch refuses unknown destinations and strips failure details', async () => {
 	let calls = 0;
 	const env = {
+		API_VERSION: { id: 'fixture-version' },
 		PRIVATE_FETCH: loader(() => {
 			calls++;
 			throw new Error('fixture-token');

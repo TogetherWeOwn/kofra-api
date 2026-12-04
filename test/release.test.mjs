@@ -502,6 +502,7 @@ test('release binds isolated outbound requests and keeps API traces off by defau
 		assert.equal(result.status, 0, result.stderr);
 		assert.equal(api.vars.BREACH_CHECK, 'on');
 		assert.deepEqual(api.worker_loaders, [{ binding: 'PRIVATE_FETCH' }]);
+		assert.deepEqual(api.version_metadata, { binding: 'API_VERSION' });
 		assert.deepEqual(api.observability, {
 			enabled: true,
 			redact_query_string: true,
