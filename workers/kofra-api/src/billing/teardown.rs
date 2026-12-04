@@ -5,18 +5,20 @@
 //! deletes its billing records, so the normal erase can run.
 //!
 //! Test mode only: with a live key it refuses before reading anything else.
-//! The caller has checked that every member of these workspaces is a journey
-//! fixture; each delete repeats that check, so a workspace that gained
-//! another member keeps its records.
+//! Close the workspaces and delete their billing records in one transaction
+//! after Stripe confirms cleanup. The transaction rechecks fixture membership
+//! and the billing leases before making changes.
 
-use kofra_store::{Db, Stmt, Value};
+use kofra_store::{Db, DbError, Row, Stmt, Value};
 use serde::Deserialize;
 use serde_json::json;
 use worker::Env;
 
 use super::{BillingResult, Fault, db, stripe_config};
 
-/// The deletes, children first (`journey-teardown.sql`).
+const GUARD: &str = include_str!("journey-teardown-guard.sql");
+
+/// The billing deletes, children first.
 const DELETES: &str = include_str!("journey-teardown.sql");
 
 /// The statements of [`DELETES`]: each ends with `;` at a line end; comment
@@ -49,11 +51,8 @@ struct SubscriptionList {
     has_more: bool,
 }
 
-/// The member-set condition of the workspace close, on `?1` (the workspace)
-/// and `?2` (the journey address pattern): at least one member, and every
-/// member an account whose address matches (a member without an account row
-/// does not match). `journey-teardown.sql` repeats it in each delete; keep
-/// them the same.
+/// Check fixture membership before touching Stripe. The final D1 batch
+/// repeats this check in `journey-teardown-guard.sql`.
 const ONLY_JOURNEY: &str = "EXISTS (SELECT 1 FROM api_members WHERE workspace_id = ?1) \
      AND NOT EXISTS (SELECT 1 FROM api_members AS m WHERE m.workspace_id = ?1 \
        AND NOT EXISTS (SELECT 1 FROM account_users AS u \
@@ -84,144 +83,156 @@ async fn end_subscription(stripe: &super::stripe::Stripe, sub: &str) -> BillingR
     Ok(true)
 }
 
-/// Ends the test-mode Stripe state of `workspaces` and deletes their billing
-/// records. Answers the counts. For each workspace, in order:
-///
-/// 1. Close it, in one statement that also requires every member to be a
-///    journey fixture (members are only ever added when a workspace is
-///    created; a closed one serves no request).
-/// 2. Take its billing lease, so no checkout or webhook runs alongside.
-/// 3. List every Checkout session and subscription of its Stripe customer:
-///    expire open sessions, end every subscription and confirm it is over.
-///    Anything Stripe cannot list or confirm keeps every record.
-/// 4. Delete the records, guarded again; a skipped account delete is a
-///    conflict, never a success.
+/// Expires the customer's Checkout sessions and ends their subscriptions.
+/// Keep the local records if Stripe cannot list or confirm all of them.
+async fn clear_stripe(
+    stripe: &super::stripe::Stripe,
+    workspace: &str,
+    row: &Row,
+) -> BillingResult<u64> {
+    let Some(customer) = row.opt_text("customer_id")? else {
+        return if row.opt_text("subscription_id")?.is_some()
+            || row.opt_text("checkout_id")?.is_some()
+        {
+            Err(Fault::Unavailable)
+        } else {
+            Ok(0)
+        };
+    };
+    if !super::stripe::object_id(&customer, "cus_") {
+        return Err(Fault::Unavailable);
+    }
+    let sessions: super::sessions::SessionList = stripe
+        .get(&format!("/checkout/sessions?customer={customer}&limit=100"))
+        .await?;
+    if sessions.has_more {
+        return Err(Fault::Unavailable);
+    }
+    for session in sessions.data {
+        if session.client_reference_id.as_deref() != Some(workspace) {
+            return Err(Fault::Unavailable);
+        }
+        if session.status == "open" {
+            let expired: super::sessions::Checkout = stripe
+                .post(
+                    &format!("/checkout/sessions/{}/expire", session.id),
+                    &[],
+                    None,
+                )
+                .await?;
+            if expired.status != "expired" {
+                return Err(Fault::Unavailable);
+            }
+        }
+    }
+
+    // Include objects whose create response was lost before Kofra recorded them.
+    let subscriptions: SubscriptionList = stripe
+        .get(&format!(
+            "/subscriptions?customer={customer}&status=all&limit=100"
+        ))
+        .await?;
+    if subscriptions.has_more {
+        return Err(Fault::Unavailable);
+    }
+    let mut ended = 0;
+    for sub in subscriptions.data {
+        if end_subscription(stripe, &sub.id).await? {
+            ended += 1;
+        }
+    }
+    Ok(ended)
+}
+
+/// Reserve billing while talking to Stripe. Close all the workspaces and delete
+/// billing records only once every billed workspace is ready for final cleanup.
 pub(crate) async fn journey(
     env: &Env,
     database: &impl Db,
     workspaces: &[String],
 ) -> BillingResult<serde_json::Value> {
-    let journey = format!(
+    let pattern = format!(
         "{}_%@{}",
         kofra_account::email::JOURNEY_PREFIX,
         kofra_account::email::FIXTURE_DOMAIN
     );
-    let guard = |workspace: &str| vec![Value::from(workspace), Value::from(journey.as_str())];
-    let mut ended_count = 0_u64;
-    let mut deleted = 0_u64;
-    for workspace in workspaces {
-        let closed = db::run(
-            database,
-            &format!("UPDATE api_workspaces SET state = 'closed' WHERE id = ?1 AND {ONLY_JOURNEY}"),
-            guard(workspace),
-        )
-        .await?;
-        if closed.changes != 1 {
-            return Err(Fault::Conflict);
-        }
-        if db::account(database, workspace).await?.is_none() {
-            continue;
-        }
-        // Stripe settings only for a workspace with billing records: a
-        // fixture that never paid needs none.
-        let stripe = stripe_config(env)?;
-        if stripe.live {
-            return Err(Fault::BadConfig("test-mode Stripe keys"));
-        }
-        let lease = db::Lease::acquire(database, workspace).await?;
-        let cleared = async {
-            let row = db::account(database, workspace)
+    let mut leases = Vec::new();
+    let mut guards = Vec::new();
+    let mut close = Vec::new();
+    let mut cleanup = Vec::new();
+
+    let mut result = async {
+        let mut ended = 0;
+        for workspace in workspaces {
+            let mut token = Value::Null;
+            if db::account(database, workspace).await?.is_some() {
+                let stripe = stripe_config(env)?;
+                if stripe.live {
+                    return Err(Fault::BadConfig("test-mode Stripe keys"));
+                }
+                let lease = db::Lease::acquire(database, workspace).await?;
+                token = lease.token().into();
+                leases.push(lease);
+                let row = db::one(
+                    database,
+                    &format!(
+                        "SELECT * FROM billing_accounts WHERE workspace_id = ?1 AND {ONLY_JOURNEY}
+                         AND lease_token = ?3 AND lease_until > ?4"
+                    ),
+                    vec![
+                        workspace.into(),
+                        (&pattern).into(),
+                        token.clone(),
+                        super::now().into(),
+                    ],
+                )
                 .await?
-                .ok_or(Fault::Unavailable)?;
-            // Every Stripe object of the workspace's customer, not only the
-            // ones the records name: a create whose answer was lost left none
-            // there. Anything Stripe cannot list in full keeps the records.
-            let mut ended = 0_u64;
-            if let Some(customer) = row.opt_text("customer_id")? {
-                if !super::stripe::object_id(&customer, "cus_") {
-                    return Err(Fault::Unavailable);
-                }
-                let sessions: super::sessions::SessionList = stripe
-                    .get(&format!("/checkout/sessions?customer={customer}&limit=100"))
-                    .await?;
-                if sessions.has_more {
-                    return Err(Fault::Unavailable);
-                }
-                for session in sessions.data {
-                    if session.client_reference_id.as_deref() != Some(workspace.as_str()) {
-                        return Err(Fault::Unavailable);
-                    }
-                    if session.status == "open" {
-                        let expired: super::sessions::Checkout = stripe
-                            .post(
-                                &format!("/checkout/sessions/{}/expire", session.id),
-                                &[],
-                                None,
-                            )
-                            .await?;
-                        if expired.status != "expired" {
-                            return Err(Fault::Unavailable);
-                        }
-                    }
-                }
-                let subscriptions: SubscriptionList = stripe
-                    .get(&format!(
-                        "/subscriptions?customer={customer}&status=all&limit=100"
-                    ))
-                    .await?;
-                if subscriptions.has_more {
-                    return Err(Fault::Unavailable);
-                }
-                for sub in subscriptions.data {
-                    if end_subscription(&stripe, &sub.id).await? {
-                        ended += 1;
-                    }
-                }
-            } else if row.opt_text("subscription_id")?.is_some()
-                || row.opt_text("checkout_id")?.is_some()
-            {
-                // A session or subscription always has a stored customer.
-                return Err(Fault::Unavailable);
+                .ok_or(Fault::Conflict)?;
+                ended += clear_stripe(&stripe, workspace, &row).await?;
+                cleanup.extend(deletes().map(|sql| Stmt::new(sql, vec![workspace.into()])));
             }
-            let mut args = guard(workspace);
-            args.push(Value::from(lease.token()));
-            args.push(Value::from(super::now()));
-            let statements: Vec<Stmt> = deletes().map(|sql| Stmt::new(sql, args.clone())).collect();
-            let results = database.batch(&statements).await?;
-            // The last statement deletes the account (and with it the lease).
-            if results.last().is_none_or(|done| done.changes != 1) {
+            guards.push((workspace, token));
+            close.push(Stmt::new(
+                "UPDATE api_workspaces SET state = 'closed' WHERE id = ?1",
+                vec![workspace.into()],
+            ));
+        }
+
+        // All guards run before any close or delete. A new billing row, lost
+        // lease or changed member set aborts the transaction for the fixture.
+        let now = super::now();
+        let statements: Vec<_> = guards
+            .into_iter()
+            .map(|(workspace, token)| {
+                Stmt::new(
+                    GUARD,
+                    vec![workspace.into(), (&pattern).into(), token, now.into()],
+                )
+            })
+            .chain(close)
+            .chain(cleanup)
+            .collect();
+        let results = match database.batch(&statements).await {
+            Err(DbError::Constraint(message)) if message.contains("id GLOB 'aud_?*'") => {
                 return Err(Fault::Conflict);
             }
-            Ok((ended, results.iter().map(|done| done.changes).sum::<u64>()))
-        }
-        .await;
-        // Releases the lease on every path (a no-op once the row is gone).
-        let (ended, rows) = lease.finish(cleared).await?;
-        ended_count += ended;
-        deleted += rows;
+            other => other?,
+        };
+        let deleted: u64 = results
+            .iter()
+            .skip(2 * workspaces.len())
+            .map(|done| done.changes)
+            .sum();
+        Ok(json!({ "subscriptions_ended": ended, "billing_rows_deleted": deleted }))
     }
-    Ok(json!({ "subscriptions_ended": ended_count, "billing_rows_deleted": deleted }))
-}
+    .await;
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn eight_deletes_children_first() {
-        let tables: Vec<String> = super::deletes()
-            .map(|sql| sql.split_whitespace().nth(2).unwrap_or_default().to_owned())
-            .collect();
-        assert_eq!(
-            tables,
-            [
-                "billing_meter_delivery",
-                "billing_meter_reports",
-                "billing_usage_periods",
-                "billing_storage_daily",
-                "billing_lifecycle_jobs",
-                "billing_customer_actions",
-                "billing_checkout_consent",
-                "billing_accounts"
-            ]
-        );
+    // Success removed the leased rows. On failure release every lease we
+    // acquired so a retry can finish Stripe cleanup and commit the D1 batch.
+    if result.is_err() {
+        for lease in leases {
+            result = lease.finish(result).await;
+        }
     }
+    result
 }

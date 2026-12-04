@@ -264,9 +264,8 @@ pub(super) async fn checkout(
         return Err(Fault::Unavailable);
     }
     let stripe = stripe_config(env)?;
-    // Only an active workspace starts a checkout: a journey teardown closes
-    // the workspace first, so a checkout already under way cannot add a
-    // billing record or take the lease after it.
+    // Journey teardown holds the billing lease until the workspace closes.
+    // Once closed, checkout must neither insert an account nor take a lease.
     db::run(
         db,
         "INSERT OR IGNORE INTO billing_accounts (workspace_id)
