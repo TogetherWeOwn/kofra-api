@@ -189,19 +189,6 @@ async function call(method, p, { session, body, token, base = BASE } = {}) {
 }
 
 /** The newest link token mailed to `to` (mail is delivered after the answer). */
-async function mailedToken(to) {
-	for (let i = 0; i < 40; i++) {
-		const r = await fetch(`${BASE}/__test/outbox?to=${encodeURIComponent(to)}`);
-		if (r.status === 200) {
-			const { text } = await r.json();
-			const m = /token=([A-Za-z0-9_-]{43})/.exec(text);
-			if (m) return m[1];
-		}
-		await new Promise((r) => setTimeout(r, 100));
-	}
-	throw new Error('no mail');
-}
-
 function b32decode(s) {
 	const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 	let bits = '';
