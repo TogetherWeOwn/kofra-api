@@ -74,7 +74,7 @@ struct Summary {
     livemode: bool,
     start_time: i64,
     end_time: i64,
-    aggregated_value: u64,
+    aggregated_value: serde_json::Number,
 }
 
 impl SummaryList {
@@ -88,14 +88,24 @@ impl SummaryList {
                 if row.meter == meter
                     && row.livemode == live
                     && row.start_time == window.start
-                    && row.end_time == window.end
-                    && row.aggregated_value <= MAX_QUANTITY =>
+                    && row.end_time == window.end =>
             {
-                Ok(row.aggregated_value)
+                summary_quantity(&row.aggregated_value).ok_or(Fault::Unavailable)
             }
             _ => Err(Fault::Unavailable),
         }
     }
+}
+
+fn summary_quantity(value: &serde_json::Number) -> Option<u64> {
+    // Stripe exposes a JSON number. Meter reports count whole MB, even when
+    // the provider encodes the aggregate as a decimal such as 5.0.
+    if let Some(integer) = value.as_u64() {
+        return (integer <= MAX_QUANTITY).then_some(integer);
+    }
+    let decimal = value.as_f64()?;
+    (decimal.fract() == 0.0 && (0.0..=MAX_QUANTITY as f64).contains(&decimal))
+        .then_some(decimal as u64)
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -364,7 +374,7 @@ mod tests {
                 livemode,
                 start_time: 60,
                 end_time,
-                aggregated_value: 5,
+                aggregated_value: 5.into(),
             }],
         };
         assert_eq!(
@@ -402,5 +412,15 @@ mod tests {
             .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn stripe_numbers_must_represent_safe_whole_megabytes() {
+        let quantity = |value| summary_quantity(&serde_json::from_str(value).unwrap());
+        assert_eq!(quantity("5.0"), Some(5));
+        assert_eq!(quantity("5.1"), None);
+        assert_eq!(quantity("-1"), None);
+        assert_eq!(quantity("9007199254740991"), Some(MAX_QUANTITY));
+        assert_eq!(quantity("9007199254740992"), None);
     }
 }
