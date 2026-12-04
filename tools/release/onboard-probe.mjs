@@ -217,10 +217,11 @@ export async function runOnboardProbe(env, mode, fetch = globalThis.fetch) {
 		// This run's fixtures are always erased, even when the recovery input is wrong.
 		const previous = env.ONBOARD_PROBE_RECOVER_RUN;
 		const recover = previous && releaseRun.test(previous) && previous !== settings.run;
-		// Every attempt of this run: a re-run of failed jobs has a new attempt number.
+		// This attempt and the requested run first, then every earlier attempt of this run: a
+		// re-run of failed jobs has a new attempt number.
 		const [id, attempt] = settings.run.split(':');
-		const runs = Array.from({ length: Math.min(Number(attempt), 20) }, (_, a) => `${id}:${a + 1}`);
-		if (recover) runs.push(previous);
+		const runs = [settings.run, ...(recover ? [previous] : [])];
+		for (let a = Number(attempt) - 1; a >= 1; a--) runs.push(`${id}:${a}`);
 		const addresses = [];
 		for (const run of runs)
 			for (let i = 0; i < MAX_SAMPLES; i++) addresses.push(probeAddress(run, i));

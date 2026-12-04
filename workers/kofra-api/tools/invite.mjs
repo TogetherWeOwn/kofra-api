@@ -135,7 +135,10 @@ writeSync(fd, `${minted.url}\n`);
 closeSync(fd);
 console.log(
 	`invite ${minted.id} written to ${file}; expires ${minted.expires}` +
-		(smoke ? `; fixture ${minted.email}` : '')
+		(smoke ? `; fixture ${minted.email}` : '') +
+		(!smoke && !minted.id.startsWith('inv_conf_')
+			? '; this API still mails a confirmation link after sign-up'
+			: '')
 );
 
 /** The answer's fields, checked and formatted; `null` if any is off. */
@@ -144,7 +147,8 @@ function wellFormed(body) {
 	const id = body.id;
 	if (
 		typeof id !== 'string' ||
-		!new RegExp(`^${smoke ? 'inv_smoke_' : 'inv_conf_'}[0-9a-hjkmnp-tv-z]{26}$`).test(id)
+		// A customer invite from an API before confirming invites is plain `inv_`.
+		!new RegExp(`^${smoke ? 'inv_smoke_' : 'inv_(?:conf_)?'}[0-9a-hjkmnp-tv-z]{26}$`).test(id)
 	)
 		return null;
 	// Expires in the future and within the longest lifetime (30 days).

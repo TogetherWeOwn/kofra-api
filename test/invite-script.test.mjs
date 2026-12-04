@@ -300,3 +300,43 @@ test('a refused mint leaves no file, and the token never comes from argv', async
 		rmSync(dir, { recursive: true });
 	}
 });
+
+test('an invite from an API before confirming invites is kept, with a note that mail follows', async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), 'kofra-invite-'));
+	try {
+		const out = path.join(dir, 'link');
+		const tokenFile = path.join(dir, 'token');
+		writeFileSync(tokenFile, `${TOKEN}\n`, { mode: 0o600 });
+		const person = `ada${'@'}example.com`;
+		await withApi(
+			() => [
+				201,
+				{
+					id: 'inv_0000000000000000000000000d',
+					email: person,
+					smoke: false,
+					url: LINK,
+					expires_at_ms: Date.now() + 7 * 86_400_000
+				}
+			],
+			async (api) => {
+				const r = await run([
+					'--api',
+					api,
+					'--email',
+					person,
+					'--token-file',
+					tokenFile,
+					'--out',
+					out
+				]);
+				assert.equal(r.code, 0, r.stderr);
+				assert.equal(readFileSync(out, 'utf8'), `${LINK}\n`);
+				assert.match(r.stdout, /^invite inv_0000000000000000000000000d written/);
+				assert.match(r.stdout, /still mails a confirmation link/);
+			}
+		);
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});
