@@ -25,7 +25,7 @@ test-support = []
 [dev-dependencies]
 # This crate's own integration tests take the test-only constructors.
 kofra-api-core = { path = ".", features = ["test-support"] }
-pollster = "0.4"
+pollster = "1.0"
 
 [lints]
 workspace = true

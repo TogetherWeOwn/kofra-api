@@ -18,7 +18,7 @@ serde_json = "1"
 
 [dev-dependencies]
 kofra-api-core = { path = "../kofra-api-core", features = ["test-support"] }
-pollster = "0.4"
+pollster = "1.0"
 
 [lints]
 workspace = true
