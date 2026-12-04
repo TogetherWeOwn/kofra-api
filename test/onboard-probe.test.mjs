@@ -134,7 +134,7 @@ test('a mistyped recovery run still erases this run, then fails; a run refuses i
 	);
 });
 
-test('the probe reads the first signed response byte, then erases each sample', async (t) => {
+async function probeFixture(t) {
 	const env = await environment(t, 2);
 	const invite = `/signup?invite=${'x'.repeat(43)}`;
 	const erased = [];
@@ -233,18 +233,57 @@ test('the probe reads the first signed response byte, then erases each sample', 
 		return send(init);
 	};
 	t.mock.method(console, 'log', () => {});
+	return { env, fetch, calls, erased, canceled: () => canceled };
+}
+
+test('the probe reads the first signed response byte, then erases each sample', async (t) => {
+	const { env, fetch, calls, erased, canceled } = await probeFixture(t);
 	await runOnboardProbe(env, '--run', fetch);
 	assert.equal(calls.length, 0);
-	assert.equal(canceled, 2);
+	assert.equal(canceled(), 2);
 	assert.deepEqual(erased, [probeAddress('123:1', 0), probeAddress('123:1', 1)]);
 	const summary = await readFile(env.GITHUB_STEP_SUMMARY, 'utf8');
-	assert.match(summary, /2 samples\. p95 \d+\.\d s, budget 60\.0 s: within\./);
+	assert.match(summary, /2 of 2 requested samples completed and erased\./);
+	assert.match(summary, /p95 \d+\.\d s, budget 60\.0 s: within\./);
 	assert.match(summary, /\| first_api_call \|/);
 	assert.match(summary, /\| first_api_byte \|/);
 	assert.match(summary, /\| Read first bucket-list response byte \| \d+ \| \d+ \| \d+ \|/);
 	assert.doesNotMatch(summary, /fixtures\.kofra\.invalid|synthetic/);
 	// The erase mode finds nothing left of this run.
 	await runOnboardProbe(env, '--erase', fetch);
+});
+
+test('an elapsed start budget reports only completed samples and fails the run', async (t) => {
+	const { env, fetch, erased, canceled } = await probeFixture(t);
+	const now = Date.now();
+	t.mock.method(Date, 'now', () => now + (erased.length > 0 ? 600_000 : 0));
+	await assert.rejects(runOnboardProbe(env, '--run', fetch), /completed 1 of 2 samples/);
+	assert.equal(canceled(), 1);
+	assert.deepEqual(erased, [probeAddress('123:1', 0)]);
+	const summary = await readFile(env.GITHUB_STEP_SUMMARY, 'utf8');
+	assert.match(summary, /1 of 2 requested samples completed and erased\./);
+	assert.match(summary, /The time limit for starting another sample elapsed\./);
+	assert.match(summary, /Completed samples reached p95/);
+	assert.doesNotMatch(summary, /within/);
+});
+
+test('a failed journey reports its last safe milestone and can still be cleaned up', async (t) => {
+	const { env, fetch, erased } = await probeFixture(t);
+	const probe = (input, init) =>
+		new URL(input).pathname === '/tokens/new'
+			? Promise.reject(new Error('synthetic private response data'))
+			: fetch(input, init);
+	await assert.rejects(runOnboardProbe(env, '--run', probe), /synthetic private response data/);
+	const summary = await readFile(env.GITHUB_STEP_SUMMARY, 'utf8');
+	assert.match(summary, /0 of 2 requested samples completed and erased\./);
+	assert.match(
+		summary,
+		/Sample 1 stopped during journey\. Last completed milestone was workspace_ready\./
+	);
+	assert.match(summary, /No timing results\./);
+	assert.doesNotMatch(summary, /private response data|fixtures\.kofra\.invalid|\| p95/);
+	await runOnboardProbe(env, '--erase', fetch);
+	assert.ok(erased.includes(probeAddress('123:1', 0)));
 });
 
 test('a sign-up that lands on /start already has its workspace', async () => {
