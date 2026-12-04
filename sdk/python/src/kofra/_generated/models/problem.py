@@ -34,7 +34,9 @@ class Problem:
             detail (str):
             hint (str): What to do next, in one sentence.
             docs_url (str): The Markdown version of the error page.
-            request_id (str): Same as the `Kofra-Request-Id` header. Quote it to support.
+            request_id (str): Matches `Kofra-Request-Id` on the original response. An idempotent replay keeps the original
+                `request_id` in its body and gets a new `Kofra-Request-Id` header. For help with the replay itself, quote its
+                header or `cf-ray` to support.
             retryable (bool): Whether the same request may succeed if repeated (after `Retry-After`, when given).
             errors (list[FieldError] | Unset): Per-field problems, for `validation_failed`, `unknown_field` and similar
                 codes.

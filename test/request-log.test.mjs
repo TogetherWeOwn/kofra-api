@@ -4,6 +4,7 @@ import { registerHooks } from 'node:module';
 import { test } from 'node:test';
 
 import {
+	BODY_BYTES_HEADER,
 	INTERNAL_ERROR,
 	OPERATION_HEADER,
 	PROBLEM_HEADER,
@@ -105,6 +106,32 @@ test('a problem answer is logged under its problem code', async () => {
 	assert.equal((await response.json()).code, 'unauthenticated', 'the body is still readable');
 });
 
+test('the serialized body byte count is logged and stripped from the response', async () => {
+	const body = '{"name":"café"}';
+	const byteLength = Buffer.byteLength(body);
+	const { response, line } = await serve(
+		request(),
+		async () => new Response(body, { headers: { [BODY_BYTES_HEADER]: String(byteLength) } })
+	);
+	assert.equal(line.bytesOut, byteLength);
+	assert.equal(response.headers.get(BODY_BYTES_HEADER), null);
+	assert.equal(await response.text(), body);
+});
+
+test('HEAD and bodyless responses log zero bytes', async () => {
+	const head = new Request('https://api.example.test/v1/buckets', { method: 'HEAD' });
+	const { line: headLine } = await serve(
+		head,
+		async () => new Response('body', { headers: { [BODY_BYTES_HEADER]: '4' } })
+	);
+	const { line: emptyLine } = await serve(
+		request(),
+		async () => new Response(null, { status: 204 })
+	);
+	assert.equal(headLine.bytesOut, 0);
+	assert.equal(emptyLine.bytesOut, 0);
+});
+
 test('an answer without an ID, such as the closed-hostname 404, gets one', async () => {
 	const { response, line } = await serve(
 		request(),
@@ -130,7 +157,10 @@ test('a throw is answered 500 internal_error with an ID, logging only the error 
 	assert.equal(response.headers.get('content-type'), 'application/problem+json');
 	const id = response.headers.get(REQUEST_ID_HEADER);
 	assert.match(id, ID);
-	assert.deepEqual(await response.json(), { ...INTERNAL_ERROR, request_id: id });
+	const body = await response.text();
+	assert.deepEqual(JSON.parse(body), { ...INTERNAL_ERROR, request_id: id });
+	assert.equal(line.bytesOut, Buffer.byteLength(body));
+	assert.equal(response.headers.get(BODY_BYTES_HEADER), null);
 	assert.equal(line.requestId, id);
 	assert.equal(line.entry, 'console');
 	assert.equal(line.errorClass, 'thrown');
@@ -178,6 +208,7 @@ test('a problem body is passed on unread', async () => {
 			})
 	);
 	assert.equal(line.errorClass, 'validation_failed');
+	assert.equal(line.bytesOut, null);
 	assert.ok(pulled <= 1, 'at most the first chunk is buffered by the stream itself');
 	assert.equal(await response.text(), '{"code":"validation_failed"}');
 });

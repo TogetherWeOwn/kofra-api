@@ -968,7 +968,7 @@ type Problem struct {
 	// Hint What to do next, in one sentence.
 	Hint string `json:"hint"`
 
-	// RequestId Same as the `Kofra-Request-Id` header. Quote it to support.
+	// RequestId Matches `Kofra-Request-Id` on the original response. An idempotent replay keeps the original `request_id` in its body and gets a new `Kofra-Request-Id` header. For help with the replay itself, quote its header or `cf-ray` to support.
 	RequestId string `json:"request_id"`
 
 	// Retryable Whether the same request may succeed if repeated (after `Retry-After`, when given).

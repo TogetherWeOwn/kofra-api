@@ -28,14 +28,16 @@ these fields:
 | `status`     | the HTTP status the client received                                         |
 | `durationMs` | the time from receipt to the answer's headers                               |
 | `bytesIn`    | the request's `Content-Length`, or `null`                                   |
-| `bytesOut`   | the answer's `Content-Length`, or `null`                                    |
+| `bytesOut`   | response body bytes before transport encoding, or `null` if unknown         |
 | `errorClass` | `null` below 400; otherwise the problem `code`, `http_<status>` or `thrown` |
 
 The line holds fixed names and numbers only. It never holds a path, query,
 header value or body, because paths can contain bucket names and IDs and headers
-can contain credentials. The problem code and operation reach the line through
-internal response headers that `entry.mjs` removes. A thrown error or a Rust
-error is answered with `500 internal_error` and a request ID. Its line says
+can contain credentials. The problem code, operation and serialized body length
+reach the line through internal response headers that the Worker removes. For
+other responses the log uses `Content-Length` when available. HEAD and bodyless
+responses count as zero. A thrown error or a Rust error is answered with
+`500 internal_error` and a request ID. Its line says
 `thrown` or `internal_error` and holds nothing of the error.
 
 A Rust panic after the handler has awaited something does not reach

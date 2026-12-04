@@ -412,6 +412,15 @@ fn respond(status: u16, headers: &[(String, String)], body: Vec<u8>) -> Result<R
         .with_headers(h))
 }
 
+fn set_body_bytes(response: &mut Response) {
+    if let worker::ResponseBody::Body(bytes) = response.body() {
+        let length = bytes.len().to_string();
+        let _ = response
+            .headers_mut()
+            .set(route::BODY_BYTES_HEADER, &length);
+    }
+}
+
 /// An answer the shell gives itself, with a request ID of its own, as the
 /// API gives every answer.
 fn problem(code: &'static str, retry_after: Option<u32>) -> Result<Response> {
@@ -456,8 +465,10 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         Err(_) => problem("internal_error", None)
             .map_err(|_| worker::Error::RustError("internal_error answer failed".into()))?,
     };
-    // Only the log line misses it if this fails; the answer stands.
+    // Transfer log metadata before the runtime turns a fixed body into a stream.
+    // A header error only affects the log line.
     let _ = resp.headers_mut().set(route::OPERATION_HEADER, operation);
+    set_body_bytes(&mut resp);
     Ok(resp)
 }
 
@@ -632,10 +643,13 @@ async fn answer(
                 Some(result) => result?,
                 None => return problem("service_unavailable", Some(5)),
             };
-            if response.status_code() == 200
-                && let Ok(copy) = response.cloned()
-            {
-                let _ = cache.put(key.as_str(), copy).await;
+            if response.status_code() == 200 {
+                // Cloning converts both responses to streams, so capture the
+                // size on the original before sending a copy to the cache.
+                set_body_bytes(&mut response);
+                if let Ok(copy) = response.cloned() {
+                    let _ = cache.put(key.as_str(), copy).await;
+                }
             }
             Ok(response)
         }
