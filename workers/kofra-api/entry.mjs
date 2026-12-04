@@ -10,10 +10,23 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import Api from './build/index.js';
 import { collect, serveCostReport } from './cost-telemetry/runtime.mjs';
+import { privateFetch } from './private-fetch.mjs';
 import { countError, served } from './request-log.mjs';
 
 const MARK = 'KOFRA_CONSOLE_INGRESS';
+const PRIVATE_FETCH = 'KOFRA_PRIVATE_FETCH';
 function consoleIngress() {}
+
+function apiEnvironment(env, console = false) {
+	return new Proxy(env, {
+		get(target, key) {
+			if (console && key === MARK) return consoleIngress;
+			if (key === PRIVATE_FETCH) return (request) => privateFetch(target, request);
+			return Reflect.get(target, key);
+		},
+		has: (target, key) => (console && key === MARK) || Reflect.has(target, key)
+	});
+}
 
 const HTTP_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 
@@ -24,6 +37,12 @@ function scrubIngressSpan(ctx, method, route = 'unrouted') {
 	rootSpan?.setAttributes({
 		'http.route': route,
 		'http.request.method': HTTP_METHODS.has(method) ? method : 'OTHER',
+		'cloudflare.asn': 0,
+		'geo.timezone': '',
+		'geo.continent.code': '',
+		'geo.country.code': '',
+		'geo.locality.name': '',
+		'geo.locality.region': '',
 		'url.full': 'https://redacted.example.invalid/redacted',
 		'url.path': '/redacted',
 		'url.query': '',
@@ -61,15 +80,17 @@ export default class extends WorkerEntrypoint {
 			) {
 				return new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store' } });
 			}
-			return new Api(this.ctx, this.env).fetch(request);
+			return new Api(this.ctx, apiEnvironment(this.env)).fetch(request);
 		};
 		return served(request, 'public', handle, { errors: this.env.WORKER_ERRORS, rootSpan });
 	}
 
 	async scheduled(event) {
 		try {
-			await new Api(this.ctx, this.env).scheduled(event);
-			await collect(event.scheduledTime, this.env);
+			await new Api(this.ctx, apiEnvironment(this.env)).scheduled(event);
+			await collect(event.scheduledTime, this.env, (url, init) =>
+				privateFetch(this.env, new Request(url, init))
+			);
 		} catch {
 			countError(this.env.WORKER_ERRORS, 'scheduled', 'scheduled', 'thrown', 500);
 			throw new Error('Scheduled invocation failed');
@@ -97,10 +118,7 @@ export class CostTelemetry extends WorkerEntrypoint {
 export class Console extends WorkerEntrypoint {
 	fetch(request) {
 		const rootSpan = scrubIngressSpan(this.ctx, request.method);
-		const env = new Proxy(this.env, {
-			get: (target, key) => (key === MARK ? consoleIngress : Reflect.get(target, key)),
-			has: (target, key) => key === MARK || Reflect.has(target, key)
-		});
+		const env = apiEnvironment(this.env, true);
 		// Constructed through the build's class wrapper, so a module that
 		// must be re-instantiated after a fatal error is, as for the default
 		// entry point.

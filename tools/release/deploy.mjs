@@ -92,6 +92,9 @@ async function main() {
 	const telemetryEnabled = telemetryFlag === 'true';
 	const observabilityEnabled =
 		setting('WORKERS_OBSERVABILITY_ENABLED', /^(?:true|false)?$/) === 'true';
+	const apiTracesEnabled = setting('WORKERS_API_TRACES_ENABLED', /^(?:true|false)?$/) === 'true';
+	if (apiTracesEnabled && !observabilityEnabled)
+		throw new ReleaseError('API Traces require WORKERS_OBSERVABILITY_ENABLED');
 	const observabilityOff = { enabled: false, redact_query_string: true };
 	if (telemetrySchemaOnly && (!production || telemetryEnabled))
 		throw new ReleaseError('The telemetry schema release requires production with telemetry off');
@@ -240,6 +243,7 @@ async function main() {
 			{ binding: 'FUNNEL', dataset: `kofra_funnel_${target}` }
 		],
 		services,
+		worker_loaders: [{ binding: 'PRIVATE_FETCH' }],
 		send_email: [{ name: 'EMAIL', allowed_sender_addresses: [from] }],
 		triggers: { crons: ['* * * * *'] },
 		vars: {
@@ -265,8 +269,8 @@ async function main() {
 					redact_query_string: true,
 					// The API already emits one compact, redacted log for every HTTP request.
 					logs: { enabled: true, invocation_logs: false, head_sampling_rate: 1 },
-					// Subrequest spans retain the password hash prefix in breach-check URLs.
-					traces: { enabled: false }
+					// Activate only after testing retained spans from the merged artifact.
+					traces: apiTracesEnabled ? { enabled: true, head_sampling_rate: 1 } : { enabled: false }
 				}
 			: observabilityOff
 	});

@@ -1,7 +1,7 @@
 use hmac::{Hmac, Mac};
 use serde::de::DeserializeOwned;
 use sha2::Sha256;
-use worker::{Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Url};
+use worker::{Env, Headers, Method, Request, RequestInit, RequestRedirect, Url};
 
 use super::{BillingResult, Fault};
 
@@ -9,6 +9,7 @@ pub(super) struct Stripe {
     pub(super) key: String,
     pub(super) webhook_secret: String,
     pub(super) live: bool,
+    pub(super) env: Env,
 }
 
 impl Stripe {
@@ -91,9 +92,8 @@ impl Stripe {
         }
         init.with_headers(headers);
         let url = format!("https://api.stripe.com/v1{path}");
-        let mut response = Fetch::Request(Request::new_with_init(&url, &init)?)
-            .send()
-            .await?;
+        let request = Request::new_with_init(&url, &init)?;
+        let mut response = crate::private_fetch::send(&self.env, &request).await?;
         if response.status_code() == 404 {
             return Err(Fault::NotFound);
         }

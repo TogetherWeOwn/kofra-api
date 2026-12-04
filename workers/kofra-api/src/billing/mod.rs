@@ -193,6 +193,7 @@ fn stripe_config(env: &Env) -> BillingResult<stripe::Stripe> {
         key,
         webhook_secret,
         live,
+        env: env.clone(),
     })
 }
 

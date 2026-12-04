@@ -1,0 +1,75 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { privateFetch } from '../workers/kofra-api/private-fetch.mjs';
+
+function loader(fetch) {
+	return {
+		get(_id, configure) {
+			const config = configure();
+			return {
+				getEntrypoint() {
+					return {
+						async send(request) {
+							const { modules, mainModule, env } = await config;
+							const source = modules[mainModule]
+								.replace("import { WorkerEntrypoint } from 'cloudflare:workers';", '')
+								.replace('export default class', '(class');
+							const Worker = runInNewContext(`${source})`, {
+								URL,
+								AbortSignal,
+								fetch,
+								WorkerEntrypoint: class {
+									env = env;
+								}
+							});
+							return new Worker().send(request);
+						}
+					};
+				}
+			};
+		}
+	};
+}
+
+test('private fetch preserves the body, authorization and response without following redirects', async () => {
+	const request = new Request('https://api.stripe.com/v1/test', {
+		method: 'POST',
+		headers: { Authorization: 'Bearer fixture-token' },
+		body: 'synthetic=form'
+	});
+	const response = await privateFetch(
+		{
+			PRIVATE_FETCH: loader(async (outbound, init) => {
+				assert.equal(outbound.method, 'POST');
+				assert.equal(outbound.headers.get('Authorization'), 'Bearer fixture-token');
+				assert.equal(await outbound.text(), 'synthetic=form');
+				assert.equal(init.redirect, 'manual');
+				return new Response('fixture response', { status: 302, headers: { 'Retry-After': '1' } });
+			})
+		},
+		request
+	);
+	assert.equal(response.status, 302);
+	assert.equal(response.headers.get('Retry-After'), '1');
+	assert.equal(await response.text(), 'fixture response');
+});
+
+test('private fetch refuses unknown destinations and strips failure details', async () => {
+	let calls = 0;
+	const env = {
+		PRIVATE_FETCH: loader(() => {
+			calls++;
+			throw new Error('fixture-token');
+		})
+	};
+	const error = { message: 'Private outbound request failed' };
+	await assert.rejects(privateFetch(env, new Request('https://example.invalid/fixture')), error);
+	assert.equal(calls, 0);
+	await assert.rejects(privateFetch(env, new Request('https://api.stripe.com/v1/fixture')), error);
+	assert.equal(calls, 1);
+	await assert.rejects(
+		privateFetch({ KOFRA_ENV: 'production' }, new Request('https://api.stripe.com/v1/fixture')),
+		{ message: 'Private outbound binding unavailable' }
+	);
+});

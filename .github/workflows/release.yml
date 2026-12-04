@@ -143,7 +143,7 @@ jobs:
           pnpm --dir console-source install --frozen-lockfile
           pnpm --dir console-source --filter @kofra/console run build
           mkdir -p release-bundle/api release-bundle/console
-          cp -a workers/kofra-api/{entry.mjs,request-log.mjs,build,cost-telemetry} release-bundle/api/
+          cp -a workers/kofra-api/{entry.mjs,private-fetch.mjs,request-log.mjs,build,cost-telemetry} release-bundle/api/
           cp -a console-source/apps/console/.svelte-kit/cloudflare/. release-bundle/console/
           cp console-source/apps/console/release-smoke-pages.json release-bundle/console-smoke-pages.json
           if test -d console-source/packages/billing-policy; then
@@ -249,6 +249,7 @@ jobs:
           PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
           CONSOLE_DOWNLOAD_LINKS: ${{ vars.CONSOLE_DOWNLOAD_LINKS }}
           WORKERS_OBSERVABILITY_ENABLED: ${{ vars.WORKERS_OBSERVABILITY_ENABLED }}
+          WORKERS_API_TRACES_ENABLED: ${{ vars.WORKERS_API_TRACES_ENABLED }}
           TOKEN_CANARY_CONFIG: ${{ secrets.TOKEN_CANARY_CONFIG }}
           CONSOLE_SMOKE_WORKSPACE: ${{ secrets.CONSOLE_SMOKE_WORKSPACE }}
           OPERATOR_TOKEN_SHA256: ${{ secrets.OPERATOR_TOKEN_SHA256 }}

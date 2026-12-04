@@ -21,6 +21,7 @@ pub const ACTION: &str = "signup";
 pub struct Turnstile {
     pub secret: Option<String>,
     pub hostname: String,
+    pub(crate) env: worker::Env,
 }
 
 #[derive(Deserialize)]
@@ -78,7 +79,7 @@ impl Captcha for Turnstile {
                 .with_headers(headers)
                 .with_body(Some(body.into()));
             let req = worker::Request::new_with_init(SITEVERIFY, &init).ok()?;
-            let mut resp = worker::Fetch::Request(req).send().await.ok()?;
+            let mut resp = crate::private_fetch::send(&self.env, &req).await.ok()?;
             if resp.status_code() != 200 {
                 return None;
             }
