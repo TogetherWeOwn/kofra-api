@@ -384,11 +384,9 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
     }
 
     async fn bucket(&self, tenant: &str, name: &str) -> Result<t::Bucket, StorageError> {
-        let found = self.resolve(tenant, &[name]).await?;
-        let b: w::Bucket = self
-            .answer(&Call::read(path(paths::bucket(tenant, &found[0].id))?))
-            .await?;
-        shape::bucket(&b)
+        // The name lookup already includes the bucket's size and object count.
+        let buckets = self.resolve(tenant, &[name]).await?;
+        shape::bucket(&buckets[0])
     }
 
     async fn create_bucket(

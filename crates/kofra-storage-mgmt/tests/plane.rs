@@ -540,6 +540,35 @@ fn disabled_keys_and_grants_on_gone_buckets_are_not_shown() {
 }
 
 #[test]
+fn a_bucket_read_uses_the_counters_from_a_single_name_lookup() {
+    let (fake, _) = plane();
+    {
+        let mut state = fake.state.borrow_mut();
+        let photos = state
+            .buckets
+            .iter_mut()
+            .find(|b| b.name == "photos")
+            .unwrap();
+        photos.stored_bytes = 30;
+        photos.object_count = 3;
+    }
+    let s = with(&fake);
+    let bucket = block_on(s.bucket(TENANT, "photos")).unwrap();
+    assert_eq!(bucket.name.as_str(), "photos");
+    assert_eq!(bucket.stored_bytes, 30);
+    assert_eq!(bucket.object_count, 3);
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].path.ends_with("/buckets?name=photos"));
+
+    assert_eq!(
+        block_on(s.bucket(TENANT, "missing")).unwrap_err(),
+        StorageError::BucketNotFound
+    );
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[test]
 fn a_bucket_delete_resolves_the_name_each_time() {
     let (fake, _) = plane();
     let s = with(&fake);
@@ -560,9 +589,9 @@ fn a_bucket_delete_resolves_the_name_each_time() {
     block_on(s.delete_bucket(a, "photos")).unwrap();
     let new = fake.add_bucket("photos");
     assert_ne!(old, new);
-    let b = block_on(s.bucket(TENANT, "photos")).unwrap();
-    assert_eq!(b.name.as_str(), "photos");
-    assert!(fake.requests().last().unwrap().path.ends_with(&new));
+    let recreated = acting(TENANT, OWNER, Some("d-recreated"), CONSOLE);
+    block_on(s.delete_bucket(recreated, "photos")).unwrap();
+    assert!(writes(&fake).last().unwrap().path.ends_with(&new));
 }
 
 #[test]
