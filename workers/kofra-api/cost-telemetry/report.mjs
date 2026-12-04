@@ -143,6 +143,7 @@ export function buildReport({
 	const days = daysBetween(bounds);
 	const parsedRows = rows.map((row) => ({ ...row, usage: JSON.parse(row.usage) }));
 	const downloadRows = parsedRows.filter(({ dataset }) => dataset === 'downloads');
+	const streamedRows = parsedRows.filter(({ dataset }) => dataset === 'streamedDownloads');
 	const {
 		lines,
 		coverage: analyticsCoverage,
@@ -150,6 +151,7 @@ export function buildReport({
 		problems
 	} = costLines(days, parsedRows, monthly && bounds[0] === month + '-01');
 	analyticsCoverage.downloads = coverageFor(days, downloadRows);
+	analyticsCoverage.streamedDownloads = coverageFor(days, streamedRows);
 	const ready = (...sources) =>
 		days.length > 0 &&
 		sources.every((key) => analyticsCoverage[key].missingDays.length === 0 && !problems[key]);
@@ -190,6 +192,9 @@ export function buildReport({
 	const downloadedGb = ready('downloads')
 		? downloadRows.reduce((sum, row) => sum + row.usage.downloadResponseBytes, 0) / 1e9
 		: null;
+	const streamedObjectGb = ready('streamedDownloads')
+		? streamedRows.reduce((sum, row) => sum + row.usage.streamedObjectBytes, 0) / 1e9
+		: null;
 	const variableStorageUsd = {
 		hotCache: ready('r2Storage') ? roleListCost(lines, r2Metrics, 'cache') : null,
 		safety: ready('r2Storage') ? roleListCost(lines, r2Metrics, 'safety') : null
@@ -205,6 +210,10 @@ export function buildReport({
 		parsedRows
 			.filter(({ dataset }) => dataset === 'r2Operations')
 			.every(({ usage }) => usage.getObjectVolumesIncluded === true);
+	const readRates = r2ReadRates(r2ReadUsage, r2ReadCoverage);
+	const providerReadUsd = readRates.measured
+		? readRates.measured.usdPerGb * readRates.measured.responseGb
+		: null;
 	const infrastructureListUsd =
 		storageUsd === null || activityUsd === null
 			? null
@@ -259,7 +268,10 @@ export function buildReport({
 		downloads: {
 			sampledResponseGb: downloadedGb,
 			responseSamplePoints: downloadSamplePoints,
-			r2ReadRates: r2ReadRates(r2ReadUsage, r2ReadCoverage),
+			streamedObjectGb,
+			streamedObjectSamplePoints: streamedRows.reduce((sum, row) => sum + row.usage.rowCount, 0),
+			r2BucketGetUsdPerStreamedGb: divide(providerReadUsd, streamedObjectGb),
+			r2ReadRates: readRates,
 			readWorkerRate: readWorkerRate(readDayInPeriod ? readSample : null)
 		},
 		workspaceCoverage: {

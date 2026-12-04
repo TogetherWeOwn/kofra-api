@@ -86,10 +86,24 @@ collector reports the list-rate cost per GB returned by R2 from observed
 operation and response totals. It includes Infrequent Access retrieval charges
 where applicable. Provider reads may include internal traffic.
 
-Daily Analytics Engine data is sampled successful GET response length. It may
-include list responses or bytes promised before a disconnect. A download
-Worker price requires paired observations of completed object GETs from
-production or isolated staging. Each sample must contain measured body bytes,
+`downloads.streamedObjectGb` is the weighted total of plaintext bytes streamed
+by external S3 object GETs, including ranges and partial responses. The
+collector uses `get.body.v1` points with the provider's sampling weight. It
+excludes listings and internal fan-out responses. A day without body points
+has unknown coverage because absence can also mean missing instrumentation.
+The report returns `null` for the total when any day in the range is missing.
+The existing `sampledResponseGb` field still reports declared GET response
+lengths, which can include listings or bytes promised before a disconnect.
+Coverage for the two sources is tracked independently.
+
+`downloads.r2BucketGetUsdPerStreamedGb` divides the list-price cost of provider
+GET operations and applicable retrieval fees by the streamed object volume for
+the same UTC range. It requires positive streamed volume and covered R2 GET
+analytics. Its numerator includes background GETs in the configured buckets.
+The per-R2-response-GB rate remains available separately in `r2ReadRates`.
+
+A download Worker price requires paired observations of completed object GETs
+from production or isolated staging. Each sample must contain measured body bytes,
 total GET CPU milliseconds (including read fan-out CPU) and billed GET requests.
 Exclude PUT, multipart, queue and scheduled handlers. At least 30 independent
 samples from within the report period are required. The ratio uses paired list
@@ -166,8 +180,8 @@ sign-up, storage or billing admission.
 
 2. Set the staging environment variable and run the protected staging release.
    Staging applies the telemetry migration from its own directory. Confirm
-   collection for all 11 GraphQL datasets and the Analytics Engine download
-   aggregate. Check report coverage and the plan price. Authorize any report caller
+   collection for all 11 GraphQL datasets and both Analytics Engine download
+   aggregates when the storage fixture emits object body points. Check report coverage and the plan price. Authorize any report caller
    before granting it the private binding.
 3. Keep the production flag off during the reviewed schema release. Take a
    backup and verify the isolated restore and rollback rehearsal. Run the

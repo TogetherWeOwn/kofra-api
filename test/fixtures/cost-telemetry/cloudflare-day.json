@@ -397,7 +397,16 @@
 		"data": [
 			{
 				"points": "80",
-				"response_bytes": 4000000000
+				"bytes": 4000000000
+			}
+		],
+		"rows": 1
+	},
+	"streamedDownloads": {
+		"data": [
+			{
+				"points": "30",
+				"bytes": 1500000000
 			}
 		],
 		"rows": 1

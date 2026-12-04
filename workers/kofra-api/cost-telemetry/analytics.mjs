@@ -325,7 +325,9 @@ export async function measure(dataset, scope, token, day, fetcher = fetch) {
 	return normalize(await response.json(), dataset, scope);
 }
 
-export async function measureDownloads(scope, token, day, fetcher = fetch) {
+export async function measureDownloads(scope, token, day, dataset, fetcher = fetch) {
+	const streamed = dataset === 'streamedDownloads';
+	if (!streamed && dataset !== 'downloads') throw new Error('download dataset');
 	if (
 		typeof scope.analyticsDataset !== 'string' ||
 		!datasetName.test(scope.analyticsDataset) ||
@@ -335,10 +337,14 @@ export async function measureDownloads(scope, token, day, fetcher = fetch) {
 	)
 		throw new Error('download scope');
 	const end = new Date(Date.parse(day) + 86_400_000).toISOString().slice(0, 10);
-	const query = `SELECT count() AS points, SUM(_sample_interval * double5 * double4) AS response_bytes
+	const bytesExpression = streamed ? 'double1' : 'double5 * double4';
+	const filter = streamed
+		? "index1 = 'get.body.v1'"
+		: "blob1 = 'req' AND blob2 = 'GET' AND blob3 = '2xx' AND blob4 = 's3' AND double4 > 0";
+	const query = `SELECT count() AS points, SUM(_sample_interval * ${bytesExpression}) AS bytes
 	FROM ${scope.analyticsDataset}
 	WHERE timestamp >= toDateTime('${day} 00:00:00') AND timestamp < toDateTime('${end} 00:00:00')
-	  AND blob1 = 'req' AND blob2 = 'GET' AND blob3 = '2xx' AND blob4 = 's3' AND double4 > 0
+	  AND ${filter}
 	FORMAT JSON`;
 	const response = await fetcher(
 		`https://api.cloudflare.com/client/v4/accounts/${scope.accountId}/analytics_engine/sql`,
@@ -354,12 +360,14 @@ export async function measureDownloads(scope, token, day, fetcher = fetch) {
 	const { data, rows } = await response.json();
 	if (rows !== 1 || !Array.isArray(data) || data.length !== 1)
 		throw new Error('download analytics coverage');
-	const { points, response_bytes: bytes } = data[0];
+	const { points, bytes } = data[0];
 	if (typeof points !== 'string' || !/^\d{1,16}$/.test(points))
 		throw new Error('download analytics points');
 	const rowCount = amount(Number(points));
-	const downloadResponseBytes = rowCount === 0 && bytes === null ? 0 : amount(bytes);
-	if (rowCount > 0 ? downloadResponseBytes < 1 : downloadResponseBytes !== 0)
+	const byteCount = rowCount === 0 && bytes === null ? 0 : amount(bytes);
+	if (rowCount === 0 ? byteCount !== 0 : !streamed && byteCount < 1)
 		throw new Error('download analytics amount');
-	return { rowCount, downloadResponseBytes };
+	return streamed
+		? { rowCount, streamedObjectBytes: byteCount }
+		: { rowCount, downloadResponseBytes: byteCount };
 }
