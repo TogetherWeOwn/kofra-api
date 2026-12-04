@@ -98,6 +98,7 @@ async function main() {
 
 	const apiName = setting('API_WORKER', workerName);
 	const consoleName = setting('CONSOLE_WORKER', workerName);
+	const consoleDownloads = setting('CONSOLE_DOWNLOAD_LINKS', /^(?:true|false)?$/) === 'true';
 	const rumToken = setting('KOFRA_WEB_ANALYTICS_TOKEN', /^(?:[a-f0-9]{32})?$/);
 	if (apiName === consoleName) throw new ReleaseError('The two Workers need different names');
 	const account = setting('CLOUDFLARE_ACCOUNT_ID', /^[a-f0-9]{32}$/);
@@ -214,6 +215,9 @@ async function main() {
 			STORAGE_MGMT_TOKEN_CONFIRMED: confirmed
 		});
 	}
+	if (!schemaOnly && consoleDownloads && services.length === 0) {
+		throw new ReleaseError('Console download links require a storage management binding');
+	}
 
 	const migrations = resolve('migrations');
 	const apiConfig = resolve('release-bundle/api/wrangler.release.json');
@@ -299,6 +303,7 @@ async function main() {
 		],
 		vars: {
 			CONSOLE_DATA: 'live',
+			CONSOLE_DOWNLOAD_LINKS: consoleDownloads ? 'true' : 'false',
 			SELF_SERVE: selfServe ? 'on' : 'off',
 			TURNSTILE_SITE_KEY: turnstile ? turnstile.siteKey : '',
 			BILLING: 'off',

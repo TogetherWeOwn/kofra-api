@@ -262,6 +262,31 @@ if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '{"bookmark":"tes
 	};
 }
 
+test('the protected release keeps console download links off unless explicitly enabled', (t) => {
+	const workflow = readFileSync(
+		new URL('../.github/workflows/release.yml', import.meta.url),
+		'utf8'
+	);
+	assert.ok(workflow.includes('CONSOLE_DOWNLOAD_LINKS: ${{ vars.CONSOLE_DOWNLOAD_LINKS }}'));
+
+	for (const value of [undefined, 'false', 'true']) {
+		const settings = value === undefined ? {} : { CONSOLE_DOWNLOAD_LINKS: value };
+		const { result, api, console } = release(t, 'production', [], settings);
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(api.vars.CONSOLE_DOWNLOAD_LINKS, undefined);
+		assert.equal(console.vars.CONSOLE_DOWNLOAD_LINKS, value ?? 'false');
+	}
+});
+
+test('console download links require a valid flag and a storage management binding', (t) => {
+	const invalid = release(t, 'production', [], { CONSOLE_DOWNLOAD_LINKS: 'on' });
+	assert.notEqual(invalid.result.status, 0);
+	assert.match(invalid.result.stderr, /Invalid setting CONSOLE_DOWNLOAD_LINKS/);
+	const stub = release(t, 'staging', [], { CONSOLE_DOWNLOAD_LINKS: 'true' });
+	assert.notEqual(stub.result.status, 0);
+	assert.match(stub.result.stderr, /Console download links require a storage management binding/);
+});
+
 test('only the console receives the Web Analytics token', (t) => {
 	const token = 'f'.repeat(32);
 	const { result, commands, readEachUpload } = release(t, 'staging', [], {
