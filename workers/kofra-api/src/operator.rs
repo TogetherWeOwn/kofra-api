@@ -16,6 +16,8 @@
 //! - `POST /operator/v1/fixtures/erase` erases one release smoke fixture
 //!   and answers each table's row counts before and after
 //!   ([`crate::fixture_erase`]). The shell routes it before [`handle`].
+//! - `POST /operator/v1/billing/meter-reconciliation` compares a closed PAYG
+//!   period's local reports with Stripe summaries.
 
 use std::rc::Rc;
 
@@ -23,7 +25,7 @@ use kofra_account::{codec, crypto, email, model::InviteRecord};
 use kofra_api_core::{ports::Env as _, problem::Problem};
 use kofra_store::DbError;
 use serde::Deserialize;
-use worker::{Request, Response, Result};
+use worker::{Env, Request, Response, Result};
 
 use crate::{Plain, config::Settings, d1::D1Db, env::WorkerEnv, respond};
 
@@ -105,11 +107,24 @@ pub fn gate(req: &Request, setting: Option<&str>) -> Option<Result<Response>> {
 }
 
 /// Answers a request that passed [`gate`].
-pub async fn handle(db: &Rc<D1Db>, settings: &Settings, p: Plain) -> Result<Response> {
+pub async fn handle(db: &Rc<D1Db>, settings: &Settings, env: &Env, p: Plain) -> Result<Response> {
     let request_id = new_id("req");
     match p.path.as_str() {
         INVITES if p.method == "POST" => mint(db, settings, &p.body, &request_id).await,
-        INVITES => answer(
+        crate::billing::reconcile::PATH if p.method == "POST" => {
+            match crate::billing::reconcile::read(&**db, env, &p.body).await {
+                Ok(body) => {
+                    let mut response = Response::from_json(&body)?;
+                    response.headers_mut().set("Cache-Control", "no-store")?;
+                    response
+                        .headers_mut()
+                        .set("Kofra-Request-Id", &request_id)?;
+                    Ok(response)
+                }
+                Err(problem) => answer(&problem, &request_id),
+            }
+        }
+        INVITES | crate::billing::reconcile::PATH => answer(
             &Problem::new("method_not_allowed").header("Allow", "POST"),
             &request_id,
         ),

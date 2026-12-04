@@ -136,8 +136,33 @@ normally hours before the period ends.
 - A report never covers a day an earlier report covered, even after a billing cycle
   reset.
 
-Staging may set `BILLING_METER_EVENTS_ENABLED=true`. Production refuses it until usage
-reconciliation compares the reports with Stripe's meter summaries.
+Staging may set `BILLING_METER_EVENTS_ENABLED=true`. Production meter delivery stays
+off until the live invoice reconciliation and activation review are complete.
+
+### Compare a closed period with Stripe
+
+Send `POST /operator/v1/billing/meter-reconciliation` to the API with the existing
+operator bearer. Set `workspace_id` to the workspace and `period_start` to the
+exact `billing_usage_periods.start_at` in Unix seconds. Send both in the JSON
+body. The lookup is read-only and scoped to one workspace and period, including
+when a later start shortened the period after a billing-cycle reset.
+The billing Stripe credential needs read access to meter event summaries.
+
+The endpoint returns `waiting_for_summary` until a day after the period closes,
+allowing time for delivery retries and Stripe's asynchronous aggregation. After
+that it returns storage and download quantities in decimal MB. An absent local
+report returns `report_missing`, distinct from a recorded zero. If a Stripe
+minute straddles the period boundary, the response gives the totals with and
+without the partial boundary minutes. A difference returns `boundary_usage` for
+manual review. Otherwise a difference from the report returns
+`quantity_mismatch`. Equal quantities with unconfirmed or re-dated delivery
+return `delivery_unconfirmed`.
+
+Run the comparison for each recently closed PAYG period during the rollout.
+Investigate any result other than `summary_match`, or a failed lookup, before
+using the quantities. Check the finalized invoice line items separately. Stripe's
+event summary can include an event accepted after invoice creation, and the
+endpoint never retries delivery or edits an invoice.
 
 ## Production release with billing off
 
