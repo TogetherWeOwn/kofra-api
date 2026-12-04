@@ -31,6 +31,9 @@ test('private deployment settings use masked GitHub secret values', () => {
 		'COST_TELEMETRY_SCOPE',
 		'COST_TELEMETRY_ANALYTICS_TOKEN',
 		'BILLING_ALLOWED_ACCOUNTS',
+		'STRIPE_SECRET_KEY',
+		'STRIPE_WEBHOOK_SECRET',
+		'TURNSTILE_SECRET',
 		'TOKEN_CANARY_CONFIG',
 		'CONSOLE_SMOKE_WORKSPACE',
 		'OPERATOR_TOKEN_SHA256'
@@ -68,6 +71,12 @@ const sellerFixture = {
 	SUPPORT_EMAIL: `team${'@'}release-fixture.kofra.app`,
 	SELLER_JURISDICTION: 'Fixture jurisdiction'
 };
+const storageFixture = {
+	STORAGE_SERVICE: 'test-storage',
+	STORAGE_ENTRYPOINT: 'Management',
+	STORAGE_MGMT_TOKEN: 'd'.repeat(64),
+	STORAGE_MGMT_TOKEN_CONFIRMED: 'e'.repeat(64)
+};
 
 function release(
 	t,
@@ -79,6 +88,7 @@ function release(
 		previousCanaryRows = [],
 		canaryRows = [{ state: 'done', status: 204, body_size: 0 }],
 		consoleObservability,
+		consoleScript = 'export const inviteOnly = true;',
 		auditRetentionApplied = false,
 		billingApplied = true,
 		unrelatedMigration = false,
@@ -121,6 +131,8 @@ function release(
 	);
 	mkdirSync(join(dir, 'release-bundle/console/worker'), { recursive: true });
 	mkdirSync(join(dir, 'workers/kofra-api/node_modules/.bin'), { recursive: true });
+	writeFileSync(join(dir, 'commands'), '');
+	writeFileSync(join(dir, 'release-bundle/console/worker/index.js'), consoleScript);
 	writeFileSync(join(dir, 'migrations/0001_fixture.sql'), '-- fixture\n');
 	for (const file of ['0006_billing.sql', '0010_funnel_first_put.sql'])
 		writeFileSync(join(dir, 'migrations', file), '-- billing fixture\n');
@@ -197,6 +209,7 @@ if [ "$1" = deploy ] && [ "$5" = --secrets-file ]; then
   test "$6" = /dev/stdin || exit 1
   cat "$6" > uploaded-secrets
   cat uploaded-secrets
+  cat uploaded-secrets >&2
   # One line per upload, in order, for tests that compare the Workers.
   tr -d '\\n' < uploaded-secrets >> uploaded-secrets-each
   echo >> uploaded-secrets-each
@@ -229,12 +242,7 @@ if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '{"bookmark":"tes
 			ACCOUNT_SECRET_KEY: 'a'.repeat(64),
 			ASSERTION_KEY: 'b'.repeat(64),
 			CURSOR_KEY: 'c'.repeat(64),
-			...(target === 'production' && {
-				STORAGE_SERVICE: 'test-storage',
-				STORAGE_ENTRYPOINT: 'Management',
-				STORAGE_MGMT_TOKEN: 'd'.repeat(64),
-				STORAGE_MGMT_TOKEN_CONFIRMED: 'e'.repeat(64)
-			}),
+			...(target === 'production' && storageFixture),
 			...settings
 		}
 	});
@@ -889,6 +897,79 @@ test('open sign-up is released only with Turnstile, a daily cap and self-serve',
 	assert.equal(invite.api.vars.MAIL_OTHERS, 'outbox');
 	assert.equal(invite.console.vars.TURNSTILE_SITE_KEY, '');
 	assert.equal(invite.readUploadedSecrets().TURNSTILE_SECRET, undefined);
+});
+
+const openSignupSecrets = {
+	STRIPE_SECRET_KEY: `rk_test_${'x'.repeat(12)}`,
+	STRIPE_WEBHOOK_SECRET: billingSettings.STRIPE_WEBHOOK_SECRET,
+	TURNSTILE_SECRET: `0x${'B'.repeat(30)}`
+};
+const openSignupStaging = {
+	...billingSettings,
+	...storageFixture,
+	...openSignupSecrets,
+	SELLER_LEGAL_NAME: sellerFixture.SELLER_LEGAL_NAME,
+	BACKUP_PURGE_DAYS: '30',
+	SELF_SERVE_ENABLED: 'true',
+	SIGNUP_MODE: 'open',
+	SIGNUP_DAILY_CAP: '200',
+	TURNSTILE_SITE_KEY: `0x${'A'.repeat(22)}`
+};
+
+test('staging deploys billing, self-serve and open sign-up with API-only secrets', (t) => {
+	const stage = release(t, 'staging', [], openSignupStaging, false, {
+		billingApplied: false,
+		consoleScript: 'export const widget = `<div class="cf-turnstile" data-action="signup"></div>`;'
+	});
+	assert.equal(stage.result.status, 0);
+	const { api, console } = stage;
+	assert.equal(api.vars.BILLING_ENABLED, 'true');
+	assert.equal(api.vars.SELF_SERVE_ENABLED, 'true');
+	assert.equal(api.vars.SIGNUP_MODE, 'open');
+	assert.equal(api.vars.SIGNUP_DAILY_CAP, '200');
+	assert.equal(api.vars.MAIL_OTHERS, 'outbox');
+	assert.equal(console.vars.BILLING_ENABLED, 'true');
+	assert.equal(console.vars.SELF_SERVE, 'on');
+	assert.equal(console.vars.TURNSTILE_SITE_KEY, openSignupStaging.TURNSTILE_SITE_KEY);
+	assert.equal(console.vars.SIGNUP_LEGAL_READY, 'true');
+
+	const commands = stage.commands();
+	assert.match(commands, /^deploy .*\/console\/worker\/wrangler\.release\.json$/m);
+	const uploads = commands.split('\n').filter((line) => line.includes('--secrets-file'));
+	assert.equal(uploads.length, 1);
+	assert.match(
+		uploads[0],
+		/^deploy .*--secrets-file \/dev\/stdin .*\/api\/wrangler\.release\.json$/
+	);
+	const upload = stage.readUploadedSecrets();
+	const exposed = [
+		stage.result.stdout,
+		stage.result.stderr,
+		commands,
+		JSON.stringify([api, console])
+	];
+	for (const [name, value] of Object.entries(openSignupSecrets)) {
+		assert.ok(upload[name] === value, `${name} must reach the API deployment`);
+		assert.ok(!commands.includes(`secret put ${name}`), `${name} must ship with the API flags`);
+		assert.ok(
+			exposed.every((output) => !output.includes(value)),
+			`${name} must stay private`
+		);
+	}
+});
+
+test('staging refuses open sign-up with an invite-only console before deployment', (t) => {
+	const stage = release(t, 'staging', [], openSignupStaging);
+	assert.equal(stage.result.status, 1);
+	assert.equal(stage.commands(), '');
+	for (const [name, value] of Object.entries(openSignupSecrets)) {
+		assert.ok(!stage.result.stdout.includes(value), `${name} must stay out of stdout`);
+		assert.ok(!stage.result.stderr.includes(value), `${name} must stay out of stderr`);
+	}
+	assert.match(
+		stage.result.stderr,
+		/SIGNUP_MODE=open requires a console bundle with the open sign-up form/
+	);
 });
 
 test('sign-up release binds the site and reports whether the acceptance schema exists', (t) => {
