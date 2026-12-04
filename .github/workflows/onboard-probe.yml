@@ -32,7 +32,9 @@ jobs:
   probe:
     name: Probe ${{ inputs.target || 'production' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # No sample starts after 10 minutes; the last one may wait 3 minutes for its workspace and
+    # its erase drain may take longer. Anything left goes to the erase job.
+    timeout-minutes: 40
     environment: ${{ inputs.target || 'production' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,16 +54,18 @@ jobs:
           CONSOLE_SMOKE_ACCESS_SECRET: ${{ secrets.CONSOLE_SMOKE_ACCESS_SECRET }}
           CONSOLE_SMOKE_OPERATOR_TOKEN: ${{ secrets.CONSOLE_SMOKE_OPERATOR_TOKEN }}
           ONBOARD_PROBE_SAMPLES: ${{ inputs.samples || '3' }}
+          ONBOARD_PROBE_BUDGET_MS: ${{ vars.ONBOARD_PROBE_BUDGET_MS }}
           ONBOARD_PROBE_RECOVER_RUN: ${{ inputs.recover }}
         run: node tools/release/onboard-probe.mjs --run
 
-  # A separate job with its own time limit: cleanup still runs when the probe job times out.
+  # A separate job with its own time limit: cleanup still runs when the probe job times out, and
+  # a requested recovery runs even while new probes are switched off.
   erase:
     name: Erase probe fixtures (${{ inputs.target || 'production' }})
     needs: probe
-    if: always() && vars.CONSOLE_SMOKE_EPHEMERAL == 'true'
+    if: always() && (vars.CONSOLE_SMOKE_EPHEMERAL == 'true' || inputs.recover)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
     environment: ${{ inputs.target || 'production' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
