@@ -88,6 +88,17 @@ function cloudflare(env, outcome = () => null) {
 				url,
 				`https://api.cloudflare.com/client/v4/accounts/${scope.accountId}/analytics_engine/sql`
 			);
+			if (options.body.includes("index1 = 'get.body.v1'")) {
+				assert.match(options.body, /SUM\(_sample_interval \* double1\)/);
+				assert.doesNotMatch(options.body, /double4|double5/);
+				const day = /timestamp >= toDateTime\('(\d{4}-\d{2}-\d{2}) /.exec(options.body)[1];
+				const result = outcome('streamedDownloads', day);
+				if (result === 'empty')
+					return Response.json({ data: [{ points: '0', bytes: null }], rows: 1 });
+				if (result === 'zero') return Response.json({ data: [{ points: '1', bytes: 0 }], rows: 1 });
+				if (result) return new Response(null, { status: 503 });
+				return Response.json(fixtures.streamedDownloads);
+			}
 			assert.match(options.body, /SUM\(_sample_interval \* double5 \* double4\)/);
 			assert.match(
 				options.body,
@@ -196,7 +207,12 @@ test('download analytics only interpolate validated dataset, account and date', 
 		[{ ...scope, accountId: 'untrusted/account' }, second],
 		[scope, '2026-11-31']
 	]) {
-		await assert.rejects(measureDownloads(input, 'fixture', day, fetcher), /download scope/);
+		for (const dataset of ['downloads', 'streamedDownloads']) {
+			await assert.rejects(
+				measureDownloads(input, 'fixture', day, dataset, fetcher),
+				/download scope/
+			);
+		}
 	}
 });
 
@@ -210,14 +226,14 @@ test('retries missing days without duplicating totals or erasing previous snapsh
 		env,
 		cloudflare(env, (key, day) => key === 'queues' && day === second)
 	);
-	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 35);
+	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 38);
 	const original = sql
 		.prepare(
 			"SELECT observed_at, usage FROM cost_analytics_days WHERE day = ? AND dataset = 'workers'"
 		)
 		.get(second);
 	await collect(now + 3_600_000, env, cloudflare(env));
-	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 36);
+	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 39);
 	clock += 10;
 	await collect(
 		now,
@@ -237,7 +253,46 @@ test('retries missing days without duplicating totals or erasing previous snapsh
 			.get(second),
 		original
 	);
-	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 36);
+	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 39);
+});
+
+test('keeps declared lengths separate and retries days without streamed observations', async (t) => {
+	const { env } = setup(t);
+	let clock = now;
+	t.mock.method(Date, 'now', () => clock);
+	t.mock.method(console, 'error', () => {});
+	const report = async (query = '') =>
+		(await serveCostReport(new Request(reportPath + query), env, now)).json();
+	await collect(
+		now,
+		env,
+		cloudflare(env, (key, day) => (key === 'streamedDownloads' && day === first ? 'empty' : null))
+	);
+	const partial = await report();
+	assert.deepEqual(partial.analyticsCoverage.streamedDownloads.missingDays, [first]);
+	assert.equal(partial.downloads.sampledResponseGb, 8);
+	assert.equal(partial.downloads.streamedObjectGb, null);
+	assert.equal(partial.downloads.r2BucketGetUsdPerStreamedGb, null);
+	clock += 3_600_000;
+	await collect(
+		clock,
+		env,
+		cloudflare(env, (key, day) => (key === 'streamedDownloads' && day === first ? 'zero' : null))
+	);
+	const zero = await report('?day=' + first);
+	assert.equal(zero.downloads.streamedObjectGb, 0);
+	assert.equal(zero.downloads.streamedObjectSamplePoints, 1);
+	assert.equal(zero.downloads.r2BucketGetUsdPerStreamedGb, null);
+	clock += 100;
+	await collect(
+		now,
+		env,
+		cloudflare(env, (key) => key === 'streamedDownloads' && 'empty')
+	);
+	const refreshed = await report();
+	assert.deepEqual(refreshed.analyticsCoverage.streamedDownloads.missingDays, []);
+	assert.equal(refreshed.downloads.streamedObjectGb, 1.5);
+	assert.equal(refreshed.downloads.streamedObjectSamplePoints, 31);
 });
 
 test('workspace sample batches converge on duplicate cursors and an empty population', async (t) => {
@@ -338,6 +393,9 @@ test('reports marginal and list costs and allocates only covered storage', async
 	const { storageRates, downloads } = report;
 	assert.equal(downloads.sampledResponseGb, 8);
 	assert.equal(downloads.responseSamplePoints, 160);
+	assert.equal(downloads.streamedObjectGb, 3);
+	assert.equal(downloads.streamedObjectSamplePoints, 60);
+	assert.ok(Math.abs(downloads.r2BucketGetUsdPerStreamedGb - 0.00072) < 1e-12);
 	assert.deepEqual(downloads.r2ReadRates.modeled, {
 		basis: 'modeled',
 		storageClass: 'Standard',
@@ -380,6 +438,7 @@ test('reports marginal and list costs and allocates only covered storage', async
 		.run(first);
 	const legacy = await (await serveCostReport(new Request(reportPath), env, now)).json();
 	assert.equal(legacy.downloads.r2ReadRates.measured, null);
+	assert.equal(legacy.downloads.r2BucketGetUsdPerStreamedGb, null);
 	assert.equal(legacy.listUsd.activity, report.listUsd.activity);
 	sql.prepare('DELETE FROM cost_workspace_coverage WHERE day = ?').run(second);
 	sql.prepare("DELETE FROM cost_analytics_days WHERE day = ? AND dataset = 'queues'").run(second);
@@ -401,6 +460,27 @@ test('reports marginal and list costs and allocates only covered storage', async
 	assert.equal(snapshot.storageRates.basis.logicalStorageSource, 'portfolio_snapshot');
 	assert.equal(snapshot.storageRates.basis.portfolioObservedOn, second);
 	assert.ok(Math.abs(snapshot.storageRates.variableR2UsdPerTbMonth.total - 4.725) < 1e-9);
+});
+
+test('prices R2 GET attempts on streamed days with no R2 response bytes', async (t) => {
+	const { sql, env } = setup(t);
+	await collect(now, env, cloudflare(env));
+	const report = async () => (await serveCostReport(new Request(reportPath), env, now)).json();
+	const change = sql.prepare(`UPDATE cost_analytics_days
+		SET usage = json_set(usage, '$.resources.cache.r2StandardGetResponseBytes', 0)
+		WHERE dataset = 'r2Operations'`);
+	change.run();
+	const { downloads } = await report();
+	assert.equal(downloads.r2ReadRates.measured, null);
+	assert.ok(Math.abs(downloads.r2BucketGetUsdPerStreamedGb - 0.00072) < 1e-12);
+	sql
+		.prepare(
+			`UPDATE cost_analytics_days
+		SET usage = json_set(usage, '$.resources.cache.r2StandardGetRequests', 0)
+		WHERE dataset = 'r2Operations'`
+		)
+		.run();
+	assert.equal((await report()).downloads.r2BucketGetUsdPerStreamedGb, 0);
 });
 
 test('read rates require paired GET samples from the selected period', async (t) => {

@@ -5,7 +5,7 @@ const MIN_READ_SAMPLES = 30;
 
 const rateUsd = (key) => prices.rates[key].usd / prices.rates[key].per;
 
-export function r2ReadRates(usage, covered) {
+export function r2ReadRates(usage, covered, streamedObjectGb) {
 	const egressUsdPerGb = prices.r2InternetEgressUsdPerGb;
 	const assumedBytesPerGet = 16 * 1024 * 1024;
 	const classBRequestsPerGb = 1e9 / assumedBytesPerGet;
@@ -23,8 +23,13 @@ export function r2ReadRates(usage, covered) {
 	const standardGb = (usage.r2StandardGetResponseBytes ?? 0) / 1e9;
 	const infrequentGb = (usage.r2InfrequentGetResponseBytes ?? 0) / 1e9;
 	const responseGb = standardGb + infrequentGb;
+	const getUsd =
+		standardRequests * rateUsd('r2StandardClassB') +
+		infrequentRequests * rateUsd('r2InfrequentClassB') +
+		infrequentGb * rateUsd('r2InfrequentRetrievalGb');
+	const hasGetData = covered && !usage.r2GetVolumeMissing;
 	const measured =
-		covered && !usage.r2GetVolumeMissing && responseGb > 0
+		hasGetData && responseGb > 0
 			? {
 					basis: 'measured_usage_at_list_rates',
 					getObjectRequests: standardRequests + infrequentRequests,
@@ -38,7 +43,9 @@ export function r2ReadRates(usage, covered) {
 					confidence95: null
 				}
 			: null;
-	return { modeled, measured };
+	const r2BucketGetUsdPerStreamedGb =
+		hasGetData && streamedObjectGb > 0 ? getUsd / streamedObjectGb : null;
+	return { modeled, measured, r2BucketGetUsdPerStreamedGb };
 }
 
 export function storageUnitRates(logicalTbMonths, variableUsd, storageBackend, planetScale) {

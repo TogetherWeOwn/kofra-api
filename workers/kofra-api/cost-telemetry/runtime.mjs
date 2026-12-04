@@ -19,7 +19,9 @@ async function collectDay(db, scope, token, day, refresh, fetcher) {
 		: (
 				await db.prepare('SELECT dataset FROM cost_analytics_days WHERE day = ?1').bind(day).all()
 			).results.map(({ dataset }) => dataset);
-	const pending = [...Object.keys(datasets), 'downloads'].filter((key) => !seen.includes(key));
+	const pending = [...Object.keys(datasets), 'downloads', 'streamedDownloads'].filter(
+		(key) => !seen.includes(key)
+	);
 	const observedAt = Date.now();
 	// Workers allows six simultaneous outgoing connections. Keep room for
 	// D1 and the other cron work, and commit each successful source on its own.
@@ -28,9 +30,11 @@ async function collectDay(db, scope, token, day, refresh, fetcher) {
 			pending.slice(start, start + 3).map(async (key) => {
 				try {
 					const usage =
-						key === 'downloads'
-							? await measureDownloads(scope, token, day, fetcher)
+						key === 'downloads' || key === 'streamedDownloads'
+							? await measureDownloads(scope, token, day, key, fetcher)
 							: await measure(datasets[key], scope, token, day, fetcher);
+					// With no body points we cannot distinguish an idle day from missing telemetry.
+					if (key === 'streamedDownloads' && usage.rowCount === 0) return;
 					await db
 						.prepare(UPSERT)
 						.bind(day, key, observedAt, usage.rowCount, JSON.stringify(usage))
