@@ -26,7 +26,10 @@ use kofra_account::{
         PasskeyRecord, Purpose, Role, SecurityEvent, SessionRecord, Stage, TotpRecord, UserRecord,
         WorkspaceRecord, WorkspaceState,
     },
-    ports::{DeletePasskey, InsertPasskey, InsertUser, PortError, PortResult, Store, Throttle},
+    ports::{
+        DeletePasskey, InsertPasskey, InsertUser, PortError, PortResult, Store, Throttle,
+        UserSecuritySummary,
+    },
 };
 use sha2::Sha256;
 
@@ -1000,6 +1003,28 @@ impl<D: Db> Store for SqlStore<D> {
             )
             .await?;
         Ok(one(&d, |r| r.u32("n"))?.unwrap_or(0))
+    }
+
+    async fn user_security_summary(&self, user_id: &str) -> PortResult<UserSecuritySummary> {
+        let d = self
+            .run(
+                &format!(
+                    "SELECT {HAS_TOTP} AS totp, \
+                     (SELECT count(*) FROM account_recovery_codes \
+                      WHERE user_id = ?1 AND used_at IS NULL) AS recovery_codes_left, \
+                     (SELECT count(*) FROM account_passkeys WHERE user_id = ?1) AS passkeys"
+                ),
+                params![user_id],
+            )
+            .await?;
+        one(&d, |r| {
+            Ok(UserSecuritySummary {
+                totp: r.bool("totp")?,
+                recovery_codes_left: r.u32("recovery_codes_left")?,
+                passkeys: u32::try_from(r.u64("passkeys")?).unwrap_or(u32::MAX),
+            })
+        })?
+        .ok_or(PortError::Internal)
     }
 
     async fn memberships(&self, user_id: &str) -> PortResult<Vec<(WorkspaceRecord, MemberRecord)>> {

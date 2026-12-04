@@ -1105,10 +1105,6 @@ impl<P: Ports> Accounts<P> {
             }
             workspaces = store.memberships(&user.id).await?;
         }
-        let totp = self.totp_enabled(&user.id).await?.is_some();
-        let recovery_codes_left = store.recovery_codes_left(&user.id).await?;
-        let passkeys =
-            u32::try_from(self.ports.store().passkeys(&user.id).await?.len()).unwrap_or(u32::MAX);
         let needs = if session.stage == Stage::SecondStep {
             Some(Needs::SecondStep)
         } else if user.email_verified_at.is_none() {
@@ -1120,12 +1116,7 @@ impl<P: Ports> Accounts<P> {
         };
         Ok(Resolved {
             csrf: self.keys.csrf(&session.id),
-            user: UserView {
-                user,
-                totp,
-                recovery_codes_left,
-                passkeys,
-            },
+            user: self.user_view(user).await?,
             session,
             workspaces,
             needs,
@@ -1439,15 +1430,16 @@ impl<P: Ports> Accounts<P> {
             .store()
             .set_name(&user.id, &user.name, user.updated_at)
             .await?;
-        let totp = self.totp_enabled(&user.id).await?.is_some();
-        let recovery_codes_left = self.ports.store().recovery_codes_left(&user.id).await?;
-        let passkeys =
-            u32::try_from(self.ports.store().passkeys(&user.id).await?.len()).unwrap_or(u32::MAX);
+        self.user_view(user).await
+    }
+
+    async fn user_view(&self, user: UserRecord) -> Result<UserView> {
+        let security = self.ports.store().user_security_summary(&user.id).await?;
         Ok(UserView {
             user,
-            totp,
-            recovery_codes_left,
-            passkeys,
+            totp: security.totp,
+            recovery_codes_left: security.recovery_codes_left,
+            passkeys: security.passkeys,
         })
     }
 

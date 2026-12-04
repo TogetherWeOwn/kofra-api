@@ -9,7 +9,10 @@ use kofra_account::{
         Purpose, SecurityEvent, SessionRecord, Stage, TotpRecord, UserRecord, WorkspaceRecord,
         WorkspaceState,
     },
-    ports::{DeletePasskey, InsertPasskey, InsertUser, PortError, PortResult, Ports, Store},
+    ports::{
+        DeletePasskey, InsertPasskey, InsertUser, PortError, PortResult, Ports, Store,
+        UserSecuritySummary,
+    },
 };
 use kofra_store::{
     Value,
@@ -400,6 +403,11 @@ impl Store for SqlTestStore {
     async fn recovery_codes_left(&self, user_id: &str) -> PortResult<u32> {
         self.check()?;
         self.inner.recovery_codes_left(user_id).await
+    }
+
+    async fn user_security_summary(&self, user_id: &str) -> PortResult<UserSecuritySummary> {
+        self.check()?;
+        self.inner.user_security_summary(user_id).await
     }
 
     async fn memberships(&self, user_id: &str) -> PortResult<Vec<(WorkspaceRecord, MemberRecord)>> {
