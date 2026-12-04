@@ -69,6 +69,17 @@ pub enum PortError {
 /// Port result.
 pub type PortResult<T> = Result<T, PortError>;
 
+/// Security settings displayed with the signed-in user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserSecuritySummary {
+    /// Whether an authenticator app is enabled.
+    pub totp: bool,
+    /// Number of unused recovery codes.
+    pub recovery_codes_left: u32,
+    /// Number of registered passkeys.
+    pub passkeys: u32,
+}
+
 /// The account database (D1 `kofra-console`).
 pub trait Store {
     /// A user by ID.
@@ -255,6 +266,21 @@ pub trait Store {
     ) -> PortResult<bool>;
     /// Unused codes left.
     async fn recovery_codes_left(&self, user_id: &str) -> PortResult<u32>;
+
+    /// Reads the security fields shown with a user's profile.
+    async fn user_security_summary(&self, user_id: &str) -> PortResult<UserSecuritySummary> {
+        let totp = self
+            .totp(user_id)
+            .await?
+            .is_some_and(|record| record.enabled);
+        let recovery_codes_left = self.recovery_codes_left(user_id).await?;
+        let passkeys = u32::try_from(self.passkeys(user_id).await?.len()).unwrap_or(u32::MAX);
+        Ok(UserSecuritySummary {
+            totp,
+            recovery_codes_left,
+            passkeys,
+        })
+    }
 
     /// The user's active memberships in workspaces that are not closed.
     async fn memberships(&self, user_id: &str) -> PortResult<Vec<(WorkspaceRecord, MemberRecord)>>;

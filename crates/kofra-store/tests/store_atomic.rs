@@ -13,7 +13,7 @@ use kofra_account::{
         InviteRecord, MemberRecord, PasskeyRecord, Role, SessionRecord, Stage, TotpRecord,
         UserRecord, WorkspaceRecord, WorkspaceState,
     },
-    ports::{DeletePasskey, InsertPasskey, InsertUser, Store},
+    ports::{DeletePasskey, InsertPasskey, InsertUser, Store, UserSecuritySummary},
     service::{PROVISION_RETRY_MAX_MS, PROVISION_RETRY_MS, provision_backoff_ms},
 };
 use kofra_store::account::SqlStore;
@@ -163,6 +163,50 @@ impl S {
         assert_eq!(snapshot(&self.db), before, "a refused write changed rows");
         out
     }
+}
+
+#[test]
+fn user_security_summary_counts_only_the_requested_users_current_factors() {
+    let s = setup();
+    s.pending_totp("usr_a", b"a");
+    s.pending_totp("usr_b", b"b");
+    assert_eq!(
+        block_on(s.store.enable_totp("usr_a", b"a", 1, 3, "ses_a", T0)).unwrap(),
+        Some(4)
+    );
+    assert_eq!(
+        block_on(
+            s.store
+                .insert_passkey(&passkey("pk_a", "usr_a", 1), 4, "ses_a", T0)
+        )
+        .unwrap(),
+        InsertPasskey::Created { epoch: 5 }
+    );
+    assert!(
+        block_on(
+            s.store
+                .init_recovery_codes("usr_a", &[[1; 32], [2; 32]], 5, T0)
+        )
+        .unwrap()
+    );
+    assert!(block_on(s.store.take_recovery_code("usr_a", &[1; 32], T0)).unwrap());
+
+    assert_eq!(
+        block_on(s.store.user_security_summary("usr_a")).unwrap(),
+        UserSecuritySummary {
+            totp: true,
+            recovery_codes_left: 1,
+            passkeys: 1
+        }
+    );
+    assert_eq!(
+        block_on(s.store.user_security_summary("usr_b")).unwrap(),
+        UserSecuritySummary {
+            totp: false,
+            recovery_codes_left: 0,
+            passkeys: 0
+        }
+    );
 }
 
 #[test]
