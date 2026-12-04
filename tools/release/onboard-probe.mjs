@@ -9,7 +9,7 @@
 // CONSOLE_SMOKE_OPERATOR_TOKEN, GITHUB_RUN_ID/ATTEMPT). ONBOARD_PROBE_BUDGET_MS (default 60000)
 // fails the run when the p95 of the total is above it. The report has timings only: no address,
 // token or response data.
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { appendFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
@@ -29,14 +29,45 @@ import {
 
 const MAX_SAMPLES = 8; // the API allows 10 sign-ups per client address an hour
 const READY_TIMEOUT_MS = 180_000;
+// No sample starts after this much of a run: the worst sample (readiness timeout plus its erase
+// drain) still ends well inside the job's 20 minutes. Cleanup also has its own job.
+const START_BUDGET_MS = 10 * 60_000;
+const ERASE_ATTEMPTS = 3;
 const releaseRun = /^[1-9][0-9]{0,18}:[1-9][0-9]{0,5}$/;
 const STEPS = ['signed_up', 'signed_in', 'workspace_ready', 'first_api_call'];
 
-/** The synthetic address of sample `i` of probe run `run` (derived, so a later run can erase it). */
-export function probeAddress(token, run, i) {
+/**
+ * The synthetic address of sample `i` of probe run `run`. It depends on nothing secret, so a later
+ * run can derive it again after the operator token rotates. Knowing it grants nothing: sign-up in
+ * the fixture domain needs an operator smoke invite, and erase needs the operator token.
+ */
+export function probeAddress(run, i) {
 	assert(releaseRun.test(run) && Number.isSafeInteger(i) && i >= 0, 'Invalid probe sample');
-	const suffix = createHmac('sha256', token).update(`onboard-probe:v1:${run}:${i}`).digest('hex');
-	return `smoke-${suffix.slice(0, 24)}@fixtures.kofra.invalid`;
+	const suffix = createHash('sha256').update(`onboard-probe:v1:${run}:${i}`).digest('hex');
+	return `probe-${suffix.slice(0, 24)}@fixtures.kofra.invalid`;
+}
+
+/**
+ * Erases every address, retrying each a few times and going on past failures; throws once at the
+ * end if any address could not be erased.
+ */
+export async function eraseAll(settings, addresses, fetch, pause = delay) {
+	let failed = 0;
+	for (const email of addresses) {
+		for (let attempt = 1; ; attempt++) {
+			try {
+				await eraseFixture(settings, email, fetch);
+				break;
+			} catch {
+				if (attempt >= ERASE_ATTEMPTS) {
+					failed++;
+					break;
+				}
+				await pause(2_000 * attempt);
+			}
+		}
+	}
+	assert(failed === 0, `${failed} probe fixture(s) could not be erased; rerun with recover`);
 }
 
 /** Nearest-rank percentile of `values` (milliseconds). */
@@ -107,7 +138,7 @@ async function firstApiCall(client, settings, password, fetch) {
 
 /** One sample: milliseconds from opening the invite link to the end of each step. */
 async function sample(env, settings, i, fetch) {
-	const email = probeAddress(settings.token, settings.run, i);
+	const email = probeAddress(settings.run, i);
 	const password = `A9!${randomBytes(30).toString('base64url')}`;
 	const minted = expect(
 		await operator(settings, fetch, '/operator/v1/invites', {
@@ -182,31 +213,40 @@ function markdown(r, target) {
 
 export async function runOnboardProbe(env, mode, fetch = globalThis.fetch) {
 	const settings = config(env);
-	const n = samples(env);
 	if (mode === '--erase') {
-		const runs = [settings.run];
+		// This run's fixtures are always erased, even when the recovery input is wrong.
 		const previous = env.ONBOARD_PROBE_RECOVER_RUN;
-		if (previous) {
-			assert(releaseRun.test(previous), 'Invalid earlier probe run');
-			runs.push(previous);
-		}
+		const recover = previous && releaseRun.test(previous) && previous !== settings.run;
+		// Every attempt of this run: a re-run of failed jobs has a new attempt number.
+		const [id, attempt] = settings.run.split(':');
+		const runs = Array.from({ length: Math.min(Number(attempt), 20) }, (_, a) => `${id}:${a + 1}`);
+		if (recover) runs.push(previous);
+		const addresses = [];
 		for (const run of runs)
-			for (let i = 0; i < MAX_SAMPLES; i++)
-				await eraseFixture(settings, probeAddress(settings.token, run, i), fetch);
+			for (let i = 0; i < MAX_SAMPLES; i++) addresses.push(probeAddress(run, i));
+		await eraseAll(settings, addresses, fetch);
+		assert(!previous || recover, 'Invalid earlier probe run: nothing recovered');
 		return;
 	}
 	assert(mode === '--run', 'Invalid probe mode');
+	const previous = env.ONBOARD_PROBE_RECOVER_RUN;
+	assert(
+		!previous || (releaseRun.test(previous) && previous !== settings.run),
+		'Invalid earlier probe run'
+	);
+	const n = samples(env);
+	const started = Date.now();
 	assert(
 		env.CONSOLE_SMOKE_ACCESS_ID && env.CONSOLE_SMOKE_ACCESS_SECRET,
 		'Missing console Access token'
 	);
 	const results = [];
-	for (let i = 0; i < n; i++) {
+	for (let i = 0; i < n && Date.now() - started < START_BUDGET_MS; i++) {
 		const at = await sample(env, settings, i, fetch);
 		results.push(at);
 		console.log(JSON.stringify({ sample: i, ...at }));
 		// Each sample is erased at once, so a run never holds more than one fixture.
-		await eraseFixture(settings, probeAddress(settings.token, settings.run, i), fetch);
+		await eraseAll(settings, [probeAddress(settings.run, i)], fetch);
 	}
 	const r = report(results, budget(env));
 	console.log(JSON.stringify({ report: r }));

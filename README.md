@@ -76,7 +76,7 @@ release fixture smoke. Each sample mints a test invite, opens the link, signs up
 workspace, creates a read-only API token and makes one signed API request. The run summary reports
 p50, p95 and max for each step, timed from opening the invite link. The run fails when the total
 p95 is over `ONBOARD_PROBE_BUDGET_MS` (60 s by default). Each sample is erased as soon as it
-finishes, and a final step erases anything left. To retry an interrupted cleanup, pass the earlier
+finishes, and a separate cleanup job, with its own time limit, erases anything left. To retry an interrupted cleanup, pass the earlier
 run ID and attempt as `recover`. Test fixtures have zero storage quota, so the probe measures up to
 the first API request and stops before any upload.
 

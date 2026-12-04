@@ -818,3 +818,26 @@ fn stuck_workspaces_back_off_and_never_hold_back_a_new_one() {
         5 * PROVISION_RETRY_MS
     );
 }
+
+#[test]
+fn a_saturated_retry_queue_still_serves_the_longest_overdue() {
+    let s = setup();
+    // One old workspace whose wait is long over.
+    add_setting_up(&s, "ws_old", T0);
+    assert!(block_on(s.store.claim_provisioning("ws_old", T0, T0)).unwrap());
+    // Twelve newer ones, never tried, all due: more than one batch.
+    let later = T0 + 10 * PROVISION_RETRY_MS;
+    for i in 0..12 {
+        add_setting_up(&s, &format!("ws_new{i:02}"), later + i);
+    }
+    let batch = due(&s, later + 100, 10);
+    assert_eq!(batch.len(), 10);
+    // Half the batch goes to the newest; the longest overdue gets a slot.
+    assert_eq!(batch[0].0, "ws_new11");
+    assert!(batch.iter().any(|(id, _)| id == "ws_old"), "{batch:?}");
+    // A batch smaller than what is due is still shared.
+    let two = due(&s, later + 100, 2);
+    assert_eq!(two.len(), 2);
+    assert_eq!(two[0].0, "ws_new11");
+    assert_eq!(two[1].0, "ws_old");
+}

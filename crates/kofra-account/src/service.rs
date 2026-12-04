@@ -67,6 +67,38 @@ pub const PROVISION_RETRY_MAX_MS: u64 = HOUR;
 pub fn provision_backoff_ms(age_ms: u64) -> u64 {
     (age_ms / 2).clamp(PROVISION_RETRY_MS, PROVISION_RETRY_MAX_MS)
 }
+
+/// When a workspace's next provisioning attempt is due: at once if never
+/// tried, else [`provision_backoff_ms`] after the last attempt.
+pub fn provision_due_at(w: &WorkspaceRecord) -> u64 {
+    w.provision_tried_at.map_or(w.created_at, |t| {
+        t.saturating_add(provision_backoff_ms(t.saturating_sub(w.created_at)))
+    })
+}
+
+/// One retry batch of at most `limit` from the due workspaces, given newest
+/// first and longest overdue first: half the slots go to the newest, the
+/// rest to the longest overdue, and any slot one side leaves goes to the
+/// other. Neither a burst of new workspaces nor a backlog of old ones can
+/// hold the other back.
+pub fn retry_batch(
+    newest: Vec<WorkspaceRecord>,
+    overdue: Vec<WorkspaceRecord>,
+    limit: usize,
+) -> Vec<WorkspaceRecord> {
+    let mut out: Vec<WorkspaceRecord> = Vec::with_capacity(limit);
+    let mut newest = newest.into_iter();
+    out.extend(newest.by_ref().take(limit.div_ceil(2)));
+    for w in overdue.into_iter().chain(newest) {
+        if out.len() >= limit {
+            break;
+        }
+        if !out.iter().any(|o| o.id == w.id) {
+            out.push(w);
+        }
+    }
+    out
+}
 /// Longest display name.
 pub const MAX_NAME_CHARS: usize = 100;
 
@@ -710,6 +742,8 @@ impl<P: Ports> Accounts<P> {
         // invite that is sent is checked too, never just ignored.
         let fixture = email::is_fixture(&email.key);
         let needs_invite = self.config.signup == SignupMode::Invite || fixture || invite.is_some();
+        // Whether the invite confirms the address (see below).
+        let mut invite_confirms = false;
         let invite_hash = match (needs_invite, invite) {
             (true, None) => return Err(Code::InviteInvalid.into()),
             (true, Some(t)) => {
@@ -720,15 +754,15 @@ impl<P: Ports> Accounts<P> {
                 // A fixture's invite must also be one the operator minted as
                 // a smoke invite: an invite made any other way never creates
                 // a marked account.
-                let usable = store.invite(&h).await?.is_some_and(|i| {
+                let Some(found) = store.invite(&h).await?.filter(|i| {
                     i.used_at.is_none()
                         && i.expires_at > now
                         && i.email_key == email.key
                         && (!fixture || i.id.starts_with(email::SMOKE_INVITE_PREFIX))
-                });
-                if !usable {
+                }) else {
                     return Err(Code::InviteInvalid.into());
-                }
+                };
+                invite_confirms = fixture || found.id.starts_with(email::CONFIRMING_INVITE_PREFIX);
                 Some(h)
             }
             _ => None,
@@ -806,10 +840,11 @@ impl<P: Ports> Accounts<P> {
             email_key: email.key.clone(),
             name,
             password_hash: self.hash_password(pw)?,
-            // The operator's invite for exactly this address stands in for
-            // the confirmation link (a fixture's address has no mailbox at
-            // all): its holder goes straight on, with no mail to wait for.
-            email_verified_at: invite_hash.is_some().then_some(now),
+            // An operator invite minted for delivery to exactly this address
+            // stands in for the confirmation link (a fixture's address has no
+            // mailbox at all): its holder goes straight on, with no mail to
+            // wait for. Older invites still need the link.
+            email_verified_at: invite_confirms.then_some(now),
             epoch: 0,
             created_at: now,
             updated_at: now,
@@ -1663,7 +1698,7 @@ impl<P: Ports> Accounts<P> {
 
     /// For the shell's cron: one attempt for up to `limit` workspaces still
     /// setting up whose next attempt is due ([`provision_backoff_ms`]),
-    /// newest first.
+    /// shared between the newest and the longest overdue ([`retry_batch`]).
     pub async fn retry_provisioning(&self, limit: usize) -> Result<()> {
         let due = self
             .ports

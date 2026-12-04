@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { signUpWithInvite } from '../tools/release/fixture-smoke.mjs';
 import {
+	eraseAll,
 	percentile,
 	probeAddress,
 	report,
@@ -55,12 +56,67 @@ test('percentiles are nearest-rank', () => {
 });
 
 test('probe addresses are fixture addresses that a later run can derive again', () => {
-	const a = probeAddress(operator, '123:1', 0);
-	assert.match(a, /^smoke-[a-f0-9]{24}@fixtures\.kofra\.invalid$/);
-	assert.equal(probeAddress(operator, '123:1', 0), a);
-	assert.notEqual(probeAddress(operator, '123:1', 1), a);
-	assert.notEqual(probeAddress(operator, '124:1', 0), a);
-	assert.throws(() => probeAddress(operator, 'nope', 0));
+	const a = probeAddress('123:1', 0);
+	assert.match(a, /^probe-[a-f0-9]{24}@fixtures\.kofra\.invalid$/);
+	assert.equal(probeAddress('123:1', 0), a);
+	assert.notEqual(probeAddress('123:1', 1), a);
+	assert.notEqual(probeAddress('124:1', 0), a);
+	assert.throws(() => probeAddress('nope', 0));
+});
+
+test('cleanup retries each address, goes on past failures and reports them at the end', async () => {
+	const settings = { api, token: operator };
+	const tries = new Map();
+	const fetch = async (input, init) => {
+		const { email } = JSON.parse(init.body);
+		tries.set(email, (tries.get(email) ?? 0) + 1);
+		if (email === 'down@fixtures.kofra.invalid') return new Response('busy', { status: 503 });
+		if (email === 'flaky@fixtures.kofra.invalid' && tries.get(email) === 1)
+			return new Response('busy', { status: 503 });
+		return response({ error: 'fixture_not_found' }, 404);
+	};
+	await assert.rejects(
+		eraseAll(
+			settings,
+			[
+				'down@fixtures.kofra.invalid',
+				'flaky@fixtures.kofra.invalid',
+				'gone@fixtures.kofra.invalid'
+			],
+			fetch,
+			async () => {}
+		),
+		/1 probe fixture\(s\) could not be erased/
+	);
+	assert.deepEqual(Object.fromEntries(tries), {
+		'down@fixtures.kofra.invalid': 3,
+		'flaky@fixtures.kofra.invalid': 2,
+		'gone@fixtures.kofra.invalid': 1
+	});
+});
+
+test('a mistyped recovery run still erases this run, then fails; a run refuses it before minting', async (t) => {
+	const env = {
+		...(await environment(t, 1)),
+		GITHUB_RUN_ATTEMPT: '2',
+		ONBOARD_PROBE_RECOVER_RUN: 'oops'
+	};
+	const asked = [];
+	const fetch = async (input, init) => {
+		assert.equal(new URL(input).pathname, '/operator/v1/fixtures/erase');
+		asked.push(JSON.parse(init.body).email);
+		return response({ error: 'fixture_not_found' }, 404);
+	};
+	await assert.rejects(runOnboardProbe(env, '--erase', fetch), /Invalid earlier probe run/);
+	// Both attempts of this run, every sample slot.
+	assert.equal(asked.length, 16);
+	assert.ok(asked.includes(probeAddress('123:1', 0)) && asked.includes(probeAddress('123:2', 7)));
+	await assert.rejects(
+		runOnboardProbe(env, '--run', async () =>
+			assert.fail('no request before the input is checked')
+		),
+		/Invalid earlier probe run/
+	);
 });
 
 test('the probe times each sample from the invite link to a signed API request and erases it', async (t) => {
@@ -147,10 +203,7 @@ test('the probe times each sample from the invite link to a signed API request a
 	t.mock.method(console, 'log', () => {});
 	await runOnboardProbe(env, '--run', fetch);
 	assert.equal(calls.length, 0);
-	assert.deepEqual(erased, [
-		probeAddress(operator, '123:1', 0),
-		probeAddress(operator, '123:1', 1)
-	]);
+	assert.deepEqual(erased, [probeAddress('123:1', 0), probeAddress('123:1', 1)]);
 	const summary = await readFile(env.GITHUB_STEP_SUMMARY, 'utf8');
 	assert.match(summary, /2 samples\. p95 \d+\.\d s, budget 60\.0 s: within\./);
 	assert.match(summary, /\| first_api_call \|/);

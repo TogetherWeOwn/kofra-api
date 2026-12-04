@@ -1131,30 +1131,35 @@ impl<D: Db> Store for SqlStore<D> {
         now_ms: u64,
         limit: usize,
     ) -> PortResult<Vec<WorkspaceRecord>> {
-        use kofra_account::service::{PROVISION_RETRY_MAX_MS, PROVISION_RETRY_MS};
-        // Due: never tried, or the wait after the last attempt is over. The
-        // wait is `provision_backoff_ms`: half the workspace's age at that
-        // attempt, clamped (`max`/`min` with several arguments are SQLite's
-        // scalar functions). Newest first, so old failures never hold back
-        // a new workspace.
-        let d = self
-            .run(
-                &format!(
-                    "SELECT {WORKSPACE_COLS} FROM api_workspaces w \
-                     LEFT JOIN account_provisioning p ON p.workspace_id = w.id \
-                     WHERE w.state = 'setting_up' AND (p.tried_at IS NULL \
-                     OR p.tried_at + max(?3, min(max(p.tried_at - w.created_at, 0) / 2, ?4)) <= ?2) \
-                     ORDER BY w.created_at DESC, w.id LIMIT ?1"
-                ),
-                params![
-                    u64::try_from(limit).unwrap_or(u64::MAX),
-                    now_ms,
-                    PROVISION_RETRY_MS,
-                    PROVISION_RETRY_MAX_MS
-                ],
-            )
-            .await?;
-        all(&d, workspace)
+        use kofra_account::service::{PROVISION_RETRY_MAX_MS, PROVISION_RETRY_MS, retry_batch};
+        // `provision_due_at` in SQL: never tried is due from creation, else
+        // the last attempt plus half the workspace's age at it, clamped
+        // (`max`/`min` with several arguments are SQLite's scalar functions).
+        const DUE: &str = "CASE WHEN p.tried_at IS NULL THEN w.created_at \
+             ELSE p.tried_at + max(?3, min(max(p.tried_at - w.created_at, 0) / 2, ?4)) END";
+        let mut picks = Vec::with_capacity(2);
+        for order in ["w.created_at DESC, w.id", &format!("{DUE}, w.id")] {
+            let d = self
+                .run(
+                    &format!(
+                        "SELECT {WORKSPACE_COLS} FROM api_workspaces w \
+                         LEFT JOIN account_provisioning p ON p.workspace_id = w.id \
+                         WHERE w.state = 'setting_up' AND {DUE} <= ?2 \
+                         ORDER BY {order} LIMIT ?1"
+                    ),
+                    params![
+                        u64::try_from(limit).unwrap_or(u64::MAX),
+                        now_ms,
+                        PROVISION_RETRY_MS,
+                        PROVISION_RETRY_MAX_MS
+                    ],
+                )
+                .await?;
+            picks.push(all(&d, workspace)?);
+        }
+        let overdue = picks.pop().unwrap_or_default();
+        let newest = picks.pop().unwrap_or_default();
+        Ok(retry_batch(newest, overdue, limit))
     }
 
     async fn owners(&self, workspace_id: &str) -> PortResult<Vec<String>> {

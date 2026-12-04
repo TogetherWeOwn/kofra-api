@@ -711,28 +711,28 @@ impl Store for MemoryStore {
         now_ms: u64,
         limit: usize,
     ) -> PortResult<Vec<WorkspaceRecord>> {
+        use crate::service::{provision_due_at, retry_batch};
         self.check()?;
-        let mut v: Vec<WorkspaceRecord> = self
+        let due: Vec<WorkspaceRecord> = self
             .workspaces
             .borrow()
             .iter()
-            .filter(|w| {
-                w.state == WorkspaceState::SettingUp
-                    && w.provision_tried_at.is_none_or(|t| {
-                        let wait =
-                            crate::service::provision_backoff_ms(t.saturating_sub(w.created_at));
-                        t <= now_ms.saturating_sub(wait)
-                    })
-            })
+            .filter(|w| w.state == WorkspaceState::SettingUp && provision_due_at(w) <= now_ms)
             .cloned()
             .collect();
-        v.sort_by(|a, b| {
+        let mut newest = due.clone();
+        newest.sort_by(|a, b| {
             b.created_at
                 .cmp(&a.created_at)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        v.truncate(limit);
-        Ok(v)
+        let mut overdue = due;
+        overdue.sort_by(|a, b| {
+            provision_due_at(a)
+                .cmp(&provision_due_at(b))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(retry_batch(newest, overdue, limit))
     }
 
     async fn owners(&self, workspace_id: &str) -> PortResult<Vec<String>> {

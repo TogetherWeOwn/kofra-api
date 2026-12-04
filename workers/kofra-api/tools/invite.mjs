@@ -144,7 +144,7 @@ function wellFormed(body) {
 	const id = body.id;
 	if (
 		typeof id !== 'string' ||
-		!new RegExp(`^${smoke ? 'inv_smoke_' : 'inv_'}[0-9a-hjkmnp-tv-z]{26}$`).test(id)
+		!new RegExp(`^${smoke ? 'inv_smoke_' : 'inv_conf_'}[0-9a-hjkmnp-tv-z]{26}$`).test(id)
 	)
 		return null;
 	// Expires in the future and within the longest lifetime (30 days).

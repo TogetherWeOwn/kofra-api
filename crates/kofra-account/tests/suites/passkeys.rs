@@ -460,7 +460,7 @@ impl Harness {
         let email = addr(local);
         let (token, hash) = crypto::new_token([7; 32]);
         self.acc.ports().store.add_invite(InviteRecord {
-            id: "inv_1".into(),
+            id: "inv_conf_1".into(),
             token_hash: hash,
             email_key: email.clone(),
             created_at: T0,
@@ -772,7 +772,7 @@ fn second_user(h: &Harness, local: &str) -> String {
     let email = addr(local);
     let (token, hash) = crypto::new_token([local.len() as u8 + 40; 32]);
     h.acc.ports().store.add_invite(InviteRecord {
-        id: format!("inv_{local}"),
+        id: format!("inv_conf_{local}"),
         token_hash: hash,
         email_key: email.clone(),
         created_at: T0,

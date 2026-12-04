@@ -52,9 +52,26 @@ jobs:
           CONSOLE_SMOKE_ACCESS_SECRET: ${{ secrets.CONSOLE_SMOKE_ACCESS_SECRET }}
           CONSOLE_SMOKE_OPERATOR_TOKEN: ${{ secrets.CONSOLE_SMOKE_OPERATOR_TOKEN }}
           ONBOARD_PROBE_SAMPLES: ${{ inputs.samples || '3' }}
+          ONBOARD_PROBE_RECOVER_RUN: ${{ inputs.recover }}
         run: node tools/release/onboard-probe.mjs --run
-      - name: Erase probe fixtures
-        if: always() && (steps.probe.outcome == 'success' || steps.probe.outcome == 'failure' || steps.probe.outcome == 'cancelled')
+
+  # A separate job with its own time limit: cleanup still runs when the probe job times out.
+  erase:
+    name: Erase probe fixtures (${{ inputs.target || 'production' }})
+    needs: probe
+    if: always() && vars.CONSOLE_SMOKE_EPHEMERAL == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ inputs.target || 'production' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Erase this run's fixtures and any recovered run's
         env:
           PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
           CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}

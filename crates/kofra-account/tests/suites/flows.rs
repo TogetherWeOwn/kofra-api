@@ -176,7 +176,7 @@ impl Harness {
         let prefix = if kofra_account::email::is_fixture(email) {
             kofra_account::email::SMOKE_INVITE_PREFIX
         } else {
-            "inv_"
+            kofra_account::email::CONFIRMING_INVITE_PREFIX
         };
         self.invite_with_id(email, &format!("{prefix}{email}"))
     }
@@ -386,6 +386,30 @@ fn invite_sign_up_needs_a_matching_unused_invite() {
         Some(json!({"invite": inv, "email": email, "name": "Ada", "password": PW})),
     );
     assert_eq!(again.code(), "invite_invalid", "an invite works once");
+}
+
+#[test]
+fn an_invite_from_before_confirming_invites_still_needs_the_mailed_link() {
+    let h = Harness::new(SignupMode::Invite);
+    let email = addr("ada");
+    // Minted before invites carried their kind, or by direct SQL.
+    let legacy = h.invite_with_id(&email, "inv_0123456789abcdef0123456789abcdef");
+    let ok = h.call(
+        "POST",
+        "signup",
+        None,
+        Some(json!({"invite": legacy, "email": email, "name": "Ada", "password": PW})),
+    );
+    assert_eq!(ok.status, 202);
+    let mail = h.ports().mailer.last_to(&email).unwrap();
+    assert_eq!(mail.subject, "Confirm your email address");
+    let l = h.call(
+        "POST",
+        "login/password",
+        None,
+        Some(json!({"email": email, "password": PW})),
+    );
+    assert_eq!((l.status, l.code()), (401, "invalid_credentials"));
 }
 
 #[test]
@@ -1385,7 +1409,7 @@ fn one_user_cannot_end_another_users_session() {
         let email = addr("bea");
         let (token, hash) = crypto::new_token([8; 32]);
         h2.ports().store.add_invite(InviteRecord {
-            id: "inv_2".into(),
+            id: "inv_conf_2".into(),
             token_hash: hash,
             email_key: email.clone(),
             created_at: T0,
