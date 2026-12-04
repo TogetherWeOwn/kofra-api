@@ -30,6 +30,7 @@ use kofra_account::{
         DeletePasskey, InsertPasskey, InsertUser, PortError, PortResult, Store, Throttle,
         UserSecuritySummary,
     },
+    service::{PROVISION_RETRY_MAX_MS, PROVISION_RETRY_MS, retry_batch},
 };
 use sha2::Sha256;
 
@@ -63,6 +64,10 @@ const PASSKEY_COLS: &str = "id, user_id, credential_id, public_key, alg, sign_co
 
 const WORKSPACE_COLS: &str = "w.id AS id, w.name AS name, w.tenant_id AS tenant_id, \
      w.state AS state, p.tried_at AS tried_at, w.created_at AS created_at";
+
+// `provision_due_at` in SQL. Bind the minimum (?3) and maximum (?4) wait.
+const PROVISION_DUE: &str = "CASE WHEN p.tried_at IS NULL THEN w.created_at \
+     ELSE p.tried_at + max(?3, min(max(p.tried_at - w.created_at, 0) / 2, ?4)) END";
 
 /// The user `?1` is at the expected epoch `?2`.
 const USER_AT_E: &str = "EXISTS (SELECT 1 FROM account_users WHERE id = ?1 AND epoch = ?2)";
@@ -1114,19 +1119,23 @@ impl<D: Db> Store for SqlStore<D> {
         Ok(done.first().is_some_and(|d| d.changes == 1))
     }
 
-    async fn claim_provisioning(
-        &self,
-        workspace_id: &str,
-        not_after_ms: u64,
-        now_ms: u64,
-    ) -> PortResult<bool> {
+    async fn claim_provisioning(&self, workspace_id: &str, now_ms: u64) -> PortResult<bool> {
         let d = self
             .run(
-                "INSERT INTO account_provisioning (workspace_id, tried_at) \
-                 SELECT ?1, ?3 FROM api_workspaces WHERE id = ?1 AND state = 'setting_up' \
-                 ON CONFLICT (workspace_id) DO UPDATE SET tried_at = excluded.tried_at \
-                 WHERE account_provisioning.tried_at <= ?2 RETURNING workspace_id",
-                params![workspace_id, not_after_ms, now_ms],
+                &format!(
+                    "INSERT INTO account_provisioning (workspace_id, tried_at) \
+                     SELECT w.id, ?2 FROM api_workspaces w \
+                     LEFT JOIN account_provisioning p ON p.workspace_id = w.id \
+                     WHERE w.id = ?1 AND w.state = 'setting_up' AND {PROVISION_DUE} <= ?2 \
+                     ON CONFLICT (workspace_id) DO UPDATE SET tried_at = excluded.tried_at \
+                     RETURNING workspace_id"
+                ),
+                params![
+                    workspace_id,
+                    now_ms,
+                    PROVISION_RETRY_MS,
+                    PROVISION_RETRY_MAX_MS
+                ],
             )
             .await?;
         Ok(!d.rows.is_empty())
@@ -1156,20 +1165,14 @@ impl<D: Db> Store for SqlStore<D> {
         now_ms: u64,
         limit: usize,
     ) -> PortResult<Vec<WorkspaceRecord>> {
-        use kofra_account::service::{PROVISION_RETRY_MAX_MS, PROVISION_RETRY_MS, retry_batch};
-        // `provision_due_at` in SQL: never tried is due from creation, else
-        // the last attempt plus half the workspace's age at it, clamped
-        // (`max`/`min` with several arguments are SQLite's scalar functions).
-        const DUE: &str = "CASE WHEN p.tried_at IS NULL THEN w.created_at \
-             ELSE p.tried_at + max(?3, min(max(p.tried_at - w.created_at, 0) / 2, ?4)) END";
         let mut picks = Vec::with_capacity(2);
-        for order in ["w.created_at DESC, w.id", &format!("{DUE}, w.id")] {
+        for order in ["w.created_at DESC, w.id", &format!("{PROVISION_DUE}, w.id")] {
             let d = self
                 .run(
                     &format!(
                         "SELECT {WORKSPACE_COLS} FROM api_workspaces w \
                          LEFT JOIN account_provisioning p ON p.workspace_id = w.id \
-                         WHERE w.state = 'setting_up' AND {DUE} <= ?2 \
+                         WHERE w.state = 'setting_up' AND {PROVISION_DUE} <= ?2 \
                          ORDER BY {order} LIMIT ?1"
                     ),
                     params![

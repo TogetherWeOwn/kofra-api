@@ -295,14 +295,10 @@ pub trait Store {
         owner: &MemberRecord,
         max_owned: u32,
     ) -> PortResult<bool>;
-    /// Records a provisioning attempt. Returns `false` if the workspace is
-    /// absent, is not setting up, or has an attempt after `not_after_ms`.
-    async fn claim_provisioning(
-        &self,
-        workspace_id: &str,
-        not_after_ms: u64,
-        now_ms: u64,
-    ) -> PortResult<bool>;
+    /// Atomically checks whether a workspace is still setting up and its next
+    /// attempt is due, then records the attempt. Returns `false` without a write
+    /// if the workspace is absent, has left setup, or is still in backoff.
+    async fn claim_provisioning(&self, workspace_id: &str, now_ms: u64) -> PortResult<bool>;
     /// Stores the tenant and makes the workspace active only while setting up.
     async fn set_tenant(&self, workspace_id: &str, tenant_id: &str) -> PortResult<()>;
     /// Closes a workspace only while it is setting up, freeing its slot.

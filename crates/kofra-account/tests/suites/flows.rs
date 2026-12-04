@@ -799,6 +799,26 @@ fn a_failed_provisioning_is_retried_on_resolve_after_a_minute() {
 }
 
 #[test]
+fn session_refresh_respects_the_longer_provisioning_backoff() {
+    let h = Harness::new(SignupMode::Invite);
+    let session = h.signed_up("ada");
+    h.ports().tenancy.fail_next.set(2);
+    let w = h.call("POST", "workspaces", Some(&session), Some(json!({"name": "W"})));
+    assert_eq!(w.status, 201);
+    assert_eq!(w.body["state"], "setting_up");
+
+    h.advance(4 * MINUTE);
+    let resolve = || h.call("POST", "session/resolve", Some(&session), None);
+    assert_eq!(resolve().body["workspaces"][0]["state"], "setting_up");
+    assert_eq!(h.ports().tenancy.fail_next.get(), 0);
+
+    h.advance(2 * MINUTE - 1);
+    assert_eq!(resolve().body["workspaces"][0]["state"], "setting_up");
+    h.advance(1);
+    assert_eq!(resolve().body["workspaces"][0]["state"], "active");
+}
+
+#[test]
 fn workspace_ownership_is_capped() {
     let h = Harness::new(SignupMode::Invite);
     let s = h.signed_up("ada");
