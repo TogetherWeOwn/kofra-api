@@ -72,7 +72,33 @@ test('private fetch refuses unknown destinations and strips failure details', as
 	await assert.rejects(privateFetch(env, new Request('https://api.stripe.com/v1/fixture')), error);
 	assert.equal(calls, 1);
 	await assert.rejects(
+		privateFetch(
+			{ KOFRA_ENV: 'production', PRIVATE_FETCH: env.PRIVATE_FETCH },
+			new Request('https://api.stripe.com/v1/fixture')
+		),
+		error
+	);
+	assert.equal(calls, 1);
+	await assert.rejects(
 		privateFetch({ KOFRA_ENV: 'production' }, new Request('https://api.stripe.com/v1/fixture')),
 		{ message: 'Private outbound binding unavailable' }
 	);
+});
+
+test('private Turnstile requests return redirect responses without following them', async () => {
+	const response = await privateFetch(
+		{
+			API_VERSION: { id: 'fixture-version' },
+			PRIVATE_FETCH: loader(async (outbound, init) => {
+				assert.equal(init.redirect, 'manual');
+				assert.equal(await outbound.text(), 'response=fixture');
+				return Response.redirect('https://example.invalid/fixture', 307);
+			})
+		},
+		new Request('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+			method: 'POST',
+			body: 'response=fixture'
+		})
+	);
+	assert.equal(response.status, 307);
 });

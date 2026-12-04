@@ -73,8 +73,9 @@ impl Captcha for Turnstile {
             let headers = worker::Headers::new();
             headers.set("Content-Type", "application/json").ok()?;
             let mut init = worker::RequestInit::new();
-            // A redirect would resend the body, secret included: refused.
-            init.with_redirect(worker::RequestRedirect::Error)
+            // The pinned Worker runtime supports manual redirects. The status
+            // check below rejects them without sending the secret to a new URL.
+            init.with_redirect(worker::RequestRedirect::Manual)
                 .with_method(worker::Method::Post)
                 .with_headers(headers)
                 .with_body(Some(body.into()));

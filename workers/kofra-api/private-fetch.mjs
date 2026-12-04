@@ -29,7 +29,7 @@ export default class extends WorkerEntrypoint {
 					break;
 				case 'https://challenges.cloudflare.com':
 					if (request.method === 'POST' && url.pathname === '/turnstile/v0/siteverify')
-						return await fetch(request, { redirect: 'error' });
+						return await fetch(request, { redirect: 'manual' });
 					break;
 				default:
 					if (
