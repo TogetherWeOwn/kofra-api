@@ -1,5 +1,5 @@
 // Synthetic onboarding probe: how long a new customer takes from opening an invite link to their
-// first signed API request, through the real console and API. Each sample is a release smoke
+// first signed API response byte, through the real console and API. Each sample is a release smoke
 // fixture (operator invite, synthetic address, no mail, zero storage quota), erased afterwards.
 //
 //   node tools/release/onboard-probe.mjs --run      # ONBOARD_PROBE_SAMPLES samples (default 5)
@@ -35,7 +35,14 @@ const READY_TIMEOUT_MS = 180_000;
 const START_BUDGET_MS = 10 * 60_000;
 const ERASE_ATTEMPTS = 3;
 const releaseRun = /^[1-9][0-9]{0,18}:[1-9][0-9]{0,5}$/;
-const STEPS = ['signed_up', 'signed_in', 'workspace_ready', 'first_api_call'];
+const STEPS = [
+	['signed_up', 'Sign up'],
+	['signed_in', 'Sign in'],
+	['workspace_ready', 'Create and wait for workspace'],
+	['token_created', 'Create API token'],
+	['first_api_call', 'Request bucket list through response headers'],
+	['first_api_byte', 'Read first bucket-list response byte']
+];
 
 /**
  * The synthetic address of sample `i` of probe run `run`. It depends on nothing secret, so a later
@@ -104,8 +111,8 @@ async function workspaceReady(client) {
 	}
 }
 
-/** Creates a read-only API token in the console and makes one signed API request with it. */
-async function firstApiCall(client, settings, password, fetch) {
+/** Creates a read-only API token and reads the first body byte of a signed request. */
+async function firstApiCall(client, settings, password, fetch, mark) {
 	const tokenForm = '/tokens/new';
 	if ((await client(tokenForm)).status === 303) {
 		const confirm = '/confirm-identity?next=%2Ftokens%2Fnew';
@@ -132,11 +139,20 @@ async function firstApiCall(client, settings, password, fetch) {
 		await result.text()
 	)?.[1];
 	assert(token, 'The console did not reveal the API token');
-	expect(
+	mark('token_created');
+	const response = expect(
 		await request(settings.api, fetch, '/v1/buckets?limit=1', { authorization: `Bearer ${token}` }),
 		200,
 		'First signed API request'
 	);
+	mark('first_api_call');
+	for await (const chunk of response.body ?? []) {
+		if (chunk.byteLength > 0) {
+			mark('first_api_byte');
+			return;
+		}
+	}
+	assert(false, 'First signed API response had no body bytes');
 }
 
 /** One sample: milliseconds from opening the invite link to the end of each step. */
@@ -160,8 +176,8 @@ async function sample(env, settings, i, fetch) {
 	const client = consoleClient(settings, env, fetch);
 	const signup = url.pathname + url.search;
 	const at = {};
-	const opened = Date.now();
-	const mark = (step) => (at[step] = Date.now() - opened);
+	const opened = performance.now();
+	const mark = (step) => (at[step] = Math.round(performance.now() - opened));
 	const page = expect(await client(signup), 200, 'Sign-up form');
 	const legalVersion =
 		/name="legal_version"\s+value="(\d{4}-\d{2}-\d{2})"/.exec(await page.text())?.[1] ?? '';
@@ -174,26 +190,27 @@ async function sample(env, settings, i, fetch) {
 	);
 	await workspaceReady(client);
 	mark('workspace_ready');
-	await firstApiCall(client, settings, password, fetch);
-	mark('first_api_call');
+	await firstApiCall(client, settings, password, fetch, mark);
 	return at;
 }
 
-/** The report: per-step p50/p95/max and whether the total p95 is within the budget. */
+function timingStats(values) {
+	return { p50: percentile(values, 50), p95: percentile(values, 95), max: Math.max(...values) };
+}
+
+/** Reports cumulative milestones and phase durations, each measured per sample. */
 export function report(results, budgetMs) {
-	const rows = STEPS.map((step) => {
-		const values = results.map((r) => r[step]);
-		return {
-			step,
-			p50: percentile(values, 50),
-			p95: percentile(values, 95),
-			max: Math.max(...values)
-		};
+	const rows = STEPS.map(([step]) => ({ step, ...timingStats(results.map((r) => r[step])) }));
+	const phases = STEPS.map(([step, phase], index) => {
+		const previous = STEPS[index - 1]?.[0];
+		const durations = results.map((r) => r[step] - (previous ? r[previous] : 0));
+		return { phase, ...timingStats(durations) };
 	});
 	const total = rows.at(-1);
 	return {
 		samples: results.length,
 		rows,
+		phases,
 		p95_ms: total.p95,
 		budget_ms: budgetMs,
 		ok: total.p95 <= budgetMs
@@ -203,13 +220,17 @@ export function report(results, budgetMs) {
 function markdown(r, target) {
 	const s = (ms) => (ms / 1000).toFixed(1);
 	return [
-		`### Onboarding probe (${target}): invite link to first signed API request`,
+		`### Onboarding probe (${target}): invite link to first signed API response byte`,
 		'',
 		`${r.samples} samples. p95 ${s(r.p95_ms)} s, budget ${s(r.budget_ms)} s: ${r.ok ? 'within' : 'OVER'}.`,
 		'',
 		'| Step (from opening the invite link) | p50 s | p95 s | max s |',
 		'| --- | ---: | ---: | ---: |',
 		...r.rows.map((row) => `| ${row.step} | ${s(row.p50)} | ${s(row.p95)} | ${s(row.max)} |`),
+		'',
+		'| Phase | p50 ms | p95 ms | max ms |',
+		'| --- | ---: | ---: | ---: |',
+		...r.phases.map((row) => `| ${row.phase} | ${row.p50} | ${row.p95} | ${row.max} |`),
 		''
 	].join('\n');
 }
