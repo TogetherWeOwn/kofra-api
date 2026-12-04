@@ -46,13 +46,28 @@ test('percentiles are nearest-rank', () => {
 	assert.equal(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 90), 9);
 	const r = report(
 		[
-			{ signed_up: 1, signed_in: 2, workspace_ready: 3, first_api_call: 4 },
-			{ signed_up: 1, signed_in: 2, workspace_ready: 3, first_api_call: 70_000 }
+			{
+				signed_up: 1,
+				signed_in: 15,
+				workspace_ready: 16,
+				token_created: 17,
+				first_api_call: 18,
+				first_api_byte: 19
+			},
+			{
+				signed_up: 10,
+				signed_in: 12,
+				workspace_ready: 13,
+				token_created: 14,
+				first_api_call: 20,
+				first_api_byte: 70_000
+			}
 		],
 		60_000
 	);
 	assert.equal(r.p95_ms, 70_000);
 	assert.equal(r.ok, false);
+	assert.deepEqual(r.phases[1], { phase: 'Sign in', p50: 2, p95: 14, max: 14 });
 });
 
 test('probe addresses are fixture addresses that a later run can derive again', () => {
@@ -119,10 +134,11 @@ test('a mistyped recovery run still erases this run, then fails; a run refuses i
 	);
 });
 
-test('the probe times each sample from the invite link to a signed API request and erases it', async (t) => {
+test('the probe reads the first signed response byte, then erases each sample', async (t) => {
 	const env = await environment(t, 2);
 	const invite = `/signup?invite=${'x'.repeat(43)}`;
 	const erased = [];
+	let canceled = 0;
 	let email;
 	const sampleCalls = () => [
 		[
@@ -169,7 +185,23 @@ test('the probe times each sample from the invite link to a signed API request a
 				return new Response(`<code id="api-token">${token}</code>`);
 			}
 		],
-		['GET', api, '/v1/buckets?limit=1', () => response({ data: [] })]
+		[
+			'GET',
+			api,
+			'/v1/buckets?limit=1',
+			() =>
+				new Response(
+					new ReadableStream({
+						start(stream) {
+							stream.enqueue(new Uint8Array());
+							stream.enqueue(new TextEncoder().encode('{"data":[]}'));
+						},
+						cancel() {
+							canceled++;
+						}
+					})
+				)
+		]
 	];
 	const calls = [...sampleCalls(), ...sampleCalls()];
 	const fetch = async (input, init) => {
@@ -203,10 +235,13 @@ test('the probe times each sample from the invite link to a signed API request a
 	t.mock.method(console, 'log', () => {});
 	await runOnboardProbe(env, '--run', fetch);
 	assert.equal(calls.length, 0);
+	assert.equal(canceled, 2);
 	assert.deepEqual(erased, [probeAddress('123:1', 0), probeAddress('123:1', 1)]);
 	const summary = await readFile(env.GITHUB_STEP_SUMMARY, 'utf8');
 	assert.match(summary, /2 samples\. p95 \d+\.\d s, budget 60\.0 s: within\./);
 	assert.match(summary, /\| first_api_call \|/);
+	assert.match(summary, /\| first_api_byte \|/);
+	assert.match(summary, /\| Read first bucket-list response byte \| \d+ \| \d+ \| \d+ \|/);
 	assert.doesNotMatch(summary, /fixtures\.kofra\.invalid|synthetic/);
 	// The erase mode finds nothing left of this run.
 	await runOnboardProbe(env, '--erase', fetch);

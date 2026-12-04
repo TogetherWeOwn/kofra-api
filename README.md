@@ -73,12 +73,14 @@ API token to verify storage access and revocation.
 The `Onboarding probe` workflow (`tools/release/onboard-probe.mjs`) probes production every six
 hours. It runs on demand for production or staging, in an environment with `CONSOLE_SMOKE_EPHEMERAL=true`. It uses the same settings as the
 release fixture smoke. Each sample mints a test invite, opens the link, signs up, waits for the
-workspace, creates a read-only API token and makes one signed API request. The run summary reports
-p50, p95 and max for each step, timed from opening the invite link. The run fails when the total
-p95 is over the environment variable `ONBOARD_PROBE_BUDGET_MS` (60 s when unset). Each sample is erased as soon as it
+workspace, creates a read-only API token and requests the bucket list. The run summary reports
+p50, p95 and max for both elapsed time from opening the invite link and time in each phase. It
+measures response headers and the first body byte separately. The run fails when the p95 from
+opening the invite link to the first body byte exceeds `ONBOARD_PROBE_BUDGET_MS` (60 s when unset).
+Each sample is erased as soon as it
 finishes, and a separate cleanup job, with its own time limit, erases anything left. To retry an interrupted cleanup, pass the earlier
-run ID and attempt as `recover`. Test fixtures have zero storage quota, so the probe measures up to
-the first API request and stops before any upload.
+run ID and attempt as `recover`. Test fixtures have zero storage quota, so this measures the API
+bucket-list response. Measuring time to the first S3 object byte requires an upload-capable fixture.
 
 ## Working on it
 
