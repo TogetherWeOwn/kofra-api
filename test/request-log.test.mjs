@@ -252,7 +252,7 @@ test('the release bundle ships every module entry.mjs imports', () => {
 		assert.ok(files.includes(path), `${path} is shipped`);
 });
 
-test('both HTTP entry points log and count errors through served()', async () => {
+test('HTTP entry points scrub roots and use fixed route labels', async () => {
 	const entryUrl = new URL('../workers/kofra-api/entry.mjs', import.meta.url).href;
 	const hooks = registerHooks({
 		resolve(specifier, context, nextResolve) {
@@ -264,7 +264,16 @@ test('both HTTP entry points log and count errors through served()', async () =>
 					);
 				if (specifier === './build/index.js')
 					return nextResolve(
-						'data:text/javascript,export default class Api { fetch() { throw new Error("wasm trap") } }',
+						`data:text/javascript,${encodeURIComponent(`
+							export default class Api {
+								fetch(req) {
+									if (new URL(req.url).pathname === '/public/v1/plans') {
+										return new Response('{}', { headers: { 'Kofra-Operation': 'plans' } });
+									}
+									throw new Error('wasm trap');
+								}
+							}
+						`)}`,
 						context
 					);
 			}
@@ -279,6 +288,19 @@ test('both HTTP entry points log and count errors through served()', async () =>
 	}
 	const lines = [];
 	const points = [];
+	const roots = [];
+	function context() {
+		const attributes = {};
+		roots.push(attributes);
+		return {
+			tracing: {
+				getActiveSpan: () => ({
+					setAttributes: (values) => Object.assign(attributes, values),
+					setAttribute: (key, value) => (attributes[key] = value)
+				})
+			}
+		};
+	}
 	const original = console.log;
 	console.log = (line) => lines.push(line);
 	try {
@@ -287,19 +309,33 @@ test('both HTTP entry points log and count errors through served()', async () =>
 			PUBLIC_API_HOST: 'api.example.test',
 			WORKER_ERRORS: { writeDataPoint: (point) => points.push(point) }
 		};
-		const closed = await new entry.default({}, env).fetch(request('https://other.example.test/v1'));
+		const publicPlans = await new entry.default(context(), env).fetch(
+			request('https://api.example.test/public/v1/plans?token=secret')
+		);
+		assert.equal(publicPlans.status, 200);
+		const consolePlans = await new entry.Console(context(), env).fetch(
+			request('https://console.example.test/public/v1/plans?token=secret')
+		);
+		assert.equal(consolePlans.status, 200);
+		const closed = await new entry.default(context(), env).fetch(
+			request('https://other.example.test/v1')
+		);
 		assert.equal(closed.status, 404);
 		assert.match(closed.headers.get(REQUEST_ID_HEADER), ID);
-		const trapped = await new entry.default({}, env).fetch(request());
+		const trapped = await new entry.default(context(), env).fetch(request());
 		assert.equal(trapped.status, 500);
-		const consoleTrap = await new entry.Console({}, env).fetch(request());
+		const consoleTrap = await new entry.Console(context(), env).fetch(request());
 		assert.equal(consoleTrap.status, 500);
+		const report = await new entry.CostTelemetry(context(), env).fetch(request());
+		assert.equal(report.status, 404);
 	} finally {
 		console.log = original;
 	}
 	assert.deepEqual(
 		lines.map((l) => [l.entry, l.status, l.errorClass]),
 		[
+			['public', 200, null],
+			['console', 200, null],
 			['public', 404, 'http_404'],
 			['public', 500, 'thrown'],
 			['console', 500, 'thrown']
@@ -308,6 +344,19 @@ test('both HTTP entry points log and count errors through served()', async () =>
 	assert.deepEqual(points, [
 		{ blobs: ['public', 'unrouted', 'http_404'], doubles: [404] },
 		{ blobs: ['public', 'unrouted', 'thrown'], doubles: [500] },
-		{ blobs: ['console', 'unrouted', 'thrown'], doubles: [500] }
+		{ blobs: ['console', 'unrouted', 'thrown'], doubles: [500] },
+		{ blobs: ['cost_report', 'cost_report', 'http_404'], doubles: [404] }
 	]);
+	assert.deepEqual(
+		roots.map((root) => root['http.route']),
+		['plans', 'plans', 'unrouted', 'unrouted', 'unrouted', 'cost_report']
+	);
+	for (const root of roots) {
+		assert.equal(root['url.full'], 'https://redacted.example.invalid/redacted');
+		assert.equal(root['url.path'], '/redacted');
+		assert.equal(root['url.query'], '');
+		assert.equal(root['http.request.header.accept'], '');
+		assert.equal(root['http.request.header.accept-language'], '');
+		assert.equal(root['user_agent.original'], '');
+	}
 });

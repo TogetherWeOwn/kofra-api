@@ -78,7 +78,7 @@ export async function served(
 	request,
 	entry,
 	handle,
-	{ now = Date.now, log = console.log, errors } = {}
+	{ now = Date.now, log = console.log, errors, rootSpan } = {}
 ) {
 	const started = now();
 	let response;
@@ -92,6 +92,8 @@ export async function served(
 	if (thrown) response = internalError(id);
 	const operation = response.headers.get(OPERATION_HEADER);
 	const op = operation !== null && OPERATION.test(operation) ? operation : 'unrouted';
+	// The Rust shell writes a fixed router label on the response.
+	rootSpan?.setAttribute('http.route', op);
 	const problem = response.headers.get(PROBLEM_HEADER);
 	const bytesOut =
 		request.method === 'HEAD' || response.body === null
