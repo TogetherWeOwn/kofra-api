@@ -7,9 +7,8 @@
 // can be found with a Workers Logs query on `requestId` or `cfRay`
 // (docs/request-lookup.md).
 //
-// The line holds fixed names and numbers only: never a path, query,
-// header value, body or error message. Paths hold bucket names and IDs,
-// headers hold credentials.
+// The application line uses allowlisted fields. Cloudflare can attach the
+// incoming request path in separate metadata, including bucket names and IDs.
 
 export const REQUEST_ID_HEADER = 'Kofra-Request-Id';
 // Set by the Rust handlers (src/route.rs and the problem renderers);
