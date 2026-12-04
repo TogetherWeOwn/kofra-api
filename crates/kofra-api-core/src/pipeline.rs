@@ -565,24 +565,15 @@ impl<P: Ports> Api<P> {
             request_id: request_id.to_owned(),
         };
         let result = handlers::dispatch(&mut ctx).await;
-        let mut no_store = false;
-        let (resp, replay, created, code) = match result {
-            Ok(reply) => {
-                no_store = reply.no_store;
-                let resp = reply.response();
-                let replay = match &reply.replay_body {
-                    Some(b) => Response {
-                        body: serde_json::to_vec(b).unwrap_or_default(),
-                        ..resp.clone()
-                    },
-                    None => resp.clone(),
-                };
-                (resp, replay, reply.created, None)
-            }
-            Err(p) => {
-                let resp = p.render(request_id);
-                (resp.clone(), resp, None, Some(p.code))
-            }
+        let (resp, replay_body, created, code, no_store) = match result {
+            Ok(reply) => (
+                reply.response(),
+                reply.replay_body,
+                reply.created,
+                None,
+                reply.no_store,
+            ),
+            Err(p) => (p.render(request_id), None, None, Some(p.code), false),
         };
 
         if let Some(row) = row {
@@ -635,8 +626,8 @@ impl<P: Ports> Api<P> {
                 && code != Some("confirmation_required")
             {
                 let stored = Stored {
-                    status: replay.status,
-                    headers: replay
+                    status: resp.status,
+                    headers: resp
                         .headers
                         .iter()
                         .filter(|(n, _)| {
@@ -649,7 +640,11 @@ impl<P: Ports> Api<P> {
                         })
                         .cloned()
                         .collect(),
-                    body: replay.body,
+                    // Copy or redact the body only when saving an answer.
+                    body: match replay_body {
+                        Some(body) => serde_json::to_vec(&body).unwrap_or_default(),
+                        None => resp.body.clone(),
+                    },
                 };
                 let _ = store.finish(&ws_id, &key, &fp, at, &stored).await;
             } else {
