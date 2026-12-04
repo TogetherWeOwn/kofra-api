@@ -44,10 +44,15 @@ no request ID, and no `request` line is written.
 
 ## Workers Logs settings
 
-The release turns Workers Logs on for every invocation
-(`tools/release/deploy.mjs`, `head_sampling_rate: 1`) and redacts query strings.
-Its invocation logs keep the request path, which can hold bucket names and IDs,
-but no query string. The `request` line never holds the path.
+When enabled, Workers Logs retains API application logs at full sampling.
+The release redacts query strings and disables automatic invocation logs.
+Cloudflare still attaches the incoming request path to the application log's
+metadata. That path can contain bucket names and IDs. The application-written
+`request` line carries the operation ID.
+
+The API keeps Workers Traces disabled because subrequest spans can retain the
+password hash prefix in a breach-check URL. Console observability requires
+query-string redaction and automatic invocation logs disabled.
 
 ## How to find a request
 

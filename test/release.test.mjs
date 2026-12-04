@@ -449,43 +449,52 @@ test('production snapshots an empty database before migrating and deploys privat
 	}
 });
 
-test('release keeps API error logs unsampled and uses the bundled console observability settings', (t) => {
+test('release keeps API traces off while breach checks and console tracing are on', (t) => {
 	const consoleObservability = {
 		enabled: true,
 		head_sampling_rate: 1,
 		redact_query_string: true,
-		logs: { enabled: true, invocation_logs: true },
+		logs: { enabled: true, invocation_logs: false },
 		traces: { enabled: true }
 	};
-	const { result, api, console } = release(
-		t,
-		'production',
-		[],
-		{ WORKERS_OBSERVABILITY_ENABLED: 'true' },
-		false,
-		{ consoleObservability }
-	);
-	assert.equal(result.status, 0, result.stderr);
-	assert.deepEqual(api.observability, {
-		enabled: true,
-		redact_query_string: true,
-		logs: { enabled: true, invocation_logs: false, head_sampling_rate: 1 },
-		traces: { enabled: true, head_sampling_rate: 1 }
-	});
-	assert.deepEqual(console.observability, consoleObservability);
+	for (const target of ['staging', 'production']) {
+		const { result, api, console } = release(
+			t,
+			target,
+			[],
+			{ WORKERS_OBSERVABILITY_ENABLED: 'true' },
+			false,
+			{ consoleObservability }
+		);
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(api.vars.BREACH_CHECK, 'on');
+		assert.deepEqual(api.observability, {
+			enabled: true,
+			redact_query_string: true,
+			logs: { enabled: true, invocation_logs: false, head_sampling_rate: 1 },
+			traces: { enabled: false }
+		});
+		assert.deepEqual(console.observability, consoleObservability);
+	}
 });
 
-test('release leaves observability off on a console artifact without URL redaction', (t) => {
-	const { result, console } = release(
-		t,
-		'staging',
-		[],
-		{ WORKERS_OBSERVABILITY_ENABLED: 'true' },
-		false,
-		{ consoleObservability: { enabled: true } }
-	);
-	assert.equal(result.status, 0, result.stderr);
-	assert.deepEqual(console.observability, { enabled: false, redact_query_string: true });
+test('release leaves console observability off without URL redaction and invocation log suppression', (t) => {
+	for (const consoleObservability of [
+		{ enabled: true, logs: { invocation_logs: false } },
+		{ enabled: true, redact_query_string: true, logs: { invocation_logs: true } },
+		{ enabled: true, redact_query_string: true }
+	]) {
+		const { result, console } = release(
+			t,
+			'staging',
+			[],
+			{ WORKERS_OBSERVABILITY_ENABLED: 'true' },
+			false,
+			{ consoleObservability }
+		);
+		assert.equal(result.status, 0, result.stderr);
+		assert.deepEqual(console.observability, { enabled: false, redact_query_string: true });
+	}
 });
 
 test('a configured token canary is armed only on the API with a masked subject', (t) => {

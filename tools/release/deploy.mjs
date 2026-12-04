@@ -261,7 +261,8 @@ async function main() {
 					redact_query_string: true,
 					// The API already emits one compact, redacted log for every HTTP request.
 					logs: { enabled: true, invocation_logs: false, head_sampling_rate: 1 },
-					traces: { enabled: true, head_sampling_rate: 1 }
+					// Subrequest spans retain the password hash prefix in breach-check URLs.
+					traces: { enabled: false }
 				}
 			: observabilityOff
 	});
@@ -283,7 +284,9 @@ async function main() {
 		name: consoleName,
 		analytics_engine_datasets: workerErrors('console'),
 		observability:
-			observabilityEnabled && console.observability?.redact_query_string === true
+			observabilityEnabled &&
+			console.observability?.redact_query_string === true &&
+			console.observability.logs?.invocation_logs === false
 				? console.observability
 				: observabilityOff,
 		services: [
