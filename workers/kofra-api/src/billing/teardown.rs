@@ -236,3 +236,26 @@ pub(crate) async fn journey(
     }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn eight_deletes_children_first() {
+        let tables: Vec<String> = super::deletes()
+            .map(|sql| sql.split_whitespace().nth(2).unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(
+            tables,
+            [
+                "billing_meter_delivery",
+                "billing_meter_reports",
+                "billing_usage_periods",
+                "billing_storage_daily",
+                "billing_lifecycle_jobs",
+                "billing_customer_actions",
+                "billing_checkout_consent",
+                "billing_accounts"
+            ]
+        );
+    }
+}
