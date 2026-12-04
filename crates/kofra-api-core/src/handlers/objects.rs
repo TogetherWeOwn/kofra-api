@@ -5,7 +5,8 @@
 //! `objects.presign`: a presigned download URL, minted by storage for the
 //! member's principal and checked there against that principal's grant.
 
-use serde_json::Value;
+use kofra_api_types::ObjectSummary;
+use serde_json::{Number, Value};
 
 use super::{Input, buckets::bucket_param, open_cursor, page_with, to_json};
 use crate::{
@@ -76,16 +77,32 @@ pub(super) async fn list<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Proble
     if got.objects.len() + got.prefixes.len() > limit {
         return Err(Problem::new("internal_error"));
     }
-    let mut data = Vec::with_capacity(got.objects.len());
-    for o in &got.objects {
-        data.push(to_json(o)?);
-    }
+    let data = got.objects.into_iter().map(object_value).collect();
     let mut extra = serde_json::Map::new();
     extra.insert(
         "prefixes".into(),
         Value::Array(got.prefixes.into_iter().map(Value::String).collect()),
     );
     page_with(ctx, &filters, data, extra, got.next)
+}
+
+// Move the owned strings into the page instead of copying them through
+// serde_json's Value serializer for every object.
+fn object_value(object: ObjectSummary) -> Value {
+    let ObjectSummary {
+        key,
+        last_modified_at,
+        size_bytes,
+    } = object;
+    Value::Object(
+        [
+            ("key".into(), Value::String(key.into())),
+            ("last_modified_at".into(), Value::String(last_modified_at.0)),
+            ("size_bytes".into(), Value::Number(Number::from(size_bytes))),
+        ]
+        .into_iter()
+        .collect(),
+    )
 }
 
 pub(super) async fn presign<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {
