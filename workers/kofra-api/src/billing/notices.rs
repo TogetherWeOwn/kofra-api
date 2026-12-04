@@ -47,11 +47,32 @@ async fn deliver_one(
         db,
         "UPDATE billing_lifecycle_jobs SET last_try_at = ?5
          WHERE workspace_id = ?1 AND subscription_id = ?2 AND kind = ?3 AND due_at = ?4
-           AND notified_at IS NULL AND last_try_at <= ?5 - 3600",
+           AND message IS NOT NULL AND notified_at IS NULL AND last_try_at <= ?5 - 3600",
         ids.clone(),
     )
     .await?;
     if claim.changes == 0 {
+        return Ok(());
+    }
+    // Older builds could queue a notice on every retry. Keep the first notice
+    // in the current episode, or suppress the rest if any has already gone out.
+    if kind == "payment_failed"
+        && db::one(
+            db,
+            include_str!("payment-failure-notice-current.sql"),
+            vec![(&workspace).into(), (&subscription).into(), due_at.into()],
+        )
+        .await?
+        .is_none()
+    {
+        db::run(
+            db,
+            "UPDATE billing_lifecycle_jobs SET message = NULL
+             WHERE workspace_id = ?1 AND subscription_id = ?2 AND kind = ?3 AND due_at = ?4
+               AND notified_at IS NULL AND last_try_at = ?5",
+            ids,
+        )
+        .await?;
         return Ok(());
     }
     let account = db::account(db, &workspace)
