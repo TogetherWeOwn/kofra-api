@@ -659,20 +659,13 @@ impl Store for MemoryStore {
         Ok(true)
     }
 
-    async fn claim_provisioning(
-        &self,
-        workspace_id: &str,
-        not_after_ms: u64,
-        now_ms: u64,
-    ) -> PortResult<bool> {
+    async fn claim_provisioning(&self, workspace_id: &str, now_ms: u64) -> PortResult<bool> {
         self.check()?;
         let mut ws = self.workspaces.borrow_mut();
         let Some(w) = ws.iter_mut().find(|w| w.id == workspace_id) else {
             return Ok(false);
         };
-        if w.state != WorkspaceState::SettingUp
-            || w.provision_tried_at.is_some_and(|t| t > not_after_ms)
-        {
+        if w.state != WorkspaceState::SettingUp || crate::service::provision_due_at(w) > now_ms {
             return Ok(false);
         }
         w.provision_tried_at = Some(now_ms);

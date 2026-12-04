@@ -1101,7 +1101,7 @@ impl<P: Ports> Accounts<P> {
     // ----- sessions -----------------------------------------------------
 
     /// `POST /session/resolve`. Also retries provisioning of the user's
-    /// workspaces that are still setting up (at most once a minute each).
+    /// workspaces whose next attempt is due.
     pub async fn resolve(&self, token: Option<&str>) -> Result<Resolved> {
         let (session, user) = self.session(token, Want::Any).await?;
         let store = self.ports.store();
@@ -1111,16 +1111,15 @@ impl<P: Ports> Accounts<P> {
         } else {
             Vec::new()
         };
-        if session.stage == Stage::Full
-            && workspaces
-                .iter()
-                .any(|(w, _)| w.state == WorkspaceState::SettingUp)
-        {
-            for (w, _) in &workspaces {
-                if w.state == WorkspaceState::SettingUp {
-                    self.provision(&w.id).await?;
-                }
+        let now = self.now();
+        let mut retried = false;
+        for (w, _) in &workspaces {
+            if w.state == WorkspaceState::SettingUp && provision_due_at(w) <= now {
+                self.provision(&w.id).await?;
+                retried = true;
             }
+        }
+        if retried {
             workspaces = store.memberships(&user.id).await?;
         }
         let needs = if session.stage == Stage::SecondStep {
@@ -1658,17 +1657,13 @@ impl<P: Ports> Accounts<P> {
         Ok(found)
     }
 
-    /// One provisioning attempt for a workspace, unless another ran in the
-    /// last [`PROVISION_RETRY_MS`]. Once storage returns a tenant ID, the
+    /// One provisioning attempt for a workspace when its backoff has elapsed
+    /// ([`provision_due_at`]). Once storage returns a tenant ID, the
     /// workspace becomes active. The workspace ID lets a retry find the
     /// same tenant if the account store did not record the first answer.
     pub async fn provision(&self, workspace_id: &str) -> Result<Provisioned> {
         let store = self.ports.store();
-        let now = self.now();
-        if !store
-            .claim_provisioning(workspace_id, now.saturating_sub(PROVISION_RETRY_MS), now)
-            .await?
-        {
+        if !store.claim_provisioning(workspace_id, self.now()).await? {
             return Ok(Provisioned::Pending);
         }
         let owners = store.owners(workspace_id).await?;

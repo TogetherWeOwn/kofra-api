@@ -432,16 +432,9 @@ impl Store for SqlTestStore {
             .await
     }
 
-    async fn claim_provisioning(
-        &self,
-        workspace_id: &str,
-        not_after_ms: u64,
-        now_ms: u64,
-    ) -> PortResult<bool> {
+    async fn claim_provisioning(&self, workspace_id: &str, now_ms: u64) -> PortResult<bool> {
         self.check()?;
-        self.inner
-            .claim_provisioning(workspace_id, not_after_ms, now_ms)
-            .await
+        self.inner.claim_provisioning(workspace_id, now_ms).await
     }
 
     async fn set_tenant(&self, workspace_id: &str, tenant_id: &str) -> PortResult<()> {
