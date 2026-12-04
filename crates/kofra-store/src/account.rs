@@ -1485,6 +1485,32 @@ impl<D: Db> SqlThrottle<D> {
 }
 
 impl<D: Db> Throttle for SqlThrottle<D> {
+    async fn check(
+        &self,
+        key: &str,
+        limit: u32,
+        window_ms: u64,
+        now_ms: u64,
+    ) -> PortResult<Option<u32>> {
+        let window = window_ms.max(1);
+        let start = now_ms - now_ms % window;
+        let hashed = self.key_hash(key);
+        let d = self
+            .db
+            .run(&Stmt::new(
+                "SELECT window_start FROM account_throttle \
+                 WHERE key_hash = ?1 AND window_start >= ?2 AND hits >= ?3",
+                params![&hashed, start, limit],
+            ))
+            .await
+            .map_err(port_error)?;
+        let full_since = one(&d, |r| r.u64("window_start"))?.or((limit == 0).then_some(start));
+        Ok(full_since.map(|stored_start| {
+            let left_ms = (stored_start + window).saturating_sub(now_ms).max(1);
+            u32::try_from(left_ms.div_ceil(1000)).unwrap_or(u32::MAX)
+        }))
+    }
+
     async fn hit(
         &self,
         key: &str,

@@ -508,9 +508,25 @@ fn open_sign_up_stops_at_the_daily_cap() {
     };
     assert_eq!(signup("a").status, 202);
     assert_eq!(signup("b").status, 202);
+    let checks = h.ports().captcha.seen.borrow().len();
+    h.ports().captcha.fail.set(true);
     let third = signup("c");
     assert_eq!((third.status, third.code()), (429, "rate_limited"));
-    h.advance(24 * 60 * MINUTE);
+    let day = 24 * 60 * MINUTE;
+    let wait = ((day - T0 % day) / 1000).to_string();
+    assert_eq!(third.header("Retry-After"), Some(wait.as_str()));
+    assert_eq!(h.ports().captcha.seen.borrow().len(), checks);
+    let email = addr("invited");
+    let invite = h.invite(&email);
+    let invited = h.call(
+        "POST",
+        "signup",
+        None,
+        Some(json!({"invite": invite, "email": email, "name": "N", "password": PW})),
+    );
+    assert_eq!(invited.status, 202, "invites have their own admission path");
+    h.ports().captcha.fail.set(false);
+    h.advance(day - T0 % day);
     assert_eq!(signup("d").status, 202, "a new day, a new allowance");
     let closed = Harness::with_cap(SignupMode::Open, 0);
     let none = closed.call(
