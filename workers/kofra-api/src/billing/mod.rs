@@ -537,6 +537,23 @@ async fn first_put(
     Ok(json!({ "stored": true }))
 }
 
+/// The published prepaid catalog is verified against Stripe at release time.
+/// It carries public terms and prices only and never authorizes Checkout.
+pub(super) fn prepaid_plans(method: &str, catalog: &str) -> Result<Response> {
+    if !method.eq_ignore_ascii_case("GET") {
+        let mut response = problem("method_not_allowed", None)?;
+        response.headers_mut().set("Allow", "GET")?;
+        return Ok(response);
+    }
+    let Ok(body) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(catalog)
+    else {
+        return problem("service_unavailable", Some(60));
+    };
+    let mut response = Response::from_json(&body)?;
+    response.headers_mut().set("Cache-Control", "no-store")?;
+    Ok(response)
+}
+
 /// `GET /public/v1/plans`: the public price list, for the marketing site's
 /// pricing page. The same plans and amounts as the console's billing state
 /// (each one purchasable now, from the margin-checked catalogue), and nothing

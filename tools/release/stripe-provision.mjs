@@ -72,14 +72,14 @@ export function provisioningPlan(env) {
 	};
 }
 
-function stripe(key) {
-	return async (path, method, params = {}) => {
+export function stripe(key) {
+	return async (path, method, params = {}, idempotencyKey) => {
 		const form = new URLSearchParams(params);
 		const headers = { Authorization: `Bearer ${key}`, 'Stripe-Version': version };
 		let url = `https://api.stripe.com/v1${path}`;
 		const init = { method, headers, redirect: 'error', signal: AbortSignal.timeout(30_000) };
 		if (method === 'POST') {
-			headers['Idempotency-Key'] = `kofra-billing-${digest([path, params])}`;
+			headers['Idempotency-Key'] = idempotencyKey ?? `kofra-billing-${digest([path, params])}`;
 			init.body = form;
 		} else if (form.size) {
 			url += `?${form}`;
@@ -91,7 +91,7 @@ function stripe(key) {
 	};
 }
 
-async function find(request, path, match, params = {}) {
+export async function find(request, path, match, params = {}) {
 	const matches = [];
 	let cursor;
 	do {

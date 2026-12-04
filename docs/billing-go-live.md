@@ -3,6 +3,34 @@
 Billing defaults to off in production. Keep it off for the first production release.
 The console renders the seller details and retention period from the API's versioned terms.
 
+## Publish the prepaid catalog
+
+The public plans endpoint can show verified prepaid rates while checkout stays gated.
+Store the approved inputs in the target environment's `KOFRA_PREPAID_CATALOG` secret.
+The JSON has `prepaid_monthly_cents` in one-, two-, three-year order, plus
+`founders_monthly_cents`, `founders_minimum_tb`, `founders_limit`,
+`download_multiple` and `extra_per_gb_cents`. Rates use cents per decimal TB-month.
+Each Stripe price charges one whole TB for its full term. The response gives the
+price per TB and the total at the offer's minimum size. Founders eligibility uses
+the three-year term, the configured minimum and a total account cap. Stripe stores
+the eligibility as product metadata. A future checkout must enforce that eligibility
+before it creates a session. Introductory discounts are off.
+
+Set `STRIPE_ACCOUNT_ID` and a restricted `STRIPE_PREPAID_CATALOG_READ_KEY` with
+Accounts, Products and Prices read access. For the provisioning and rollback runs,
+also supply `STRIPE_PREPAID_CATALOG_WRITE_KEY` with Products and Prices write access.
+Keep `SELF_SERVE_ENABLED` off. With `PREPAID_PLANS_ENABLED=true`, dispatch the
+protected release with `prepaid_catalog=provision` on staging, then promote the
+verified build through the production gate. The release reads back both products
+and all four prices before publishing and checks the public response afterwards.
+Ordinary releases with publication enabled repeat the read-only verification.
+
+For rollback, turn `PREPAID_PLANS_ENABLED` off and use the protected release with
+`prepaid_catalog=archive`. It withdraws the list, verifies HTTP 404, and then
+archives the matching Stripe prices and products. Reprovisioning identical terms
+restores the same objects. Keep the write key scoped to these operations and
+remove it from the release environment after the watch closes.
+
 ## Provision Stripe
 
 Use the reviewed `KOFRA_BILLING_CATALOG` and the Stripe Tax product classification

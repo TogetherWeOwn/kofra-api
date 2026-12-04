@@ -482,6 +482,13 @@ async fn answer(
     );
     let target = route::target(ingress, &path);
     *operation = route::operation(target, &req.inner().method().to_ascii_uppercase(), &path);
+    let self_serve = billing::self_serve(&env) && billing::enabled(&env);
+    if target == Target::Plans
+        && !self_serve
+        && let Ok(catalog) = env.var("KOFRA_PREPAID_PLANS")
+    {
+        return billing::prepaid_plans(&req.inner().method(), &catalog.to_string());
+    }
     let billing_closed = target == Target::Billing
         && (!billing::enabled(&env)
             || (ingress == Ingress::Public && !billing::public_webhook_enabled(&env)));
@@ -489,7 +496,7 @@ async fn answer(
     // configuration or body read.
     let plans_closed = ((target == Target::Plans
         || (target == Target::Billing && path == billing::FIRST_PUT))
-        && !(billing::self_serve(&env) && billing::enabled(&env)))
+        && !self_serve)
         // The teardown only needs billing: journey fixtures left from a run
         // stay erasable after self-serve is switched off.
         || (target == Target::Operator
