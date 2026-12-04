@@ -144,28 +144,66 @@ off until the live invoice reconciliation and activation review are complete.
 
 ### Compare a closed period with Stripe
 
-Send `POST /operator/v1/billing/meter-reconciliation` to the API with the existing
-operator bearer. Set `workspace_id` to the workspace and `period_start` to the
-exact `billing_usage_periods.start_at` in Unix seconds. Send both in the JSON
-body. The lookup is read-only and scoped to one workspace and period, including
-when a later start shortened the period after a billing-cycle reset.
-The billing Stripe credential needs read access to meter event summaries.
+Start a rollout readback with a bounded count of candidate periods in the
+target billing database. Use the start and end of the last seven full UTC
+days in Unix seconds for `?1` and `?2`. Confirm with `EXPLAIN QUERY PLAN` that
+the inner query uses the close-time index for the range lookup.
 
-The endpoint returns `waiting_for_summary` until a day after the period closes,
-allowing time for delivery retries and Stripe's asynchronous aggregation. After
-that it returns storage and download quantities in decimal MB. An absent local
-report returns `report_missing`, distinct from a recorded zero. If a Stripe
-minute straddles the period boundary, the response gives the totals with and
-without the partial boundary minutes. A difference returns `boundary_usage` for
-manual review. Otherwise a difference from the report returns
-`quantity_mismatch`. Equal quantities with unconfirmed or re-dated delivery
-return `delivery_unconfirmed`.
+```sql
+SELECT COUNT(*) AS period_rows,
+       COUNT(storage_meter_id) AS payg_candidates
+FROM (
+  SELECT storage_meter_id
+  FROM billing_usage_periods
+  WHERE end_at >= ?1 AND end_at < ?2
+  ORDER BY end_at
+  LIMIT 101
+);
+```
 
-Run the comparison for each recently closed PAYG period during the rollout.
-Investigate any result other than `summary_match`, or a failed lookup, before
-using the quantities. Check the finalized invoice line items separately. Stripe's
-event summary can include an event accepted after invoice creation, and the
-endpoint never retries delivery or edits an invoice.
+This count uses recorded end times. The per-period check below accounts for
+billing-cycle resets. If `period_rows` is 101, split the date range before
+reporting coverage. With zero candidates in a complete window, record that
+there were no PAYG periods with a recorded close in that window. If the billing
+schema is absent or the read fails, record coverage as unavailable. Repeat the
+readback once the schema and comparison route are available.
+
+For each candidate, look up its keys in the authorized billing records. Send
+`POST /operator/v1/billing/meter-reconciliation` to the API with the existing
+operator bearer. Send `workspace_id` and the exact `billing_usage_periods.start_at`
+as `period_start` in Unix seconds in the JSON body. The lookup is read-only and
+scoped to one workspace and period, including when a later start shortened the
+period after a billing-cycle reset. The billing Stripe credential needs read
+access to meter event summaries.
+
+Use the effective period close for triage. The endpoint returns
+`waiting_for_summary` until 24 hours after that close to allow for delivery retries
+and Stripe's asynchronous aggregation. Record the period as pending and repeat the
+same lookup at or after close plus 24 hours. An authorized `404 not_found` can mean
+the route is unavailable or the lookup found no supported PAYG period. Confirm
+the deployed route, target environment, and exact period start before recording a
+missing period. For `503 service_unavailable`, honor `Retry-After` and check the
+billing database and Stripe summary access if it persists.
+
+When the status is `compared`, triage storage and download independently. The
+quantities are whole decimal MB. The inner Stripe total excludes partial boundary
+minutes and the outer total includes them.
+
+| Meter outcome                                                                  | Operator action                                                                                                                                                                                                                                                        |
+| ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `report_missing`                                                               | Check whether any full UTC billing day remained for the meter. If usage was expected, check daily usage availability and earlier billing webhook processing. Record the missing report separately from a report with quantity zero.                                    |
+| `delivery_unconfirmed`, or `quantity_mismatch` with either delivery flag false | Check whether acceptance was recorded before close and whether the event was dated inside the period. Investigate a delayed or unconfirmed delivery. If the event was re-dated into the next period, check that period and its invoice. Keep the original result open. |
+| `boundary_usage`                                                               | Review the partial boundary minutes before assigning usage to a period. Check the finalized invoice for the period.                                                                                                                                                    |
+| `quantity_mismatch` with both delivery flags true                              | Confirm the same period and meter, then reconcile the report, Stripe summary, and finalized invoice line item. Escalate a confirmed invoice discrepancy with the aggregate quantities and close window.                                                                |
+| `summary_match`                                                                | Record the matched aggregation. Check the finalized invoice line item separately for settlement.                                                                                                                                                                       |
+
+The delivery flags are `delivery_accepted_before_close` and `event_in_period`.
+A Stripe summary can include usage accepted after invoice creation. Until the
+invoice is finalized, keep invoice reconciliation pending. Record the UTC
+window, candidate count, outcome counts by meter, and any pending follow-up in
+the rollout readback. Keep workspace and Stripe identifiers, bearer tokens, and
+raw responses out of shared evidence. The comparison only reads local billing
+records and Stripe summaries.
 
 ## Production release with billing off
 
