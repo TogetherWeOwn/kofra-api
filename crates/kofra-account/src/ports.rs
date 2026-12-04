@@ -493,6 +493,16 @@ pub trait Tenancy {
 
 /// A fixed-window counter per key.
 pub trait Throttle {
+    /// Checks whether one more event would exceed the limit, without counting it.
+    /// An admitted event must still call `hit`, since another request can use the allowance.
+    async fn check(
+        &self,
+        key: &str,
+        limit: u32,
+        window_ms: u64,
+        now_ms: u64,
+    ) -> PortResult<Option<u32>>;
+
     /// Counts one event for `key`. `None` if it is within `limit` per
     /// `window_ms`; otherwise the seconds until the window ends.
     async fn hit(

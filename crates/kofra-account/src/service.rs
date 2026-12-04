@@ -767,7 +767,9 @@ impl<P: Ports> Accounts<P> {
             }
             _ => None,
         };
-        if self.config.signup == SignupMode::Open && invite_hash.is_none() {
+        let open_enrollment = self.config.signup == SignupMode::Open && invite_hash.is_none();
+        const OPEN_SIGNUP_COUNTER: &str = "signup:open:day";
+        if open_enrollment {
             // Open sign-up without an invite: the browser's Turnstile
             // challenge must pass, and a daily cap bounds what a farm of
             // solved challenges can open. Both fail closed.
@@ -775,6 +777,22 @@ impl<P: Ports> Accounts<P> {
                 .map(str::trim)
                 .filter(|t| !t.is_empty() && t.len() <= MAX_CAPTCHA_TOKEN)
                 .ok_or(Code::CaptchaFailed)?;
+            // Return the retry time before contacting either verifier when
+            // the allowance is already exhausted. The final hit still
+            // admits concurrent requests atomically.
+            if let Some(wait) = self
+                .ports
+                .throttle()
+                .check(
+                    OPEN_SIGNUP_COUNTER,
+                    self.config.open_signup_daily_cap,
+                    DAY,
+                    self.now(),
+                )
+                .await?
+            {
+                return Err(AccountError::rate_limited(wait));
+            }
             if !self
                 .ports
                 .captcha()
@@ -806,10 +824,10 @@ impl<P: Ports> Accounts<P> {
             }
         }
         self.check_new_password(pw, &email.key, &name).await?;
-        if self.config.signup == SignupMode::Open && invite_hash.is_none() {
+        if open_enrollment {
             // Charged only for a sign-up that can go through, and before the
             // address lookup, so new and known addresses meet the same gate.
-            self.limit("signup:open:day", self.config.open_signup_daily_cap, DAY)
+            self.limit(OPEN_SIGNUP_COUNTER, self.config.open_signup_daily_cap, DAY)
                 .await?;
         }
         // Counted for every address, so a known and a new one do the same

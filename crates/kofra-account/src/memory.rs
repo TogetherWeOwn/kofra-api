@@ -1018,6 +1018,28 @@ pub struct MemoryThrottle {
 }
 
 impl Throttle for MemoryThrottle {
+    async fn check(
+        &self,
+        key: &str,
+        limit: u32,
+        window_ms: u64,
+        now_ms: u64,
+    ) -> PortResult<Option<u32>> {
+        let window = window_ms.max(1);
+        let start = now_ms - now_ms % window;
+        let full_since = self
+            .windows
+            .borrow()
+            .get(key)
+            .filter(|(stored_start, hits)| *stored_start >= start && *hits >= limit)
+            .map(|(stored_start, _)| *stored_start)
+            .or((limit == 0).then_some(start));
+        Ok(full_since.map(|stored_start| {
+            let left_ms = (stored_start + window).saturating_sub(now_ms).max(1);
+            u32::try_from(left_ms.div_ceil(1000)).unwrap_or(u32::MAX)
+        }))
+    }
+
     async fn hit(
         &self,
         key: &str,
