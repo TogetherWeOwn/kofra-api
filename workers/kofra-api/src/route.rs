@@ -59,6 +59,7 @@ pub fn target(ingress: Ingress, path: &str) -> Target {
 /// Response header that carries [`operation`] to `entry.mjs`, which writes
 /// it on the request's log line and removes it before the answer leaves.
 pub const OPERATION_HEADER: &str = "Kofra-Operation";
+pub const BODY_BYTES_HEADER: &str = "Kofra-Body-Bytes";
 
 /// The name a request's log line gives its operation: the contract's
 /// operation ID for the API (`buckets.list`), the service for the console's

@@ -456,8 +456,13 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         Err(_) => problem("internal_error", None)
             .map_err(|_| worker::Error::RustError("internal_error answer failed".into()))?,
     };
-    // Only the log line misses it if this fails; the answer stands.
+    // Transfer log metadata before the runtime turns a fixed body into a stream.
+    // A header error only affects the log line.
     let _ = resp.headers_mut().set(route::OPERATION_HEADER, operation);
+    if let worker::ResponseBody::Body(bytes) = resp.body() {
+        let length = bytes.len().to_string();
+        let _ = resp.headers_mut().set(route::BODY_BYTES_HEADER, &length);
+    }
     Ok(resp)
 }
 

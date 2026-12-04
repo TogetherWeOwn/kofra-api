@@ -15,6 +15,7 @@ export const REQUEST_ID_HEADER = 'Kofra-Request-Id';
 // removed here before the answer leaves.
 export const OPERATION_HEADER = 'Kofra-Operation';
 export const PROBLEM_HEADER = 'Kofra-Problem';
+export const BODY_BYTES_HEADER = 'Kofra-Body-Bytes';
 
 // The `internal_error` problem from errors/catalogue.yaml
 // (test/request-log.test.mjs holds the two equal).
@@ -43,15 +44,17 @@ export function requestId(nowMs = Date.now(), random = crypto.getRandomValues(ne
 	return `req_${body}`;
 }
 
-function length(headers) {
-	const value = headers.get('content-length');
+function length(headers, name = 'content-length') {
+	const value = headers.get(name);
 	return value !== null && /^\d{1,15}$/.test(value) ? Number(value) : null;
 }
 
 function internalError(id) {
-	return new Response(JSON.stringify({ ...INTERNAL_ERROR, request_id: id }), {
+	const body = new TextEncoder().encode(JSON.stringify({ ...INTERNAL_ERROR, request_id: id }));
+	return new Response(body, {
 		status: 500,
 		headers: {
+			[BODY_BYTES_HEADER]: String(body.byteLength),
 			'Content-Type': 'application/problem+json',
 			'Cache-Control': 'no-store',
 			'X-Content-Type-Options': 'nosniff'
@@ -90,11 +93,16 @@ export async function served(
 	const operation = response.headers.get(OPERATION_HEADER);
 	const op = operation !== null && OPERATION.test(operation) ? operation : 'unrouted';
 	const problem = response.headers.get(PROBLEM_HEADER);
+	const bytesOut =
+		request.method === 'HEAD' || response.body === null
+			? 0
+			: (length(response.headers, BODY_BYTES_HEADER) ?? length(response.headers));
 	// A copy, so the headers can change whatever made the answer; the body
 	// stream is passed on as it is and never read here.
 	response = new Response(response.body, response);
 	response.headers.delete(OPERATION_HEADER);
 	response.headers.delete(PROBLEM_HEADER);
+	response.headers.delete(BODY_BYTES_HEADER);
 	response.headers.set(REQUEST_ID_HEADER, id);
 	const status = response.status;
 	let errorClass = null;
@@ -114,7 +122,7 @@ export async function served(
 		status,
 		durationMs: Math.max(0, now() - started),
 		bytesIn: length(request.headers),
-		bytesOut: length(response.headers),
+		bytesOut,
 		errorClass
 	});
 	return response;

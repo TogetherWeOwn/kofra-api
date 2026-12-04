@@ -2095,7 +2095,7 @@ pub struct Problem {
     pub errors: ::std::vec::Vec<FieldError>,
     ///What to do next, in one sentence.
     pub hint: ::std::string::String,
-    ///Same as the `Kofra-Request-Id` header. Quote it to support.
+    ///Matches `Kofra-Request-Id` on the original response. An idempotent replay keeps the original `request_id` in its body and gets a new `Kofra-Request-Id` header. For help with the replay itself, quote its header or `cf-ray` to support.
     pub request_id: ::std::string::String,
     ///Whether the same request may succeed if repeated (after `Retry-After`, when given).
     pub retryable: bool,

@@ -1028,7 +1028,7 @@ export interface components {
              * @description The Markdown version of the error page.
              */
             docs_url: string;
-            /** @description Same as the `Kofra-Request-Id` header. Quote it to support. */
+            /** @description Matches `Kofra-Request-Id` on the original response. An idempotent replay keeps the original `request_id` in its body and gets a new `Kofra-Request-Id` header. For help with the replay itself, quote its header or `cf-ray` to support. */
             request_id: string;
             /** @description Whether the same request may succeed if repeated (after `Retry-After`, when given). */
             retryable: boolean;
