@@ -307,6 +307,7 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 		BILLING_METER_EVENTS_ENABLED: meter ? 'true' : 'false',
 		BILLING_DATA_DELETE_ENABLED: target === 'production' ? 'false' : 'true'
 	};
+	if (env.KOFRA_PREPAID_PLANS) api.KOFRA_PREPAID_PLANS = env.KOFRA_PREPAID_PLANS;
 	const console = { BILLING_ENABLED: api.BILLING_ENABLED };
 	const secrets = {};
 	if (!enabled) return { enabled, api, console, secrets };
