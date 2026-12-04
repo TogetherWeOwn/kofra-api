@@ -100,15 +100,23 @@ class Cloudflare:
         code, body = self.http("DELETE", f"{CF}/accounts/{self.a}/{path}", self.t)
         return code in (200, 204, 404), code, body
 
+def owned(name, prefix, workers_and_d1):
+    if not name.startswith(prefix):
+        return False
+    # Kofra test sites use one key followed by a Worker or database role.
+    # A longer project name can share this prefix.
+    suffix = name[len(prefix):]
+    return not workers_and_d1 or re.fullmatch(r"[a-z0-9]+(?:-(?:api|console|db))?", suffix) is not None
+
 def inventory(cf, prefix, now=None, workers_and_d1=False):
     """All ts- resources: list of dicts kind/name/id/time."""
     items = []
     for w in cf.get_all("workers/scripts"):
-        if w["id"].startswith(prefix):
+        if owned(w["id"], prefix, workers_and_d1):
             items.append({"kind": "worker", "name": w["id"], "id": w["id"],
                           "created": ts(w.get("created_on")), "modified": ts(w.get("modified_on"))})
     for d in cf.get_all("d1/database"):
-        if d["name"].startswith(prefix):
+        if owned(d["name"], prefix, workers_and_d1):
             items.append({"kind": "d1", "name": d["name"], "id": d["uuid"], "created": ts(d.get("created_at")), "modified": None})
     if workers_and_d1:
         return items
@@ -180,9 +188,9 @@ def remove(cf, item):
         return ok, code, body
     raise ValueError(k)
 
-def custom_domain_breaches(cf, prefix):
+def custom_domain_breaches(cf, prefix, workers_and_d1):
     doms = cf.get_all("workers/domains")
-    return [d for d in doms if str(d.get("service", "")).startswith(prefix)]
+    return [d for d in doms if owned(str(d.get("service", "")), prefix, workers_and_d1)]
 
 def main(argv=None, cf=None, now=None, pr_lookup=None):
     ap = argparse.ArgumentParser()
@@ -202,7 +210,7 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
         repo, gh = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GITHUB_TOKEN", "")
         pr_lookup = (lambda n: pr_state(repo, n, gh)) if repo and gh else (lambda n: None)
     rc = 0
-    for d in custom_domain_breaches(cf, prefix):
+    for d in custom_domain_breaches(cf, prefix, a.workers_and_d1):
         if a.only and site_key(str(d.get("service")), prefix) != site_key(a.only, prefix):
             continue
         print(f"BREACH workers.dev-only: {d.get('service')} has custom domain {d.get('hostname')}; detaching")

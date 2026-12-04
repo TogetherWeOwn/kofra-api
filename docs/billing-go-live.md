@@ -18,15 +18,17 @@ before it creates a session. Introductory discounts are off.
 
 Set `STRIPE_ACCOUNT_ID` and a restricted `STRIPE_PREPAID_CATALOG_READ_KEY` with
 Accounts, Products and Prices read access. For the provisioning and rollback runs,
-also supply `STRIPE_PREPAID_CATALOG_WRITE_KEY` with Products and Prices write access.
+also supply `STRIPE_PREPAID_CATALOG_WRITE_KEY` with Accounts read and Products and
+Prices write access.
 Keep `SELF_SERVE_ENABLED` off. With `PREPAID_PLANS_ENABLED=true`, dispatch the
-protected release with `prepaid_catalog=provision` on staging, then promote the
-verified build through the production gate. The release reads back both products
+protected release with `prepaid_catalog=provision` on staging. Use the same action
+when promoting that run to production through the release gate. The release reads back both products
 and all four prices before publishing and checks the public response afterwards.
 Ordinary releases with publication enabled repeat the read-only verification.
 
-For rollback, turn `PREPAID_PLANS_ENABLED` off and use the protected release with
-`prepaid_catalog=archive`. It withdraws the list, verifies HTTP 404, and then
+For rollback, turn `PREPAID_PLANS_ENABLED` off and rehearse the protected release
+with `prepaid_catalog=archive` on staging. Use the same action when promoting the
+rehearsed run to production. It withdraws the list, verifies HTTP 404, and then
 archives the matching Stripe prices and products. Reprovisioning identical terms
 restores the same objects. Keep the write key scoped to these operations and
 remove it from the release environment after the watch closes.

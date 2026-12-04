@@ -72,6 +72,11 @@ jobs:
           fi
           if [[ "$TARGET" == production ]]; then
             [[ "$STAGING_RUN" =~ ^[1-9][0-9]*$ ]]
+            prepaid_step=''
+            case "$PREPAID_CATALOG_ACTION" in
+              provision) prepaid_step='Provision and verify the prepaid Stripe catalog' ;;
+              archive) prepaid_step='Archive prepaid Stripe products and prices' ;;
+            esac
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGING_RUN" |
               jq -e --arg sha "$GITHUB_SHA" '
                 .event == "workflow_dispatch" and .head_branch == "main" and
@@ -79,7 +84,10 @@ jobs:
                 .conclusion == "success"
               ' >/dev/null
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGING_RUN/jobs" |
-              jq -e 'any(.jobs[]; .name == "Deploy staging" and .conclusion == "success")' >/dev/null
+              jq -e --arg prepaid_step "$prepaid_step" '
+                any(.jobs[]; .name == "Deploy staging" and .conclusion == "success" and
+                    ($prepaid_step == "" or any(.steps[]?; .name == $prepaid_step and .conclusion == "success")))
+              ' >/dev/null
             printf 'artifact_run=%s\n' "$STAGING_RUN" >> "$GITHUB_OUTPUT"
           else
             [[ -z "$STAGING_RUN" ]]
@@ -211,7 +219,7 @@ jobs:
             provision) test "$PUBLISH" = true ;;
             archive) test "$PUBLISH" != true ;;
           esac
-      - name: Verify the prepaid Stripe catalog for publication
+      - name: ${{ inputs.prepaid_catalog == 'provision' && 'Provision and verify the prepaid Stripe catalog' || 'Verify the prepaid Stripe catalog for publication' }}
         id: prepaid
         if: inputs.telemetry_schema == false && inputs.signup_legal_schema == false && inputs.audit_retention_schema == false && inputs.billing_schema == false && vars.PREPAID_PLANS_ENABLED == 'true'
         env:
@@ -275,6 +283,7 @@ jobs:
           COST_STRIPE_FEE_PER_PAYMENT_USD: ${{ secrets.COST_STRIPE_FEE_PER_PAYMENT_USD }}
           MARGIN_FLOOR_PCT: ${{ secrets.MARGIN_FLOOR_PCT }}
           KOFRA_BILLING_CATALOG: ${{ secrets.KOFRA_BILLING_CATALOG }}
+          PREPAID_CATALOG_VERIFIED: ${{ steps.prepaid.outcome == 'success' }}
           KOFRA_PREPAID_PLANS: ${{ steps.prepaid.outputs.plans }}
           KOFRA_BILLING_OVERRIDES: ${{ vars.KOFRA_BILLING_OVERRIDES }}
           SELLER_LEGAL_NAME: ${{ secrets.SELLER_LEGAL_NAME }}
@@ -291,7 +300,12 @@ jobs:
           STRIPE_PRICE_DOWNLOAD_OVERAGE: ${{ secrets.STRIPE_PRICE_DOWNLOAD_OVERAGE }}
           STRIPE_METER_DOWNLOAD: ${{ secrets.STRIPE_METER_DOWNLOAD }}
           STRIPE_PORTAL_CONFIGURATION: ${{ secrets.STRIPE_PORTAL_CONFIGURATION }}
-        run: node tools/release/deploy.mjs
+        run: |
+          set -euo pipefail
+          if [[ "$PREPAID_CATALOG_VERIFIED" == true ]]; then
+            test -n "$KOFRA_PREPAID_PLANS"
+          fi
+          node tools/release/deploy.mjs
       - name: Check the public API bearer and Stripe webhook boundaries
         if: inputs.telemetry_schema == false && inputs.signup_legal_schema == false && inputs.audit_retention_schema == false && inputs.billing_schema == false && vars.PUBLIC_API_HOST != ''
         env:

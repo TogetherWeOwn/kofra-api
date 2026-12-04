@@ -69,6 +69,18 @@ class T(unittest.TestCase):
         cf = FakeCF(scripts=[{"id": "kofra-api-api-staging", "created_on": iso(500), "modified_on": iso(500)},
                              {"id": "ts-nntune-pr1-api", "created_on": iso(500), "modified_on": iso(500)}])
         run(cf, "--apply"); self.assertEqual(cf.deleted, [])
+    def test_workers_and_d1_scope_preserves_an_adjacent_project(self):
+        own = "ts-kofra-api-pr3-api"
+        adjacent = "ts-kofra-api-other-pr3-api"
+        cf = FakeCF(
+            scripts=[{"id": name, "created_on": iso(80)} for name in (own, adjacent)],
+            d1=[{"name": "ts-kofra-api-pr3-db", "uuid": "u3", "created_at": iso(80)}],
+            r2=[{"name": "ts-kofra-api-pr3-files", "creation_date": iso(80)}],
+            domains=[{"id": "d1", "service": adjacent, "hostname": "x.example.com"}],
+        )
+        rc, _ = run(cf, "--workers-and-d1", "--apply")
+        self.assertEqual(rc, 0)
+        self.assertEqual(cf.deleted, [f"workers/scripts/{own}?force=true", "d1/database/u3"])
     def test_custom_domain_on_test_site_is_red(self):
         cf = FakeCF(scripts=[{"id": "ts-kofra-api-pr3-api", "created_on": iso(1), "modified_on": iso(1)}],
                     domains=[{"id": "d1", "service": "ts-kofra-api-pr3-api", "hostname": "x.example.com"}])
