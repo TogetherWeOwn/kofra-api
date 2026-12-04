@@ -246,7 +246,7 @@ test('the funnel marks count each step once, fenced to the lease', () => {
 	assert.equal(checkout.run('ws_one', 'lease', 50, 'cs_test_b').changes, 1);
 });
 
-test('journey teardown deletes only a journey-only workspace billing records', () => {
+test('journey teardown closes and clears workspaces only if every fixture and lease still matches', () => {
 	const db = database();
 	const at = (local) => `${local}${'@'}fixtures.kofra.invalid`;
 	db.exec(`
@@ -287,7 +287,25 @@ test('journey teardown deletes only a journey-only workspace billing records', (
 		)
 		.filter((sql) => sql.trim());
 	assert.equal(deletes.length, 8);
+	const guard = db.prepare(
+		readFileSync('workers/kofra-api/src/billing/journey-teardown-guard.sql', 'utf8')
+	);
+	const close = db.prepare("UPDATE api_workspaces SET state = 'closed' WHERE id = ?");
+	const state = (ws) => db.prepare('SELECT state FROM api_workspaces WHERE id = ?').get(ws).state;
 	const pattern = 'journey-_%@fixtures.kofra.invalid';
+	const finish = (workspaces, now) => {
+		db.exec('BEGIN');
+		try {
+			for (const [ws, token] of workspaces) guard.run(ws, pattern, token, now);
+			for (const [ws] of workspaces) close.run(ws);
+			for (const [ws, token] of workspaces)
+				if (token !== null) for (const sql of deletes) db.prepare(sql).run(ws);
+			db.exec('COMMIT');
+		} catch (err) {
+			db.exec('ROLLBACK');
+			throw err;
+		}
+	};
 	const tables = [
 		'billing_meter_reports',
 		'billing_usage_periods',
@@ -309,10 +327,29 @@ test('journey teardown deletes only a journey-only workspace billing records', (
 			)
 			.get(ws).n;
 	db.exec("UPDATE billing_accounts SET lease_token = 'lease', lease_until = 100");
-	for (const sql of deletes) db.prepare(sql).run('ws_one', pattern, 'other', 50);
-	assert.equal(left('ws_one'), 8, 'another lease holder: nothing deleted');
-	for (const ws of ['ws_one', 'ws_two', 'ws_three'])
-		for (const sql of deletes) db.prepare(sql).run(ws, pattern, 'lease', 50);
+	const billed = ['ws_one', 'lease'];
+	const conflict = /CHECK constraint failed/;
+	assert.throws(() => finish([['ws_one', 'other']], 50), conflict, 'another lease holder');
+	assert.throws(() => finish([billed], 100), conflict, 'expired lease');
+	assert.throws(() => finish([['ws_one', null]], 50), conflict, 'checkout created a billing row');
+	assert.throws(() => finish([billed, ['ws_two', 'lease']], 50), conflict, 'a smoke member');
+	assert.throws(
+		() => finish([billed, ['ws_three', 'lease']], 50),
+		conflict,
+		'a missing member account'
+	);
+	assert.equal(state('ws_one'), 'active', 'a second workspace conflict keeps the first one open');
+	assert.equal(state('ws_two'), 'active');
+	assert.equal(state('ws_three'), 'active');
+	assert.equal(left('ws_one'), 8, 'no billing changes before a successful final transaction');
+	db.exec(`
+		INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES ('ws_empty', 'tenant_empty', 'active', 1);
+		INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
+		VALUES ('ws_empty', 'usr_j', 'owner', 'active', 1);
+	`);
+	finish([billed, ['ws_empty', null]], 50);
+	assert.equal(state('ws_one'), 'closed');
+	assert.equal(state('ws_empty'), 'closed');
 	assert.equal(left('ws_three'), 1, 'a member without an account keeps the records');
 	assert.equal(left('ws_one'), 0, 'journey-only workspace: every record deleted');
 	assert.equal(left('ws_two'), 8, 'a smoke member keeps the records');
