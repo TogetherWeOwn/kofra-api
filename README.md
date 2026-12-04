@@ -82,6 +82,8 @@ finishes, and a separate cleanup job, with its own time limit, erases anything l
 run ID and attempt as `recover`. Test fixtures have zero storage quota, so this measures the API
 bucket-list response. Measuring time to the first S3 object byte requires an upload-capable fixture.
 
+For the marketing and billing event baseline, see the [self-serve funnel readback](docs/conversion-report.md).
+
 ## Working on it
 
 ```sh
