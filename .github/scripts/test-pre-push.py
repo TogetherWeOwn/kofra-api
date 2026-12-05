@@ -146,7 +146,11 @@ def test_node_routing():
         ".github/workflows/gitleaks.yml": {"ci-routing"},
         ".github/workflows/release.yml": {"release", "release-promotion", "request-log"},
         "workers/kofra-api/entry.mjs": {"credential-epoch", "request-log"},
+        "workers/kofra-api/src/billing/usage.rs": {"billing", "release", "meter-rollout-report"},
+        "workers/kofra-api/src/cost_samples/insert.sql": {"cost-telemetry"},
+        "workers/kofra-api/src/lib.rs": {"meter-rollout-report"},
         "workers/kofra-api/tools/invite.mjs": {"invite-script"},
+        "openapi/openapi.src.yaml": {"catalogue", "contract", "mock", "registry", "sdk-generate"},
         "migrations/pending/cost-telemetry/001.sql": {
             "billing", "schema", "cost-telemetry", "release",
         },

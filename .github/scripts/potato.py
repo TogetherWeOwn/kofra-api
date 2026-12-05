@@ -177,6 +177,9 @@ NODE_TEST_AREAS = {
     "workers/kofra-api/cost-telemetry/": ("cost-telemetry", "spend-alert"),
     "workers/kofra-api/entry.mjs": ("credential-epoch", "request-log"),
     "workers/kofra-api/src/billing/": ("billing", "release"),
+    "workers/kofra-api/src/billing/usage.rs": ("meter-rollout-report",),
+    "workers/kofra-api/src/cost_samples/": ("cost-telemetry",),
+    "workers/kofra-api/src/lib.rs": ("meter-rollout-report",),
     "workers/kofra-api/tools/fixture-erase.mjs": ("fixture-erase-script",),
     "workers/kofra-api/tools/invite.mjs": ("invite-script",),
     "migrations/": ("billing", "schema"),
@@ -197,7 +200,7 @@ def node_test_names(changed):
         if area in changed or (area.endswith("/") and any(path.startswith(area) for path in changed)):
             tests.update(names)
     if any(path.startswith(CONTRACT_DIRS) for path in changed):
-        tests.update(("catalogue", "contract", "registry", "sdk-generate"))
+        tests.update(("catalogue", "contract", "mock", "registry", "sdk-generate"))
     if changed & PNPM_INPUTS:
         tests.update(("catalogue", "contract", "mock", "registry"))
     return tests
