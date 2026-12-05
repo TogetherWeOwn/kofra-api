@@ -850,16 +850,23 @@ mod tests {
 
     #[test]
     fn a_day_before_the_read_is_refused() {
-        let days = Days {
-            after: "2026-10-31".into(),
-            rows: vec![
-                serde_json::from_value(serde_json::json!({
-                    "day": "2026-10-31", "status": "final", "requests_approx": 1,
-                    "downloaded_bytes": 0, "uploaded_bytes": 0, "peak_stored_bytes": 0,
-                }))
-                .unwrap(),
-            ],
+        let row = |day: &str| -> UsageDay {
+            serde_json::from_value(serde_json::json!({
+                "day": day, "status": "final", "requests_approx": 1,
+                "downloaded_bytes": 0, "uploaded_bytes": 0, "peak_stored_bytes": 0,
+            }))
+            .unwrap()
         };
+        let mut days = Days {
+            after: "2026-10-31".into(),
+            rows: vec![row("2026-11-01")],
+        };
+        assert_eq!(
+            days.traffic(NOV_1, NOV_1 + DAY).map(|t| t.requests),
+            Some(1)
+        );
+        // The plane answered a day it was not asked for: the whole read is refused.
+        days.rows.insert(0, row("2026-10-31"));
         assert!(days.traffic(NOV_1, NOV_1 + DAY).is_none());
     }
 
