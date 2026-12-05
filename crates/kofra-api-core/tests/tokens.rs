@@ -338,6 +338,35 @@ fn token_lists_page_newest_first() {
 }
 
 #[test]
+fn token_list_serialization_matches_the_public_fields() {
+    let h = setup();
+    let owner = h.owner();
+    let created = create(
+        &h,
+        &owner,
+        json!({
+            "name": "Example \"été\"",
+            "scopes": ["keys:read", "buckets:read"],
+            "buckets": ["photos"],
+            "allowed_ips": ["203.0.113.0/24", "2001:db8::/32"],
+            "agent": true,
+        }),
+    );
+    assert_eq!(created.status, 201);
+    let mut row = created.json_body();
+    assert!(row.as_object_mut().unwrap().remove("token").is_some());
+
+    let listed = h.call("GET", "/v1/tokens?limit=1", &owner, None);
+    assert_eq!(listed.status, 200);
+    let cursor = listed.json_body()["next_cursor"].clone();
+    assert!(cursor.is_string());
+    let mut expected = json!({ "data": [row], "next_cursor": cursor });
+    // Match the release wire order even if workspace tests enable preserve_order.
+    expected.sort_all_objects();
+    assert_eq!(listed.body, serde_json::to_vec(&expected).unwrap());
+}
+
+#[test]
 fn a_token_name_starting_with_a_nul_is_refused() {
     let h = setup();
     let owner = h.owner();
