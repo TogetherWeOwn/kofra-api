@@ -171,7 +171,7 @@ endpoint never retries delivery or edits an invoice.
 
 Release the exact staging artifact with `BILLING_ENABLED=false`. Apply the billing
 schema in a separate protected `release.yml` run with `target=production`, the
-successful `staging_run`, and `billing_schema=true`. Follow the production backup
+reviewed `staging_run`, `staging_sha`, and `staging_digest`, and `billing_schema=true`. Follow the production backup
 and restore rehearsal before the schema run. It snapshots D1, applies
 `0006_billing.sql` and `0010_funnel_first_put.sql`, and verifies both migrations
 without deploying either Worker. The staging migration names carry forward, so

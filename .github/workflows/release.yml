@@ -11,6 +11,12 @@ on:
       staging_run:
         description: Successful staging run to promote to production
         type: string
+      staging_sha:
+        description: Reviewed API commit SHA from the staging run
+        type: string
+      staging_digest:
+        description: Reviewed staging archive digest (sha256 followed by a colon and 64 hex digits)
+        type: string
       smoke_recover:
         description: Earlier run ID and attempt for fixture cleanup (run-id:attempt)
         type: string
@@ -52,14 +58,29 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     outputs:
-      artifact_run: ${{ steps.source.outputs.artifact_run }}
+      api_commit: ${{ steps.source.outputs.api_commit }}
+      artifact_id: ${{ steps.source.outputs.artifact_id || steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.source.outputs.artifact_digest || steps.upload.outputs.artifact-digest }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.target == 'staging'
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.target == 'staging'
+        with:
+          repository: TogetherWeOwn/kofra-web
+          ref: refs/heads/main
+          path: console-source
+          persist-credentials: false
       - name: Verify the release source
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ inputs.target }}
           STAGING_RUN: ${{ inputs.staging_run }}
+          STAGING_SHA: ${{ inputs.staging_sha }}
+          STAGING_DIGEST: ${{ inputs.staging_digest }}
           TELEMETRY_SCHEMA: ${{ inputs.telemetry_schema }}
           SIGNUP_LEGAL_SCHEMA: ${{ inputs.signup_legal_schema }}
           AUDIT_RETENTION_SCHEMA: ${{ inputs.audit_retention_schema }}
@@ -71,28 +92,46 @@ jobs:
             [[ "$TELEMETRY_SCHEMA" == false && "$SIGNUP_LEGAL_SCHEMA" == false && "$AUDIT_RETENTION_SCHEMA" == false && "$BILLING_SCHEMA" == false ]]
           fi
           if [[ "$TARGET" == production ]]; then
-            [[ "$STAGING_RUN" =~ ^[1-9][0-9]*$ ]]
+            if ! [[ "$STAGING_RUN" =~ ^[1-9][0-9]{0,19}$ && "$STAGING_SHA" =~ ^[a-f0-9]{40}$ && "$STAGING_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+              echo 'Production requires the reviewed staging run, API commit SHA, and sha256 archive digest.' >&2
+              exit 1
+            fi
             prepaid_step=''
             case "$PREPAID_CATALOG_ACTION" in
               provision) prepaid_step='Provision and verify the prepaid Stripe catalog' ;;
               archive) prepaid_step='Archive prepaid Stripe products and prices' ;;
             esac
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGING_RUN" |
-              jq -e --arg sha "$GITHUB_SHA" '
-                .event == "workflow_dispatch" and .head_branch == "main" and
-                .head_sha == $sha and .path == ".github/workflows/release.yml" and
-                .conclusion == "success"
-              ' >/dev/null
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGING_RUN/jobs" |
-              jq -e --arg prepaid_step "$prepaid_step" '
-                any(.jobs[]; .name == "Deploy staging" and .conclusion == "success" and
-                    ($prepaid_step == "" or any(.steps[]?; .name == $prepaid_step and .conclusion == "success")))
-              ' >/dev/null
-            printf 'artifact_run=%s\n' "$STAGING_RUN" >> "$GITHUB_OUTPUT"
+            staging_attempt="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGING_RUN" |
+              jq -er --arg sha "$STAGING_SHA" --arg repo "$GITHUB_REPOSITORY_ID" '
+                select(.event == "workflow_dispatch" and .head_branch == "main" and
+                  .head_sha == $sha and .path == ".github/workflows/release.yml" and
+                  (.repository.id | tostring) == $repo and (.head_repository.id | tostring) == $repo and
+                  .conclusion == "success") |
+                .run_attempt | select(type == "number" and . >= 1)
+              ')"
+            deploy_started="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGING_RUN/attempts/$staging_attempt/jobs" |
+              jq -er --arg prepaid_step "$prepaid_step" '
+                .jobs[] | select(.name == "Deploy staging" and .conclusion == "success" and
+                  ($prepaid_step == "" or any(.steps[]?; .name == $prepaid_step and .conclusion == "success"))) |
+                .started_at | strings
+              ')"
+            artifact_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGING_RUN/artifacts?name=console-api-bundle" |
+              jq -er --arg digest "$STAGING_DIGEST" --arg sha "$STAGING_SHA" --arg run "$STAGING_RUN" --arg started "$deploy_started" '
+                .artifacts | map(select(.name == "console-api-bundle")) | select(length == 1) |
+                .[0] | select(.expired == false and
+                  .digest == $digest and .workflow_run.head_sha == $sha and
+                  (.workflow_run.id | tostring) == $run and
+                  (.created_at | type == "string" and . <= $started)) | .id
+              ')"
+            [[ "$artifact_id" =~ ^[1-9][0-9]*$ ]]
+            printf 'api_commit=%s\nartifact_id=%s\nartifact_digest=%s\n' \
+              "$STAGING_SHA" "$artifact_id" "${STAGING_DIGEST#sha256:}" >> "$GITHUB_OUTPUT"
+            printf 'Promoting API %s from staging run %s attempt %s, artifact %s (%s).\n' \
+              "$STAGING_SHA" "$STAGING_RUN" "$staging_attempt" "$artifact_id" "$STAGING_DIGEST"
           else
-            [[ -z "$STAGING_RUN" ]]
+            [[ -z "$STAGING_RUN" && -z "$STAGING_SHA" && -z "$STAGING_DIGEST" ]]
             [[ "$TELEMETRY_SCHEMA" == false && "$SIGNUP_LEGAL_SCHEMA" == false && "$AUDIT_RETENTION_SCHEMA" == false && "$BILLING_SCHEMA" == false ]]
-            console_commit="$(gh api repos/TogetherWeOwn/kofra-web/git/ref/heads/main --jq .object.sha)"
+            console_commit="$(git -C console-source rev-parse HEAD)"
             [[ "$console_commit" =~ ^[a-f0-9]{40}$ ]]
             for source in "$GITHUB_REPOSITORY:$GITHUB_SHA" "TogetherWeOwn/kofra-web:$console_commit"; do
               repo=${source%:*}
@@ -107,24 +146,9 @@ jobs:
                       .head_sha == $sha and .conclusion == "success")
                 ' >/dev/null
             done
-            printf 'artifact_run=%s\nconsole_commit=%s\n' "$GITHUB_RUN_ID" "$console_commit" >> "$GITHUB_OUTPUT"
+            printf 'api_commit=%s\n' "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            printf 'Staging API %s with console %s.\n' "$GITHUB_SHA" "$console_commit"
           fi
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: inputs.target == 'staging'
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: inputs.target == 'staging'
-        with:
-          repository: TogetherWeOwn/kofra-web
-          ref: refs/heads/main
-          path: console-source
-          persist-credentials: false
-      - name: Verify the console checkout
-        if: inputs.target == 'staging'
-        env:
-          CONSOLE_COMMIT: ${{ steps.source.outputs.console_commit }}
-        run: test "$(git -C console-source rev-parse HEAD)" = "$CONSOLE_COMMIT"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         if: inputs.target == 'staging'
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -150,6 +174,7 @@ jobs:
             cp -a console-source/packages/billing-policy release-bundle/billing-policy
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         if: inputs.target == 'staging'
         with:
           name: console-api-bundle
@@ -163,17 +188,28 @@ jobs:
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    environment: ${{ inputs.target }}
+    environment:
+      name: ${{ inputs.target }}
+      url: ${{ (inputs.telemetry_schema || inputs.signup_legal_schema || inputs.audit_retention_schema || inputs.billing_schema) && format('{0}/{1}/actions/runs/{2}#schema-only', github.server_url, github.repository, github.run_id) || format('{0}/{1}/commit/{2}', github.server_url, github.repository, needs.prepare.outputs.api_commit) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.api_commit }}
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: console-api-bundle
-          path: release-bundle
-          run-id: ${{ needs.prepare.outputs.artifact_run }}
-          github-token: ${{ github.token }}
+      - name: Verify and unpack the release archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.prepare.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.prepare.outputs.artifact_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$ARTIFACT_DIGEST" =~ ^[a-f0-9]{64}$ ]]
+          archive="$(mktemp "$RUNNER_TEMP/release-archive.XXXXXX")"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$archive"
+          printf '%s  %s\n' "$ARTIFACT_DIGEST" "$archive" | sha256sum --check --status
+          unzip -q "$archive" -d release-bundle
+          rm -- "$archive"
+          printf 'Verified artifact %s (sha256:%s).\n' "$ARTIFACT_ID" "$ARTIFACT_DIGEST"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
