@@ -143,6 +143,8 @@ pub enum ReplyBody {
     ObjectList(ObjectListBody),
     /// An access-key list ready for serialization.
     AccessKeyList(AccessKeyListBody),
+    /// A daily usage list ready for serialization.
+    UsageDayList(UsageDayListBody),
 }
 
 /// One object listing page in the public response shape.
@@ -157,6 +159,13 @@ pub struct ObjectListBody {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AccessKeyListBody {
     pub(crate) data: Vec<kofra_api_types::AccessKey>,
+    pub(crate) next_cursor: Option<String>,
+}
+
+/// One daily usage page in the public response shape.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UsageDayListBody {
+    pub(crate) data: Vec<kofra_api_types::UsageDay>,
     pub(crate) next_cursor: Option<String>,
 }
 
@@ -203,6 +212,7 @@ impl Reply {
             Some(ReplyBody::Json(body)) => Response::json(self.status, body),
             Some(ReplyBody::ObjectList(body)) => Response::json(self.status, body),
             Some(ReplyBody::AccessKeyList(body)) => Response::json(self.status, body),
+            Some(ReplyBody::UsageDayList(body)) => Response::json(self.status, body),
             None => Response::empty(self.status),
         };
         for (n, v) in &self.headers {

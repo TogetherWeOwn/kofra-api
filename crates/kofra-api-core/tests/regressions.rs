@@ -10,6 +10,61 @@ use kofra_api_core::{
 use serde_json::json;
 
 #[test]
+fn daily_usage_keeps_the_date_filter_and_null_terminal_cursor() {
+    let h = setup();
+    let owner = h.owner();
+    for (day, status) in [
+        ("2026-11-01", "final"),
+        ("2026-11-02", "under_review"),
+        ("2026-11-03", "provisional"),
+    ] {
+        let usage = json!({
+            "day": day,
+            "downloaded_bytes": 9,
+            "peak_stored_bytes": 9007199254740993_i64,
+            "requests_approx": 4,
+            "status": status,
+            "uploaded_bytes": 17,
+        });
+        h.api
+            .ports
+            .storage
+            .add_usage_day("t_a", serde_json::from_value(usage).expect("usage day"));
+    }
+
+    let first = h.call(
+        "GET",
+        "/v1/usage/days?after=2026-11-01&limit=1",
+        &owner,
+        None,
+    );
+    let body = first.json_body();
+    let cursor = body["next_cursor"].as_str().expect("cursor");
+    assert_eq!(body["data"][0]["day"], "2026-11-02");
+    assert_eq!(body["data"][0]["status"], "under_review");
+    assert_eq!(body["data"][0]["peak_stored_bytes"], 9007199254740993_i64);
+    let next = format!("/v1/usage/days?cursor={cursor}&after=2026-11-01&limit=1");
+    assert_eq!(
+        first.header("Link"),
+        Some(format!("<{next}>; rel=\"next\"").as_str())
+    );
+
+    let last = h.call("GET", &next, &owner, None);
+    assert_eq!(last.header("Link"), None);
+    assert_eq!(
+        last.json_body(),
+        json!({"data": [{
+            "day": "2026-11-03",
+            "downloaded_bytes": 9,
+            "peak_stored_bytes": 9007199254740993_i64,
+            "requests_approx": 4,
+            "status": "provisional",
+            "uploaded_bytes": 17,
+        }], "next_cursor": null})
+    );
+}
+
+#[test]
 fn one_busy_credential_does_not_lock_out_the_workspace() {
     let h = setup();
     let viewer = h.with_role("usr_viewer");
