@@ -134,6 +134,13 @@ impl<P: Ports> Ctx<'_, P> {
     }
 }
 
+/// One per-bucket usage page in the public response shape.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BucketUsageListBody {
+    pub(crate) data: Vec<kofra_api_types::BucketUsage>,
+    pub(crate) next_cursor: Option<String>,
+}
+
 /// A JSON body returned by a handler.
 #[derive(Debug, Clone)]
 pub enum ReplyBody {
@@ -141,6 +148,8 @@ pub enum ReplyBody {
     Json(serde_json::Value),
     /// An object list ready for serialization.
     ObjectList(ObjectListBody),
+    /// A per-bucket usage page ready for serialization.
+    BucketUsageList(BucketUsageListBody),
     /// An access-key list ready for serialization.
     AccessKeyList(AccessKeyListBody),
 }
@@ -202,6 +211,7 @@ impl Reply {
         let mut r = match &self.body {
             Some(ReplyBody::Json(body)) => Response::json(self.status, body),
             Some(ReplyBody::ObjectList(body)) => Response::json(self.status, body),
+            Some(ReplyBody::BucketUsageList(body)) => Response::json(self.status, body),
             Some(ReplyBody::AccessKeyList(body)) => Response::json(self.status, body),
             None => Response::empty(self.status),
         };
