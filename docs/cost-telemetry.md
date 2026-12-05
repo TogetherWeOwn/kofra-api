@@ -242,7 +242,9 @@ release environment. A release with telemetry enabled passes both secrets to
 the API Worker. Set the optional threshold as the environment variable
 `SPEND_ALERT_USD`. To turn the alert off, remove both secrets and run the
 protected release again. That release clears the previous alert settings on
-the Worker.
+the Worker. A revenue snapshot only applies to its stated UTC cutoff. A daily
+alert requires refreshing that snapshot through a protected release for each
+new cutoff.
 
 ## Enable through a reviewed release
 

@@ -67,6 +67,11 @@ const enableTelemetry = {
 	COST_TELEMETRY_ANALYTICS_TOKEN: telemetryToken
 };
 const spendAlertOff = { SPEND_ALERT_OWNER_EMAIL: 'off', SPEND_COLLECTED_REVENUE_MTD: 'off' };
+const spendAlertRevenue = { month: '2026-01', until: '2026-01-10', collectedCents: 500 };
+const spendAlertFixture = {
+	SPEND_ALERT_OWNER_EMAIL: `ops${'@'}example.com`,
+	SPEND_COLLECTED_REVENUE_MTD: JSON.stringify(spendAlertRevenue)
+};
 
 const sellerFixture = {
 	SELLER_LEGAL_NAME: 'Fixture Seller',
@@ -820,17 +825,9 @@ for (const target of ['staging', 'production']) {
 }
 
 test('the protected release puts spend-alert settings on the API only', (t) => {
-	const secrets = {
-		SPEND_ALERT_OWNER_EMAIL: `ops${'@'}example.com`,
-		SPEND_COLLECTED_REVENUE_MTD: JSON.stringify({
-			month: '2026-01',
-			until: '2026-01-10',
-			collectedCents: 500
-		})
-	};
 	const settings = {
 		...enableTelemetry,
-		...secrets,
+		...spendAlertFixture,
 		SPEND_ALERT_USD: '9.25',
 		KOFRA_WEB_ANALYTICS_TOKEN: 'e'.repeat(32)
 	};
@@ -839,7 +836,7 @@ test('the protected release puts spend-alert settings on the API only', (t) => {
 	assert.equal(enabled.api.vars.SPEND_ALERT_USD, '9.25');
 	assert.equal(enabled.console.vars.SPEND_ALERT_USD, undefined);
 	const [apiSecrets, consoleSecrets] = enabled.readEachUpload();
-	for (const [name, value] of Object.entries(secrets)) {
+	for (const [name, value] of Object.entries(spendAlertFixture)) {
 		assert.equal(apiSecrets[name], value);
 		assert.equal(consoleSecrets[name], undefined);
 		for (const output of [
@@ -882,27 +879,30 @@ test('the protected release puts spend-alert settings on the API only', (t) => {
 
 test('invalid or partial spend-alert configuration refuses deployment', (t) => {
 	for (const [overrides, invalid] of [
-		[{ SPEND_ALERT_OWNER_EMAIL: `ops${'@'}example.com` }, 'SPEND_COLLECTED_REVENUE_MTD'],
-		[{ SPEND_COLLECTED_REVENUE_MTD: '{}' }, 'SPEND_ALERT_OWNER_EMAIL'],
-		[
-			{
-				SPEND_ALERT_OWNER_EMAIL: `ops${'@'}example.com`,
-				SPEND_COLLECTED_REVENUE_MTD: '{}',
-				SPEND_ALERT_USD: '9.250'
-			},
-			'SPEND_ALERT_USD'
-		]
+		[{ SPEND_COLLECTED_REVENUE_MTD: '' }, 'SPEND_COLLECTED_REVENUE_MTD'],
+		[{ SPEND_ALERT_OWNER_EMAIL: '' }, 'SPEND_ALERT_OWNER_EMAIL'],
+		[{ SPEND_ALERT_OWNER_EMAIL: `ops${'@'}invalid` }, 'SPEND_ALERT_OWNER_EMAIL'],
+		[{ MAIL_FROM: `ops${'@'}invalid` }, 'MAIL_FROM'],
+		[{ SPEND_ALERT_USD: '9.250' }, 'SPEND_ALERT_USD'],
+		...[
+			'not json',
+			'{}',
+			JSON.stringify({ ...spendAlertRevenue, collectedCents: -1 }),
+			JSON.stringify({ ...spendAlertRevenue, collectedCents: Number.MAX_SAFE_INTEGER + 1 }),
+			JSON.stringify({ ...spendAlertRevenue, until: '2026-01-32' }),
+			JSON.stringify({ ...spendAlertRevenue, until: '2026-02-02' })
+		].map((revenue) => [{ SPEND_COLLECTED_REVENUE_MTD: revenue }, 'SPEND_COLLECTED_REVENUE_MTD'])
 	]) {
 		const refused = release(
 			t,
 			'production',
 			existingSchema,
-			{ ...enableTelemetry, ...overrides },
+			{ ...enableTelemetry, ...spendAlertFixture, ...overrides },
 			true
 		);
 		assert.equal(refused.result.status, 1);
 		assert.match(refused.result.stderr, new RegExp(invalid));
-		assert.doesNotMatch(refused.commands(), /deploy/i);
+		assert.equal(refused.commands(), '');
 	}
 });
 

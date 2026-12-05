@@ -4,6 +4,10 @@ import { copyFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } fro
 import { resolve } from 'node:path';
 import { parseScope } from '../../workers/kofra-api/cost-telemetry/analytics.mjs';
 import {
+	isSpendAlertMailbox,
+	parseSpendAlertRevenue
+} from '../../workers/kofra-api/cost-telemetry/spend-alert.mjs';
+import {
 	billingConfig,
 	billingMigrationNames,
 	migrationName,
@@ -191,8 +195,13 @@ async function main() {
 	const spendAlertRevenue = process.env.SPEND_COLLECTED_REVENUE_MTD;
 	let spendAlertLimit;
 	if (telemetryEnabled && !schemaOnly && (spendAlertRecipient || spendAlertRevenue)) {
-		spendAlertSecrets.SPEND_ALERT_OWNER_EMAIL = setting('SPEND_ALERT_OWNER_EMAIL', mailAddress);
-		if (!spendAlertRevenue) throw new ReleaseError('Missing setting SPEND_COLLECTED_REVENUE_MTD');
+		if (!isSpendAlertMailbox(spendAlertRecipient))
+			throw new ReleaseError('Invalid setting SPEND_ALERT_OWNER_EMAIL');
+		if (!parseSpendAlertRevenue(spendAlertRevenue))
+			throw new ReleaseError('Invalid setting SPEND_COLLECTED_REVENUE_MTD');
+		if (!isSpendAlertMailbox(from))
+			throw new ReleaseError('Invalid setting MAIL_FROM for spend alert');
+		spendAlertSecrets.SPEND_ALERT_OWNER_EMAIL = spendAlertRecipient;
 		spendAlertSecrets.SPEND_COLLECTED_REVENUE_MTD = spendAlertRevenue;
 		spendAlertLimit = setting('SPEND_ALERT_USD', /^(?:\d{1,7}(?:\.\d{1,2})?)?$/);
 	}
