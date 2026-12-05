@@ -162,6 +162,8 @@ def rust_checks(changed):
 
 
 NODE_TEST_AREAS = {
+    ".github/workflows/ci.yml": ("ci-routing",),
+    ".github/workflows/release.yml": ("release", "release-promotion", "request-log"),
     "tools/build.mjs": ("catalogue", "contract"),
     "tools/mock/": ("contract", "mock", "registry", "sdk-generate"),
     "tools/f7/": ("f7",),
@@ -172,29 +174,41 @@ NODE_TEST_AREAS = {
     "tools/release/pricing.mjs": ("pricing-calc",),
     "tools/sdk/": ("sdk-generate",),
     "workers/kofra-api/cost-telemetry/": ("cost-telemetry", "spend-alert"),
+    "workers/kofra-api/entry.mjs": ("credential-epoch", "request-log"),
     "workers/kofra-api/src/billing/": ("billing", "release"),
+    "workers/kofra-api/tools/fixture-erase.mjs": ("fixture-erase-script",),
+    "workers/kofra-api/tools/invite.mjs": ("invite-script",),
     "migrations/": ("billing", "schema"),
+    "migrations/pending/cost-telemetry/": ("cost-telemetry", "release"),
     "test/fixtures/billing.mjs": ("billing", "release"),
+    "test/fixtures/cost-telemetry/": ("cost-telemetry",),
+    "test/fixtures/pricing/": ("pricing-calc",),
 }
+
+
+def node_test_names(changed):
+    tests = {
+        Path(path).stem.removesuffix(".test") for path in changed
+        if path.startswith(("test/", "tools/", "scripts/", "workers/kofra-api/"))
+        and Path(path).suffix == ".mjs"
+    }
+    for area, names in NODE_TEST_AREAS.items():
+        if area in changed or (area.endswith("/") and any(path.startswith(area) for path in changed)):
+            tests.update(names)
+    if any(path.startswith(CONTRACT_DIRS) for path in changed):
+        tests.update(("catalogue", "contract", "registry", "sdk-generate"))
+    if changed & PNPM_INPUTS:
+        tests.update(("catalogue", "contract", "mock", "registry"))
+    return tests
 
 
 def check_project(changed, head):
     rust_checks(changed)
     contract = any(path.startswith(CONTRACT_DIRS) for path in changed)
-    sdk = contract or any(path.startswith(("sdk/typescript/", "tools/sdk/")) for path in changed)
-    tests = {
-        Path(path).name.removesuffix(".test.mjs") for path in changed
-        if path.startswith(("test/", "tools/", "scripts/", "workers/kofra-api/"))
-        and Path(path).suffix == ".mjs"
-    }
-    for area, names in NODE_TEST_AREAS.items():
-        if any(path.startswith(area) for path in changed):
-            tests.update(names)
-    if contract:
-        tests.update(("catalogue", "contract", "registry", "sdk-generate"))
-    if changed & PNPM_INPUTS:
-        tests.update(("catalogue", "contract", "mock", "registry"))
-        sdk = True
+    sdk = contract or changed & PNPM_INPUTS or any(
+        path.startswith(("sdk/typescript/", "tools/sdk/")) for path in changed
+    )
+    tests = node_test_names(changed)
     refresh_dependencies(changed)
     if contract or "tools/build.mjs" in changed:
         pnpm("run", "build:check")

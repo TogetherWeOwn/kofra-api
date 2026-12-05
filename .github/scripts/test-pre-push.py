@@ -4,6 +4,7 @@
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -134,7 +135,30 @@ def test_push():
         run("git", "show-ref", "--verify", "refs/heads/candidate", cwd=mirror, succeeds=False)
 
 
+def test_node_routing():
+    route = runpy.run_path(str(ROOT / ".github/scripts/potato.py"))["node_test_names"]
+    cases = {
+        "tools/funnel-report.mjs": {"funnel-report"},
+        "tools/observability/api-latency-report.mjs": {"api-latency-report"},
+        "test/billing.test.mjs": {"billing"},
+        "test/fixtures/cost-telemetry/cloudflare-day.json": {"cost-telemetry"},
+        ".github/workflows/ci.yml": {"ci-routing"},
+        ".github/workflows/release.yml": {"release", "release-promotion", "request-log"},
+        "workers/kofra-api/entry.mjs": {"credential-epoch", "request-log"},
+        "workers/kofra-api/tools/invite.mjs": {"invite-script"},
+        "migrations/pending/cost-telemetry/001.sql": {
+            "billing", "schema", "cost-telemetry", "release",
+        },
+        "docs/contributing.md": set(),
+    }
+    for path, expected in cases.items():
+        # A same-name source candidate only counts if the test is present.
+        selected = {name for name in route({path}) if (ROOT / f"test/{name}.test.mjs").is_file()}
+        assert selected == expected, (path, selected, expected)
+
+
 if __name__ == "__main__":
     audit_scripts()
     test_push()
-    print("pre-push installer, linked worktree, push rejection and script audit passed")
+    test_node_routing()
+    print("pre-push installer, linked worktree, push rejection, script audit and test routing passed")
