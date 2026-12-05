@@ -64,8 +64,9 @@ export default {
 			to.pathname = url.pathname.slice('/public'.length);
 			return env.PUBLIC.fetch(new Request(to, request));
 		}
-		if (url.pathname === '/__test/cost-report') {
-			url.pathname = '/internal/cost/v1/report';
+		const costReport = '/__test/cost-report';
+		if (url.pathname === costReport || url.pathname.startsWith(`${costReport}/`)) {
+			url.pathname = `/internal/cost/v1/report${url.pathname.slice(costReport.length)}`;
 			return env.COST_TELEMETRY.fetch(new Request(url, request));
 		}
 		return env.CONSOLE.fetch(request);

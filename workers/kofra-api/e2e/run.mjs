@@ -228,15 +228,20 @@ function assertion(workspace, user, session) {
 }
 
 test(
-	'the built Worker logs fixed response bytes without returning its internal header',
+	'HTTP entry points log only from RPC and keep synthetic paths out of their log metadata',
 	{ skip: !!EXTERNAL },
 	async () => {
-		for (const [prefix, entry] of [
-			['', 'console'],
-			['/public', 'public']
+		const bucket = `obs-bucket-${RUN}`;
+		const key = `obs-key-${RUN}`;
+		const objects = `/v1/buckets/${bucket}/objects`;
+		for (const [path, entry, status] of [
+			[`${objects}?prefix=${key}`, 'console', 401],
+			[`/public${objects}?prefix=${key}`, 'public', 401],
+			[`/public${objects}/${key}`, 'public', 404],
+			[`/__test/cost-report/${bucket}/${key}`, 'cost_report', 404]
 		]) {
-			const response = await fetch(`${BASE}${prefix}/bytes-out-check`);
-			assert.equal(response.status, 404);
+			const response = await fetch(`${BASE}${path}`);
+			assert.equal(response.status, status);
 			assert.equal(response.headers.has('Kofra-Body-Bytes'), false);
 			const id = response.headers.get('Kofra-Request-Id');
 			assert.ok(id);
@@ -250,8 +255,12 @@ test(
 					method: 'POST',
 					headers: { 'Content-Type': 'application/json' },
 					body: JSON.stringify({
-						sql: `SELECT json_extract(message, '$[1].bytesOut'), json_extract(message, '$[1].entry')
-					      FROM logs WHERE json_extract(message, '$[1].requestId') = ? LIMIT 2`,
+						sql: `SELECT json_extract(logs.message, '$[1].bytesOut'),
+					             json_extract(logs.message, '$[1].entry'),
+						             json_extract(spans.attributes, '$."jsrpc.method"'),
+						             logs.message, json(spans.attributes)
+					      FROM logs JOIN spans USING (trace_id, span_id)
+					      WHERE json_extract(logs.message, '$[1].requestId') = ? LIMIT 2`,
 						params: [id]
 					})
 				});
@@ -261,7 +270,14 @@ test(
 				} = await logs.json());
 				if (rows.length === 0) await delay(100);
 			}
-			assert.deepEqual(rows, [[bytes, entry]]);
+			assert.equal(rows.length, 1);
+			const [loggedBytes, loggedEntry, rpcMethod, message, metadata] = rows[0];
+			assert.deepEqual([loggedEntry, rpcMethod], [entry, 'handleHttp']);
+			assert.equal(loggedBytes, entry === 'cost_report' ? null : bytes);
+			for (const marker of [bucket, key]) {
+				assert.equal(message.includes(marker), false);
+				assert.equal(metadata.includes(marker), false);
+			}
 		}
 	}
 );

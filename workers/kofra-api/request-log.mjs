@@ -7,8 +7,8 @@
 // can be found with a Workers Logs query on `requestId` or `cfRay`
 // (docs/request-lookup.md).
 //
-// The application line uses allowlisted fields. Cloudflare can attach the
-// incoming request path in separate metadata, including bucket names and IDs.
+// The application line uses allowlisted fields and is emitted over loopback
+// RPC so Cloudflare does not attach the incoming request URL.
 
 export const REQUEST_ID_HEADER = 'Kofra-Request-Id';
 // Set by the Rust handlers (src/route.rs and the problem renderers);
@@ -49,12 +49,13 @@ function length(headers, name = 'content-length') {
 	return value !== null && /^\d{1,15}$/.test(value) ? Number(value) : null;
 }
 
-function internalError(id) {
+export function internalError(id = requestId()) {
 	const body = new TextEncoder().encode(JSON.stringify({ ...INTERNAL_ERROR, request_id: id }));
 	return new Response(body, {
 		status: 500,
 		headers: {
-			[BODY_BYTES_HEADER]: String(body.byteLength),
+			[REQUEST_ID_HEADER]: id,
+			'Content-Length': String(body.byteLength),
 			'Content-Type': 'application/problem+json',
 			'Cache-Control': 'no-store',
 			'X-Content-Type-Options': 'nosniff'
@@ -62,11 +63,11 @@ function internalError(id) {
 	});
 }
 
-export function countError(errors, entry, operation, errorClass, status) {
+export function countError(errors, entry, operation, errorClass, status, { warn = true } = {}) {
 	try {
 		errors?.writeDataPoint({ blobs: [entry, operation, errorClass], doubles: [status] });
 	} catch {
-		console.warn('Worker error counter unavailable');
+		if (warn) console.warn('Worker error counter unavailable');
 	}
 }
 
@@ -84,9 +85,9 @@ export async function served(
 	request,
 	entry,
 	handle,
-	{ now = Date.now, log = console.log, errors, rootSpan } = {}
+	{ now = Date.now, log = console.log, errors, started, fallbackOperation = 'unrouted' } = {}
 ) {
-	const started = now();
+	const received = Number.isSafeInteger(started) && started > 0 ? started : now();
 	let response;
 	let thrown = false;
 	try {
@@ -94,12 +95,10 @@ export async function served(
 	} catch {
 		thrown = true;
 	}
-	const id = (!thrown && response.headers.get(REQUEST_ID_HEADER)) || requestId(started);
+	const id = (!thrown && response.headers.get(REQUEST_ID_HEADER)) || requestId(received);
 	if (thrown) response = internalError(id);
 	const operation = response.headers.get(OPERATION_HEADER);
-	const op = operation !== null && OPERATION.test(operation) ? operation : 'unrouted';
-	// The Rust shell writes a fixed router label on the response.
-	rootSpan?.setAttribute('http.route', op);
+	const op = operation !== null && OPERATION.test(operation) ? operation : fallbackOperation;
 	const problem = response.headers.get(PROBLEM_HEADER);
 	const bytesOut =
 		request.method === 'HEAD' || response.body === null
@@ -131,7 +130,7 @@ export async function served(
 		method: /^[A-Z]{1,16}$/.test(request.method) ? request.method : 'OTHER',
 		op,
 		status,
-		durationMs: Math.max(0, now() - started),
+		durationMs: Math.max(0, now() - received),
 		bytesIn: length(request.headers),
 		bytesOut,
 		errorClass

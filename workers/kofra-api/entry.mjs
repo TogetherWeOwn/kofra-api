@@ -11,7 +11,7 @@ import { WorkerEntrypoint } from 'cloudflare:workers';
 import Api from './build/index.js';
 import { collect, serveCostReport } from './cost-telemetry/runtime.mjs';
 import { privateFetch } from './private-fetch.mjs';
-import { countError, served } from './request-log.mjs';
+import { countError, internalError, served } from './request-log.mjs';
 
 const MARK = 'KOFRA_CONSOLE_INGRESS';
 const PRIVATE_FETCH = 'KOFRA_PRIVATE_FETCH';
@@ -67,9 +67,42 @@ function scrubIngressSpan(ctx, method, route = 'unrouted') {
 	return rootSpan;
 }
 
+// Cloudflare attaches the original URL to logs emitted by HTTP invocations.
+// Keep dispatch and diagnostics in RPC invocations, including Rust console logs.
+async function forwardHttp({ ctx, env }, request, entry, dispatch, route = 'unrouted') {
+	const rootSpan = scrubIngressSpan(ctx, request.method, route);
+	try {
+		const { response, operation } = await dispatch();
+		rootSpan?.setAttribute('http.route', operation);
+		return response;
+	} catch {
+		// Count the failure without emitting HTTP invocation logs.
+		countError(env.WORKER_ERRORS, entry, route, 'rpc_failed', 500, { warn: false });
+		return internalError();
+	}
+}
+
+async function recordHttp(request, entry, handle, options) {
+	let operation;
+	const response = await served(request, entry, handle, {
+		...options,
+		log(line) {
+			operation = line.op;
+			console.log(line);
+		}
+	});
+	return { response, operation };
+}
+
 export default class extends WorkerEntrypoint {
 	fetch(request) {
-		const rootSpan = scrubIngressSpan(this.ctx, request.method);
+		const started = Date.now();
+		return forwardHttp(this, request, 'public', () =>
+			this.ctx.exports.default.handleHttp(request, started)
+		);
+	}
+
+	handleHttp(request, started) {
 		const { KOFRA_ENV: stage, PUBLIC_API_HOST: host } = this.env;
 		const handle = () => {
 			// Wrangler leaves an existing custom domain attached when a deploy
@@ -82,7 +115,7 @@ export default class extends WorkerEntrypoint {
 			}
 			return new Api(this.ctx, apiEnvironment(this.env)).fetch(request);
 		};
-		return served(request, 'public', handle, { errors: this.env.WORKER_ERRORS, rootSpan });
+		return recordHttp(request, 'public', handle, { errors: this.env.WORKER_ERRORS, started });
 	}
 
 	async scheduled(event) {
@@ -100,31 +133,42 @@ export default class extends WorkerEntrypoint {
 
 // Only an explicit private service binding can reach this operator report.
 export class CostTelemetry extends WorkerEntrypoint {
-	async fetch(request) {
-		scrubIngressSpan(this.ctx, request.method, 'cost_report');
-		const response = await serveCostReport(request, this.env);
-		if (response.status >= 400)
-			countError(
-				this.env.WORKER_ERRORS,
-				'cost_report',
-				'cost_report',
-				`http_${response.status}`,
-				response.status
-			);
-		return response;
+	fetch(request) {
+		const started = Date.now();
+		return forwardHttp(
+			this,
+			request,
+			'cost_report',
+			() => this.ctx.exports.CostTelemetry.handleHttp(request, started),
+			'cost_report'
+		);
+	}
+
+	handleHttp(request, started) {
+		return recordHttp(request, 'cost_report', () => serveCostReport(request, this.env), {
+			errors: this.env.WORKER_ERRORS,
+			started,
+			fallbackOperation: 'cost_report'
+		});
 	}
 }
 
 export class Console extends WorkerEntrypoint {
 	fetch(request) {
-		const rootSpan = scrubIngressSpan(this.ctx, request.method);
+		const started = Date.now();
+		return forwardHttp(this, request, 'console', () =>
+			this.ctx.exports.Console.handleHttp(request, started)
+		);
+	}
+
+	handleHttp(request, started) {
 		const env = apiEnvironment(this.env, true);
 		// Constructed through the build's class wrapper, so a module that
 		// must be re-instantiated after a fatal error is, as for the default
 		// entry point.
-		return served(request, 'console', () => new Api(this.ctx, env).fetch(request), {
+		return recordHttp(request, 'console', () => new Api(this.ctx, env).fetch(request), {
 			errors: this.env.WORKER_ERRORS,
-			rootSpan
+			started
 		});
 	}
 }

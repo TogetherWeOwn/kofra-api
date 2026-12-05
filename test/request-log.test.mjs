@@ -301,10 +301,23 @@ test('HTTP entry points scrub roots and use fixed route labels', async () => {
 	const lines = [];
 	const points = [];
 	const roots = [];
-	function context() {
+	const calls = [];
+	function context(env) {
 		const attributes = {};
 		roots.push(attributes);
+		const exports = Object.fromEntries(
+			['default', 'Console', 'CostTelemetry'].map((name) => [
+				name,
+				{
+					handleHttp(request, started) {
+						calls.push(name);
+						return new entry[name]({}, env).handleHttp(request, started);
+					}
+				}
+			])
+		);
 		return {
+			exports,
 			tracing: {
 				getActiveSpan: () => ({
 					setAttributes: (values) => Object.assign(attributes, values),
@@ -313,36 +326,61 @@ test('HTTP entry points scrub roots and use fixed route labels', async () => {
 			}
 		};
 	}
-	const original = console.log;
+	const { log: originalLog, warn: originalWarn } = console;
+	const warnings = [];
 	console.log = (line) => lines.push(line);
+	console.warn = (line) => warnings.push(line);
 	try {
 		const env = {
 			KOFRA_ENV: 'production',
 			PUBLIC_API_HOST: 'api.example.test',
 			WORKER_ERRORS: { writeDataPoint: (point) => points.push(point) }
 		};
-		const publicPlans = await new entry.default(context(), env).fetch(
+		const publicPlans = await new entry.default(context(env), env).fetch(
 			request('https://api.example.test/public/v1/plans?token=secret')
 		);
 		assert.equal(publicPlans.status, 200);
-		const consolePlans = await new entry.Console(context(), env).fetch(
+		const consolePlans = await new entry.Console(context(env), env).fetch(
 			request('https://console.example.test/public/v1/plans?token=secret')
 		);
 		assert.equal(consolePlans.status, 200);
-		const closed = await new entry.default(context(), env).fetch(
+		const closed = await new entry.default(context(env), env).fetch(
 			request('https://other.example.test/v1')
 		);
 		assert.equal(closed.status, 404);
 		assert.match(closed.headers.get(REQUEST_ID_HEADER), ID);
-		const trapped = await new entry.default(context(), env).fetch(request());
+		const trapped = await new entry.default(context(env), env).fetch(request());
 		assert.equal(trapped.status, 500);
-		const consoleTrap = await new entry.Console(context(), env).fetch(request());
+		const consoleTrap = await new entry.Console(context(env), env).fetch(request());
 		assert.equal(consoleTrap.status, 500);
-		const report = await new entry.CostTelemetry(context(), env).fetch(request());
+		const report = await new entry.CostTelemetry(context(env), env).fetch(request());
 		assert.equal(report.status, 404);
+		const disconnected = context(env);
+		disconnected.exports.default.handleHttp = async () => {
+			throw new Error('RPC disconnected with private request data');
+		};
+		const failed = await new entry.default(disconnected, env).fetch(request());
+		assert.equal(failed.status, 500);
+		assert.equal(failed.headers.get(BODY_BYTES_HEADER), null);
+		const problem = await failed.json();
+		assert.equal(problem.code, 'internal_error');
+		assert.equal(problem.request_id, failed.headers.get(REQUEST_ID_HEADER));
+		const unavailable = {
+			WORKER_ERRORS: {
+				writeDataPoint() {
+					throw new Error('analytics unavailable');
+				}
+			}
+		};
+		assert.equal((await new entry.default(disconnected, unavailable).fetch(request())).status, 500);
+		const invalidStart = await new entry.default({}, env).handleHttp(request(), 'invalid');
+		assert.match(invalidStart.response.headers.get(REQUEST_ID_HEADER), ID);
 	} finally {
-		console.log = original;
+		console.log = originalLog;
+		console.warn = originalWarn;
 	}
+	assert.deepEqual(warnings, []);
+	assert.deepEqual(calls, ['default', 'Console', 'default', 'default', 'Console', 'CostTelemetry']);
 	assert.deepEqual(
 		lines.map((l) => [l.entry, l.status, l.errorClass]),
 		[
@@ -350,18 +388,22 @@ test('HTTP entry points scrub roots and use fixed route labels', async () => {
 			['console', 200, null],
 			['public', 404, 'http_404'],
 			['public', 500, 'thrown'],
-			['console', 500, 'thrown']
+			['console', 500, 'thrown'],
+			['cost_report', 404, 'http_404'],
+			['public', 500, 'thrown']
 		]
 	);
 	assert.deepEqual(points, [
 		{ blobs: ['public', 'unrouted', 'http_404'], doubles: [404] },
 		{ blobs: ['public', 'unrouted', 'thrown'], doubles: [500] },
 		{ blobs: ['console', 'unrouted', 'thrown'], doubles: [500] },
-		{ blobs: ['cost_report', 'cost_report', 'http_404'], doubles: [404] }
+		{ blobs: ['cost_report', 'cost_report', 'http_404'], doubles: [404] },
+		{ blobs: ['public', 'unrouted', 'rpc_failed'], doubles: [500] },
+		{ blobs: ['public', 'unrouted', 'thrown'], doubles: [500] }
 	]);
 	assert.deepEqual(
 		roots.map((root) => root['http.route']),
-		['plans', 'plans', 'unrouted', 'unrouted', 'unrouted', 'cost_report']
+		['plans', 'plans', 'unrouted', 'unrouted', 'unrouted', 'cost_report', 'unrouted']
 	);
 	for (const root of roots) {
 		assert.equal(root['url.full'], 'https://redacted.example.invalid/redacted');
