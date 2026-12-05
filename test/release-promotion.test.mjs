@@ -14,6 +14,8 @@ const source = workflow.jobs.prepare.steps.find((step) => step.id === 'source').
 const download = workflow.jobs.deploy.steps.find((step) => step.env?.ARTIFACT_DIGEST).run;
 const staged = 'a'.repeat(40);
 const digest = 'b'.repeat(64);
+const dispatch = 'c'.repeat(40);
+const consoleCommit = 'd'.repeat(40);
 
 function fakeGitHub(t) {
 	const dir = mkdtempSync(join(tmpdir(), 'kofra-release-test-'));
@@ -27,11 +29,35 @@ case "$2" in
   */runs/12/attempts/2/jobs) cat jobs.json ;;
   */runs/12/artifacts?name=console-api-bundle) cat artifacts.json ;;
   */artifacts/34/zip) cat bundle.zip ;;
+  repos/example/api/actions/*head_sha=${dispatch}*) cat api-checks.json ;;
+  repos/TogetherWeOwn/kofra-web/actions/*head_sha=${consoleCommit}*) cat console-checks.json ;;
   *) exit 1 ;;
 esac
 `,
 		{ mode: 0o700 }
 	);
+	writeFileSync(
+		join(dir, 'git'),
+		`#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" == '-C console-source rev-parse HEAD' ]]
+echo '${consoleCommit}'
+`,
+		{ mode: 0o700 }
+	);
+	for (const [file, sha] of [
+		['api-checks.json', dispatch],
+		['console-checks.json', consoleCommit]
+	]) {
+		writeFileSync(
+			join(dir, file),
+			JSON.stringify({
+				workflow_runs: [
+					{ head_sha: sha, conclusion: 'success', path: 'dynamic/github-code-scanning/codeql' }
+				]
+			})
+		);
+	}
 	const run = {
 		event: 'workflow_dispatch',
 		head_branch: 'main',
@@ -74,18 +100,39 @@ esac
 					GITHUB_OUTPUT: join(dir, 'outputs'),
 					GITHUB_REPOSITORY: 'example/api',
 					GITHUB_REPOSITORY_ID: '56',
-					GITHUB_SHA: 'c'.repeat(40),
+					GITHUB_SHA: dispatch,
 					TARGET: 'production',
 					STAGING_RUN: '12',
 					STAGING_SHA: staged,
 					STAGING_DIGEST: `sha256:${digest}`,
 					PREPAID_CATALOG_ACTION: 'none',
+					TELEMETRY_SCHEMA: 'false',
+					SIGNUP_LEGAL_SCHEMA: 'false',
+					AUDIT_RETENTION_SCHEMA: 'false',
+					BILLING_SCHEMA: 'false',
 					...settings
 				}
 			});
 		}
 	};
 }
+
+test('staging verifies the console commit already checked out from trusted main', (t) => {
+	const gh = fakeGitHub(t);
+	const steps = workflow.jobs.prepare.steps;
+	const checkout = steps.find((step) => step.with?.repository === 'TogetherWeOwn/kofra-web');
+	assert.equal(checkout.with.ref, 'refs/heads/main');
+	assert.ok(steps.indexOf(checkout) < steps.findIndex((step) => step.id === 'source'));
+	const result = gh.execute(source, {
+		TARGET: 'staging',
+		STAGING_RUN: '',
+		STAGING_SHA: '',
+		STAGING_DIGEST: ''
+	});
+	assert.equal(result.status, 0, result.stderr);
+	assert.match(result.stdout, new RegExp(`Staging API ${dispatch} with console ${consoleCommit}`));
+	assert.equal(readFileSync(join(gh.dir, 'outputs'), 'utf8'), `api_commit=${dispatch}\n`);
+});
 
 test('production pins deployment inputs to a successful staging commit after main advances', (t) => {
 	const gh = fakeGitHub(t);
