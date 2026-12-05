@@ -9,7 +9,7 @@
 //!   an unknown field is `unknown_field` and any other mismatch
 //!   `validation_failed`, each with the field's JSON pointer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use serde::de::DeserializeOwned;
 
@@ -45,7 +45,6 @@ pub struct Query(BTreeMap<String, String>);
 impl Query {
     /// Parses `raw` and refuses undeclared or repeated parameters.
     pub fn parse(raw: &str, declared: &[&str]) -> Result<Self, Problem> {
-        let mut seen: Vec<String> = Vec::new();
         let mut unknown: Vec<String> = Vec::new();
         let mut repeated: Vec<String> = Vec::new();
         let mut map = BTreeMap::new();
@@ -73,14 +72,17 @@ impl Query {
                         "Not valid percent-encoding.",
                     )]));
             };
-            if seen.contains(&name) {
-                if !repeated.contains(&name) {
-                    repeated.push(name);
+            match map.entry(name) {
+                Entry::Vacant(entry) => {
+                    entry.insert(value);
                 }
-                continue;
+                Entry::Occupied(entry) => {
+                    let name = entry.key();
+                    if !repeated.contains(name) {
+                        repeated.push(name.clone());
+                    }
+                }
             }
-            seen.push(name.clone());
-            map.insert(name, value);
         }
         if let Some(first) = unknown.first() {
             return Err(Problem::new("unknown_field")
@@ -369,6 +371,29 @@ mod tests {
             Query::parse("%zz=1", &["a"]).map_err(|p| p.code).err(),
             Some("unknown_field")
         );
+    }
+
+    #[test]
+    fn query_duplicate_detection_preserves_error_precedence_and_order() {
+        let declared = &["limit", "cursor"];
+        let repeated = Query::parse(
+            "limit=5&cursor=abc&%63ursor=def&%6Cimit=6&cursor=ghi",
+            declared,
+        )
+        .unwrap_err();
+        assert_eq!(repeated.code, "validation_failed");
+        assert_eq!(repeated.errors.len(), 2);
+        assert_eq!(repeated.errors[0].pointer, "#query/cursor");
+        assert_eq!(repeated.errors[1].pointer, "#query/limit");
+        assert!(repeated.errors.iter().all(|err| err.code == "repeated"));
+
+        let unknown = Query::parse("limit=5&limit=6&other=1", declared).unwrap_err();
+        assert_eq!(unknown.code, "unknown_field");
+        assert_eq!(unknown.errors[0].pointer, "#query/other");
+
+        let malformed = Query::parse("limit=5&other=1&%6Cimit=%zz", declared).unwrap_err();
+        assert_eq!(malformed.code, "validation_failed");
+        assert_eq!(malformed.errors[0].code, "invalid_encoding");
     }
 
     #[test]
