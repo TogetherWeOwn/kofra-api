@@ -121,6 +121,45 @@ cost and body-byte totals and reports an approximate 95% confidence range.
 The Worker estimate covers GET requests and CPU. R2 operations and Worker
 observations describe different parts of the request path.
 
+### Compare complete UTC periods
+
+1. Pick a nonempty interval `[from, until)` with both bounds at midnight UTC
+   and `until` at or before today's UTC date. Use `day` for one closed day,
+   `month` for a closed calendar month, or the report's returned `from` and
+   `until` for month to date. Compare days to days, closed months to closed
+   months, or matching elapsed days for month-to-date comparisons. For the
+   latest closed day, check after the collector's 02:15 UTC refresh and check
+   again if a required source is missing.
+2. Read the report without `workspace`. Where there is no authorized report
+   caller, use a bounded, read-only lookup of the existing daily cost
+   aggregates by UTC date. For each required `analyticsCoverage` source, check
+   that `observedDays` equals the expected day count and `missingDays` is
+   empty. Check the relevant `problems` and the rate itself. A source may
+   record zero after a successful query. A missing row is a gap, including a
+   day with no streamed-body points. Keep the missing dates and any sampling
+   interval or change in instrumentation with the baseline.
+3. Use the same numerator, denominator, resource scope and price basis in
+   both periods. Record `priceAsOf` for list rates and recalculate at a common
+   price basis if rates changed. Use period totals divided by period GB
+   (`1 GB = 10^9 bytes`). A zero denominator or an unavailable required input
+   leaves the rate unavailable. Keep modeled rates, list rates and account
+   marginal estimates labeled with their own basis.
+
+| Rate or cost input                      | Evidence needed for the selected period                                                                                                                                                                           |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Bucket GET USD per streamed object GB   | `r2Operations` and `streamedDownloads` each cover every day. Every R2 snapshot includes GET volumes, with classified operations and no missing GET volume. Weighted streamed bytes must sum to more than zero.    |
+| Provider GET USD per R2 response GB     | The same R2 operation and volume checks apply. The R2 payload total must be positive. Use `downloads.r2ReadRates.measured` for this denominator.                                                                  |
+| Worker GET USD per streamed object GB   | Use `downloads.readWorkerRate` with at least 30 valid paired GET samples dated inside the period. Compare the sample source, workload and confidence range. Whole-Worker daily requests and CPU cover other work. |
+| Infrastructure list cost for the period | Check daily Workers, D1 activity and storage, R2 operations and storage, queues, and Durable Objects requests, compute and storage. Require no R2 pricing problems and both prorated fixed plan lines.            |
+
+The provider-only rate can be available when the streamed rate is missing.
+Declared GET response bytes and a modeled 16 MiB response cannot fill that
+gap. For a download margin input, record the bucket GET and paired Worker rates
+with their coverage. Leave the combined input unavailable if either is missing.
+At-rest rates use GB-months or TB-months with their own logical or physical
+storage coverage. Keep recurring backend fees, ingest, payment fees and other
+vendor charges visible when checking the wider margin model.
+
 ## Pricing calculator
 
 Run the diagnostic with synthetic cost inputs and example rates:
