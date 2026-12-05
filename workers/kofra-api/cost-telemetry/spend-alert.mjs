@@ -3,7 +3,9 @@ import defaults from './prices.json' with { type: 'json' };
 const mailbox = /^[^\s@<>,]+@[^\s@<>,]+\.[^\s@<>,]+$/;
 
 export function excessSpend(report, revenue, limit) {
-	const cost = report.listUsd?.infrastructure;
+	// If the backend fee is unknown, the covered infrastructure subtotal still
+	// establishes a lower bound on spend.
+	const cost = report.listUsd?.infrastructureWithStorageBackend ?? report.listUsd?.infrastructure;
 	if (
 		typeof cost !== 'number' ||
 		!Number.isFinite(cost) ||
