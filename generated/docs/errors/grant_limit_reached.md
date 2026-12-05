@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "grant_limit_reached",
   "detail": "The key already has grants on 32 buckets.",
   "hint": "Create a second access key for the remaining buckets.",
-  "docs_url": "https://kofra.app/docs/errors/grant_limit_reached.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/grant_limit_reached.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

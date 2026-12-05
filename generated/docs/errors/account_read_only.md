@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "account_read_only",
   "detail": "The account is read-only, so new buckets cannot be created.",
   "hint": "Resolve the reason shown under Account in the console (often a payment); writes work again as soon as the account is active.",
-  "docs_url": "https://kofra.app/docs/errors/account_read_only.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/account_read_only.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

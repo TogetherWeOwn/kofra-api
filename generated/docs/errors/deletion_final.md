@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "deletion_final",
   "detail": "The deletion became final at 2026-12-19T10:00:00Z.",
   "hint": "No action can restore this data; contact support with the `request_id` if you believe this is wrong.",
-  "docs_url": "https://kofra.app/docs/errors/deletion_final.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/deletion_final.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

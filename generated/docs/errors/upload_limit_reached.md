@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "upload_limit_reached",
   "detail": "The workspace already has the most uploads in progress it may have.",
   "hint": "Complete or abort an upload in progress, then start the new one.",
-  "docs_url": "https://kofra.app/docs/errors/upload_limit_reached.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/upload_limit_reached.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

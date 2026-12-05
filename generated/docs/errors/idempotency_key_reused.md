@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "idempotency_key_reused",
   "detail": "This Idempotency-Key was first used with a different body.",
   "hint": "Use a new Idempotency-Key for a different request; reuse a key only to repeat the identical request.",
-  "docs_url": "https://kofra.app/docs/errors/idempotency_key_reused.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/idempotency_key_reused.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

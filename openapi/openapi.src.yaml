@@ -26,9 +26,14 @@ info:
   summary: Manage a Kofra storage workspace programmatically.
   description: |
     The Kofra API manages a storage workspace: buckets, S3 access keys, usage,
-    the account's state and its event feed. Object data is never sent to this
-    API; read and write objects through the S3 endpoint with any S3 tool, or
-    with a presigned URL from `POST /v1/objects/presign`.
+    the account's state and its event feed. Use an S3 client and the workspace's
+    `s3_endpoint` to transfer object data. `POST /v1/objects/presign` issues
+    download links.
+
+    For your first upload, create a bucket, then create an S3 key with
+    `read_write` access to that bucket in [Access keys](https://console.kofra.app/keys).
+    Save the secret when it appears and use the key ID, secret and endpoint
+    with your S3 client.
 
     Conventions:
 
@@ -419,9 +424,10 @@ paths:
         token limited to some client addresses cannot create keys
         (`ip_not_allowed`): access keys have no address limit yet.
 
-        A key with any `read_write` grant requires confirmation in the
-        console (`confirmation_required`). A key whose grants are all
-        `read` needs only `keys:write`.
+        To upload objects, create a key with `read_write` access in
+        [Access keys](https://console.kofra.app/keys). This endpoint returns
+        `confirmation_required` if a bearer token requests a `read_write`
+        grant. A key whose grants are all `read` can be created with `keys:write`.
 
         Through the MCP tool `keys_create`, the secret is not in the tool
         result: the result links to a console page that shows it once.
@@ -435,11 +441,11 @@ paths:
             schema: { $ref: '#/components/schemas/AccessKeyCreate' }
             examples:
               backup:
-                summary: A key for one bucket
+                summary: A read-only key for one bucket
                 value:
                   name: nightly-backup
                   grants:
-                    - { bucket: backups, access: read_write }
+                    - { bucket: backups, access: read }
       responses:
         '201':
           description: The key was created. The secret is shown once.
@@ -453,7 +459,7 @@ paths:
                     id: KF7Q2M8X4T7R5N0B
                     name: nightly-backup
                     grants:
-                      - { bucket: backups, access: read_write }
+                      - { bucket: backups, access: read }
                     created_at: '2026-11-19T10:00:00Z'
                     last_used_at: null
                     secret_access_key: EXAMPLEsecretEXAMPLEsecretEXAMPLE0000000

@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "invalid_bucket_name",
   "detail": "The bucket name \"My_Photos\" contains characters that are not allowed.",
   "hint": "Choose a name of 3 to 63 lowercase letters, digits or hyphens that starts and ends with a letter or digit.",
-  "docs_url": "https://kofra.app/docs/errors/invalid_bucket_name.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/invalid_bucket_name.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

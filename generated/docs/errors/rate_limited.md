@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "rate_limited",
   "detail": "Write requests are limited to 2 per second.",
   "hint": "Wait for the number of seconds in `Retry-After`, then retry; spread requests out to stay under the limit.",
-  "docs_url": "https://kofra.app/docs/errors/rate_limited.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/rate_limited.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": true
 }

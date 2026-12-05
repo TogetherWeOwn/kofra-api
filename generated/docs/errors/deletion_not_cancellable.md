@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "deletion_not_cancellable",
   "detail": "This deletion is already scheduled.",
   "hint": "Contact support with the `request_id` if you believe the deletion is wrong.",
-  "docs_url": "https://kofra.app/docs/errors/deletion_not_cancellable.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/deletion_not_cancellable.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

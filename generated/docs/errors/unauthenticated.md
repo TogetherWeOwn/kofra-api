@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "unauthenticated",
   "detail": "The request has no valid bearer token.",
   "hint": "Send `Authorization: Bearer <token>` with an API token from the console (Account, API tokens).",
-  "docs_url": "https://kofra.app/docs/errors/unauthenticated.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/unauthenticated.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

@@ -224,6 +224,15 @@ test('keys.create says where the secret appears through MCP and how grants are b
 		assert.match(spec.components.schemas[s].properties.grants.description, /at most once/, s);
 });
 
+test('the public key-creation example uses a grant an API token can request', () => {
+	const create = spec.paths['/v1/keys'].post;
+	const request = create.requestBody.content['application/json'].examples.backup.value;
+	const response = create.responses['201'].content['application/json'].examples.created.value;
+	assert.deepEqual(request.grants, [{ bucket: 'backups', access: 'read' }]);
+	assert.deepEqual(response.grants, request.grants);
+	assert.equal(response.name, request.name);
+});
+
 test('the presign lifetime is a named schema bounded 1 to 900', () => {
 	const s = spec.components.schemas.PresignLifetime;
 	assert.deepEqual([s.type, s.minimum, s.maximum, s.default], ['integer', 1, 900, 900]);

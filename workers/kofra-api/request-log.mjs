@@ -26,7 +26,8 @@ export const INTERNAL_ERROR = Object.freeze({
 	code: 'internal_error',
 	detail: 'Internal error.',
 	hint: 'Contact support and quote the `request_id`; repeating the same request is not expected to help.',
-	docs_url: 'https://kofra.app/docs/errors/internal_error.md',
+	docs_url:
+		'https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/internal_error.md',
 	retryable: false
 });
 

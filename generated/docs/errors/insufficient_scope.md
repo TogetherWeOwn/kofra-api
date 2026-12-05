@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "insufficient_scope",
   "detail": "This operation needs the scope \"buckets:write\".",
   "hint": "Use a token that has the scope named in `detail`, or create one with that scope in the console.",
-  "docs_url": "https://kofra.app/docs/errors/insufficient_scope.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/insufficient_scope.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

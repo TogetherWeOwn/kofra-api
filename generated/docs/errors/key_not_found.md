@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "key_not_found",
   "detail": "There is no active access key with this ID.",
   "hint": "List your access keys with GET /v1/keys and use one of the returned IDs.",
-  "docs_url": "https://kofra.app/docs/errors/key_not_found.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/key_not_found.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

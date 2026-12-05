@@ -46,6 +46,7 @@ test('every code has a documentation page and an index entry', () => {
 		const text = readFileSync(page, 'utf8');
 		assert.ok(text.includes(e.hint) && text.includes(`\`${e.code}\``), page);
 		assert.ok(index.includes(`(${e.code}.md)`), e.code);
-		assert.equal(e.docs_url, `https://kofra.app/docs/errors/${e.code}.md`);
+		assert.equal(e.type, `https://kofra.app/docs/errors/${e.code}`);
+		assert.equal(e.docs_url, `https://github.com/TogetherWeOwn/kofra-api/blob/main/${page}`);
 	}
 });

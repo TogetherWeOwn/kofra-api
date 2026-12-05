@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "ip_not_allowed",
   "detail": "The token is not accepted from 198.51.100.7.",
   "hint": "Send the request from an address in the token's `allowed_ips`, or use a token whose list includes this address.",
-  "docs_url": "https://kofra.app/docs/errors/ip_not_allowed.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/ip_not_allowed.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "invalid_cursor",
   "detail": "The cursor is not valid for this list.",
   "hint": "Start again without `cursor`, then pass only the `next_cursor` values the API returns.",
-  "docs_url": "https://kofra.app/docs/errors/invalid_cursor.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/invalid_cursor.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

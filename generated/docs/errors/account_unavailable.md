@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "account_unavailable",
   "detail": "The account is being deleted.",
   "hint": "Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.",
-  "docs_url": "https://kofra.app/docs/errors/account_unavailable.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/account_unavailable.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }
