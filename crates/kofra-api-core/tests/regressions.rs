@@ -361,6 +361,40 @@ fn a_retry_after_a_lost_record_never_deletes_data() {
 }
 
 #[test]
+fn bucket_delete_conflict_explains_how_to_recover_when_no_objects_are_visible() {
+    let h = setup();
+    let owner = h.owner();
+    let bucket = h.call("GET", "/v1/buckets/photos", &owner, None);
+    assert_eq!(bucket.status, 200);
+    assert_eq!(bucket.json_body()["object_count"], 0);
+
+    // Storage can refuse an apparently empty bucket with an unfinished
+    // multipart upload or retained history.
+    h.api
+        .ports
+        .storage
+        .fail_next
+        .set(Some(StorageError::BucketNotEmpty));
+    let mut request = h.console_req("DELETE", "/v1/buckets/photos", "usr_owner");
+    request
+        .headers
+        .push(("Idempotency-Key".into(), "delete-photos".into()));
+    let response = h.send(request);
+    assert_eq!(response.status, 409);
+    let problem = response.json_body();
+    assert_eq!(problem["code"], "bucket_not_empty");
+    assert_eq!(problem["retryable"], false);
+    let hint = problem["hint"].as_str().expect("recovery hint");
+    for action in [
+        "versions and delete markers",
+        "abort unfinished multipart uploads",
+        "new idempotency key",
+    ] {
+        assert!(hint.contains(action), "missing {action:?} in {hint:?}");
+    }
+}
+
+#[test]
 fn known_limit_a_retry_after_a_lost_record_deletes_an_empty_bucket_made_again() {
     // Known limit of the storage plane's rules, pinned so it stays visible:
     // a bucket delete keeps no record of its key, so when the API has lost
