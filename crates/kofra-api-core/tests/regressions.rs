@@ -804,3 +804,37 @@ fn an_audit_link_keeps_a_time_offset_and_can_be_followed() {
         r.json_body()["data"][0]["id"]
     );
 }
+
+#[test]
+fn presigning_an_upload_says_only_downloads_are_offered_and_where_uploads_go() {
+    // A customer's first upload often starts with a presigned PUT. The answer
+    // must name the one accepted method and point to the S3 endpoint, not
+    // repeat that the value "does not fit the field".
+    for (label, body) in [
+        (
+            "PUT",
+            json!({"bucket": "photos", "key": "a.txt", "method": "PUT"}),
+        ),
+        (
+            "lowercase",
+            json!({"bucket": "photos", "key": "a.txt", "method": "get"}),
+        ),
+        ("missing", json!({"bucket": "photos", "key": "a.txt"})),
+    ] {
+        let h = setup();
+        let r = h.call("POST", "/v1/objects/presign", &h.owner(), Some(body));
+        assert_eq!(
+            (r.status, code(&r).as_str()),
+            (400, "validation_failed"),
+            "{label}"
+        );
+        let body = r.json_body();
+        assert_eq!(body["errors"][0]["pointer"], "/method", "{label}");
+        let detail = body["errors"][0]["detail"].as_str().expect("detail");
+        assert!(detail.contains("`GET`"), "{label}: {detail}");
+        assert!(
+            detail.contains("S3 access key with `read_write` access"),
+            "{label}: {detail}"
+        );
+    }
+}

@@ -13,6 +13,21 @@ use crate::{
     validate::{Query, push_encoded},
 };
 
+/// Tells a caller who asks for anything but a download what presigned URLs
+/// offer and where uploads go, instead of the decoder's generic sentence.
+pub(super) fn presign_problem(mut problem: Problem) -> Problem {
+    if problem.code != "validation_failed" {
+        return problem;
+    }
+    for field in &mut problem.errors {
+        if field.pointer == "/method" && matches!(field.code.as_str(), "invalid_value" | "missing")
+        {
+            field.detail = "Set `method` to `GET`: presigned URLs only download objects. To upload, use an S3 access key with `read_write` access on the S3 endpoint.".to_owned();
+        }
+    }
+    problem
+}
+
 /// Longest `prefix`, in bytes (the contract's object key limit).
 const PREFIX_MAX: usize = 1024;
 

@@ -94,7 +94,9 @@ pub fn decode_input(op_id: &str, req: &Request) -> Result<Input, Problem> {
         }
         "keys.create" => Input::KeyCreate(validate::json_body(req).map_err(keys::grant_problem)?),
         "keys.update" => Input::KeyUpdate(validate::json_body(req).map_err(keys::grant_problem)?),
-        "objects.presign" => Input::Presign(validate::json_body(req)?),
+        "objects.presign" => {
+            Input::Presign(validate::json_body(req).map_err(objects::presign_problem)?)
+        }
         "tokens.create" => Input::TokenCreate(validate::json_body(req)?),
         _ => Input::None,
     })
