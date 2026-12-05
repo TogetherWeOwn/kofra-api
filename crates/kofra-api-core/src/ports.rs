@@ -72,6 +72,16 @@ pub struct MemberRecord {
     pub status: MemberStatus,
 }
 
+/// A workspace and one of its members, as read together. Either is `None`
+/// when missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Membership {
+    /// The workspace.
+    pub workspace: Option<WorkspaceRecord>,
+    /// The member in it.
+    pub member: Option<MemberRecord>,
+}
+
 /// An API token as stored. The token itself is never stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenRecord {
@@ -141,6 +151,27 @@ pub trait Directory {
     async fn workspace(&self, id: &str) -> Result<Option<WorkspaceRecord>, PortError>;
     /// A member of a workspace.
     async fn member(&self, workspace: &str, user: &str) -> Result<Option<MemberRecord>, PortError>;
+    /// A workspace and one of its members, read together (one database
+    /// round trip where the store can).
+    async fn membership(&self, workspace: &str, user: &str) -> Result<Membership, PortError> {
+        Ok(Membership {
+            workspace: self.workspace(workspace).await?,
+            member: self.member(workspace, user).await?,
+        })
+    }
+    /// A token by ID, revoked ones included, with its workspace and the
+    /// member it acts as, read together (one database round trip where the
+    /// store can).
+    async fn token_membership(
+        &self,
+        id: &str,
+    ) -> Result<Option<(TokenRecord, Membership)>, PortError> {
+        let Some(token) = self.token(id).await? else {
+            return Ok(None);
+        };
+        let membership = self.membership(&token.workspace_id, &token.user_id).await?;
+        Ok(Some((token, membership)))
+    }
     /// Stores a new token, unless an unrevoked token of the workspace was
     /// made by the same request: the same `idempotency_key` and
     /// `idempotency_fingerprint` (so the same credential and body), made

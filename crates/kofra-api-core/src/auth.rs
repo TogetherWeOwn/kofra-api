@@ -30,7 +30,7 @@ use crate::{
     audit::ActorType,
     cidr::{self, IpRange},
     http::{Ingress, Request},
-    ports::{Directory, MemberStatus, Ports, WorkspaceRecord, WorkspaceState},
+    ports::{Directory, MemberStatus, Membership, Ports, WorkspaceRecord, WorkspaceState},
     problem::Problem,
     scope::{Role, Scope, ScopeSet},
     token,
@@ -310,18 +310,14 @@ fn bearer(req: &Request) -> Result<&str, Problem> {
 }
 
 /// The workspace and member a credential acts as, both in service.
-async fn member_of<D: Directory>(
-    dir: &D,
-    workspace: &str,
-    user: &str,
-) -> Result<(WorkspaceRecord, Role), Problem> {
-    let Some(ws) = dir.workspace(workspace).await? else {
+fn admitted(m: Membership) -> Result<(WorkspaceRecord, Role), Problem> {
+    let Some(ws) = m.workspace else {
         return Err(invalid());
     };
     if ws.state == WorkspaceState::Closed {
         return Err(invalid());
     }
-    let Some(member) = dir.member(workspace, user).await? else {
+    let Some(member) = m.member else {
         return Err(invalid());
     };
     if member.status != MemberStatus::Active {
@@ -344,7 +340,7 @@ pub async fn authenticate<P: Ports>(
             return Err(invalid());
         };
         let a = open_assertion(key, value, now_ms).ok_or_else(invalid)?;
-        let (workspace, role) = member_of(dir, &a.workspace, &a.user).await?;
+        let (workspace, role) = admitted(dir.membership(&a.workspace, &a.user).await?)?;
         return Ok(Principal {
             workspace,
             user_id: a.user,
@@ -363,7 +359,9 @@ pub async fn authenticate<P: Ports>(
         return Err(invalid());
     }
     let presented = token::parse(value).ok_or_else(invalid)?;
-    let Some(record) = dir.token(&presented.id).await? else {
+    // The token, its workspace and member in one read: the membership is
+    // looked at only once the secret matches.
+    let Some((record, membership)) = dir.token_membership(&presented.id).await? else {
         return Err(invalid());
     };
     if !token::matches(presented.token, &record.secret_hash) || record.revoked_at_ms.is_some() {
@@ -377,7 +375,7 @@ pub async fn authenticate<P: Ports>(
             ))
             .invalid_token());
     }
-    let (workspace, role) = member_of(dir, &record.workspace_id, &record.user_id).await?;
+    let (workspace, role) = admitted(membership)?;
     Ok(Principal {
         workspace,
         user_id: record.user_id,
