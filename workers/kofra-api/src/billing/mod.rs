@@ -98,12 +98,12 @@ pub(super) async fn check_storage_write(
 }
 
 /// Why an enrolled workspace cannot issue a key that can write: a workspace
-/// that has never paid needs its first checkout, one that has paid needs its
-/// payment or plan brought up to date.
+/// that has never been billed needs its first checkout; any other (a first
+/// payment still being verified, or a lapsed plan) is sent to its plan and payment.
 fn write_refusal(account: Option<&Row>) -> BillingResult<&'static str> {
     Ok(if ever_paid(account)? {
-        "This workspace's plan is unpaid or has ended, so it cannot issue a key that can write; \
-         update the payment or choose a plan under Billing in the console."
+        "This workspace has no verified payment for a current plan, so it cannot issue a key that can write; \
+         check the plan and payment under Billing in the console."
     } else {
         "This workspace has no verified payment yet, so it cannot issue a key that can write; \
          complete checkout under Billing in the console."
@@ -694,7 +694,10 @@ mod tests {
         assert_eq!(super::write_refusal(Some(&account(0, 0))).unwrap(), first);
         for (billed, verified) in [(1, 0), (0, 1), (1, 1)] {
             let lapsed = super::write_refusal(Some(&account(billed, verified))).unwrap();
-            assert!(lapsed.contains("unpaid or has ended"), "{lapsed}");
+            assert!(
+                lapsed.contains("no verified payment for a current plan"),
+                "{lapsed}"
+            );
             assert!(lapsed.contains("under Billing in the console"), "{lapsed}");
         }
     }

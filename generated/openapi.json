@@ -2120,7 +2120,7 @@
                       "status": 403,
                       "code": "account_read_only",
                       "detail": "The account is read-only, so this request cannot add data or credentials.",
-                      "hint": "Open Billing in the console to complete checkout or update the payment (Account shows any other reason), then retry once the payment is verified, which can take a minute after checkout.",
+                      "hint": "For a payment, open Billing in the console to complete checkout or update the payment and retry once it is verified (which can take a minute after checkout); for a suspension, Account in the console shows the reason.",
                       "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/account_read_only.md",
                       "request_id": "req_01jd3examplerequestid0000",
                       "retryable": false
@@ -4696,7 +4696,7 @@
                       "status": 403,
                       "code": "account_read_only",
                       "detail": "The account is read-only, so this request cannot add data or credentials.",
-                      "hint": "Open Billing in the console to complete checkout or update the payment (Account shows any other reason), then retry once the payment is verified, which can take a minute after checkout.",
+                      "hint": "For a payment, open Billing in the console to complete checkout or update the payment and retry once it is verified (which can take a minute after checkout); for a suspension, Account in the console shows the reason.",
                       "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/account_read_only.md",
                       "request_id": "req_01jd3examplerequestid0000",
                       "retryable": false
@@ -5377,7 +5377,7 @@
                       "status": 403,
                       "code": "account_read_only",
                       "detail": "The account is read-only, so this request cannot add data or credentials.",
-                      "hint": "Open Billing in the console to complete checkout or update the payment (Account shows any other reason), then retry once the payment is verified, which can take a minute after checkout.",
+                      "hint": "For a payment, open Billing in the console to complete checkout or update the payment and retry once it is verified (which can take a minute after checkout); for a suspension, Account in the console shows the reason.",
                       "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/account_read_only.md",
                       "request_id": "req_01jd3examplerequestid0000",
                       "retryable": false
@@ -6590,7 +6590,7 @@
                       "status": 403,
                       "code": "account_read_only",
                       "detail": "The account is read-only, so this request cannot add data or credentials.",
-                      "hint": "Open Billing in the console to complete checkout or update the payment (Account shows any other reason), then retry once the payment is verified, which can take a minute after checkout.",
+                      "hint": "For a payment, open Billing in the console to complete checkout or update the payment and retry once it is verified (which can take a minute after checkout); for a suspension, Account in the console shows the reason.",
                       "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/account_read_only.md",
                       "request_id": "req_01jd3examplerequestid0000",
                       "retryable": false
