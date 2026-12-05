@@ -2,8 +2,8 @@
 //! snapshot and one final traffic row for every UTC day its period covers.
 use std::collections::BTreeMap;
 
-use kofra_api_core::ports::Storage as _;
-use kofra_api_types::{Usage, UsageDayStatus};
+use kofra_api_core::ports::Storage;
+use kofra_api_types::{Usage, UsageDay, UsageDayStatus};
 use kofra_store::{Db, Row, Stmt};
 use serde::Deserialize;
 use time::{Date, OffsetDateTime, Time, macros::format_description};
@@ -30,14 +30,19 @@ pub(super) async fn current(storage: &StoragePlane, tenant: &str) -> Option<Usag
     storage.usage(tenant).await.ok()
 }
 
+/// Whether Checkout readiness depends on yesterday's traffic: the plane is
+/// real and the tenant has a storage limit.
+fn checkout_measurable(storage: &StoragePlane, current: Option<&Usage>) -> bool {
+    !matches!(storage, StoragePlane::Stub(_))
+        && current.is_some_and(|usage| usage.storage_limit_bytes.is_some())
+}
+
 pub(super) async fn checkout_ready(
     storage: &StoragePlane,
     tenant: &str,
     current: Option<&Usage>,
 ) -> bool {
-    if matches!(storage, StoragePlane::Stub(_))
-        || current.is_none_or(|usage| usage.storage_limit_bytes.is_none())
-    {
+    if !checkout_measurable(storage, current) {
         return false;
     }
     let end = now().div_euclid(DAY) * DAY;
@@ -135,45 +140,74 @@ fn report_window(
     }
 }
 
-async fn traffic(storage: &StoragePlane, tenant: &str, start: i64, end: i64) -> Option<Traffic> {
-    let expected = full_days(start, end)?;
-    let format = format_description!("[year]-[month]-[day]");
-    let after = utc_day(start - DAY)?.format(format).ok()?;
-    let end = utc_day(end)?;
-    let result = storage
+const DAY_FORMAT: &[time::format_description::BorrowedFormatItem<'static>] =
+    format_description!("[year]-[month]-[day]");
+
+/// The plane's daily usage from the UTC day of `start` on, one read for every
+/// window a caller tallies.
+struct Days {
+    after: String,
+    rows: Vec<UsageDay>,
+}
+
+async fn days(storage: &impl Storage, tenant: &str, start: i64) -> Option<Days> {
+    let after = utc_day(start - DAY)?.format(DAY_FORMAT).ok()?;
+    let rows = storage
         .usage_days(tenant, Some(&after), None, 32)
         .await
-        .ok()?;
-    let mut days = BTreeMap::new();
-    for row in result.items {
-        let date = Date::parse(&row.day, format).ok()?;
-        if date >= end {
-            break;
+        .ok()?
+        .items;
+    Some(Days { after, rows })
+}
+
+impl Days {
+    /// The traffic of the UTC days `[start, end)`, if each has exactly one
+    /// final row.
+    fn traffic(&self, start: i64, end: i64) -> Option<Traffic> {
+        let expected = full_days(start, end)?;
+        let first = utc_day(start)?;
+        let end = utc_day(end)?;
+        let mut days = BTreeMap::new();
+        for row in &self.rows {
+            let date = Date::parse(&row.day, DAY_FORMAT).ok()?;
+            if date >= end {
+                break;
+            }
+            if row.day <= self.after {
+                return None;
+            }
+            if date < first {
+                continue;
+            }
+            if row.status != UsageDayStatus::Final
+                || days
+                    .insert(
+                        date,
+                        (
+                            u64::try_from(row.requests_approx).ok()?,
+                            u128::try_from(row.downloaded_bytes).ok()?,
+                        ),
+                    )
+                    .is_some()
+            {
+                return None;
+            }
         }
-        if row.day <= after
-            || row.status != UsageDayStatus::Final
-            || days
-                .insert(
-                    date,
-                    (
-                        u64::try_from(row.requests_approx).ok()?,
-                        u128::try_from(row.downloaded_bytes).ok()?,
-                    ),
-                )
-                .is_some()
-        {
+        if days.len() != expected {
             return None;
         }
+        let mut total = Traffic::default();
+        for (requests, downloads) in days.into_values() {
+            total.requests = total.requests.checked_add(requests)?;
+            total.downloads += downloads;
+        }
+        (total.requests <= MAX_SAFE_INT).then_some(total)
     }
-    if days.len() != expected {
-        return None;
-    }
-    let mut total = Traffic::default();
-    for (requests, downloads) in days.into_values() {
-        total.requests = total.requests.checked_add(requests)?;
-        total.downloads += downloads;
-    }
-    (total.requests <= MAX_SAFE_INT).then_some(total)
+}
+
+async fn traffic(storage: &StoragePlane, tenant: &str, start: i64, end: i64) -> Option<Traffic> {
+    full_days(start, end)?;
+    days(storage, tenant, start).await?.traffic(start, end)
 }
 
 async fn measure(
@@ -215,28 +249,69 @@ pub(super) struct Display {
     pub requests: Option<u64>,
 }
 
-pub(super) async fn display(
+/// What the billing page shows: whether Checkout's usage is ready, and this
+/// month's measured usage. One read of the plane's daily usage serves both.
+pub(super) async fn overview(
     db: &impl Db,
     storage: &StoragePlane,
     workspace: &str,
     tenant: &str,
-) -> BillingResult<Display> {
+    current: Option<&Usage>,
+) -> BillingResult<(bool, Display)> {
     let end = now().div_euclid(DAY) * DAY;
-    let today = utc_day(end).ok_or(Fault::Unavailable)?;
-    let start = today
-        .replace_day(1)
-        .map_err(|_| Fault::Unavailable)?
-        .with_time(Time::MIDNIGHT)
-        .assume_utc()
-        .unix_timestamp();
-    let count = traffic(storage, tenant, start, end)
-        .await
-        .map(|value| value.requests);
+    let start = month_start(end).ok_or(Fault::Unavailable)?;
+    let (ready, requests) = month_traffic(
+        storage,
+        tenant,
+        checkout_measurable(storage, current),
+        start,
+        end,
+    )
+    .await;
     let measured = measure(db, workspace, start, end, Traffic::default()).await?;
-    Ok(Display {
-        storage_mb: measured.map(|value| value.storage_mb),
-        requests: count,
-    })
+    Ok((
+        ready,
+        Display {
+            storage_mb: measured.map(|value| value.storage_mb),
+            requests,
+        },
+    ))
+}
+
+/// Midnight of the first day of the month that ends at midnight `end`.
+fn month_start(end: i64) -> Option<i64> {
+    Some(
+        utc_day(end)?
+            .replace_day(1)
+            .ok()?
+            .with_time(Time::MIDNIGHT)
+            .assume_utc()
+            .unix_timestamp(),
+    )
+}
+
+/// Whether yesterday's traffic is final (when `checkout` asks), and the
+/// requests of the month's full days `[start, end)`. On the first of the
+/// month only yesterday is read.
+async fn month_traffic(
+    storage: &impl Storage,
+    tenant: &str,
+    checkout: bool,
+    start: i64,
+    end: i64,
+) -> (bool, Option<u64>) {
+    let yesterday = end - DAY;
+    let month = full_days(start, end).is_some();
+    if !checkout && !month {
+        return (false, None);
+    }
+    let Some(days) = days(storage, tenant, start.min(yesterday)).await else {
+        return (false, None);
+    };
+    (
+        checkout && days.traffic(yesterday, end).is_some(),
+        days.traffic(start, end).map(|value| value.requests),
+    )
 }
 
 fn rounded(value: u128, denominator: u128) -> BillingResult<u64> {
@@ -689,6 +764,111 @@ async fn leave_for_reconciliation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kofra_api_core::{memory::Memory, ports::StorageError};
+
+    // 2026-11-01T00:00:00Z and 2026-11-05T00:00:00Z.
+    const NOV_1: i64 = 1_793_491_200;
+    const NOV_5: i64 = NOV_1 + 4 * DAY;
+
+    fn plane(days: &[(&str, &str, i64)]) -> Memory {
+        let memory = Memory::new(0);
+        memory.storage.add_tenant("t_a");
+        for (day, status, requests) in days {
+            memory.storage.add_usage_day(
+                "t_a",
+                serde_json::from_value(serde_json::json!({
+                    "day": day, "status": status, "requests_approx": requests,
+                    "downloaded_bytes": 10, "uploaded_bytes": 0, "peak_stored_bytes": 0,
+                }))
+                .unwrap(),
+            );
+        }
+        // Any second read of the plane fails.
+        memory.storage.fail_skip.set(1);
+        memory.storage.fail_next.set(Some(StorageError::Upstream));
+        memory
+    }
+
+    fn month(memory: &Memory, checkout: bool, start: i64, end: i64) -> (bool, Option<u64>) {
+        let result =
+            pollster::block_on(month_traffic(&memory.storage, "t_a", checkout, start, end));
+        assert!(
+            memory.storage.fail_next.get().is_some(),
+            "one read of the plane"
+        );
+        result
+    }
+
+    #[test]
+    fn one_read_serves_checkout_and_the_month() {
+        let memory = plane(&[
+            ("2026-10-31", "final", 1000),
+            ("2026-11-01", "final", 1),
+            ("2026-11-02", "final", 2),
+            ("2026-11-03", "final", 4),
+            ("2026-11-04", "final", 8),
+            ("2026-11-05", "provisional", 16),
+        ]);
+        assert_eq!(month(&memory, true, NOV_1, NOV_5), (true, Some(15)));
+    }
+
+    #[test]
+    fn an_unfinished_earlier_day_leaves_checkout_ready() {
+        let memory = plane(&[
+            ("2026-11-01", "final", 1),
+            ("2026-11-02", "provisional", 2),
+            ("2026-11-03", "final", 4),
+            ("2026-11-04", "final", 8),
+        ]);
+        assert_eq!(month(&memory, true, NOV_1, NOV_5), (true, None));
+        let memory = plane(&[("2026-11-01", "final", 1), ("2026-11-03", "final", 4)]);
+        assert_eq!(month(&memory, true, NOV_1, NOV_5), (false, None));
+    }
+
+    #[test]
+    fn the_first_of_the_month_reads_only_yesterday() {
+        let memory = plane(&[("2026-10-30", "final", 2), ("2026-10-31", "final", 3)]);
+        assert_eq!(month(&memory, true, NOV_1, NOV_1), (true, None));
+        let memory = plane(&[("2026-10-31", "provisional", 3)]);
+        assert_eq!(month(&memory, true, NOV_1, NOV_1), (false, None));
+    }
+
+    #[test]
+    fn the_month_alone_is_read_without_checkout() {
+        let memory = plane(&[
+            ("2026-11-01", "final", 1),
+            ("2026-11-02", "final", 2),
+            ("2026-11-03", "final", 4),
+            ("2026-11-04", "final", 8),
+        ]);
+        assert_eq!(month(&memory, false, NOV_1, NOV_5), (false, Some(15)));
+        let memory = plane(&[]);
+        assert_eq!(month(&memory, false, NOV_1, NOV_1), (false, None));
+        // Nothing was read at all.
+        assert_eq!(memory.storage.fail_skip.get(), 1);
+    }
+
+    #[test]
+    fn a_day_before_the_read_is_refused() {
+        let row = |day: &str| -> UsageDay {
+            serde_json::from_value(serde_json::json!({
+                "day": day, "status": "final", "requests_approx": 1,
+                "downloaded_bytes": 0, "uploaded_bytes": 0, "peak_stored_bytes": 0,
+            }))
+            .unwrap()
+        };
+        let mut days = Days {
+            after: "2026-10-31".into(),
+            rows: vec![row("2026-11-01")],
+        };
+        assert_eq!(
+            days.traffic(NOV_1, NOV_1 + DAY).map(|t| t.requests),
+            Some(1)
+        );
+        // The plane answered a day it was not asked for: the whole read is refused.
+        days.rows.insert(0, row("2026-10-31"));
+        assert!(days.traffic(NOV_1, NOV_1 + DAY).is_none());
+    }
 
     #[test]
     fn billing_uses_raw_average_before_the_minimum_and_rounds_once() {

@@ -432,7 +432,9 @@ async fn state(
     };
     let can_start_checkout =
         configured && !options.is_empty() && matches!(status.as_str(), "none" | "checkout_pending");
-    let ready = usage::checkout_ready(storage, tenant, current.as_ref()).await
+    let (usage_ready, measured) =
+        usage::overview(db, storage, workspace, tenant, current.as_ref()).await?;
+    let ready = usage_ready
         && (!can_start_checkout
             || storage.tenant(tenant).await.is_ok_and(|tenant| {
                 tenant.access == AccountAccess::Full
@@ -449,7 +451,6 @@ async fn state(
         .transpose()?;
     let capacity_status =
         funding::capacity_status(account.as_ref(), active_plan.as_ref(), policy, now())?;
-    let measured = usage::display(db, storage, workspace, tenant).await?;
     let actions = actions::status(db, workspace, account.as_ref(), policy).await?;
     Ok(json!({
         "status": status,
