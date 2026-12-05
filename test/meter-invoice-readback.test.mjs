@@ -20,6 +20,7 @@ function fixture() {
 		customer: 'cus_example',
 		subscription: 'sub_example',
 		prices: { storage: 'price_storage', download: 'price_download' },
+		unitCents: { storage: '0.000725', download: '0.0012' },
 		period: {
 			status: 'compared',
 			period_start: start,
@@ -34,6 +35,7 @@ function fixture() {
 		customer: input.customer,
 		livemode: false,
 		status: 'paid',
+		currency: 'usd',
 		billing_reason: 'subscription_cycle',
 		status_transitions: { finalized_at: end },
 		parent: {
@@ -41,10 +43,11 @@ function fixture() {
 			subscription_details: { subscription: input.subscription }
 		}
 	};
-	const line = (price, quantity) => ({
+	const line = (price, quantity, unitAmount) => ({
 		object: 'line_item',
 		invoice: input.invoice,
-		pricing: { type: 'price_details', price_details: { price } },
+		currency: 'usd',
+		pricing: { type: 'price_details', price_details: { price }, unit_amount_decimal: unitAmount },
 		parent: {
 			type: 'subscription_item_details',
 			subscription_item_details: { subscription: input.subscription, proration: false }
@@ -56,7 +59,11 @@ function fixture() {
 	const lines = {
 		object: 'list',
 		has_more: false,
-		data: [line(input.prices.storage, 450), line(input.prices.download, 0), line('price_other', 1)]
+		data: [
+			line(input.prices.storage, 450, '0.000725000000'),
+			line(input.prices.download, 0, '0.0012'),
+			line('price_other', 1, '500')
+		]
 	};
 	const calls = [];
 	const run = () =>
@@ -72,15 +79,63 @@ test('reads one invoice and a bounded line list, and reports quantities without 
 	assert.deepEqual(await run(), {
 		status: 'invoice_match',
 		invoiceStatus: 'paid',
+		invoiceCurrency: 'usd',
 		periodStart: input.period.period_start,
 		periodEnd: input.period.period_end,
-		storage: { reportMb: 450, invoiceMb: 450, summary: 'summary_match', outcome: 'quantity_match' },
-		download: { reportMb: 0, invoiceMb: 0, summary: 'summary_match', outcome: 'quantity_match' }
+		storage: {
+			reportMb: 450,
+			invoiceMb: 450,
+			summary: 'summary_match',
+			outcome: 'quantity_match',
+			expectedUnitCents: '0.000725',
+			invoiceUnitCents: '0.000725',
+			currency: 'usd'
+		},
+		download: {
+			reportMb: 0,
+			invoiceMb: 0,
+			summary: 'summary_match',
+			outcome: 'quantity_match',
+			expectedUnitCents: '0.0012',
+			invoiceUnitCents: '0.0012',
+			currency: 'usd'
+		}
 	});
 	assert.deepEqual(calls, [
 		['/invoices/in_example', 'GET'],
 		['/invoices/in_example/lines', 'GET', { limit: '100' }]
 	]);
+});
+
+test('rejects rate drift even for a fully reconciled zero-usage line', async () => {
+	const { lines, run } = fixture();
+	lines.data[1].pricing.unit_amount_decimal = '0.001200000001';
+	const result = await run();
+	assert.equal(result.status, 'review_required');
+	assert.equal(result.download.outcome, 'quantity_match');
+	assert.equal(result.download.expectedUnitCents, '0.0012');
+	assert.equal(result.download.invoiceUnitCents, '0.001200000001');
+});
+
+test('keeps missing rates and unexpected currencies inconclusive', async () => {
+	for (const value of [undefined, '1e-4', 0.000725]) {
+		const { lines, run } = fixture();
+		lines.data[0].pricing.unit_amount_decimal = value;
+		const result = await run();
+		assert.equal(result.status, 'review_required');
+		assert.equal(result.storage.invoiceUnitCents, null);
+	}
+	const lineMismatch = fixture();
+	lineMismatch.lines.data[0].currency = 'eur';
+	const lineResult = await lineMismatch.run();
+	assert.equal(lineResult.storage.currency, 'eur');
+	assert.equal(lineResult.status, 'review_required');
+
+	const invoiceMismatch = fixture();
+	invoiceMismatch.invoice.currency = 'eur';
+	const invoiceResult = await invoiceMismatch.run();
+	assert.equal(invoiceResult.invoiceCurrency, 'eur');
+	assert.equal(invoiceResult.status, 'review_required');
 });
 
 test('detects lower invoiced usage even when Stripe aggregated all reported usage', async () => {
@@ -165,6 +220,15 @@ test('performs no Stripe requests before the period comparison is complete', asy
 	input.period = { status: 'waiting_for_summary' };
 	await assert.rejects(run, /closed PAYG period/u);
 	assert.deepEqual(calls, []);
+});
+
+test('requires both positive decimal rates before requesting Stripe data', async () => {
+	for (const rate of [undefined, 0.0012, '0.00', '1e-4', '0.0000000000001']) {
+		const { input, run, calls } = fixture();
+		input.unitCents.download = rate;
+		await assert.rejects(run, /approved metered unit rates/u);
+		assert.deepEqual(calls, []);
+	}
 });
 
 test('the CLI rejects a missing key without printing private input', () => {

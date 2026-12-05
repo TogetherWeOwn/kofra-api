@@ -16,9 +16,18 @@ class ReadbackError extends Error {}
 const id = (value, prefix) =>
 	typeof value === 'string' && new RegExp(`^${prefix}[a-zA-Z0-9_]{1,100}$`, 'u').test(value);
 const units = (value) => Number.isSafeInteger(value) && value >= 0;
+const currency = (value) => (typeof value === 'string' && /^[a-z]{3}$/u.test(value) ? value : null);
+
+function decimalRate(value) {
+	if (typeof value !== 'string' || !/^\d{1,16}(?:\.\d{1,12})?$/u.test(value)) return null;
+	const [whole, fraction = ''] = value.split('.');
+	const cents = whole.replace(/^0+(?=\d)/u, '');
+	const subcents = fraction.replace(/0+$/u, '');
+	return subcents ? `${cents}.${subcents}` : cents;
+}
 
 function validateInput(input) {
-	const { invoice, customer, subscription, prices, period } = input ?? {};
+	const { invoice, customer, subscription, prices, period, unitCents } = input ?? {};
 	if (
 		!id(invoice, 'in_') ||
 		!id(customer, 'cus_') ||
@@ -28,6 +37,9 @@ function validateInput(input) {
 		prices.storage === prices.download
 	)
 		throw new ReadbackError('Supply the invoice, customer, subscription and distinct prices.');
+	const rates = Object.fromEntries(meters.map((meter) => [meter, decimalRate(unitCents?.[meter])]));
+	if (meters.some((meter) => rates[meter] === null || rates[meter] === '0'))
+		throw new ReadbackError('Supply both approved metered unit rates as decimal cents strings.');
 	if (
 		period?.status !== 'compared' ||
 		!units(period.period_start) ||
@@ -49,9 +61,10 @@ function validateInput(input) {
 		)
 			throw new ReadbackError('The reconciliation response has invalid meter results.');
 	}
+	return rates;
 }
 
-function invoiceQuantity(lines, price, { invoice, subscription, period }) {
+function invoiceLine(lines, price, { invoice, subscription, period }) {
 	const candidates = lines.filter((line) => line?.pricing?.price_details?.price === price);
 	if (candidates.length !== 1) return null;
 	const [line] = candidates;
@@ -70,11 +83,16 @@ function invoiceQuantity(lines, price, { invoice, subscription, period }) {
 	)
 		return null;
 	const quantity = Number(line.quantity_decimal);
-	return units(quantity) && (line.quantity == null || line.quantity === quantity) ? quantity : null;
+	if (!units(quantity) || (line.quantity != null && line.quantity !== quantity)) return null;
+	return {
+		quantity,
+		currency: currency(line.currency),
+		unitCents: decimalRate(line.pricing.unit_amount_decimal)
+	};
 }
 
 export async function meterInvoiceReadback(input, live, request) {
-	validateInput(input);
+	const rates = validateInput(input);
 	const { invoice, customer, subscription, prices, period } = input;
 	const path = `/invoices/${invoice}`;
 	const result = await request(path, 'GET');
@@ -98,18 +116,33 @@ export async function meterInvoiceReadback(input, live, request) {
 	const results = Object.fromEntries(
 		meters.map((meter) => {
 			const report = period[meter];
-			const invoiceMb = invoiceQuantity(lines.data, prices[meter], input);
+			const line = invoiceLine(lines.data, prices[meter], input);
+			const invoiceMb = line?.quantity ?? null;
 			let outcome = 'line_unverified';
 			if (invoiceMb !== null && report.report_mb !== null) {
 				outcome = invoiceMb === report.report_mb ? 'quantity_match' : 'quantity_mismatch';
 			}
-			return [meter, { reportMb: report.report_mb, invoiceMb, summary: report.outcome, outcome }];
+			return [
+				meter,
+				{
+					reportMb: report.report_mb,
+					invoiceMb,
+					summary: report.outcome,
+					outcome,
+					expectedUnitCents: rates[meter],
+					invoiceUnitCents: line?.unitCents ?? null,
+					currency: line?.currency ?? null
+				}
+			];
 		})
 	);
+	const invoiceCurrency = currency(result.currency);
 	const matches = meters.every((meter) => {
 		const report = period[meter];
 		return (
 			results[meter].outcome === 'quantity_match' &&
+			results[meter].currency === 'usd' &&
+			results[meter].invoiceUnitCents === rates[meter] &&
 			report.outcome === 'summary_match' &&
 			report.stripe_inner_mb === report.report_mb &&
 			report.stripe_outer_mb === report.report_mb &&
@@ -118,8 +151,9 @@ export async function meterInvoiceReadback(input, live, request) {
 		);
 	});
 	return {
-		status: matches ? 'invoice_match' : 'review_required',
+		status: matches && invoiceCurrency === 'usd' ? 'invoice_match' : 'review_required',
 		invoiceStatus: result.status,
+		invoiceCurrency,
 		periodStart: period.period_start,
 		periodEnd: period.period_end,
 		...results

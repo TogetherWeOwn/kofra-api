@@ -39,6 +39,11 @@ after that period. Set `prices.storage` and `prices.download` to the metered
 price IDs that applied to that subscription for the period, including the
 correct tax variant.
 
+Set `unitCents.storage` and `unitCents.download` to the corresponding `cents`
+strings in the [offline provisioning plan](billing-go-live.md#provision-stripe)
+from the approved catalog for that period. These are decimal USD cents per MB.
+Copy the strings directly from the plan to preserve their precision.
+
 Set `STRIPE_INVOICE_READ_KEY` to a mode-specific restricted Stripe key with
 Invoices Read permission. Use `test` for sandbox invoices and `live` for
 production invoices.
@@ -47,13 +52,15 @@ production invoices.
 node tools/observability/meter-invoice-readback.mjs test < "$invoice_check_input"
 ```
 
-The command reads the invoice and its line items from Stripe. It reports
-the invoice status and quantities in decimal MB without printing Stripe IDs or
-customer details. The invoice status indicates whether it is open, paid or
-uncollectible.
+The command reads the invoice and its line items from Stripe. It reports the
+invoice status, quantities in decimal MB, currencies, and expected and observed
+unit rates without printing Stripe IDs or customer details. Review tax,
+discounts, credits, and the total separately in Stripe.
 `invoice_match` (exit 0) requires both metered lines to match their reports and
-both meter summaries to confirm delivery. `review_required` (exit 2) includes
-quantity mismatches, missing or ambiguous lines, and unconfirmed delivery.
+both meter summaries to confirm delivery. The invoice and both metered lines
+must use USD, and each line must show the expected unit rate.
+`review_required` (exit 2) includes quantity, currency, or rate mismatches,
+missing or ambiguous evidence, and unconfirmed delivery.
 A missing line is inconclusive even when the expected quantity is zero. Exit 1
 means the command could not verify the inputs, the finalized renewal invoice,
 or the completeness of its line list. Check the returned quantities and the
