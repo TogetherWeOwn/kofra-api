@@ -496,6 +496,33 @@ test('requires a covered positive fetch count for every activity rate', async (t
 	assert.deepEqual(zero.unitCosts.activityUsdPerMillionStorageFetchesBySource, unavailable);
 });
 
+test('uses 30 days for both R2 storage and its logical storage denominator', async (t) => {
+	const { sql, env } = setup(t);
+	for (const month of ['2026-02', '2026-12']) {
+		const reportTime = Date.parse(`${month}-03T02:15:00Z`);
+		await collect(reportTime, env, cloudflare(env));
+		for (const day of [`${month}-01`, `${month}-02`]) {
+			sql
+				.prepare('INSERT INTO cost_workspace_coverage VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+				.run(day, 'ws_fixture', 0, 1, 1, 300e9, 1, 1);
+		}
+		env.COST_TELEMETRY_SCOPE = JSON.stringify(scope);
+		const sampled = await (await serveCostReport(new Request(reportPath), env, reportTime)).json();
+		assert.equal(sampled.storageRates.basis.logicalTbMonths, 0.02);
+		assert.ok(Math.abs(sampled.storageRates.variableR2UsdPerTbMonth.total - 31.5) < 1e-9);
+		assert.equal(sampled.listUsd.planetScale, 48 / (month === '2026-02' ? 28 : 31));
+
+		env.COST_TELEMETRY_SCOPE = JSON.stringify({
+			...scope,
+			managedStorageCoversScope: false,
+			portfolioStorage: { storedTb: 2, observedOn: `${month}-02` }
+		});
+		const snapshot = await (await serveCostReport(new Request(reportPath), env, reportTime)).json();
+		assert.equal(snapshot.storageRates.basis.logicalTbMonths, 4 / 30);
+		assert.ok(Math.abs(snapshot.storageRates.variableR2UsdPerTbMonth.total - 4.725) < 1e-9);
+	}
+});
+
 test('prices R2 GET attempts on streamed days with no R2 response bytes', async (t) => {
 	const { sql, env } = setup(t);
 	await collect(now, env, cloudflare(env));

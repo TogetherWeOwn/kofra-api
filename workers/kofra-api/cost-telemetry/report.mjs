@@ -3,7 +3,8 @@ import { r2ReadRates, readWorkerRate, storageUnitRates } from './unit-costs.mjs'
 import prices from './prices.json' with { type: 'json' };
 
 const DAY_MS = 86_400_000;
-const GB_MONTH = 30e9;
+const STORAGE_MONTH_DAYS = 30;
+const GB_MONTH = STORAGE_MONTH_DAYS * 1e9;
 
 const sourceMetrics = {
 	workers: ['workerRequests', 'workerCpuMs'],
@@ -200,9 +201,9 @@ export function buildReport({
 	const inPeriod =
 		portfolio && portfolio.observedOn >= bounds[0] && portfolio.observedOn < bounds[1];
 	const logicalTbMonths = canAllocate
-		? (managedGbMonths * 30) / monthDays / 1000
+		? managedGbMonths / 1000
 		: inPeriod
-			? (portfolio.storedTb * days.length) / monthDays
+			? (portfolio.storedTb * days.length) / STORAGE_MONTH_DAYS
 			: null;
 	const downloadSamplePoints = downloadRows.reduce((sum, row) => sum + row.usage.rowCount, 0);
 	const downloadedGb = ready('downloads')
