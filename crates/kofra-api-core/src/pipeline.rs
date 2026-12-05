@@ -137,6 +137,8 @@ impl<P: Ports> Ctx<'_, P> {
 /// A JSON body returned by a handler.
 #[derive(Debug, Clone)]
 pub enum ReplyBody {
+    /// An audit history page ready for serialization.
+    AuditList(crate::audit::AuditListBody),
     /// A JSON value assembled by a handler.
     Json(serde_json::Value),
     /// A bucket list ready for serialization.
@@ -218,6 +220,7 @@ impl Reply {
 
     fn response(&self) -> Response {
         let mut r = match &self.body {
+            Some(ReplyBody::AuditList(body)) => Response::json(self.status, body),
             Some(ReplyBody::Json(body)) => Response::json(self.status, body),
             Some(ReplyBody::BucketList(body)) => Response::json(self.status, body),
             Some(ReplyBody::ObjectList(body)) => Response::json(self.status, body),
