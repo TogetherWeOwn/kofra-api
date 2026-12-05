@@ -13,7 +13,7 @@ error, hold the ray ID without the data center suffix (`a634c5475fe2fe80`).
 
 ## The log line
 
-The Worker's `entry.mjs` writes one JSON line for each HTTP request through
+The Worker's loopback RPC handlers write one JSON line for each HTTP request through
 [`request-log.mjs`](../workers/kofra-api/request-log.mjs). Workers Logs indexes
 these fields:
 
@@ -22,7 +22,7 @@ these fields:
 | `msg`        | `request`                                                                   |
 | `requestId`  | the `Kofra-Request-Id` of the answer                                        |
 | `cfRay`      | the ray ID of the request without its data center suffix, or `null`         |
-| `entry`      | `public` for the API hostname, `console` for the console's binding          |
+| `entry`      | `public`, `console` or `cost_report` for the HTTP entry point               |
 | `method`     | the HTTP method                                                             |
 | `op`         | the operation ID from the contract, `account`, `billing` or `unrouted`      |
 | `status`     | the HTTP status the client received                                         |
@@ -40,17 +40,17 @@ responses count as zero. A thrown error or a Rust error is answered with
 `500 internal_error` and a request ID. Its line says
 `thrown` or `internal_error` and holds nothing of the error.
 
-A Rust panic after the handler has awaited something does not reach
-`entry.mjs`. The runtime answers it with a plain `500` that has a `cf-ray` but
-no request ID, and no `request` line is written.
+If the loopback call fails, the HTTP entry point returns `500 internal_error`
+with a new request ID. That fallback does not write a log on the HTTP invocation.
 
 ## Workers Logs settings
 
 When enabled, Workers Logs retains API application logs at full sampling.
 The release redacts query strings and disables automatic invocation logs.
-Cloudflare still attaches the incoming request path to the application log's
-metadata. That path can contain bucket names and IDs. The application-written
-`request` line carries the operation ID.
+The public, console and cost report HTTP entry points pass requests to their
+handlers through loopback RPC. Cloudflare gives the resulting application logs
+RPC metadata, which omits the HTTP path. The `request` line carries the operation
+ID and the original request's ray ID when available.
 
 API Traces require both `WORKERS_OBSERVABILITY_ENABLED=true` and
 `WORKERS_API_TRACES_ENABLED=true` in the protected release environment. The
@@ -69,9 +69,9 @@ redaction and automatic invocation logs disabled.
 3. Choose a time range that includes the request. Add a filter on `requestId`
    for a `req_` value or `cfRay` for a ray ID, with the operator `equals`.
 4. The `request` line gives the operation, status, duration and error class.
-   Other log lines from the same invocation share its ray ID. If a ray ID has
-   no `request` line, check the invocation's outcome and exception. A panic is
-   one cause. A request served before this logging shipped is another.
+   If a ray ID has no `request` line, check the invocation outcome around the
+   request time. A failed loopback call can leave a response without a matching
+   `request` line.
 
 For an S3 request, run the same steps on the S3 Worker with the filter
 `requestId equals <ray ID>`.
