@@ -31,6 +31,12 @@ extern "C" {
     fn decode_bytes(values: &Array) -> Option<Uint8Array>;
 }
 
+#[wasm_bindgen(module = "/src/d1-rows.mjs")]
+extern "C" {
+    #[wasm_bindgen(js_name = flattenRows)]
+    fn flatten_rows(rows: &Array) -> Option<Array>;
+}
+
 /// D1 refuses statements with more bound values than this.
 pub const MAX_PARAMS: usize = 100;
 
@@ -146,6 +152,17 @@ fn done(result: &JsValue) -> Result<Done, DbError> {
     let mut rows = Vec::new();
     if !results.is_undefined() && !results.is_null() {
         let results = results.dyn_into::<Array>().map_err(|_| DbError::Other)?;
+        // Several rows share their column names; for one row or none the
+        // extra call costs more than it saves.
+        let count = results.length();
+        if count > 1
+            && let Some(flat) = flatten_rows(&results)
+        {
+            return Ok(Done {
+                rows: flat_rows(count, &flat)?,
+                changes,
+            });
+        }
         for r in results.iter() {
             let obj: Object = r.dyn_into().map_err(|_| DbError::Other)?;
             let mut row = Vec::new();
@@ -158,6 +175,28 @@ fn done(result: &JsValue) -> Result<Done, DbError> {
         }
     }
     Ok(Done { rows, changes })
+}
+
+/// Rows from `flattenRows`: the column names, then every row's values in
+/// column order.
+fn flat_rows(count: u32, flat: &Array) -> Result<Vec<Row>, DbError> {
+    let names = flat
+        .get(0)
+        .unchecked_into::<Array>()
+        .iter()
+        .map(|name| name.as_string().ok_or(DbError::Other))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut values = flat.get(1).unchecked_into::<Array>().into_iter();
+    let mut rows = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let mut row = Vec::with_capacity(names.len());
+        for name in &names {
+            let value = values.next().ok_or(DbError::Other)?;
+            row.push((name.clone(), from_js(value)?));
+        }
+        rows.push(Row(row));
+    }
+    Ok(rows)
 }
 
 fn number_to_int(f: f64) -> Result<i64, DbError> {
