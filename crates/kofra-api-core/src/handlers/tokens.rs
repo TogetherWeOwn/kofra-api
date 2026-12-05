@@ -76,7 +76,7 @@ pub struct TokenListBody {
     next_cursor: Option<String>,
 }
 
-/// Only public list fields, in the same order as the JSON map in `to_json`.
+/// Public list fields in alphabetical order, matching the release Worker's JSON maps.
 #[derive(Debug, Clone, serde::Serialize)]
 struct ListedToken {
     agent: bool,
