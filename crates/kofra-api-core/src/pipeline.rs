@@ -139,10 +139,19 @@ impl<P: Ports> Ctx<'_, P> {
 pub enum ReplyBody {
     /// A JSON value assembled by a handler.
     Json(serde_json::Value),
+    /// A bucket list ready for serialization.
+    BucketList(BucketListBody),
     /// An object list ready for serialization.
     ObjectList(ObjectListBody),
     /// An access-key list ready for serialization.
     AccessKeyList(AccessKeyListBody),
+}
+
+/// One bucket listing page in the public response shape.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BucketListBody {
+    pub(crate) data: Vec<kofra_api_types::Bucket>,
+    pub(crate) next_cursor: Option<String>,
 }
 
 /// One object listing page in the public response shape.
@@ -201,6 +210,7 @@ impl Reply {
     fn response(&self) -> Response {
         let mut r = match &self.body {
             Some(ReplyBody::Json(body)) => Response::json(self.status, body),
+            Some(ReplyBody::BucketList(body)) => Response::json(self.status, body),
             Some(ReplyBody::ObjectList(body)) => Response::json(self.status, body),
             Some(ReplyBody::AccessKeyList(body)) => Response::json(self.status, body),
             None => Response::empty(self.status),
