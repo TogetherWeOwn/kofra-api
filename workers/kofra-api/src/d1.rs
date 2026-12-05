@@ -17,11 +17,19 @@
 use kofra_store::{Db, DbError, Done, Row, Stmt, Value};
 use worker::D1Database;
 use worker::js_sys::{Array, ArrayBuffer, Object, Promise, Reflect, Uint8Array};
+use worker::wasm_bindgen;
+use worker::wasm_bindgen::prelude::wasm_bindgen;
 use worker::wasm_bindgen::{JsCast, JsValue};
 use worker::wasm_bindgen_futures::JsFuture;
 use worker::worker_sys::{D1Database as D1Sys, D1PreparedStatement};
 
 const MAX_SAFE_INT: i64 = (1 << 53) - 1;
+
+#[wasm_bindgen(module = "/src/d1-bytes.mjs")]
+extern "C" {
+    #[wasm_bindgen(js_name = decodeBytes)]
+    fn decode_bytes(values: &Array) -> Option<Uint8Array>;
+}
 
 /// D1 refuses statements with more bound values than this.
 pub const MAX_PARAMS: usize = 100;
@@ -198,16 +206,9 @@ fn from_js(v: JsValue) -> Result<Value, DbError> {
         return Ok(Value::Blob(bytes.to_vec()));
     }
     if let Some(arr) = v.dyn_ref::<Array>() {
-        let bytes = arr
-            .iter()
-            .map(|b| {
-                b.as_f64()
-                    .ok_or(DbError::Other)
-                    .and_then(number_to_int)
-                    .and_then(|i| u8::try_from(i).map_err(|_| DbError::Other))
-            })
-            .collect::<Result<Vec<u8>, _>>()?;
-        return Ok(Value::Blob(bytes));
+        return decode_bytes(arr)
+            .map(|bytes| Value::Blob(bytes.to_vec()))
+            .ok_or(DbError::Other);
     }
     Err(DbError::Other)
 }
