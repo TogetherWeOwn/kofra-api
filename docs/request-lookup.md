@@ -52,9 +52,13 @@ Cloudflare still attaches the incoming request path to the application log's
 metadata. That path can contain bucket names and IDs. The application-written
 `request` line carries the operation ID.
 
-The API keeps Workers Traces disabled because subrequest spans can retain the
-password hash prefix in a breach-check URL. Console observability requires
-query-string redaction and automatic invocation logs disabled.
+API Traces require both `WORKERS_OBSERVABILITY_ENABLED=true` and
+`WORKERS_API_TRACES_ENABLED=true` in the protected release environment. The
+API overwrites native HTTP root URLs, headers and client location fields before
+dispatch. A Dynamic Worker handles outbound HTTP so the API retains RPC timing
+without the request data. Verify the retained spans from an isolated deployment
+of the merged build before opting in. Console observability requires query-string
+redaction and automatic invocation logs disabled.
 
 ## How to find a request
 

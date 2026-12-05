@@ -37,6 +37,7 @@ mod funnel;
 mod journey_teardown;
 pub mod mail;
 mod operator;
+mod private_fetch;
 pub mod route;
 pub mod storage;
 mod token_canary;
@@ -52,8 +53,8 @@ use kofra_store::{
     account::{SqlStore, SqlThrottle},
     api::{SqlAudit, SqlDirectory, SqlIdempotency, SqlRate},
 };
-use worker::js_sys::Reflect;
-use worker::wasm_bindgen::JsValue;
+use worker::js_sys::{Function, Reflect};
+use worker::wasm_bindgen::{JsCast, JsValue};
 use worker::{Context, Env, Request, Response, Result, ScheduleContext, ScheduledEvent, event};
 
 use crate::{
@@ -191,6 +192,11 @@ fn settings(env: &Env) -> std::result::Result<Settings, BadSetting> {
     })
 }
 
+/// The outbound function supplied by the JS entry point.
+fn private_fetch_binding(env: &Env) -> Result<Function> {
+    Ok(Reflect::get(env, &JsValue::from_str("KOFRA_PRIVATE_FETCH"))?.dyn_into()?)
+}
+
 /// The operator interface's token hash: read here, with the other settings,
 /// and before them, so a request without the token is refused before the
 /// settings, the body or the database are read.
@@ -270,7 +276,7 @@ fn storage_plane(s: &Settings, env: &Env) -> Option<StoragePlane> {
         StorageSetting::Mgmt { tokens } => env
             .service("STORAGE_MGMT")
             .ok()
-            .map(|binding| StoragePlane::mgmt(binding, tokens.clone(), &s.s3_endpoint)),
+            .map(|_| StoragePlane::mgmt(env.clone(), tokens.clone(), &s.s3_endpoint)),
     }
 }
 
@@ -298,7 +304,7 @@ fn tenancy_plane(s: &Settings, env: &Env) -> TenancyPlane {
     match &s.storage {
         StorageSetting::Stub => TenancyPlane::Off,
         StorageSetting::Mgmt { tokens } => match env.service("STORAGE_MGMT") {
-            Ok(binding) => TenancyPlane::mgmt(binding, tokens.clone()),
+            Ok(_) => TenancyPlane::mgmt(env.clone(), tokens.clone()),
             Err(_) => {
                 worker::console_error!("page: tenancy no STORAGE_MGMT binding");
                 TenancyPlane::Off
@@ -327,6 +333,7 @@ fn accounts(
             throttle: SqlThrottle::new(Rc::clone(db), s.subkey(THROTTLE_KEY)),
             breach: Breach {
                 enabled: s.breach_check,
+                env: env.clone(),
             },
             captcha: turnstile::Turnstile {
                 secret: s
@@ -334,6 +341,7 @@ fn accounts(
                     .as_ref()
                     .map(|open| open.turnstile_secret.clone()),
                 hostname: s.accounts().rp_id,
+                env: env.clone(),
             },
             env: WorkerEnv,
         },
@@ -742,6 +750,7 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     {
         token_canary::scheduled(
             &api(&db, &s, storage, &env),
+            &env,
             host,
             &config,
             s.smoke_workspace.as_deref(),

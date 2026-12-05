@@ -3,7 +3,7 @@ use kofra_api_core::{
     token_canary::{Canary, Probe},
 };
 use serde::Deserialize;
-use worker::{Fetch, Headers, Request, RequestInit, RequestRedirect};
+use worker::{Env, Headers, Request, RequestInit, RequestRedirect};
 
 use crate::{ApiPorts, with_deadline};
 
@@ -41,6 +41,7 @@ impl Config {
 
 pub(super) async fn scheduled(
     api: &Api<ApiPorts>,
+    env: &Env,
     host: &'static str,
     config: &str,
     smoke_workspace: Option<&str>,
@@ -60,7 +61,7 @@ pub(super) async fn scheduled(
     };
     let result = api
         .token_canary(&canary, async |step, bearer| {
-            with_deadline(probe(host, step, bearer))
+            with_deadline(probe(env, host, step, bearer))
                 .await
                 .flatten()
                 .unwrap_or(false)
@@ -73,7 +74,7 @@ pub(super) async fn scheduled(
     }
 }
 
-async fn probe(host: &str, step: Probe, bearer: &str) -> Option<bool> {
+async fn probe(env: &Env, host: &str, step: Probe, bearer: &str) -> Option<bool> {
     let path = match step {
         Probe::ScopedRead => "/v1/buckets?limit=1",
         Probe::RevokedBearer => "/v1/tokens/verify",
@@ -88,7 +89,7 @@ async fn probe(host: &str, step: Probe, bearer: &str) -> Option<bool> {
     init.with_headers(headers)
         .with_redirect(RequestRedirect::Manual);
     let request = Request::new_with_init(&format!("https://{host}{path}"), &init).ok()?;
-    let mut response = Fetch::Request(request).send().await.ok()?;
+    let mut response = crate::private_fetch::send(env, &request).await.ok()?;
     match step {
         Probe::ScopedRead if response.status_code() == 200 => {
             let body = response.json::<serde_json::Value>().await.ok()?;

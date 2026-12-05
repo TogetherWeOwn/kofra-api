@@ -34,6 +34,7 @@ pub fn split_hash(password: &str) -> (String, String) {
 pub struct Breach {
     /// Off: every password passes.
     pub enabled: bool,
+    pub(crate) env: worker::Env,
 }
 
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -52,7 +53,7 @@ impl BreachCheck for Breach {
             let mut init = worker::RequestInit::new();
             init.with_headers(headers);
             let req = worker::Request::new_with_init(&url, &init).ok()?;
-            let mut resp = worker::Fetch::Request(req).send().await.ok()?;
+            let mut resp = crate::private_fetch::send(&self.env, &req).await.ok()?;
             if resp.status_code() != 200 {
                 return None;
             }

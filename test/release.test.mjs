@@ -482,7 +482,7 @@ test('production snapshots an empty database before migrating and deploys privat
 	}
 });
 
-test('release keeps API traces off while breach checks and console tracing are on', (t) => {
+test('release binds isolated outbound requests and keeps API traces off by default', (t) => {
 	const consoleObservability = {
 		enabled: true,
 		head_sampling_rate: 1,
@@ -501,6 +501,8 @@ test('release keeps API traces off while breach checks and console tracing are o
 		);
 		assert.equal(result.status, 0, result.stderr);
 		assert.equal(api.vars.BREACH_CHECK, 'on');
+		assert.deepEqual(api.worker_loaders, [{ binding: 'PRIVATE_FETCH' }]);
+		assert.deepEqual(api.version_metadata, { binding: 'API_VERSION' });
 		assert.deepEqual(api.observability, {
 			enabled: true,
 			redact_query_string: true,
@@ -509,6 +511,24 @@ test('release keeps API traces off while breach checks and console tracing are o
 		});
 		assert.deepEqual(console.observability, consoleObservability);
 	}
+});
+
+test('release enables API traces only with an explicit opt-in and observability enabled', (t) => {
+	for (const target of ['staging', 'production']) {
+		const { result, api } = release(t, target, [], {
+			WORKERS_OBSERVABILITY_ENABLED: 'true',
+			WORKERS_API_TRACES_ENABLED: 'true'
+		});
+		assert.equal(result.status, 0, result.stderr);
+		assert.deepEqual(api.worker_loaders, [{ binding: 'PRIVATE_FETCH' }]);
+		assert.deepEqual(api.observability.traces, {
+			enabled: true,
+			head_sampling_rate: 1
+		});
+	}
+	const { result } = release(t, 'production', [], { WORKERS_API_TRACES_ENABLED: 'true' });
+	assert.notEqual(result.status, 0);
+	assert.match(result.stderr, /API Traces require WORKERS_OBSERVABILITY_ENABLED/);
 });
 
 test('release leaves console observability off without URL redaction and invocation log suppression', (t) => {

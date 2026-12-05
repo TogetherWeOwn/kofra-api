@@ -58,10 +58,10 @@ impl StoragePlane {
         Self::Stub(Box::new(StubStorage::new(now_ms)))
     }
 
-    /// The management plane over `binding`, with its two service tokens.
-    pub fn mgmt(binding: worker::Fetcher, tokens: Tokens, s3_endpoint: &str) -> Self {
+    /// The management plane over the private fetch bridge, with its two service tokens.
+    pub fn mgmt(env: worker::Env, tokens: Tokens, s3_endpoint: &str) -> Self {
         Self::Mgmt(MgmtStorage::new(
-            ServiceTransport { binding },
+            ServiceTransport { env },
             WorkerEnv,
             tokens,
             s3_endpoint,
@@ -79,7 +79,7 @@ const BINDING_ORIGIN: &str = "https://storage-mgmt.internal";
 
 /// [`Transport`] over the `STORAGE_MGMT` service binding.
 pub struct ServiceTransport {
-    binding: worker::Fetcher,
+    env: worker::Env,
 }
 
 impl Transport for ServiceTransport {
@@ -112,9 +112,10 @@ impl Transport for ServiceTransport {
                 worker::js_sys::Uint8Array::from(body.as_slice()).into(),
             ));
         }
-        let mut resp = self
-            .binding
-            .fetch(format!("{BINDING_ORIGIN}{}", req.path), Some(init))
+        let request =
+            worker::Request::new_with_init(&format!("{BINDING_ORIGIN}{}", req.path), &init)
+                .map_err(|_| TransportError::Local)?;
+        let mut resp = crate::private_fetch::send(&self.env, &request)
             .await
             .map_err(|_| TransportError::Unreachable)?;
         let retry_after = resp.headers().get("Retry-After").ok().flatten();
@@ -459,14 +460,10 @@ pub enum TenancyPlane {
 }
 
 impl TenancyPlane {
-    /// The management plane over `binding`; workspace creation uses the
+    /// The management plane over the private fetch bridge. Workspace creation uses the
     /// confirmed token.
-    pub fn mgmt(binding: worker::Fetcher, tokens: Tokens) -> Self {
-        Self::Mgmt(MgmtTenancy::new(
-            ServiceTransport { binding },
-            tokens,
-            LogPager,
-        ))
+    pub fn mgmt(env: worker::Env, tokens: Tokens) -> Self {
+        Self::Mgmt(MgmtTenancy::new(ServiceTransport { env }, tokens, LogPager))
     }
 }
 
