@@ -1459,11 +1459,15 @@ type ClientInterface interface {
 
 	// BucketsDelete Delete a bucket
 	//
-	// Deletes an empty bucket and every access key grant on it. A bucket that
-	// still holds objects is refused with `bucket_not_empty`; delete the
-	// objects through the S3 endpoint first. Deletion is final and requires
-	// confirmation in the console (`confirmation_required`). A dry run
-	// needs only `buckets:delete`.
+	// Deletes an empty bucket and every access key grant on it. If you get
+	// `bucket_not_empty`, use your S3 client to remove objects, versions and
+	// delete markers and abort unfinished multipart uploads. If those lists
+	// are empty, wait for cleanup to finish. Use a new `Idempotency-Key`
+	// for the next deletion attempt after cleanup.
+	//
+	// Deletion is final and requires confirmation in the console
+	// (`confirmation_required`). A dry run needs only `buckets:delete` and
+	// checks the current object count.
 	//
 	// Scopes: `buckets:delete`.
 	//
@@ -1949,11 +1953,15 @@ func (c *Client) BucketsCreate(ctx context.Context, params *BucketsCreateParams,
 
 // BucketsDelete Delete a bucket
 //
-// Deletes an empty bucket and every access key grant on it. A bucket that
-// still holds objects is refused with `bucket_not_empty`; delete the
-// objects through the S3 endpoint first. Deletion is final and requires
-// confirmation in the console (`confirmation_required`). A dry run
-// needs only `buckets:delete`.
+// Deletes an empty bucket and every access key grant on it. If you get
+// `bucket_not_empty`, use your S3 client to remove objects, versions and
+// delete markers and abort unfinished multipart uploads. If those lists
+// are empty, wait for cleanup to finish. Use a new `Idempotency-Key`
+// for the next deletion attempt after cleanup.
+//
+// Deletion is final and requires confirmation in the console
+// (`confirmation_required`). A dry run needs only `buckets:delete` and
+// checks the current object count.
 //
 // Scopes: `buckets:delete`.
 //
@@ -4095,11 +4103,15 @@ type ClientWithResponsesInterface interface {
 
 	// BucketsDeleteWithResponse Delete a bucket
 	//
-	// Deletes an empty bucket and every access key grant on it. A bucket that
-	// still holds objects is refused with `bucket_not_empty`; delete the
-	// objects through the S3 endpoint first. Deletion is final and requires
-	// confirmation in the console (`confirmation_required`). A dry run
-	// needs only `buckets:delete`.
+	// Deletes an empty bucket and every access key grant on it. If you get
+	// `bucket_not_empty`, use your S3 client to remove objects, versions and
+	// delete markers and abort unfinished multipart uploads. If those lists
+	// are empty, wait for cleanup to finish. Use a new `Idempotency-Key`
+	// for the next deletion attempt after cleanup.
+	//
+	// Deletion is final and requires confirmation in the console
+	// (`confirmation_required`). A dry run needs only `buckets:delete` and
+	// checks the current object count.
 	//
 	// Scopes: `buckets:delete`.
 	//
@@ -8954,11 +8966,15 @@ func (c *ClientWithResponses) BucketsCreateWithResponse(ctx context.Context, par
 
 // BucketsDeleteWithResponse Delete a bucket
 //
-// Deletes an empty bucket and every access key grant on it. A bucket that
-// still holds objects is refused with `bucket_not_empty`; delete the
-// objects through the S3 endpoint first. Deletion is final and requires
-// confirmation in the console (`confirmation_required`). A dry run
-// needs only `buckets:delete`.
+// Deletes an empty bucket and every access key grant on it. If you get
+// `bucket_not_empty`, use your S3 client to remove objects, versions and
+// delete markers and abort unfinished multipart uploads. If those lists
+// are empty, wait for cleanup to finish. Use a new `Idempotency-Key`
+// for the next deletion attempt after cleanup.
+//
+// Deletion is final and requires confirmation in the console
+// (`confirmation_required`). A dry run needs only `buckets:delete` and
+// checks the current object count.
 //
 // Scopes: `buckets:delete`.
 //

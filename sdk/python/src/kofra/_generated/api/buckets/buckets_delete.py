@@ -150,11 +150,15 @@ def sync_detailed(
 ) -> Response[Any | Plan | Problem]:
     """ Delete a bucket
 
-     Deletes an empty bucket and every access key grant on it. A bucket that
-    still holds objects is refused with `bucket_not_empty`; delete the
-    objects through the S3 endpoint first. Deletion is final and requires
-    confirmation in the console (`confirmation_required`). A dry run
-    needs only `buckets:delete`.
+     Deletes an empty bucket and every access key grant on it. If you get
+    `bucket_not_empty`, use your S3 client to remove objects, versions and
+    delete markers and abort unfinished multipart uploads. If those lists
+    are empty, wait for cleanup to finish. Use a new `Idempotency-Key`
+    for the next deletion attempt after cleanup.
+
+    Deletion is final and requires confirmation in the console
+    (`confirmation_required`). A dry run needs only `buckets:delete` and
+    checks the current object count.
 
     Scopes: `buckets:delete`.
 
@@ -196,11 +200,15 @@ def sync(
 ) -> Any | Plan | Problem | None:
     """ Delete a bucket
 
-     Deletes an empty bucket and every access key grant on it. A bucket that
-    still holds objects is refused with `bucket_not_empty`; delete the
-    objects through the S3 endpoint first. Deletion is final and requires
-    confirmation in the console (`confirmation_required`). A dry run
-    needs only `buckets:delete`.
+     Deletes an empty bucket and every access key grant on it. If you get
+    `bucket_not_empty`, use your S3 client to remove objects, versions and
+    delete markers and abort unfinished multipart uploads. If those lists
+    are empty, wait for cleanup to finish. Use a new `Idempotency-Key`
+    for the next deletion attempt after cleanup.
+
+    Deletion is final and requires confirmation in the console
+    (`confirmation_required`). A dry run needs only `buckets:delete` and
+    checks the current object count.
 
     Scopes: `buckets:delete`.
 
@@ -237,11 +245,15 @@ async def asyncio_detailed(
 ) -> Response[Any | Plan | Problem]:
     """ Delete a bucket
 
-     Deletes an empty bucket and every access key grant on it. A bucket that
-    still holds objects is refused with `bucket_not_empty`; delete the
-    objects through the S3 endpoint first. Deletion is final and requires
-    confirmation in the console (`confirmation_required`). A dry run
-    needs only `buckets:delete`.
+     Deletes an empty bucket and every access key grant on it. If you get
+    `bucket_not_empty`, use your S3 client to remove objects, versions and
+    delete markers and abort unfinished multipart uploads. If those lists
+    are empty, wait for cleanup to finish. Use a new `Idempotency-Key`
+    for the next deletion attempt after cleanup.
+
+    Deletion is final and requires confirmation in the console
+    (`confirmation_required`). A dry run needs only `buckets:delete` and
+    checks the current object count.
 
     Scopes: `buckets:delete`.
 
@@ -283,11 +295,15 @@ async def asyncio(
 ) -> Any | Plan | Problem | None:
     """ Delete a bucket
 
-     Deletes an empty bucket and every access key grant on it. A bucket that
-    still holds objects is refused with `bucket_not_empty`; delete the
-    objects through the S3 endpoint first. Deletion is final and requires
-    confirmation in the console (`confirmation_required`). A dry run
-    needs only `buckets:delete`.
+     Deletes an empty bucket and every access key grant on it. If you get
+    `bucket_not_empty`, use your S3 client to remove objects, versions and
+    delete markers and abort unfinished multipart uploads. If those lists
+    are empty, wait for cleanup to finish. Use a new `Idempotency-Key`
+    for the next deletion attempt after cleanup.
+
+    Deletion is final and requires confirmation in the console
+    (`confirmation_required`). A dry run needs only `buckets:delete` and
+    checks the current object count.
 
     Scopes: `buckets:delete`.
 
