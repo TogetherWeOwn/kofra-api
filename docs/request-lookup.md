@@ -41,7 +41,8 @@ responses count as zero. A thrown error or a Rust error is answered with
 `thrown` or `internal_error` and holds nothing of the error.
 
 If the loopback call fails, the HTTP entry point returns `500 internal_error`
-with a new request ID. That fallback does not write a log on the HTTP invocation.
+with a new request ID and counts `rpc_failed` in Worker error metrics. It emits
+no console log on the HTTP invocation.
 
 ## Workers Logs settings
 

@@ -63,11 +63,11 @@ export function internalError(id = requestId()) {
 	});
 }
 
-export function countError(errors, entry, operation, errorClass, status) {
+export function countError(errors, entry, operation, errorClass, status, { warn = true } = {}) {
 	try {
 		errors?.writeDataPoint({ blobs: [entry, operation, errorClass], doubles: [status] });
 	} catch {
-		console.warn('Worker error counter unavailable');
+		if (warn) console.warn('Worker error counter unavailable');
 	}
 }
 
@@ -85,14 +85,9 @@ export async function served(
 	request,
 	entry,
 	handle,
-	{
-		now = Date.now,
-		log = console.log,
-		errors,
-		started = now(),
-		fallbackOperation = 'unrouted'
-	} = {}
+	{ now = Date.now, log = console.log, errors, started, fallbackOperation = 'unrouted' } = {}
 ) {
+	const received = Number.isSafeInteger(started) && started > 0 ? started : now();
 	let response;
 	let thrown = false;
 	try {
@@ -100,7 +95,7 @@ export async function served(
 	} catch {
 		thrown = true;
 	}
-	const id = (!thrown && response.headers.get(REQUEST_ID_HEADER)) || requestId(started);
+	const id = (!thrown && response.headers.get(REQUEST_ID_HEADER)) || requestId(received);
 	if (thrown) response = internalError(id);
 	const operation = response.headers.get(OPERATION_HEADER);
 	const op = operation !== null && OPERATION.test(operation) ? operation : fallbackOperation;
@@ -135,7 +130,7 @@ export async function served(
 		method: /^[A-Z]{1,16}$/.test(request.method) ? request.method : 'OTHER',
 		op,
 		status,
-		durationMs: Math.max(0, now() - started),
+		durationMs: Math.max(0, now() - received),
 		bytesIn: length(request.headers),
 		bytesOut,
 		errorClass

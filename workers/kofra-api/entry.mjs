@@ -69,14 +69,15 @@ function scrubIngressSpan(ctx, method, route = 'unrouted') {
 
 // Cloudflare attaches the original URL to logs emitted by HTTP invocations.
 // Keep dispatch and diagnostics in RPC invocations, including Rust console logs.
-async function forwardHttp(ctx, request, dispatch, route) {
+async function forwardHttp({ ctx, env }, request, entry, dispatch, route = 'unrouted') {
 	const rootSpan = scrubIngressSpan(ctx, request.method, route);
 	try {
 		const { response, operation } = await dispatch();
 		rootSpan?.setAttribute('http.route', operation);
 		return response;
 	} catch {
-		// An RPC failure must not write an exception or a console log on ingress.
+		// Count the failure without emitting HTTP invocation logs.
+		countError(env.WORKER_ERRORS, entry, route, 'rpc_failed', 500, { warn: false });
 		return internalError();
 	}
 }
@@ -96,7 +97,7 @@ async function recordHttp(request, entry, handle, options) {
 export default class extends WorkerEntrypoint {
 	fetch(request) {
 		const started = Date.now();
-		return forwardHttp(this.ctx, request, () =>
+		return forwardHttp(this, request, 'public', () =>
 			this.ctx.exports.default.handleHttp(request, started)
 		);
 	}
@@ -135,8 +136,9 @@ export class CostTelemetry extends WorkerEntrypoint {
 	fetch(request) {
 		const started = Date.now();
 		return forwardHttp(
-			this.ctx,
+			this,
 			request,
+			'cost_report',
 			() => this.ctx.exports.CostTelemetry.handleHttp(request, started),
 			'cost_report'
 		);
@@ -154,7 +156,7 @@ export class CostTelemetry extends WorkerEntrypoint {
 export class Console extends WorkerEntrypoint {
 	fetch(request) {
 		const started = Date.now();
-		return forwardHttp(this.ctx, request, () =>
+		return forwardHttp(this, request, 'console', () =>
 			this.ctx.exports.Console.handleHttp(request, started)
 		);
 	}

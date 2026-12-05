@@ -326,8 +326,10 @@ test('HTTP entry points scrub roots and use fixed route labels', async () => {
 			}
 		};
 	}
-	const original = console.log;
+	const { log: originalLog, warn: originalWarn } = console;
+	const warnings = [];
 	console.log = (line) => lines.push(line);
+	console.warn = (line) => warnings.push(line);
 	try {
 		const env = {
 			KOFRA_ENV: 'production',
@@ -363,9 +365,21 @@ test('HTTP entry points scrub roots and use fixed route labels', async () => {
 		const problem = await failed.json();
 		assert.equal(problem.code, 'internal_error');
 		assert.equal(problem.request_id, failed.headers.get(REQUEST_ID_HEADER));
+		const unavailable = {
+			WORKER_ERRORS: {
+				writeDataPoint() {
+					throw new Error('analytics unavailable');
+				}
+			}
+		};
+		assert.equal((await new entry.default(disconnected, unavailable).fetch(request())).status, 500);
+		const invalidStart = await new entry.default({}, env).handleHttp(request(), 'invalid');
+		assert.match(invalidStart.response.headers.get(REQUEST_ID_HEADER), ID);
 	} finally {
-		console.log = original;
+		console.log = originalLog;
+		console.warn = originalWarn;
 	}
+	assert.deepEqual(warnings, []);
 	assert.deepEqual(calls, ['default', 'Console', 'default', 'default', 'Console', 'CostTelemetry']);
 	assert.deepEqual(
 		lines.map((l) => [l.entry, l.status, l.errorClass]),
@@ -375,14 +389,17 @@ test('HTTP entry points scrub roots and use fixed route labels', async () => {
 			['public', 404, 'http_404'],
 			['public', 500, 'thrown'],
 			['console', 500, 'thrown'],
-			['cost_report', 404, 'http_404']
+			['cost_report', 404, 'http_404'],
+			['public', 500, 'thrown']
 		]
 	);
 	assert.deepEqual(points, [
 		{ blobs: ['public', 'unrouted', 'http_404'], doubles: [404] },
 		{ blobs: ['public', 'unrouted', 'thrown'], doubles: [500] },
 		{ blobs: ['console', 'unrouted', 'thrown'], doubles: [500] },
-		{ blobs: ['cost_report', 'cost_report', 'http_404'], doubles: [404] }
+		{ blobs: ['cost_report', 'cost_report', 'http_404'], doubles: [404] },
+		{ blobs: ['public', 'unrouted', 'rpc_failed'], doubles: [500] },
+		{ blobs: ['public', 'unrouted', 'thrown'], doubles: [500] }
 	]);
 	assert.deepEqual(
 		roots.map((root) => root['http.route']),
