@@ -292,7 +292,8 @@ export interface paths {
         /**
          * Get current usage
          * @description Current stored bytes, remaining storage allocation when known, and upload and download totals.
-         *     Each counter's `measured` field indicates whether its values are available.
+         *     The `measured` flag in `upload_24h`, `downloads`, and `open_uploads` indicates whether that counter's values are available.
+         *     For per-day totals, use `GET /v1/usage/days`.
          *
          *     Scopes: `usage:read`.
          */

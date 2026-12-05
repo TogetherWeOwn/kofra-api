@@ -1767,7 +1767,8 @@ type ClientInterface interface {
 	// UsageGet Get current usage
 	//
 	// Current stored bytes, remaining storage allocation when known, and upload and download totals.
-	// Each counter's `measured` field indicates whether its values are available.
+	// The `measured` flag in `upload_24h`, `downloads`, and `open_uploads` indicates whether that counter's values are available.
+	// For per-day totals, use `GET /v1/usage/days`.
 	//
 	// Scopes: `usage:read`.
 	//
@@ -2444,7 +2445,8 @@ func (c *Client) TokensRoll(ctx context.Context, tokenId TokenIdPath, params *To
 // UsageGet Get current usage
 //
 // Current stored bytes, remaining storage allocation when known, and upload and download totals.
-// Each counter's `measured` field indicates whether its values are available.
+// The `measured` flag in `upload_24h`, `downloads`, and `open_uploads` indicates whether that counter's values are available.
+// For per-day totals, use `GET /v1/usage/days`.
 //
 // Scopes: `usage:read`.
 //
@@ -4419,7 +4421,8 @@ type ClientWithResponsesInterface interface {
 	// UsageGetWithResponse Get current usage
 	//
 	// Current stored bytes, remaining storage allocation when known, and upload and download totals.
-	// Each counter's `measured` field indicates whether its values are available.
+	// The `measured` flag in `upload_24h`, `downloads`, and `open_uploads` indicates whether that counter's values are available.
+	// For per-day totals, use `GET /v1/usage/days`.
 	//
 	// Scopes: `usage:read`.
 	//
@@ -9389,7 +9392,8 @@ func (c *ClientWithResponses) TokensRollWithResponse(ctx context.Context, tokenI
 // UsageGetWithResponse Get current usage
 //
 // Current stored bytes, remaining storage allocation when known, and upload and download totals.
-// Each counter's `measured` field indicates whether its values are available.
+// The `measured` flag in `upload_24h`, `downloads`, and `open_uploads` indicates whether that counter's values are available.
+// For per-day totals, use `GET /v1/usage/days`.
 //
 // Scopes: `usage:read`.
 //

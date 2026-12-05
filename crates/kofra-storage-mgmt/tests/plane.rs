@@ -434,6 +434,14 @@ fn tenant_holds_and_deletions_map_to_the_contracts_values() {
 }
 
 #[test]
+fn usage_marks_a_reported_zero_open_upload_count_as_measured() {
+    let (fake, _) = plane();
+    let u = block_on(with(&fake).usage(TENANT)).unwrap();
+    assert_eq!((u.open_uploads.count, u.open_uploads.limit), (0, 100));
+    assert_eq!(u.open_uploads.measured, Some(true));
+}
+
+#[test]
 fn usage_parts_that_are_built_map_with_their_limits() {
     let (fake, _) = plane();
     let s = with(&fake);
@@ -444,12 +452,12 @@ fn usage_parts_that_are_built_map_with_their_limits() {
             "as_of_ms": NOW, "stored_bytes": 10, "object_count": 1, "storage_limit_bytes": 100,
             "upload_24h": { "limit_bytes": 50, "used_bytes": 20, "resets_at_ms": NOW + 5 },
             "downloads": { "period_start_ms": NOW - 5, "allowance_bytes": 30, "used_bytes": 45 },
-            "open_uploads": { "count": 0, "limit": 100 }
+            "open_uploads": { "count": 2, "limit": 100 }
         }))
         .unwrap(),
     });
     let u = block_on(s.usage(TENANT)).unwrap();
-    assert_eq!((u.open_uploads.count, u.open_uploads.limit), (0, 100));
+    assert_eq!((u.open_uploads.count, u.open_uploads.limit), (2, 100));
     assert_eq!(u.open_uploads.measured, Some(true));
     assert_eq!(u.upload_24h.measured, Some(true));
     assert_eq!(u.downloads.measured, Some(true));
