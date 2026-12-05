@@ -1,0 +1,9 @@
+# TEST SITE ONLY: the temporary management-plane fake for the staging dunning probe.
+# workers.dev only, no routes or custom domains. The test site sweep deletes it after 24 idle
+# hours; delete it explicitly once the probe evidence is recorded (dunning-storage.mjs --delete).
+name = "ts-kofra-api-dunning-storage"
+main = "worker.mjs"
+compatibility_date = "2026-11-19"
+workers_dev = true
+preview_urls = false
+routes = []

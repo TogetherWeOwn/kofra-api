@@ -19,8 +19,12 @@ const refusal = (status, code) => json({ code }, status);
 const missing = () => refusal(404, 'not_found');
 const page = (items) => json({ items, next: null });
 
-export default {
-	async fetch(request) {
+/**
+ * The fake management plane, checking the two service tokens it is given. The test-site fixture
+ * (test-site/dunning-storage) reuses it with per-run tokens.
+ */
+export function storageFake(tokens) {
+	return async function fetch(request) {
 		const url = new URL(request.url);
 		const { method, headers } = request;
 		if (method === 'POST' && /^\/v1\/tenants\/t_[0-9a-f]{16}\/principals$/.test(url.pathname)) {
@@ -32,7 +36,7 @@ export default {
 			method === 'POST' && /^\/v1\/tenants\/t_[0-9a-f]{16}\/keys$/.test(url.pathname);
 		const keyBody = creatingKey ? await request.json() : null;
 		const confirmed = opening || erasing || keyBody?.grants?.some((grant) => grant.access === 'rw');
-		const expected = confirmed ? fixtureTokens.confirmed : fixtureTokens.standard;
+		const expected = confirmed ? tokens.confirmed : tokens.standard;
 		if (headers.get('Authorization') !== `Bearer ${expected}`) {
 			return refusal(403, 'insufficient_scope');
 		}
@@ -213,5 +217,7 @@ export default {
 			}
 		}
 		return missing();
-	}
-};
+	};
+}
+
+export default { fetch: storageFake(fixtureTokens) };

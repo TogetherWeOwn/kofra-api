@@ -119,6 +119,105 @@ storage fixture, and Stripe test mode for a one-year prepaid plan.
 | 20:05:53          | Full refund                   | Pass   | Stripe reported a successful refund for the full paid invoice amount.                                                                          |
 | 20:09:14          | Signed failed invoice webhook | Pass   | After a Stripe resend, staging marked `invoice.payment_failed` processed, stored the failure timestamp, and queued the payment-failure notice. |
 
+## Staging dunning notice probe
+
+The `Billing dunning probe` workflow checks in Stripe test mode that one subscription
+dunning episode yields one actionable payment-failure notice on staging. Stripe retries,
+manual retries and a replayed webhook must not add a second notice.
+
+The probe seeds a synthetic owner, workspace and paid prepaid subscription. The owner
+address is synthetic and outside `MAIL_ALLOW`, so staging keeps the notice in its outbox.
+The subscription runs on a Stripe test clock that starts one term before the wall clock.
+Every Stripe event is therefore dated no later than the wall clock, whichever time Stripe
+stamps on it. The probe then runs two dunning episodes:
+
+1. The renewal invoice fails. The clock advances through Stripe's retry schedule, and
+   manual retries with the failing test card bring the count to at least three
+   `invoice.payment_failed` events. The probe also resends one event, signed with the
+   staging webhook secret. It then checks that staging processed every event, queued
+   one notice dated at the first failure, and ignored the resent event.
+2. A good card pays the invoice before the hourly notice run. The account returns to
+   active and the first notice is no longer deliverable.
+3. A new billing period fails at least twice and queues one new notice.
+4. After the next hourly notice run, the probe expects one delivered notice and one
+   `Kofra payment failed` outbox message. The first notice is retired undelivered.
+
+The run starts right after an hourly notice run if fewer than 30 minutes remain, so the
+episodes finish before the next run. The cleanup job runs even after a failure. It cancels
+the subscription, then deletes the customer and test clock. It deletes the seeded rows and
+the rows staging derived from them, and reads back zero for each. To erase an interrupted
+run, dispatch the workflow with `recover` set to that `run-id:attempt`. Staging keeps its
+processed-event records, which are not tied to a workspace. The log and step summary carry
+counts, step names and UTC times only.
+
+### Run the probe
+
+Workflows with the `staging` environment run only from `main`. Before changing staging,
+check that no release or probe is in flight. Keep the billing-on window short, because
+the settings and the release are shared:
+
+```sh
+gh run list -R TogetherWeOwn/kofra-api --workflow release.yml --limit 5
+gh run list -R TogetherWeOwn/kofra-api --workflow billing-dunning-probe.yml --limit 5
+```
+
+1. Deploy the temporary storage fixture with `CLOUDFLARE_API_TOKEN` and
+   `CLOUDFLARE_ACCOUNT_ID` in the operator process. It is a `workers.dev` test site with
+   no routes. The script generates new service tokens and sets the four staging storage
+   secrets through stdin: `STORAGE_SERVICE`, `STORAGE_ENTRYPOINT`, `STORAGE_MGMT_TOKEN` and
+   `STORAGE_MGMT_TOKEN_CONFIRMED`.
+
+   ```sh
+   node workers/kofra-api/test-site/dunning-storage/dunning-storage.mjs --deploy
+   ```
+
+2. Set the staging variables through stdin. `BACKUP_PURGE_DAYS` is a staging test value
+   only. It is not the production legal value; never copy it to production. Cost
+   telemetry stays off for the window, because its scope names the real storage Worker
+   and the release refuses a different `STORAGE_SERVICE`.
+
+   ```sh
+   printf true | gh variable set BILLING_ENABLED --env staging -R TogetherWeOwn/kofra-api
+   printf 30 | gh variable set BACKUP_PURGE_DAYS --env staging -R TogetherWeOwn/kofra-api
+   printf false | gh variable set COST_TELEMETRY_ENABLED --env staging -R TogetherWeOwn/kofra-api
+   ```
+
+3. Release staging: `gh workflow run release.yml -R TogetherWeOwn/kofra-api --ref main
+-f target=staging`. The webhook boundary check must report the enforced Stripe webhook
+   gate. An unsigned POST returns HTTP 400.
+4. Dispatch the probe: `gh workflow run billing-dunning-probe.yml -R TogetherWeOwn/kofra-api
+--ref main -f target=staging`. Run it twice. Copy the step summary rows into the evidence
+   table below.
+5. Restore staging to billing off, then delete the fixture once no release binds it:
+
+   ```sh
+   printf false | gh variable set BILLING_ENABLED --env staging -R TogetherWeOwn/kofra-api
+   gh variable delete BACKUP_PURGE_DAYS --env staging -R TogetherWeOwn/kofra-api
+   printf true | gh variable set COST_TELEMETRY_ENABLED --env staging -R TogetherWeOwn/kofra-api
+   node workers/kofra-api/test-site/dunning-storage/dunning-storage.mjs --unset
+   gh workflow run release.yml -R TogetherWeOwn/kofra-api --ref main -f target=staging
+   node workers/kofra-api/test-site/dunning-storage/dunning-storage.mjs --delete
+   ```
+
+   The restored release must report HTTP 404 for an unsigned webhook. The delete step must
+   read back the fixture as absent. The hourly test site sweep removes a forgotten fixture
+   after 24 idle hours.
+
+The probe uses `STRIPE_SECRET_KEY` unless the staging environment also holds
+`STRIPE_PROBE_KEY`. A restricted runtime key usually lacks the probe's access. In that
+case, set `STRIPE_PROBE_KEY` to a test-mode key for the same Stripe account with this
+access:
+
+- Test clocks, Customers, Payment Methods, Subscriptions and Invoices: write.
+- Events, Webhook Endpoints and Prices: read.
+
+Remove it after the runs.
+
+### Dunning probe evidence
+
+Record each run's step summary rows here, with UTC times, and the Stripe event counts
+from its summary line.
+
 ## Metered usage
 
 Pay-as-you-go storage and extra downloads are billed through Stripe meter events.
