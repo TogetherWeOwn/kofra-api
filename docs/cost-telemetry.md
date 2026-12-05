@@ -48,6 +48,17 @@ subtotal is unavailable. An explicitly configured zero fee counts as known.
 The estimate covers the listed infrastructure. A price that recovers total
 operating cost must also include AI spend and any other vendor charges.
 
+For month-to-date or closed-month operating estimates, `marginalUsd.storage`
+and `marginalUsd.activity` sum the project's estimated contribution to account
+overage. `marginalUsd.infrastructure` adds the same prorated Workers and
+PlanetScale fees used in `listUsd`. `marginalUsd.infrastructureWithStorageBackend`
+also adds the configured recurring storage backend fee. The pools require
+complete coverage of their billed sources from the first UTC day of the month.
+An unpriced account-wide R2 operation or storage class can leave the affected
+pool and both marginal infrastructure estimates unset. The estimate with the
+backend fee also requires that fee to be known. A `day` report leaves all
+marginal totals unset.
+
 `unitCosts.activityUsdPerMillionStorageFetchesBySource` breaks the activity
 estimate into Workers requests and CPU (`workers`), D1 rows read and written
 (`d1`), R2 operations and retrieval (`r2`), and Queues and Durable Object
