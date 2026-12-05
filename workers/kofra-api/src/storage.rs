@@ -27,6 +27,7 @@ use kofra_storage_mgmt::{
     Method, MgmtStorage, MgmtTenancy, Pager, Request as MgmtRequest, Response as MgmtResponse,
     Tokens, Transport, TransportError,
 };
+use worker::js_sys::{Uint8Array, futures::JsFuture};
 
 use crate::env::WorkerEnv;
 
@@ -115,19 +116,29 @@ impl Transport for ServiceTransport {
         let request =
             worker::Request::new_with_init(&format!("{BINDING_ORIGIN}{}", req.path), &init)
                 .map_err(|_| TransportError::Local)?;
-        let mut resp = crate::private_fetch::send(&self.env, &request)
+        let resp = crate::private_fetch::send_raw(&self.env, &request)
             .await
             .map_err(|_| TransportError::Unreachable)?;
         let retry_after = resp.headers().get("Retry-After").ok().flatten();
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|_| TransportError::Unreachable)?;
-        if body.len() > MAX_ANSWER_BYTES {
-            return Err(TransportError::Local);
-        }
+        let body = if resp.body().is_some() {
+            // The adapter needs contiguous bytes to parse JSON. Let the runtime
+            // collect the stream, then copy it into Wasm once.
+            let buffer = resp
+                .array_buffer()
+                .map_err(|_| TransportError::Unreachable)?;
+            let buffer = JsFuture::from(buffer)
+                .await
+                .map_err(|_| TransportError::Unreachable)?;
+            let bytes = Uint8Array::new(&buffer);
+            if bytes.length() as usize > MAX_ANSWER_BYTES {
+                return Err(TransportError::Local);
+            }
+            bytes.to_vec()
+        } else {
+            Vec::new()
+        };
         Ok(MgmtResponse {
-            status: resp.status_code(),
+            status: resp.status(),
             retry_after,
             body,
         })
