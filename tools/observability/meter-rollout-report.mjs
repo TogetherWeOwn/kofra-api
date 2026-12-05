@@ -1,3 +1,5 @@
+import { fileURLToPath } from 'node:url';
+
 const MESSAGE = '$metadata.message';
 const SIGNALS = new Map([
 	['cron: billing usage report could not be prepared', 'preparationFailures'],
@@ -83,7 +85,7 @@ export async function meterRolloutReport({ account, token, worker, start, end },
 		throw new Error('Workers Observability did not return valid metering counts');
 
 	const counts = Object.fromEntries(Array.from(SIGNALS.values(), (key) => [key, 0]));
-	let estimated = abrLevel > 1;
+	let estimated = abrLevel > 1 ? true : null;
 	for (const row of calculation.aggregates) {
 		const group = row?.groups?.[0];
 		const key = SIGNALS.get(group?.value);
@@ -99,6 +101,7 @@ export async function meterRolloutReport({ account, token, worker, start, end },
 		)
 			throw new Error('Workers Observability returned an invalid metering count');
 
+		// Workers Observability already weights the calculation by sample interval.
 		counts[key] = row.value;
 		estimated ||= row.sampleInterval > 1;
 	}
@@ -107,11 +110,11 @@ export async function meterRolloutReport({ account, token, worker, start, end },
 		start,
 		end,
 		counts,
-		estimated: calculation.aggregates.length ? estimated : null
+		estimated
 	};
 }
 
-if (import.meta.main) {
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
 	const [worker, start, end, ...extra] = process.argv.slice(2);
 	if (!end || extra.length) {
 		console.error(

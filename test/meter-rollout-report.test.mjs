@@ -96,6 +96,9 @@ test('marks empty results separately and reports query-time sampling independent
 	const empty = await meterRolloutReport(options, async () => result([]));
 	assert.equal(empty.estimated, null);
 	assert.deepEqual(Object.values(empty.counts), [0, 0, 0, 0, 0]);
+	const emptySampled = await meterRolloutReport(options, async () => result([], 4));
+	assert.equal(emptySampled.estimated, true);
+	assert.deepEqual(emptySampled.counts, empty.counts);
 	const sampled = await meterRolloutReport(options, async () => result([row(delivery, 4)], 4));
 	assert.equal(sampled.estimated, true);
 });
