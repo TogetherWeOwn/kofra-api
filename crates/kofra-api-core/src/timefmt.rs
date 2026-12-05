@@ -8,15 +8,19 @@ pub const DAY_MS: u64 = 86_400_000;
 
 /// `ms` as an RFC 3339 UTC timestamp to the second.
 pub fn format(ms: u64) -> String {
+    const MAX_RFC3339: &str = "9999-12-31T23:59:59Z";
     let secs = i64::try_from(ms / 1000).unwrap_or(i64::MAX);
     let Ok(timestamp) = OffsetDateTime::from_unix_timestamp(secs) else {
-        return "9999-12-31T23:59:59Z".to_owned();
+        return MAX_RFC3339.to_owned();
     };
     let (year, month, day) = timestamp.to_calendar_date();
+    if year > 9999 {
+        return MAX_RFC3339.to_owned();
+    }
     let (hour, minute, second) = timestamp.to_hms();
 
-    // The enabled time range ends in 9999. Write the fixed-width UTC form
-    // directly so a listing does not run the general formatter for every row.
+    // Write the fixed-width UTC form directly so a listing does not run the
+    // general formatter for every row.
     let mut bytes = *b"0000-00-00T00:00:00Z";
     write_two_digits(&mut bytes[..2], (year / 100) as u8);
     write_two_digits(&mut bytes[2..4], (year % 100) as u8);
