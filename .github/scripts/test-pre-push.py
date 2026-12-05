@@ -87,6 +87,22 @@ def test_push():
         run("git", "restore", "README.md", cwd=linked)
         assert "pre-push: passed" in run(*push, cwd=linked)
 
+        # Main moved on in the same file since the branch's base: the branch's
+        # own checks cannot see the combined code, so the push must rebase.
+        run("git", "checkout", "-q", "-b", "elsewhere", base, cwd=clone)
+        (clone / "README.md").write_text("main changed this file too\n")
+        run("git", "add", "README.md", cwd=clone)
+        run("git", "commit", "-qm", "main", cwd=clone)
+        moved = run("git", "rev-parse", "HEAD", cwd=clone).strip()
+        run("git", "checkout", "-q", "main", cwd=clone)
+        run("git", "update-ref", "refs/remotes/origin/main", moved, cwd=clone)
+        pushed = run("git", "rev-parse", "HEAD", cwd=linked).strip()
+        (linked / "README.md").write_text("branch changed it again\n")
+        run("git", "commit", "-qam", "again", cwd=linked)
+        assert "origin/main changed README.md" in run(*push, cwd=linked, succeeds=False)
+        run("git", "reset", "-q", "--hard", pushed, cwd=linked)
+        run("git", "update-ref", "refs/remotes/origin/main", base, cwd=clone)
+
         # An invalid workflow must preserve an existing remote ref. Stub
         # actionlint so this assertion can run without downloaded binaries.
         previous = run("git", "rev-parse", "candidate", cwd=remote).strip()
@@ -142,9 +158,13 @@ def test_node_routing():
         "tools/observability/api-latency-report.mjs": {"api-latency-report"},
         "test/billing.test.mjs": {"billing"},
         "test/fixtures/cost-telemetry/cloudflare-day.json": {"cost-telemetry"},
-        ".github/workflows/ci.yml": {"ci-routing"},
-        ".github/workflows/gitleaks.yml": {"ci-routing"},
-        ".github/workflows/release.yml": {"release", "release-promotion", "request-log"},
+        ".github/workflows/ci.yml": {"ci-routing", "go-pins"},
+        ".github/workflows/gitleaks.yml": {"ci-routing", "go-pins"},
+        ".github/workflows/release.yml": {
+            "release", "release-promotion", "request-log", "go-pins",
+        },
+        "sdk/go/go.mod": {"go-pins"},
+        "tools/ci/go-pins.mjs": {"go-pins"},
         "workers/kofra-api/entry.mjs": {"credential-epoch", "request-log"},
         "workers/kofra-api/src/billing/usage.rs": {"billing", "release", "meter-rollout-report"},
         "workers/kofra-api/src/cost_samples/insert.sql": {"cost-telemetry"},

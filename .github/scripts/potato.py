@@ -162,6 +162,10 @@ def rust_checks(changed):
 
 
 NODE_TEST_AREAS = {
+    # Every setup-go step pins the go.mod release exactly (tools/ci/go-pins.mjs).
+    ".github/workflows/": ("go-pins",),
+    ".github/actions/": ("go-pins",),
+    "sdk/go/go.mod": ("go-pins",),
     ".github/workflows/ci.yml": ("ci-routing",),
     ".github/workflows/gitleaks.yml": ("ci-routing",),
     ".github/workflows/release.yml": ("release", "release-promotion", "request-log"),
@@ -220,9 +224,38 @@ def check_project(changed, head):
                 if path.endswith(".test.mjs") and Path(path).name.removesuffix(".test.mjs") in tests]
     if matching:
         pnpm("exec", "node", "--test", *matching)
+    if contract or any(path.startswith(("sdk/", "tools/sdk/")) for path in changed):
+        check_sdk_drift()
     if sdk:
         pnpm("--filter", "@kofra/sdk", "--fail-if-no-match", "run", "check")
         pnpm("--filter", "@kofra/sdk", "--fail-if-no-match", "test")
+
+
+def check_sdk_drift():
+    # The sdk CI job regenerates the SDKs and the CLI table and fails on any
+    # difference. The tree is clean here, so any change is drift.
+    pnpm("exec", "node", "tools/sdk/generate.mjs")
+    drift = git("status", "--porcelain", "--untracked-files=normal").decode().strip()
+    if drift:
+        raise ValueError("SDK generation changed these files; review and commit them:\n" + drift)
+
+
+def area(path):
+    # A crate, worker, SDK or tool directory, or else the file itself.
+    parts = Path(path).parts
+    return "/".join(parts[:2]) if len(parts) > 2 else path
+
+
+def check_base(base, changed):
+    # Two PRs that each pass on their own base can break main together when
+    # both touch the same code (#147 and #152 left an import unused). When
+    # main has moved on in the same area, check against main instead.
+    main_changed = paths("diff", "--no-renames", "--name-only", "-z", base,
+                         "refs/remotes/origin/main")
+    overlap = sorted({area(path) for path in changed} & {area(path) for path in main_changed})
+    if overlap:
+        raise ValueError("origin/main changed " + ", ".join(overlap) + " since this branch's "
+                         "base. Rebase onto origin/main so checks run on the combined code.")
 
 
 def check_size(revision):
@@ -239,7 +272,20 @@ def check_size(revision):
             raise ValueError(f"Git blob {oid.decode()} exceeds GitHub's 100 MiB limit")
 
 
+def prereview():
+    # Run by t3-prereview-check before a review is requested: the pushed head
+    # must still build together with the current main.
+    check("git", "fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main")
+    head = git("rev-parse", "HEAD").decode().strip()
+    base = git("merge-base", "refs/remotes/origin/main", head).decode().strip()
+    check_base(base, set(paths("diff", "--no-renames", "--name-only", "-z", base, head)))
+    check("node", "tools/ci/go-pins.mjs")
+    print(f"pre-review: passed at {head[:12]}", flush=True)
+
+
 def main():
+    if sys.argv[1:] == ["--prereview"]:
+        return prereview()
     remote, url = sys.argv[1:]
     updates = [line.split() for line in sys.stdin if line.strip()]
     tips = {local for _, local, _, _ in updates if local.strip("0")}
@@ -280,6 +326,7 @@ def main():
     for revision in sorted(revisions):
         check_size(revision)
         scan_commits(base, revision)
+    check_base(base, changed)
     check_workflows(changed, head)
     check_hook(changed)
     check_project(changed, head)

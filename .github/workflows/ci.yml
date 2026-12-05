@@ -320,9 +320,11 @@ jobs:
           package-manager-cache: false
       - *pnpm-store
       - *pnpm-restore
+      # An exact release, equal to the go directive in sdk/go/go.mod (checked by
+      # tools/ci/go-pins.mjs): a runner that ignores go-version-file gets ''.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: sdk/go/go.mod
+          go-version: '1.26.11'
           cache: false
       - name: Find Go cache directories
         id: go-cache
