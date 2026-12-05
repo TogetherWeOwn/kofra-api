@@ -603,12 +603,11 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
     // billing it, so the retry is dated now and billed on the subscription's
     // next invoice. If the earlier attempt did arrive, Stripe refuses the
     // repeated identifier until the 23-hour cut-off.
-    let event_at = row.i64("event_at")?;
-    let delivery_at = if dated_end.is_some_and(|end| time >= end) {
-        time
-    } else {
-        event_at
-    };
+    let mut event_at = row.i64("event_at")?;
+    let original_at = event_at;
+    if dated_end.is_some_and(|end| time >= end) {
+        event_at = time;
+    }
     let customer = row.text("customer_id")?;
     // Stripe can close a period before a webhook updates D1. Confirm the
     // timestamp against the actual metered item before sending or re-dating.
@@ -619,18 +618,18 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
         &row.text("meter_id")?,
     )
     .await?;
-    if !window.contains(&delivery_at) {
+    if !window.contains(&event_at) {
         return Err(Fault::Unavailable);
     }
-    if event_at != delivery_at {
+    if event_at != original_at {
         db::run(
             db,
             "UPDATE billing_meter_reports SET event_at = ?2 WHERE identifier = ?1",
-            vec![(&identifier).into(), delivery_at.into()],
+            vec![(&identifier).into(), event_at.into()],
         )
         .await?;
     }
-    let timestamp = delivery_at.to_string();
+    let timestamp = event_at.to_string();
     let quantity = row.i64("quantity")?.to_string();
     let event = row.text("event_name")?;
     let key = format!("{identifier}-{timestamp}");
