@@ -1,4 +1,5 @@
 import { env } from 'node:process';
+import { pathToFileURL } from 'node:url';
 
 const DAY_MS = 86_400_000;
 const UTC_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
@@ -135,7 +136,7 @@ export async function apiLatencyReport(
 	};
 }
 
-if (import.meta.main) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	const [worker, start, end, operation, ...extra] = process.argv.slice(2);
 	if (!end || extra.length) {
 		console.error(

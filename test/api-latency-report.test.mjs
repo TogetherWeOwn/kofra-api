@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { apiLatencyReport } from '../tools/observability/api-latency-report.mjs';
 
 const options = {
@@ -131,4 +133,13 @@ test('provider and network errors omit response contents and request credentials
 		}),
 		{ message: 'Could not reach Workers Observability' }
 	);
+});
+
+test('direct CLI invocation with missing arguments prints usage and fails', () => {
+	const script = fileURLToPath(
+		new URL('../tools/observability/api-latency-report.mjs', import.meta.url)
+	);
+	const result = spawnSync(process.execPath, [script], { encoding: 'utf8' });
+	assert.equal(result.status, 1);
+	assert.match(result.stderr, /^Usage: node tools\/observability\/api-latency-report\.mjs /);
 });
