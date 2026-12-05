@@ -88,7 +88,10 @@ test('the usage smoke refuses to send credentials to an invalid origin', async (
 	);
 });
 
-test('one session reads each configured page and then signs out', async () => {
+test('one session reports timings for each verified page and then signs out', async (t) => {
+	const times = [1, 21, 22, 53, 61, 62, 94, 103, 105, 138, 150];
+	t.mock.method(performance, 'now', () => times.shift());
+	const log = t.mock.method(console, 'log', () => {});
 	const { fetch, paths } = fixture(200, '<p>Stored now</p>', 303, {
 		'/': '<p>Stored</p>',
 		'/buckets': '<h2>All buckets</h2>'
@@ -100,6 +103,15 @@ test('one session reads each configured page and then signs out', async () => {
 		]),
 		['/usage', '/', '/buckets']
 	);
+	assert.deepEqual(
+		log.mock.calls.map(({ arguments: args }) => args),
+		[
+			['Console smoke sign-in headers_ms=20'],
+			['Console smoke page=/usage headers_ms=31 body_complete_ms=39'],
+			['Console smoke page=/ headers_ms=32 body_complete_ms=41'],
+			['Console smoke page=/buckets headers_ms=33 body_complete_ms=45']
+		]
+	);
 	assert.deepEqual(paths, [
 		'POST /sign-in',
 		'GET /usage',
@@ -110,7 +122,8 @@ test('one session reads each configured page and then signs out', async () => {
 	]);
 });
 
-test('an additional page must render its marker and a failed check still signs out', async () => {
+test('a failed page omits its timing and the smoke still signs out', async (t) => {
+	const log = t.mock.method(console, 'log', () => {});
 	const { fetch, paths } = fixture(200, '<p>Stored now</p>', 303, {
 		'/buckets': '<h1>Sign in</h1>'
 	});
@@ -118,6 +131,8 @@ test('an additional page must render its marker and a failed check still signs o
 		checkSignedInUsage(settings, fetch, [{ path: '/buckets', marker: '>All buckets<' }]),
 		/Signed-in \/buckets did not render the expected page content/
 	);
+	assert.equal(log.mock.calls.length, 2);
+	assert.match(log.mock.calls[1].arguments[0], /^Console smoke page=\/usage /);
 	assert.deepEqual(paths.slice(-2), ['GET /sign-out', 'POST /sign-out']);
 });
 
