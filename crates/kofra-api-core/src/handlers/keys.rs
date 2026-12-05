@@ -9,11 +9,11 @@
 use kofra_api_types as t;
 use serde_json::Value;
 
-use super::{Input, open_cursor, page, param, plan, to_json};
+use super::{Input, open_cursor, page_with, param, plan, to_json};
 use crate::{
     auth::Principal,
     confirm,
-    pipeline::{Ctx, Reply},
+    pipeline::{AccessKeyListBody, Ctx, Reply, ReplyBody},
     ports::{Ports, Reach, Storage},
     problem::{FieldError, Problem},
 };
@@ -86,16 +86,25 @@ pub(super) async fn list<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Proble
             .storage()
             .keys(ctx.tenant_id()?, after.as_deref(), limit)
             .await?;
-        for item in got.items.iter().filter(|x| key_allowed(&ctx.principal, x)) {
-            data.push(to_json(item)?);
-        }
+        data.extend(
+            got.items
+                .into_iter()
+                .filter(|key| key_allowed(&ctx.principal, key)),
+        );
         next = got.next;
         if !data.is_empty() || next.is_none() {
             break;
         }
         after.clone_from(&next);
     }
-    page(ctx, "", data, next)
+    page_with(ctx, "", next, |next_cursor| Reply {
+        status: 200,
+        body: Some(ReplyBody::AccessKeyList(AccessKeyListBody {
+            data,
+            next_cursor: next_cursor.map(str::to_owned),
+        })),
+        ..Reply::default()
+    })
 }
 
 pub(super) async fn create<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {
