@@ -232,8 +232,11 @@ The daily refresh can email the owner when the month-to-date cost estimate excee
 revenue by more than `SPEND_ALERT_USD`, which defaults to $25. Configure
 `SPEND_ALERT_OWNER_EMAIL` and supply a reconciled USD revenue snapshot through
 `SPEND_COLLECTED_REVENUE_MTD`. The snapshot includes `month`, the exclusive UTC date `until` and
-integer `collectedCents`. The check compares revenue with `listUsd.infrastructure` for the
-same date range. Incomplete cost or revenue data skips the alert. This check runs
+integer `collectedCents`. The check compares revenue with
+`listUsd.infrastructureWithStorageBackend` for the same date range. When the recurring
+storage backend fee is unknown, `listUsd.infrastructure` can still trigger an
+alert as a lower bound on spend. Missing infrastructure coverage or a missing
+matching revenue snapshot skips the alert. This check runs
 from the telemetry schedule and does not change sign-up, storage or billing
 admission.
 
