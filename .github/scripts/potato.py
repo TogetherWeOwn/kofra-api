@@ -279,6 +279,9 @@ def prereview():
     head = git("rev-parse", "HEAD").decode().strip()
     base = git("merge-base", "refs/remotes/origin/main", head).decode().strip()
     check_base(base, set(paths("diff", "--no-renames", "--name-only", "-z", base, head)))
+    if not Path("node_modules/yaml").is_dir():
+        # A worktree cleanup can remove node_modules; restore it from the lockfile.
+        pnpm("install", "--offline", "--frozen-lockfile", "--ignore-scripts")
     check("node", "tools/ci/go-pins.mjs")
     print(f"pre-review: passed at {head[:12]}", flush=True)
 
