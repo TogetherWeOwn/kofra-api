@@ -193,15 +193,14 @@ fn pages_of_two_walk_the_whole_level_once_and_link_repeats_the_filters() {
             }
             Some(c) => {
                 let link = link.expect("Link header with a next cursor");
-                assert!(
-                    link.starts_with(&format!("</v1/buckets/backups/objects?cursor={c}&")),
-                    "{link}"
+                assert_eq!(
+                    link,
+                    format!(
+                        "</v1/buckets/backups/objects?cursor={c}&prefix=2026%2F11%2F&delimiter=%2F&limit=2>; rel=\"next\""
+                    )
                 );
-                assert!(link.ends_with(">; rel=\"next\""), "{link}");
-                assert!(link.contains("prefix=2026%2F11%2F"), "{link}");
-                assert!(link.contains("delimiter=%2F"), "{link}");
-                assert!(link.contains("limit=2"), "{link}");
-                query = format!("prefix=2026/11/&delimiter=/&limit=2&cursor={c}");
+                let (url, _) = link.split_once('>').unwrap();
+                query = url.split_once('?').unwrap().1.to_owned();
             }
         }
     }
