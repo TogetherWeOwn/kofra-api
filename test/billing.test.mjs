@@ -584,6 +584,43 @@ test('a cycle reset never bills a day twice, whatever order its webhook arrives 
 	assert.equal(schedule.run('ws_one', reset, -1).changes, 0);
 });
 
+test('meter retries preserve the timestamp used by the acknowledged attempt', () => {
+	const db = database();
+	db.exec(`
+		INSERT INTO billing_usage_periods
+		  (workspace_id, start_at, end_at, customer_id, subscription_id, plan, plan_snapshot, download_meter_id)
+		VALUES ('ws_one', 100, 200, 'cus_fixture', 'sub_fixture', 'payg', '{}', 'mtr_fixture');
+		INSERT INTO billing_meter_reports
+		VALUES ('kofra-download', 'ws_one', 100, 'download', 'e', 1, 150, 'cus_fixture'),
+		       ('kofra-storage', 'ws_one', 100, 'storage', 'e', 1, 151, 'cus_fixture');
+		INSERT INTO billing_meter_delivery
+		VALUES ('kofra-download', 155, 201, NULL),
+		       ('kofra-storage', 155, 201, NULL);
+	`);
+	const redate = db.prepare(reporterQuery('"UPDATE billing_meter_reports SET event_at = ?2'));
+	const accept = db.prepare(reporterQuery('"UPDATE billing_meter_delivery SET accepted_at = ?2'));
+	const read = db.prepare(
+		`SELECT event_at, accepted_at FROM billing_meter_reports
+		 JOIN billing_meter_delivery USING (identifier) WHERE identifier = ?`
+	);
+
+	assert.equal(redate.run('kofra-download', 202, 150).changes, 1);
+	assert.equal(redate.run('kofra-download', 203, 150).changes, 0, 'stale rollover loses');
+	assert.equal(
+		accept.run('kofra-download', 204, 150).changes,
+		0,
+		'stale response stays unconfirmed'
+	);
+	assert.deepEqual({ ...read.get('kofra-download') }, { event_at: 202, accepted_at: null });
+	assert.equal(accept.run('kofra-download', 205, 202).changes, 1);
+	assert.equal(accept.run('kofra-download', 206, 202).changes, 0, 'keep the first acknowledgment');
+	assert.deepEqual({ ...read.get('kofra-download') }, { event_at: 202, accepted_at: 205 });
+
+	assert.equal(accept.run('kofra-storage', 199, 151).changes, 1);
+	assert.equal(redate.run('kofra-storage', 202, 151).changes, 0, 'acknowledgment wins first');
+	assert.deepEqual({ ...read.get('kofra-storage') }, { event_at: 151, accepted_at: 199 });
+});
+
 test('a retired window cannot be retried or reported by a stale cron run', () => {
 	const db = database();
 	const due = db.prepare(reporterQuery('"SELECT w.tenant_id, p.*'));

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use time::{Date, OffsetDateTime, Time, macros::format_description};
 use worker::Env;
 
-use super::{BillingResult, Fault, Plan, db, now, policy::Policy, stripe, stripe_config};
+use super::{BillingResult, Fault, Plan, db, now, policy::Policy, stripe, stripe_config, webhook};
 use crate::StoragePlane;
 
 const DAY: i64 = 86_400;
@@ -341,7 +341,9 @@ pub(super) async fn report(
         .await?;
     }
     let pending = db::run(db,
-        "SELECT r.*,
+        "SELECT r.*, p.subscription_id,
+           CASE r.meter WHEN 'download' THEN p.download_meter_id
+                        WHEN 'storage' THEN p.storage_meter_id END AS meter_id,
            (SELECT min(at) FROM (
               SELECT end_at AS at FROM (
                 SELECT q.end_at FROM billing_usage_periods AS q
@@ -602,19 +604,40 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
     // next invoice. If the earlier attempt did arrive, Stripe refuses the
     // repeated identifier until the 23-hour cut-off.
     let mut event_at = row.i64("event_at")?;
+    let original_at = event_at;
     if dated_end.is_some_and(|end| time >= end) {
         event_at = time;
-        db::run(
+    }
+    let customer = row.text("customer_id")?;
+    // Stripe can close a period before a webhook updates D1. Confirm the
+    // timestamp against the actual metered item before sending or re-dating.
+    let window = webhook::meter_window(
+        stripe,
+        &row.text("subscription_id")?,
+        &customer,
+        &row.text("meter_id")?,
+    )
+    .await?;
+    if !window.contains(&event_at) {
+        return Err(Fault::Unavailable);
+    }
+    if event_at != original_at {
+        // A concurrent run can re-date or acknowledge the report while the
+        // Stripe lookup is in flight. Its persisted timestamp wins.
+        let updated = db::run(
             db,
-            "UPDATE billing_meter_reports SET event_at = ?2 WHERE identifier = ?1",
-            vec![(&identifier).into(), event_at.into()],
+            "UPDATE billing_meter_reports SET event_at = ?2 WHERE identifier = ?1 AND event_at = ?3
+             AND EXISTS (SELECT 1 FROM billing_meter_delivery WHERE identifier = ?1 AND accepted_at IS NULL)",
+            vec![(&identifier).into(), event_at.into(), original_at.into()],
         )
         .await?;
+        if updated.changes != 1 {
+            return Ok(());
+        }
     }
     let timestamp = event_at.to_string();
     let quantity = row.i64("quantity")?.to_string();
     let event = row.text("event_name")?;
-    let customer = row.text("customer_id")?;
     let key = format!("{identifier}-{timestamp}");
     let fields = [
         ("identifier", identifier.as_str()),
@@ -623,6 +646,10 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
         ("payload[stripe_customer_id]", &customer),
         ("payload[value]", &quantity),
     ];
+    let send_at = now();
+    if !window.contains(&send_at) || window.end - send_at <= CLOSE_HOLD_SECS {
+        return Ok(());
+    }
     // Abandon the request well inside the hold before the period closes, so
     // Stripe either receives it while the period is open or not at all.
     let send = stripe.post::<serde_json::Value>("/billing/meter_events", &fields, Some(&key));
@@ -634,8 +661,14 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
     if answer["identifier"] != identifier || answer["livemode"] != stripe.live {
         return Err(Fault::Unavailable);
     }
-    db::run(db, "UPDATE billing_meter_delivery SET accepted_at = ?2 WHERE identifier = ?1 AND accepted_at IS NULL",
-        vec![identifier.into(), now().into()]).await?;
+    // A reply for an older timestamp cannot confirm the report's new one.
+    db::run(
+        db,
+        "UPDATE billing_meter_delivery SET accepted_at = ?2 WHERE identifier = ?1 AND accepted_at IS NULL
+         AND EXISTS (SELECT 1 FROM billing_meter_reports WHERE identifier = ?1 AND event_at = ?3)",
+        vec![identifier.into(), now().into(), event_at.into()],
+    )
+    .await?;
     Ok(())
 }
 
