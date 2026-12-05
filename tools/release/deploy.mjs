@@ -184,6 +184,18 @@ async function main() {
 
 	const storage = process.env.STORAGE_SERVICE;
 	const telemetrySecrets = {};
+	// Omitted secrets can survive a Wrangler deploy. Overwrite both values
+	// when alerts are unconfigured or telemetry is disabled.
+	const spendAlertSecrets = { SPEND_ALERT_OWNER_EMAIL: 'off', SPEND_COLLECTED_REVENUE_MTD: 'off' };
+	const spendAlertRecipient = process.env.SPEND_ALERT_OWNER_EMAIL;
+	const spendAlertRevenue = process.env.SPEND_COLLECTED_REVENUE_MTD;
+	let spendAlertLimit;
+	if (telemetryEnabled && !schemaOnly && (spendAlertRecipient || spendAlertRevenue)) {
+		spendAlertSecrets.SPEND_ALERT_OWNER_EMAIL = setting('SPEND_ALERT_OWNER_EMAIL', mailAddress);
+		if (!spendAlertRevenue) throw new ReleaseError('Missing setting SPEND_COLLECTED_REVENUE_MTD');
+		spendAlertSecrets.SPEND_COLLECTED_REVENUE_MTD = spendAlertRevenue;
+		spendAlertLimit = setting('SPEND_ALERT_USD', /^(?:\d{1,7}(?:\.\d{1,2})?)?$/);
+	}
 	if (telemetryEnabled) {
 		try {
 			const rawScope = process.env.COST_TELEMETRY_SCOPE;
@@ -262,6 +274,7 @@ async function main() {
 			STORAGE_PLANE: services.length ? 'mgmt' : 'stub',
 			SELF_SERVE_ENABLED: selfServe ? 'true' : 'false',
 			...(telemetryEnabled && { COST_TELEMETRY_ENABLED: 'true' }),
+			...(spendAlertLimit && { SPEND_ALERT_USD: spendAlertLimit }),
 			...billing.api
 		},
 		observability: observabilityEnabled
@@ -588,6 +601,7 @@ async function main() {
 		...billing.secrets,
 		...seller,
 		...telemetrySecrets,
+		...spendAlertSecrets,
 		...(smokeWorkspace && { CONSOLE_SMOKE_WORKSPACE: smokeWorkspace }),
 		// Always written: Wrangler keeps an existing secret that a deploy omits,
 		// so an unset hash must overwrite the old one to turn the interface off.

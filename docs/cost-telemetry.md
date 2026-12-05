@@ -237,6 +237,13 @@ same date range. Incomplete cost or revenue data skips the alert. This check run
 from the telemetry schedule and does not change sign-up, storage or billing
 admission.
 
+Set the recipient and revenue snapshot as secrets in the protected GitHub
+release environment. A release with telemetry enabled passes both secrets to
+the API Worker. Set the optional threshold as the environment variable
+`SPEND_ALERT_USD`. To turn the alert off, remove both secrets and run the
+protected release again. That release clears the previous alert settings on
+the Worker.
+
 ## Enable through a reviewed release
 
 1. Supply a dedicated account-scoped Analytics Read token as the target

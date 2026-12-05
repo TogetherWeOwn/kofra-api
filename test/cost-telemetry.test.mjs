@@ -256,6 +256,16 @@ test('retries missing days without duplicating totals or erasing previous snapsh
 	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 39);
 });
 
+test('the deployed spend-alert off setting skips the report during the daily refresh', async (t) => {
+	const { sql, env } = setup(t);
+	const batch = t.mock.method(env.DB, 'batch');
+	env.SPEND_ALERT_OWNER_EMAIL = 'off';
+	env.SPEND_COLLECTED_REVENUE_MTD = 'off';
+	await collect(now, env, cloudflare(env));
+	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 39);
+	assert.equal(batch.mock.callCount(), 1);
+});
+
 test('keeps declared lengths separate and retries days without streamed observations', async (t) => {
 	const { env } = setup(t);
 	let clock = now;
