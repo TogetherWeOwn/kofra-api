@@ -115,7 +115,7 @@ errors:
     retryable: false
     meaning: The path does not name an operation of this API version.
     hint: Check the path against the [API reference](https://kofra.app/docs/api).
-    detail_example: 'There is no operation at this path.'
+    detail_example: 'No such endpoint. Remove the trailing slash.'
   - code: bucket_not_found
     status: 404
     title: Bucket not found
@@ -145,7 +145,7 @@ errors:
     retryable: false
     meaning: The path exists, but not with this HTTP method. The `Allow` header lists the methods it accepts.
     hint: Use one of the methods in the `Allow` header.
-    detail_example: 'PUT is not allowed on /v1/buckets.'
+    detail_example: 'PUT is not allowed on this path. Use GET or POST.'
   - code: payload_too_large
     status: 413
     title: Request body is too large
