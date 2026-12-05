@@ -8,6 +8,7 @@ from attrs import field as _attrs_field
 
 from ..types import UNSET, Unset
 
+from ..types import UNSET, Unset
 
 
 
@@ -25,10 +26,13 @@ class OpenUploads:
         Attributes:
             count (int):
             limit (int):
+            measured (bool | Unset): If false, `count` and `limit` are placeholders. An omitted flag means measurement
+                availability is unknown.
      """
 
     count: int
     limit: int
+    measured: bool | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
 
@@ -40,6 +44,8 @@ class OpenUploads:
 
         limit = self.limit
 
+        measured = self.measured
+
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
@@ -47,6 +53,8 @@ class OpenUploads:
             "count": count,
             "limit": limit,
         })
+        if measured is not UNSET:
+            field_dict["measured"] = measured
 
         return field_dict
 
@@ -59,9 +67,12 @@ class OpenUploads:
 
         limit = d.pop("limit")
 
+        measured = d.pop("measured", UNSET)
+
         open_uploads = cls(
             count=count,
             limit=limit,
+            measured=measured,
         )
 
 

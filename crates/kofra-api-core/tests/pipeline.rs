@@ -50,6 +50,24 @@ fn upstream_failures_never_leak_and_busy_answers_say_when() {
 }
 
 #[test]
+fn usage_reports_remaining_storage_and_floors_it_at_zero() {
+    let h = setup();
+    let owner = h.owner();
+    let usage = || {
+        let response = h.call("GET", "/v1/usage", &owner, None);
+        assert_eq!(response.status, 200);
+        serde_json::from_slice::<Value>(&response.body).unwrap()
+    };
+
+    assert_eq!(usage()["storage_remaining_bytes"], 777_389_080_576_i64);
+    h.api
+        .ports
+        .storage
+        .add_bucket("t_a", "archive", 800_000_000_000, 1);
+    assert_eq!(usage()["storage_remaining_bytes"], 0);
+}
+
+#[test]
 fn rate_limits_answer_429_with_retry_after_and_headers_on_every_answer() {
     let h = setup();
     let owner = h.owner();

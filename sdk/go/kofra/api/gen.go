@@ -764,7 +764,10 @@ type DeletionStatus string
 // Downloads Downloads in the current billing period.
 type Downloads struct {
 	AllowanceBytes *int64 `json:"allowance_bytes"`
-	OverBytes      int64  `json:"over_bytes"`
+
+	// Measured If false, `period_start`, `used_bytes`, and `over_bytes` are placeholders. An omitted flag means measurement availability is unknown.
+	Measured  *bool `json:"measured,omitempty"`
+	OverBytes int64 `json:"over_bytes"`
 
 	// PeriodStart RFC 3339 timestamp in UTC.
 	PeriodStart Timestamp `json:"period_start"`
@@ -863,6 +866,9 @@ type ObjectSummary struct {
 type OpenUploads struct {
 	Count int64 `json:"count"`
 	Limit int64 `json:"limit"`
+
+	// Measured If false, `count` and `limit` are placeholders. An omitted flag means measurement availability is unknown.
+	Measured *bool `json:"measured,omitempty"`
 }
 
 // OperationId An operation of this API, for example `buckets.create`.
@@ -1020,7 +1026,10 @@ type TokenScopes = []Scope
 
 // Upload24h Uploads in the current 24-hour window.
 type Upload24h struct {
-	LimitBytes     *int64 `json:"limit_bytes"`
+	LimitBytes *int64 `json:"limit_bytes"`
+
+	// Measured If false, `used_bytes` and `resets_at` are placeholders. An omitted flag means measurement availability is unknown.
+	Measured       *bool  `json:"measured,omitempty"`
 	RemainingBytes *int64 `json:"remaining_bytes"`
 
 	// ResetsAt RFC 3339 timestamp in UTC.
@@ -1041,7 +1050,10 @@ type Usage struct {
 	OpenUploads       OpenUploads `json:"open_uploads"`
 	OverLimit         *OverLimit  `json:"over_limit"`
 	StorageLimitBytes *int64      `json:"storage_limit_bytes"`
-	StoredBytes       int64       `json:"stored_bytes"`
+
+	// StorageRemainingBytes Storage allocation minus stored bytes, floored at zero. Omitted when the allocation is unknown or absent. Other upload limits and write restrictions may still apply.
+	StorageRemainingBytes *int64 `json:"storage_remaining_bytes,omitempty"`
+	StoredBytes           int64  `json:"stored_bytes"`
 
 	// Upload24h Uploads in the current 24-hour window.
 	Upload24h Upload24h `json:"upload_24h"`
@@ -1754,7 +1766,9 @@ type ClientInterface interface {
 
 	// UsageGet Get current usage
 	//
-	// Current stored bytes, upload and download totals, and how close they are to the account's limits.
+	// Current stored bytes, remaining storage allocation when known, and upload and download totals.
+	// The `measured` flag in `upload_24h`, `downloads`, and `open_uploads` indicates whether that counter's values are available.
+	// For per-day totals, use `GET /v1/usage/days`.
 	//
 	// Scopes: `usage:read`.
 	//
@@ -2430,7 +2444,9 @@ func (c *Client) TokensRoll(ctx context.Context, tokenId TokenIdPath, params *To
 
 // UsageGet Get current usage
 //
-// Current stored bytes, upload and download totals, and how close they are to the account's limits.
+// Current stored bytes, remaining storage allocation when known, and upload and download totals.
+// The `measured` flag in `upload_24h`, `downloads`, and `open_uploads` indicates whether that counter's values are available.
+// For per-day totals, use `GET /v1/usage/days`.
 //
 // Scopes: `usage:read`.
 //
@@ -4404,7 +4420,9 @@ type ClientWithResponsesInterface interface {
 
 	// UsageGetWithResponse Get current usage
 	//
-	// Current stored bytes, upload and download totals, and how close they are to the account's limits.
+	// Current stored bytes, remaining storage allocation when known, and upload and download totals.
+	// The `measured` flag in `upload_24h`, `downloads`, and `open_uploads` indicates whether that counter's values are available.
+	// For per-day totals, use `GET /v1/usage/days`.
 	//
 	// Scopes: `usage:read`.
 	//
@@ -9373,7 +9391,9 @@ func (c *ClientWithResponses) TokensRollWithResponse(ctx context.Context, tokenI
 
 // UsageGetWithResponse Get current usage
 //
-// Current stored bytes, upload and download totals, and how close they are to the account's limits.
+// Current stored bytes, remaining storage allocation when known, and upload and download totals.
+// The `measured` flag in `upload_24h`, `downloads`, and `open_uploads` indicates whether that counter's values are available.
+// For per-day totals, use `GET /v1/usage/days`.
 //
 // Scopes: `usage:read`.
 //

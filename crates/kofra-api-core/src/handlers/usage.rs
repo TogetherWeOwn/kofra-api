@@ -12,8 +12,11 @@ use crate::{
 };
 
 pub(super) async fn get<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {
-    let u = ctx.api.ports.storage().usage(ctx.tenant_id()?).await?;
-    Ok(Reply::json(200, to_json(&u)?))
+    let mut usage = ctx.api.ports.storage().usage(ctx.tenant_id()?).await?;
+    usage.storage_remaining_bytes = usage
+        .storage_limit_bytes
+        .map(|limit| limit.saturating_sub(usage.stored_bytes).max(0));
+    Ok(Reply::json(200, to_json(&usage)?))
 }
 
 /// The `after` date of `usage.days`, validated (`YYYY-MM-DD`, a real date).

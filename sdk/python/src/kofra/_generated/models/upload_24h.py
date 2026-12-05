@@ -8,6 +8,7 @@ from attrs import field as _attrs_field
 
 from ..types import UNSET, Unset
 
+from ..types import UNSET, Unset
 from typing import cast
 import datetime
 
@@ -29,12 +30,15 @@ class Upload24H:
             used_bytes (int):
             remaining_bytes (int | None):
             resets_at (datetime.datetime): RFC 3339 timestamp in UTC.
+            measured (bool | Unset): If false, `used_bytes` and `resets_at` are placeholders. An omitted flag means
+                measurement availability is unknown.
      """
 
     limit_bytes: int | None
     used_bytes: int
     remaining_bytes: int | None
     resets_at: datetime.datetime
+    measured: bool | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
 
@@ -52,6 +56,8 @@ class Upload24H:
 
         resets_at = self.resets_at.isoformat()
 
+        measured = self.measured
+
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
@@ -61,6 +67,8 @@ class Upload24H:
             "remaining_bytes": remaining_bytes,
             "resets_at": resets_at,
         })
+        if measured is not UNSET:
+            field_dict["measured"] = measured
 
         return field_dict
 
@@ -92,11 +100,14 @@ class Upload24H:
 
 
 
+        measured = d.pop("measured", UNSET)
+
         upload_24h = cls(
             limit_bytes=limit_bytes,
             used_bytes=used_bytes,
             remaining_bytes=remaining_bytes,
             resets_at=resets_at,
+            measured=measured,
         )
 
 

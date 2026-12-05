@@ -186,8 +186,8 @@ pub fn reach(r: &w::Reach) -> Reach {
     }
 }
 
-/// Usage totals. Unmetered parts report zero, with no limit where the public
-/// type accepts one.
+/// Usage totals. Keep the legacy placeholders for unavailable counters and
+/// mark those sections as unmeasured.
 pub fn usage(u: &w::Usage) -> t::Usage {
     let upload = u.upload_24h.as_ref();
     let upload_limit = upload.and_then(|x| x.limit_bytes);
@@ -201,15 +201,18 @@ pub fn usage(u: &w::Usage) -> t::Usage {
         stored_bytes: int(u.stored_bytes),
         object_count: int(u.object_count),
         storage_limit_bytes: u.storage_limit_bytes.map(int),
+        storage_remaining_bytes: None,
         over_limit: None,
         upload_24h: t::Upload24h {
             limit_bytes: upload_limit.map(int),
+            measured: Some(upload.is_some()),
             remaining_bytes: upload_limit.map(|l| int(l.saturating_sub(upload_used))),
             resets_at: ts(upload.map_or(u.as_of_ms, |x| x.resets_at_ms)),
             used_bytes: int(upload_used),
         },
         downloads: t::Downloads {
             allowance_bytes: allowance.map(int),
+            measured: Some(downloads.is_some()),
             over_bytes: allowance.map_or(0, |a| int(downloaded.saturating_sub(a))),
             period_start: ts(downloads.map_or(u.as_of_ms, |x| x.period_start_ms)),
             used_bytes: int(downloaded),
@@ -217,6 +220,7 @@ pub fn usage(u: &w::Usage) -> t::Usage {
         open_uploads: t::OpenUploads {
             count: open_uploads.map_or(0, |x| int(x.count)),
             limit: open_uploads.map_or(0, |x| int(x.limit)),
+            measured: Some(open_uploads.is_some()),
         },
     }
 }

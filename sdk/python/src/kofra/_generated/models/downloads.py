@@ -8,6 +8,7 @@ from attrs import field as _attrs_field
 
 from ..types import UNSET, Unset
 
+from ..types import UNSET, Unset
 from typing import cast
 import datetime
 
@@ -29,12 +30,15 @@ class Downloads:
             allowance_bytes (int | None):
             used_bytes (int):
             over_bytes (int):
+            measured (bool | Unset): If false, `period_start`, `used_bytes`, and `over_bytes` are placeholders. An omitted
+                flag means measurement availability is unknown.
      """
 
     period_start: datetime.datetime
     allowance_bytes: int | None
     used_bytes: int
     over_bytes: int
+    measured: bool | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
 
@@ -51,6 +55,8 @@ class Downloads:
 
         over_bytes = self.over_bytes
 
+        measured = self.measured
+
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
@@ -60,6 +66,8 @@ class Downloads:
             "used_bytes": used_bytes,
             "over_bytes": over_bytes,
         })
+        if measured is not UNSET:
+            field_dict["measured"] = measured
 
         return field_dict
 
@@ -85,11 +93,14 @@ class Downloads:
 
         over_bytes = d.pop("over_bytes")
 
+        measured = d.pop("measured", UNSET)
+
         downloads = cls(
             period_start=period_start,
             allowance_bytes=allowance_bytes,
             used_bytes=used_bytes,
             over_bytes=over_bytes,
+            measured=measured,
         )
 
 

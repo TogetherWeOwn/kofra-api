@@ -700,7 +700,14 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		assert.equal(usage.status, 200, `usage: ${usage.json?.code}`);
 		assert.equal(usage.json.stored_bytes, 0);
 		assert.equal(usage.json.object_count, 0);
-		assert.deepEqual(usage.json.open_uploads, { count: 0, limit: 0 });
+		assert.equal(usage.json.open_uploads.count, 0);
+		assert.equal(usage.json.open_uploads.limit, 0);
+		if (!EXTERNAL) {
+			assert.equal(usage.json.storage_remaining_bytes, undefined);
+			assert.equal(usage.json.upload_24h.measured, false);
+			assert.equal(usage.json.downloads.measured, false);
+			assert.equal(usage.json.open_uploads.measured, false);
+		}
 		assert.equal(buckets.status, 200, `buckets: ${buckets.json?.code}`);
 		assert.deepEqual(buckets.json.data, []);
 		assert.ok(buckets.headers.get('ratelimit'));
@@ -749,9 +756,11 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 			const usage = await call('GET', '/v1/usage', { token: cs });
 			assert.equal(usage.status, 200, usage.json?.code);
 			assert.equal(usage.json.storage_limit_bytes, 10737418240);
+			assert.equal(usage.json.storage_remaining_bytes, 10737418240 - 4096);
 			assert.equal(usage.json.downloads.used_bytes, 2048);
 			assert.equal(usage.json.downloads.period_start, '2025-11-01T00:00:00Z');
-			assert.deepEqual(usage.json.open_uploads, { count: 0, limit: 0 });
+			assert.equal(usage.json.downloads.measured, true);
+			assert.deepEqual(usage.json.open_uploads, { count: 0, limit: 0, measured: false });
 
 			const days = await call('GET', '/v1/usage/days?after=2025-11-21&limit=10', {
 				token: cs

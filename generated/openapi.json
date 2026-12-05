@@ -6951,7 +6951,7 @@
           "Usage"
         ],
         "summary": "Get current usage",
-        "description": "Current stored bytes, upload and download totals, and how close they are to the account's limits.\n\nScopes: `usage:read`.",
+        "description": "Current stored bytes, remaining storage allocation when known, and upload and download totals.\nThe `measured` flag in `upload_24h`, `downloads`, and `open_uploads` indicates whether that counter's values are available.\nFor per-day totals, use `GET /v1/usage/days`.\n\nScopes: `usage:read`.",
         "x-kofra-scopes": [
           "usage:read"
         ],
@@ -6972,20 +6972,24 @@
                       "stored_bytes": 442381631488,
                       "object_count": 18342,
                       "storage_limit_bytes": 1099511627776,
+                      "storage_remaining_bytes": 657129996288,
                       "over_limit": null,
                       "upload_24h": {
+                        "measured": true,
                         "limit_bytes": 214748364800,
                         "used_bytes": 5368709120,
                         "remaining_bytes": 209379655680,
                         "resets_at": "2026-11-20T00:00:00Z"
                       },
                       "downloads": {
+                        "measured": true,
                         "period_start": "2026-11-01T00:00:00Z",
                         "allowance_bytes": 1099511627776,
                         "used_bytes": 21474836480,
                         "over_bytes": 0
                       },
                       "open_uploads": {
+                        "measured": true,
                         "count": 2,
                         "limit": 1000
                       }
@@ -12914,6 +12918,12 @@
             "minimum": 0,
             "format": "int64"
           },
+          "storage_remaining_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Storage allocation minus stored bytes, floored at zero. Omitted when the allocation is unknown or absent. Other upload limits and write restrictions may still apply.",
+            "format": "int64"
+          },
           "over_limit": {
             "oneOf": [
               {
@@ -12969,6 +12979,10 @@
           "resets_at"
         ],
         "properties": {
+          "measured": {
+            "type": "boolean",
+            "description": "If false, `used_bytes` and `resets_at` are placeholders. An omitted flag means measurement availability is unknown."
+          },
           "limit_bytes": {
             "type": [
               "integer",
@@ -13005,6 +13019,10 @@
           "over_bytes"
         ],
         "properties": {
+          "measured": {
+            "type": "boolean",
+            "description": "If false, `period_start`, `used_bytes`, and `over_bytes` are placeholders. An omitted flag means measurement availability is unknown."
+          },
           "period_start": {
             "$ref": "#/components/schemas/Timestamp"
           },
@@ -13036,6 +13054,10 @@
           "limit"
         ],
         "properties": {
+          "measured": {
+            "type": "boolean",
+            "description": "If false, `count` and `limit` are placeholders. An omitted flag means measurement availability is unknown."
+          },
           "count": {
             "type": "integer",
             "minimum": 0,

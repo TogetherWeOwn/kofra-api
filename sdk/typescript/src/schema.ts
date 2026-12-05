@@ -291,7 +291,9 @@ export interface paths {
         };
         /**
          * Get current usage
-         * @description Current stored bytes, upload and download totals, and how close they are to the account's limits.
+         * @description Current stored bytes, remaining storage allocation when known, and upload and download totals.
+         *     The `measured` flag in `upload_24h`, `downloads`, and `open_uploads` indicates whether that counter's values are available.
+         *     For per-day totals, use `GET /v1/usage/days`.
          *
          *     Scopes: `usage:read`.
          */
@@ -784,6 +786,11 @@ export interface components {
             object_count: number;
             /** Format: int64 */
             storage_limit_bytes: number | null;
+            /**
+             * Format: int64
+             * @description Storage allocation minus stored bytes, floored at zero. Omitted when the allocation is unknown or absent. Other upload limits and write restrictions may still apply.
+             */
+            storage_remaining_bytes?: number;
             over_limit: components["schemas"]["OverLimit"] | null;
             upload_24h: components["schemas"]["Upload24h"];
             downloads: components["schemas"]["Downloads"];
@@ -797,6 +804,8 @@ export interface components {
         };
         /** @description Uploads in the current 24-hour window. */
         Upload24h: {
+            /** @description If false, `used_bytes` and `resets_at` are placeholders. An omitted flag means measurement availability is unknown. */
+            measured?: boolean;
             /** Format: int64 */
             limit_bytes: number | null;
             /** Format: int64 */
@@ -807,6 +816,8 @@ export interface components {
         };
         /** @description Downloads in the current billing period. */
         Downloads: {
+            /** @description If false, `period_start`, `used_bytes`, and `over_bytes` are placeholders. An omitted flag means measurement availability is unknown. */
+            measured?: boolean;
             period_start: components["schemas"]["Timestamp"];
             /** Format: int64 */
             allowance_bytes: number | null;
@@ -817,6 +828,8 @@ export interface components {
         };
         /** @description Multipart uploads started and not yet completed or aborted. */
         OpenUploads: {
+            /** @description If false, `count` and `limit` are placeholders. An omitted flag means measurement availability is unknown. */
+            measured?: boolean;
             /** Format: int64 */
             count: number;
             /** Format: int64 */
