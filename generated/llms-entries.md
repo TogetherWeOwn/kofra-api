@@ -22,7 +22,7 @@
 - [bucket_not_allowed](https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/bucket_not_allowed.md): Token is limited to other buckets
 - [confirmation_required](https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/confirmation_required.md): A person must confirm this in the console
 - [role_forbidden](https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/role_forbidden.md): Your role does not allow this
-- [account_read_only](https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/account_read_only.md): Account is read-only
+- [account_read_only](https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/account_read_only.md): Account cannot add data
 - [account_unavailable](https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/account_unavailable.md): Account is not available
 - [not_found](https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/not_found.md): No such endpoint
 - [bucket_not_found](https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/bucket_not_found.md): Bucket not found

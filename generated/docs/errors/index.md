@@ -17,7 +17,7 @@ Every error is an RFC 9457 `application/problem+json` body with a stable `code`,
 | [`bucket_not_allowed`](bucket_not_allowed.md) | 403 | no | Token is limited to other buckets |
 | [`confirmation_required`](confirmation_required.md) | 403 | no | A person must confirm this in the console |
 | [`role_forbidden`](role_forbidden.md) | 403 | no | Your role does not allow this |
-| [`account_read_only`](account_read_only.md) | 403 | no | Account is read-only |
+| [`account_read_only`](account_read_only.md) | 403 | no | Account cannot add data |
 | [`account_unavailable`](account_unavailable.md) | 403 | no | Account is not available |
 | [`not_found`](not_found.md) | 404 | no | No such endpoint |
 | [`bucket_not_found`](bucket_not_found.md) | 404 | no | Bucket not found |
