@@ -330,6 +330,62 @@ fn lists_refuse_bad_queries_and_follow_cursors() {
 }
 
 #[test]
+fn access_key_pages_preserve_the_filtered_response_and_cursor() {
+    let h = setup();
+    let owner = h.owner();
+    let (reader, _) = h.token(Tok {
+        buckets: Some(&["photos"]),
+        ..Tok::default()
+    });
+    let mut visible = Vec::new();
+    for (bucket, name) in [
+        ("backups", None),
+        ("photos", Some("Café")),
+        ("photos", None),
+    ] {
+        let response = h.call(
+            "POST",
+            "/v1/keys",
+            &owner,
+            Some(json!({ "name": name, "grants": [{ "bucket": bucket, "access": "read" }] })),
+        );
+        assert_eq!(response.status, 201);
+        let created = response.json_body();
+        if bucket == "photos" {
+            visible.push(json!({
+                "id": created["id"],
+                "name": name,
+                "created_at": created["created_at"],
+                "last_used_at": null,
+                "grants": [{ "bucket": "photos", "access": "read" }],
+            }));
+        }
+    }
+
+    let first = h.call("GET", "/v1/keys?limit=1", &reader, None);
+    assert_eq!(first.status, 200);
+    let body = first.json_body();
+    let cursor = body["next_cursor"].as_str().expect("cursor");
+    assert_eq!(
+        body,
+        json!({ "data": [&visible[0]], "next_cursor": cursor })
+    );
+    let path = format!("/v1/keys?cursor={cursor}&limit=1");
+    assert_eq!(
+        first.header("Link"),
+        Some(format!("<{path}>; rel=\"next\"").as_str())
+    );
+
+    let last = h.call("GET", &path, &reader, None);
+    assert_eq!(last.status, 200);
+    assert_eq!(
+        last.json_body(),
+        json!({ "data": [&visible[1]], "next_cursor": null })
+    );
+    assert_eq!(last.header("Link"), None);
+}
+
+#[test]
 fn the_account_state_gates_operations() {
     let h = setup();
     let owner = h.owner();

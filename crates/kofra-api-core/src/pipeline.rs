@@ -141,6 +141,8 @@ pub enum ReplyBody {
     Json(serde_json::Value),
     /// An object list ready for serialization.
     ObjectList(ObjectListBody),
+    /// An access-key list ready for serialization.
+    AccessKeyList(AccessKeyListBody),
 }
 
 /// One object listing page in the public response shape.
@@ -149,6 +151,13 @@ pub struct ObjectListBody {
     pub(crate) data: Vec<kofra_api_types::ObjectSummary>,
     pub(crate) next_cursor: Option<String>,
     pub(crate) prefixes: Vec<String>,
+}
+
+/// One access-key listing page in the public response shape.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AccessKeyListBody {
+    pub(crate) data: Vec<kofra_api_types::AccessKey>,
+    pub(crate) next_cursor: Option<String>,
 }
 
 /// A handler's answer.
@@ -193,6 +202,7 @@ impl Reply {
         let mut r = match &self.body {
             Some(ReplyBody::Json(body)) => Response::json(self.status, body),
             Some(ReplyBody::ObjectList(body)) => Response::json(self.status, body),
+            Some(ReplyBody::AccessKeyList(body)) => Response::json(self.status, body),
             None => Response::empty(self.status),
         };
         for (n, v) in &self.headers {
