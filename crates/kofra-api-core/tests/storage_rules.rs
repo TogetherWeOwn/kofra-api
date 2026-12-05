@@ -686,6 +686,45 @@ fn input_storage_would_refuse_is_refused_as_the_clients_mistake() {
 }
 
 #[test]
+fn presign_lifetime_error_explains_how_to_retry() {
+    let h = setup();
+    let owner = h.owner();
+    let presign = |lifetime: Option<serde_json::Value>| {
+        let mut body = json!({ "bucket": "photos", "key": "sample.txt", "method": "GET" });
+        if let Some(lifetime) = lifetime {
+            body["expires_in_seconds"] = lifetime;
+        }
+        h.call("POST", "/v1/objects/presign", &owner, Some(body))
+    };
+
+    let invalid_fields: Vec<_> = [json!(3600), json!(0), json!(-1), json!(1.5), json!("900")]
+        .into_iter()
+        .map(|lifetime| {
+            let r = presign(Some(lifetime));
+            assert_eq!(r.status, 400);
+            assert_eq!(code(&r), "validation_failed");
+            r.json_body()["errors"][0].clone()
+        })
+        .collect();
+    let expected = json!({
+        "pointer": "/expires_in_seconds",
+        "code": "invalid_value",
+        "detail": "Use a whole number from 1 to 900 seconds, or omit expires_in_seconds to use 900 seconds."
+    });
+    assert_eq!(invalid_fields, vec![expected; 5]);
+
+    for (lifetime, expires_at) in [
+        (Some(json!(1)), "2026-11-19T10:00:01Z"),
+        (Some(json!(900)), "2026-11-19T10:15:00Z"),
+        (None, "2026-11-19T10:15:00Z"),
+    ] {
+        let r = presign(lifetime);
+        assert_eq!(r.status, 200);
+        assert_eq!(r.json_body()["expires_at"], expires_at);
+    }
+}
+
+#[test]
 fn a_workspace_has_at_most_its_bucket_limit() {
     let m = Memory::new(T0);
     m.storage.add_tenant("t_a");
