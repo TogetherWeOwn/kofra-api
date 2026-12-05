@@ -222,6 +222,41 @@ fn a_server_error_releases_the_key_and_a_refusal_keeps_it() {
 }
 
 #[test]
+fn a_taken_bucket_name_explains_how_to_continue() {
+    let h = setup();
+    let owner = h.owner();
+    let create = |key, name| {
+        keyed(
+            &h,
+            "POST",
+            "/v1/buckets",
+            &owner,
+            key,
+            json!({ "name": name }),
+        )
+    };
+    // Let the tenant lookup succeed and refuse the create in storage.
+    let storage = &h.api.ports.storage;
+    storage.fail_skip.set(1);
+    storage
+        .fail_next
+        .set(Some(StorageError::BucketAlreadyExists));
+    let conflict = create("first-bucket", "taken-name");
+    assert_eq!(conflict.status, 409);
+    let problem = conflict.json_body();
+    assert_eq!(problem["code"], "bucket_already_exists");
+    assert_eq!(problem["retryable"], false);
+    assert_eq!(
+        problem["hint"],
+        "Use the existing bucket if it appears in your workspace, or choose a different name and send the new request with a new Idempotency-Key."
+    );
+    let reused = create("first-bucket", "first-upload-7c2d");
+    assert_eq!(reused.status, 422);
+    assert_eq!(reused.json_body()["code"], "idempotency_key_reused");
+    assert_eq!(create("new-bucket", "first-upload-7c2d").status, 201);
+}
+
+#[test]
 fn replays_never_carry_secrets() {
     let h = setup();
     let owner = h.owner();
