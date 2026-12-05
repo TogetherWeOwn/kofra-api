@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "bucket_already_exists",
   "detail": "A bucket named \"photos\" already exists.",
   "hint": "Choose another name, or use the existing bucket.",
-  "docs_url": "https://kofra.app/docs/errors/bucket_already_exists.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/bucket_already_exists.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

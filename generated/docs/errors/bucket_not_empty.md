@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "bucket_not_empty",
   "detail": "Bucket \"photos\" still holds 1,204 objects.",
   "hint": "Delete every object in the bucket with your S3 tool, then delete the bucket again.",
-  "docs_url": "https://kofra.app/docs/errors/bucket_not_empty.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/bucket_not_empty.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

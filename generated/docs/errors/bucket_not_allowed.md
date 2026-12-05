@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "bucket_not_allowed",
   "detail": "The token is limited to other buckets than \"photos\".",
   "hint": "Use a token whose `buckets` list includes this bucket, or a token without a bucket limit; if the token has no bucket limit, ask an Owner for access to the bucket.",
-  "docs_url": "https://kofra.app/docs/errors/bucket_not_allowed.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/bucket_not_allowed.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

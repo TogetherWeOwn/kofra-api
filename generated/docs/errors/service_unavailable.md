@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "service_unavailable",
   "detail": "The service is busy; try again shortly.",
   "hint": "Wait for the number of seconds in `Retry-After`, then send the same request again.",
-  "docs_url": "https://kofra.app/docs/errors/service_unavailable.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/service_unavailable.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": true
 }

@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "deletion_not_requested",
   "detail": "This account has no deletion in progress.",
   "hint": "No action is needed; the account is not being deleted.",
-  "docs_url": "https://kofra.app/docs/errors/deletion_not_requested.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/deletion_not_requested.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

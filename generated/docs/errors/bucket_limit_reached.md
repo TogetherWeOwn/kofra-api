@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "bucket_limit_reached",
   "detail": "The workspace already has 10,000 buckets.",
   "hint": "Delete a bucket you no longer use, then create the new one.",
-  "docs_url": "https://kofra.app/docs/errors/bucket_limit_reached.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/bucket_limit_reached.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

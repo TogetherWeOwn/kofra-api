@@ -8,7 +8,7 @@ Management requests carry small JSON bodies. Object data is never sent to this A
 
 ## What to do
 
-Send a smaller body; upload object data through the S3 endpoint or a presigned URL instead.
+Use a smaller JSON body for management requests or the S3 endpoint with a write-capable S3 key for uploads.
 
 ## Example
 
@@ -25,8 +25,8 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "status": 413,
   "code": "payload_too_large",
   "detail": "The request body is larger than 64 KiB.",
-  "hint": "Send a smaller body; upload object data through the S3 endpoint or a presigned URL instead.",
-  "docs_url": "https://kofra.app/docs/errors/payload_too_large.md",
+  "hint": "Use a smaller JSON body for management requests or the S3 endpoint with a write-capable S3 key for uploads.",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/payload_too_large.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

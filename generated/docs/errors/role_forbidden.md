@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "role_forbidden",
   "detail": "The Viewer role cannot create buckets.",
   "hint": "Ask a workspace Owner or Admin to change your role, or to perform the operation.",
-  "docs_url": "https://kofra.app/docs/errors/role_forbidden.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/role_forbidden.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

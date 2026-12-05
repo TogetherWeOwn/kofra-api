@@ -189,9 +189,10 @@ export interface paths {
          *     token limited to some client addresses cannot create keys
          *     (`ip_not_allowed`): access keys have no address limit yet.
          *
-         *     A key with any `read_write` grant requires confirmation in the
-         *     console (`confirmation_required`). A key whose grants are all
-         *     `read` needs only `keys:write`.
+         *     To upload objects, create a key with `read_write` access in
+         *     [Access keys](https://console.kofra.app/keys). This endpoint returns
+         *     `confirmation_required` if a bearer token requests a `read_write`
+         *     grant. A key whose grants are all `read` can be created with `keys:write`.
          *
          *     Through the MCP tool `keys_create`, the secret is not in the tool
          *     result: the result links to a console page that shows it once.

@@ -110,7 +110,11 @@ test('network errors are retried, then surface', async () => {
 
 test('a non-JSON error body becomes a KofraError', async () => {
 	const { kofra } = scripted([[502, '<html>bad gateway</html>']]);
-	await assert.rejects(kofra.buckets.list(), { code: 'http_502', status: 502 });
+	await assert.rejects(kofra.buckets.list(), {
+		code: 'http_502',
+		status: 502,
+		docsUrl: 'https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/index.md'
+	});
 });
 
 test('a non-https base URL is refused unless loopback or opted in', () => {

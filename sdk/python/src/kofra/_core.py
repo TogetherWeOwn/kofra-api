@@ -54,7 +54,7 @@ class KofraError(Exception):
                 "code": f"http_{status}",
                 "detail": f"The API answered HTTP {status} without a problem body.",
                 "hint": "Retry later; if it persists, contact support with the Kofra-Request-Id header.",
-                "docs_url": "https://kofra.app/docs/errors/index.md",
+                "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/index.md",
                 "request_id": headers.get("kofra-request-id", "") if headers else "",
                 "retryable": status in (429, 503),
             }

@@ -10,6 +10,7 @@ import YAML from 'yaml';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SITE = 'https://kofra.app';
 const API = 'https://api.kofra.app';
+const PUBLISHED_FILES = 'https://github.com/TogetherWeOwn/kofra-api/blob/main/generated';
 const COMMON_ERRORS = [
 	'unauthenticated',
 	'token_expired',
@@ -41,7 +42,7 @@ export function loadCatalogue() {
 	return cat.map((e) => ({
 		...e,
 		type: `${SITE}/docs/errors/${e.code}`,
-		docs_url: `${SITE}/docs/errors/${e.code}.md`
+		docs_url: `${PUBLISHED_FILES}/docs/errors/${e.code}.md`
 	}));
 }
 
@@ -351,8 +352,8 @@ function llmsEntries() {
 ## Root /llms.txt, section "API"
 
 - [API quickstart](${SITE}/docs/api.md): create a token, call the API with the SDKs and the CLI
-- [API reference (OpenAPI 3.1)](${API}/openapi.json): every operation, schema, example and error
-- [Error catalogue](${SITE}/docs/errors/index.md): every error code with its fix
+- [API reference (OpenAPI 3.1)](${PUBLISHED_FILES}/openapi.json): every operation, schema, example and error
+- [Error catalogue](${PUBLISHED_FILES}/docs/errors/index.md): every error code with its fix
 - [MCP quickstart](${SITE}/docs/mcp/quickstart.md): connect an AI client to the documentation MCP server
 - [CLI quickstart](${SITE}/docs/cli/quickstart.md): the \`kofra\` command-line tool
 - [S3 compatibility](${SITE}/docs/s3/compatibility.md): which S3 operations and tools work
