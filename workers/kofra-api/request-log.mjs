@@ -35,6 +35,8 @@ const ALPHABET = '0123456789abcdefghjkmnpqrstvwxyz';
 const OPERATION = /^[a-z][a-z0-9_.]{0,63}$/;
 const RAY = /^([0-9a-f]{16})(-[A-Z]{3})?$/;
 const PROBLEM_CODE = /^[a-z][a-z0-9_]{0,63}$/;
+const CONTENT_LENGTH = /^\d{1,15}$/;
+const METHOD = /^[A-Z]{1,16}$/;
 
 /** A request ID of the Rust IDs' shape (`kofra_api_core::ids::make`). */
 export function requestId(nowMs = Date.now(), random = crypto.getRandomValues(new Uint8Array(10))) {
@@ -47,7 +49,7 @@ export function requestId(nowMs = Date.now(), random = crypto.getRandomValues(ne
 
 function length(headers, name = 'content-length') {
 	const value = headers.get(name);
-	return value !== null && /^\d{1,15}$/.test(value) ? Number(value) : null;
+	return value !== null && CONTENT_LENGTH.test(value) ? Number(value) : null;
 }
 
 export function internalError(id = requestId()) {
@@ -96,26 +98,37 @@ export async function served(
 	} catch {
 		thrown = true;
 	}
-	const id = (!thrown && response.headers.get(REQUEST_ID_HEADER)) || requestId(received);
-	if (thrown) response = internalError(id);
-	const operation = response.headers.get(OPERATION_HEADER);
+	let headers = thrown ? null : response.headers;
+	const existingId = headers?.get(REQUEST_ID_HEADER);
+	const id = existingId || requestId(received);
+	if (thrown) {
+		response = internalError(id);
+		headers = response.headers;
+	}
+	const status = response.status;
+	const operation = headers.get(OPERATION_HEADER);
 	const op = operation !== null && OPERATION.test(operation) ? operation : fallbackOperation;
-	const problem = response.headers.get(PROBLEM_HEADER);
+	const problem = !thrown && status >= 400 ? headers.get(PROBLEM_HEADER) : null;
+	const method = request.method;
 	const bytesOut =
-		request.method === 'HEAD' || response.body === null
+		method === 'HEAD' || response.body === null
 			? 0
-			: (length(response.headers, BODY_BYTES_HEADER) ?? length(response.headers));
+			: (length(headers, BODY_BYTES_HEADER) ?? length(headers));
 	// The API constructs responses with writable headers. An immutable
 	// response (such as a redirect) needs a wrapper with writable headers.
 	try {
-		stripLogHeaders(response.headers);
+		stripLogHeaders(headers);
 	} catch (error) {
 		if (!(error instanceof TypeError)) throw error;
 		response = new Response(response.body, response);
-		stripLogHeaders(response.headers);
+		headers = response.headers;
+		stripLogHeaders(headers);
 	}
-	response.headers.set(REQUEST_ID_HEADER, id);
-	const status = response.status;
+	// Keep an existing single ID. Multiple values are folded into one header,
+	// and the fallback response already carries its generated ID.
+	if (!thrown && (!existingId || existingId.includes(','))) {
+		headers.set(REQUEST_ID_HEADER, id);
+	}
 	let errorClass = null;
 	if (thrown) errorClass = 'thrown';
 	else if (status >= 400)
@@ -123,16 +136,17 @@ export async function served(
 	if (errorClass !== null) countError(errors, entry, op, errorClass, status);
 	// An object, so Workers Logs indexes its fields. The ray ID without the
 	// data center suffix, as the S3 endpoint's request IDs have it.
+	const requestHeaders = request.headers;
 	log({
 		msg: 'request',
 		requestId: id,
-		cfRay: RAY.exec(request.headers.get('cf-ray') ?? '')?.[1] ?? null,
+		cfRay: RAY.exec(requestHeaders.get('cf-ray') ?? '')?.[1] ?? null,
 		entry,
-		method: /^[A-Z]{1,16}$/.test(request.method) ? request.method : 'OTHER',
+		method: METHOD.test(method) ? method : 'OTHER',
 		op,
 		status,
 		durationMs: Math.max(0, now() - received),
-		bytesIn: length(request.headers),
+		bytesIn: length(requestHeaders),
 		bytesOut,
 		errorClass
 	});

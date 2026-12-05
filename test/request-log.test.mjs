@@ -70,6 +70,7 @@ test('a success is logged once with its ID, ray, operation and numbers', async (
 		headers: {
 			[REQUEST_ID_HEADER]: id,
 			[OPERATION_HEADER]: 'buckets.list',
+			[PROBLEM_HEADER]: 'internal_error',
 			'content-length': '14'
 		}
 	});
@@ -81,6 +82,7 @@ test('a success is logged once with its ID, ray, operation and numbers', async (
 	assert.equal(response.status, 200);
 	assert.equal(response.headers.get(REQUEST_ID_HEADER), id);
 	assert.equal(response.headers.get(OPERATION_HEADER), null, 'the operation header never leaves');
+	assert.equal(response.headers.get(PROBLEM_HEADER), null, 'the problem header never leaves');
 	assert.equal(await response.text(), '{"buckets":[]}');
 	assert.deepEqual(line, {
 		msg: 'request',
@@ -144,17 +146,21 @@ test('HEAD and bodyless responses log zero bytes', async () => {
 	assert.equal(emptyLine.bytesOut, 0);
 });
 
-test('an answer without an ID, such as the closed-hostname 404, gets one', async () => {
-	const { response, line } = await serve(
-		request(),
-		async () => new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store' } })
-	);
-	assert.equal(response.status, 404);
-	assert.match(response.headers.get(REQUEST_ID_HEADER), ID);
-	assert.equal(response.headers.get('cache-control'), 'no-store');
-	assert.equal(line.requestId, response.headers.get(REQUEST_ID_HEADER));
-	assert.equal(line.op, 'unrouted');
-	assert.equal(line.errorClass, 'http_404');
+test('an answer with a missing or empty ID gets one', async () => {
+	for (const existingId of [null, '']) {
+		const headers = new Headers({ 'Cache-Control': 'no-store' });
+		if (existingId !== null) headers.set(REQUEST_ID_HEADER, existingId);
+		const { response, line } = await serve(
+			request(),
+			async () => new Response(null, { status: 404, headers })
+		);
+		assert.equal(response.status, 404);
+		assert.match(response.headers.get(REQUEST_ID_HEADER), ID);
+		assert.equal(response.headers.get('cache-control'), 'no-store');
+		assert.equal(line.requestId, response.headers.get(REQUEST_ID_HEADER));
+		assert.equal(line.op, 'unrouted');
+		assert.equal(line.errorClass, 'http_404');
+	}
 });
 
 test('a throw is answered 500 internal_error with an ID, logging only the error class', async () => {
