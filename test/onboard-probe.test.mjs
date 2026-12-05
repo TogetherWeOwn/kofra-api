@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { signUpWithInvite } from '../tools/release/fixture-smoke.mjs';
 import {
@@ -256,6 +256,7 @@ test('the probe reads the first signed response byte, then erases each sample', 
 test('an elapsed start budget reports only completed samples and fails the run', async (t) => {
 	const { env, fetch, erased, canceled } = await probeFixture(t);
 	const now = Date.now();
+	// Expire the start budget after the first sample, past its workspace readiness checks.
 	t.mock.method(Date, 'now', () => now + (erased.length > 0 ? 600_000 : 0));
 	await assert.rejects(runOnboardProbe(env, '--run', fetch), /completed 1 of 2 samples/);
 	assert.equal(canceled(), 1);
@@ -284,6 +285,19 @@ test('a failed journey reports its last safe milestone and can still be cleaned 
 	assert.doesNotMatch(summary, /private response data|fixtures\.kofra\.invalid|\| p95/);
 	await runOnboardProbe(env, '--erase', fetch);
 	assert.ok(erased.includes(probeAddress('123:1', 0)));
+});
+
+test('a summary write failure preserves the original journey error', async (t) => {
+	const env = await environment(t, 1);
+	env.GITHUB_STEP_SUMMARY = dirname(env.GITHUB_STEP_SUMMARY);
+	t.mock.method(console, 'log', () => {});
+	const diagnostic = t.mock.method(console, 'error', () => {});
+	const fetch = async () => response({}, 503);
+	await assert.rejects(runOnboardProbe(env, '--run', fetch), /Mint probe invite returned HTTP 503/);
+	assert.deepEqual(
+		diagnostic.mock.calls.map(({ arguments: args }) => args),
+		[['Onboarding probe summary could not be written']]
+	);
 });
 
 test('a sign-up that lands on /start already has its workspace', async () => {

@@ -290,6 +290,7 @@ export async function runOnboardProbe(env, mode, fetch = globalThis.fetch) {
 	const results = [];
 	let stopped = { reason: 'start_budget' };
 	let r;
+	let summaryError;
 	try {
 		for (let i = 0; i < n && Date.now() - started < START_BUDGET_MS; i++) {
 			stopped = { reason: 'journey', sample: i + 1, last_completed: 'none' };
@@ -315,11 +316,18 @@ export async function runOnboardProbe(env, mode, fetch = globalThis.fetch) {
 			ok: complete && timing.ok
 		};
 		console.log(JSON.stringify({ report: r }));
-		if (env.GITHUB_STEP_SUMMARY)
-			await appendFile(env.GITHUB_STEP_SUMMARY, markdown(r, new URL(settings.api).hostname));
+		if (env.GITHUB_STEP_SUMMARY) {
+			try {
+				await appendFile(env.GITHUB_STEP_SUMMARY, markdown(r, new URL(settings.api).hostname));
+			} catch (error) {
+				summaryError = error;
+				if (!r.ok) console.error('Onboarding probe summary could not be written');
+			}
+		}
 	}
 	assert(results.length === n, `Onboarding probe completed ${results.length} of ${n} samples`);
 	assert(r.ok, `Onboarding p95 ${r.p95_ms} ms is over the ${r.budget_ms} ms budget`);
+	if (summaryError) throw summaryError;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
