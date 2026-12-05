@@ -58,6 +58,10 @@ reviewed values. Production checks the staging run and archive, uses the deploym
 the staged API commit, and can proceed while either repository advances. The production environment
 link points to the deployed API commit. Schema-only runs link to their workflow run.
 
+Release review records the serving API and console versions beside the staged pair. Recheck
+those versions under the production lease before dispatch. If the serving pair changed, refresh
+the release review. An intentional downgrade goes through the reviewed rollback procedure.
+
 ## Signed-in release checks
 
 Set `CONSOLE_SMOKE_EPHEMERAL=true` in the protected release environment once its storage

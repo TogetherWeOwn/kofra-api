@@ -117,7 +117,8 @@ jobs:
               ')"
             artifact_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGING_RUN/artifacts?name=console-api-bundle" |
               jq -er --arg digest "$STAGING_DIGEST" --arg sha "$STAGING_SHA" --arg run "$STAGING_RUN" --arg started "$deploy_started" '
-                .artifacts[] | select(.name == "console-api-bundle" and .expired == false and
+                .artifacts | map(select(.name == "console-api-bundle")) | select(length == 1) |
+                .[0] | select(.expired == false and
                   .digest == $digest and .workflow_run.head_sha == $sha and
                   (.workflow_run.id | tostring) == $run and
                   (.created_at | type == "string" and . <= $started)) | .id

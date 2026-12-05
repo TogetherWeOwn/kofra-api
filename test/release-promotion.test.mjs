@@ -81,15 +81,17 @@ echo '${consoleCommit}'
 		digest: `sha256:${digest}`,
 		workflow_run: { id: 12, head_sha: staged }
 	};
+	const artifacts = [artifact];
 	return {
 		dir,
 		run,
 		job,
 		artifact,
+		artifacts,
 		execute(script, settings = {}) {
 			writeFileSync(join(dir, 'run.json'), JSON.stringify(run));
 			writeFileSync(join(dir, 'jobs.json'), JSON.stringify({ jobs: [job] }));
-			writeFileSync(join(dir, 'artifacts.json'), JSON.stringify({ artifacts: [artifact] }));
+			writeFileSync(join(dir, 'artifacts.json'), JSON.stringify({ artifacts }));
 			writeFileSync(join(dir, 'outputs'), '');
 			return spawnSync('bash', ['-c', script], {
 				cwd: dir,
@@ -153,6 +155,12 @@ test('production rejects mismatched provenance, missing staging smoke, and repla
 		['outside the repository', (gh) => (gh.run.head_repository.id = 99)],
 		['no successful staging deployment', (gh) => (gh.job.name = 'Deploy production')],
 		['wrong digest', (gh) => (gh.artifact.digest = `sha256:${'d'.repeat(64)}`)],
+		[
+			'multiple builds for the same staging run',
+			(gh) => {
+				gh.artifacts.push({ ...gh.artifact, id: 35, digest: `sha256:${'d'.repeat(64)}` });
+			}
+		],
 		['expired archive', (gh) => (gh.artifact.expired = true)],
 		[
 			'uploaded after the staging deployment began',
