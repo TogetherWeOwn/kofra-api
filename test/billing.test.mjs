@@ -644,3 +644,44 @@ test('a retired window cannot be retried or reported by a stale cron run', () =>
 	const guard = db.prepare(`SELECT 1 WHERE ${reporterQuery('const CAN_ENQUEUE', '";')}`);
 	assert.equal(guard.get({ 2: 'ws_one', 3: start, 9: midnight - day, 10: midnight }), undefined);
 });
+
+test('a duplicate meter event leaves the queue without confirming delivery', () => {
+	const db = database();
+	const pending = db.prepare(reporterQuery('let pending = db::run('));
+	const retire = db.prepare(reporterQuery('let retired = db::run('));
+	const acknowledge = db.prepare(reporterQuery('"UPDATE billing_meter_delivery SET accepted_at'));
+	const now = 2_000_000;
+	const cutoff = now - 23 * 3600;
+	db.exec(`
+		INSERT INTO billing_usage_periods
+		  (workspace_id, start_at, end_at, customer_id, subscription_id, plan, plan_snapshot, download_meter_id)
+		VALUES ('ws_one', ${now - 3600}, ${now + 3600}, 'cus_fixture', 'sub_a', 'payg', '{}', 'mtr');
+		INSERT INTO billing_meter_reports VALUES
+		  ('kofra-download', 'ws_one', ${now - 3600}, 'download', 'e', 10, ${now}, 'cus_fixture'),
+		  ('kofra-storage', 'ws_one', ${now - 3600}, 'storage', 'e', 10, ${now}, 'cus_fixture');
+		INSERT INTO billing_meter_delivery VALUES
+		  ('kofra-download', ${now - 100}, ${now}, NULL),
+		  ('kofra-storage', ${now - 100}, ${now}, NULL);
+	`);
+	const delivery = db.prepare(
+		'SELECT first_attempt_at, last_attempt_at, accepted_at FROM billing_meter_delivery WHERE identifier = ?'
+	);
+	assert.equal(pending.all(0, cutoff, now).length, 2);
+	assert.equal(retire.run('kofra-download', cutoff).changes, 1);
+	assert.deepEqual(
+		pending.all(0, cutoff, now).map(({ identifier }) => identifier),
+		['kofra-storage']
+	);
+	assert.equal(pending.all(0, cutoff + 60, now + 60).length, 1);
+	assert.deepEqual(
+		{ ...delivery.get('kofra-download') },
+		{ first_attempt_at: cutoff, last_attempt_at: now, accepted_at: null }
+	);
+	// Either order of the two in-flight responses keeps a real acknowledgment.
+	assert.equal(acknowledge.run('kofra-download', now + 1, now).changes, 1);
+	assert.equal(acknowledge.run('kofra-storage', now + 1, now).changes, 1);
+	assert.equal(retire.run('kofra-storage', cutoff).changes, 0);
+	assert.equal(delivery.get('kofra-download').accepted_at, now + 1);
+	assert.equal(delivery.get('kofra-storage').accepted_at, now + 1);
+	assert.equal(pending.all(0, cutoff, now).length, 0);
+});

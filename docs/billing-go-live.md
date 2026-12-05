@@ -136,6 +136,9 @@ normally hours before the period ends.
   read fails, the event stays pending within the existing retry window.
 - An event for an ended or replaced subscription is logged and left for
   reconciliation.
+- When Stripe identifies a retry as a duplicate of the same meter event,
+  the Worker stops retrying and leaves the delivery unconfirmed for
+  reconciliation. The duplicate response gives no invoice or acceptance time.
 - A report never covers a day an earlier report covered, even after a billing cycle
   reset.
 - The meter queue retires a period once its recorded bounds prove that no UTC
