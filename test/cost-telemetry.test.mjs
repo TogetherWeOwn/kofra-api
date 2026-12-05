@@ -387,7 +387,14 @@ test('reports marginal and list costs and allocates only covered storage', async
 	assert.equal(report.invocations.storageFetch, 20000);
 	assert.equal(report.unitCosts.r2UsdPerPhysicalGbMonth, 0.015);
 	assert.equal(report.listUsd.planetScale, 1.6);
-	assert.ok(report.unitCosts.activityUsdPerMillionStorageFetches > 0);
+	const bySource = report.unitCosts.activityUsdPerMillionStorageFetchesBySource;
+	assert.deepEqual(Object.keys(bySource), ['workers', 'd1', 'r2', 'other']);
+	assert.ok(Math.abs(bySource.workers - 1.58267) < 1e-12);
+	assert.ok(Math.abs(bySource.d1 - 0.0352) < 1e-12);
+	assert.ok(Math.abs(bySource.r2 - 1.008) < 1e-12);
+	assert.ok(Math.abs(bySource.other - 0.06608445) < 1e-12);
+	const sum = Object.values(bySource).reduce((total, cost) => total + cost, 0);
+	assert.ok(Math.abs(report.unitCosts.activityUsdPerMillionStorageFetches - sum) < 1e-12);
 	assert.ok(Math.abs(report.workspace.r2StorageAllocationUsd - 0.21) < 1e-9);
 	assert.equal(report.workspace.requestAllocationUsd, null);
 	const { storageRates, downloads } = report;
@@ -448,6 +455,10 @@ test('reports marginal and list costs and allocates only covered storage', async
 	assert.equal(incomplete.workspace.r2StorageAllocationUsd, null);
 	assert.equal(incomplete.listUsd.infrastructure, null);
 	assert.equal(incomplete.unitCosts.activityUsdPerMillionStorageFetches, null);
+	assert.deepEqual(incomplete.unitCosts.activityUsdPerMillionStorageFetchesBySource, {
+		...bySource,
+		other: null
+	});
 	assert.deepEqual(incomplete.analyticsCoverage.queues.missingDays, [second]);
 	assert.equal(incomplete.storageRates.variableR2UsdPerTbMonth.total, null);
 	assert.equal(incomplete.downloads.readWorkerRate.usdPerGb, null);
@@ -460,6 +471,29 @@ test('reports marginal and list costs and allocates only covered storage', async
 	assert.equal(snapshot.storageRates.basis.logicalStorageSource, 'portfolio_snapshot');
 	assert.equal(snapshot.storageRates.basis.portfolioObservedOn, second);
 	assert.ok(Math.abs(snapshot.storageRates.variableR2UsdPerTbMonth.total - 4.725) < 1e-9);
+});
+
+test('requires a covered positive fetch count for every activity rate', async (t) => {
+	const { sql, env } = setup(t);
+	await collect(now, env, cloudflare(env));
+	const report = async () => (await serveCostReport(new Request(reportPath), env, now)).json();
+	sql.prepare("DELETE FROM cost_analytics_days WHERE dataset = 'workers' AND day = ?").run(second);
+	const unavailable = { workers: null, d1: null, r2: null, other: null };
+	const partial = await report();
+	assert.equal(partial.invocations.storageFetch, 10000);
+	assert.deepEqual(partial.unitCosts.activityUsdPerMillionStorageFetchesBySource, unavailable);
+	await collect(now, env, cloudflare(env));
+	sql
+		.prepare(
+			`UPDATE cost_analytics_days
+			SET usage = json_set(usage, '$.resources.storage.fetchInvocations', 0)
+			WHERE dataset = 'workers'`
+		)
+		.run();
+	const zero = await report();
+	assert.equal(zero.invocations.storageFetch, 0);
+	assert.deepEqual(zero.analyticsCoverage.workers.missingDays, []);
+	assert.deepEqual(zero.unitCosts.activityUsdPerMillionStorageFetchesBySource, unavailable);
 });
 
 test('prices R2 GET attempts on streamed days with no R2 response bytes', async (t) => {

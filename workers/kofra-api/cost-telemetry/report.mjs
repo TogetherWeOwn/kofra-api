@@ -25,6 +25,13 @@ const sourceMetrics = {
 	hyperdrive: ['hyperdriveQueries']
 };
 
+const activitySources = {
+	workers: ['workers'],
+	d1: ['d1'],
+	r2: ['r2Operations'],
+	other: ['queues', 'doRequests', 'doCompute']
+};
+
 function overage(quantity, rate) {
 	const units = Math.max(0, quantity - rate.included) / rate.per;
 	return (rate.rounded ? Math.ceil(units) : units) * rate.usd;
@@ -157,19 +164,28 @@ export function buildReport({
 		sources.every((key) => analyticsCoverage[key].missingDays.length === 0 && !problems[key]);
 	const r2Metrics = sourceMetrics.r2Storage;
 	const storageMetrics = [...r2Metrics, ...sourceMetrics.d1Storage, ...sourceMetrics.doStorage];
-	const activityMetrics = Object.keys(lines).filter((metric) => !storageMetrics.includes(metric));
 	const r2Usd = sumCost(lines, r2Metrics, ready('r2Storage'));
 	const storageUsd = sumCost(lines, storageMetrics, ready('r2Storage', 'd1Storage', 'doStorage'));
-	const activityUsd = sumCost(
-		lines,
-		activityMetrics,
-		ready('workers', 'd1', 'r2Operations', 'queues', 'doRequests', 'doCompute')
+	const activityBySource = Object.fromEntries(
+		Object.entries(activitySources).map(([source, inputs]) => [
+			source,
+			sumCost(
+				lines,
+				inputs.flatMap((dataset) => sourceMetrics[dataset]),
+				ready(...inputs)
+			)
+		])
 	);
+	const activityCosts = Object.values(activityBySource);
+	const activityUsd = activityCosts.includes(null)
+		? null
+		: activityCosts.reduce((total, cost) => total + cost, 0);
 	const physicalGbMonths = r2Metrics.reduce(
 		(sum, metric) => sum + lines[metric].projectQuantity,
 		0
 	);
 	const fetchInvocations = totals.storage?.fetchInvocations ?? 0;
+	const millionFetches = ready('workers') ? fetchInvocations / 1e6 : null;
 	const missingWorkspaceDays = days.filter(
 		(day) => !coverage.some((row) => row.day === day && row.complete === 1)
 	);
@@ -247,7 +263,13 @@ export function buildReport({
 			r2PhysicalGbMonths: physicalGbMonths,
 			r2UsdPerPhysicalGbMonth: divide(r2Usd, physicalGbMonths),
 			storageUsdPerManagedGbMonth: canAllocate ? divide(storageUsd, managedGbMonths) : null,
-			activityUsdPerMillionStorageFetches: divide(activityUsd, fetchInvocations / 1e6)
+			activityUsdPerMillionStorageFetches: divide(activityUsd, millionFetches),
+			activityUsdPerMillionStorageFetchesBySource: Object.fromEntries(
+				Object.entries(activityBySource).map(([source, cost]) => [
+					source,
+					divide(cost, millionFetches)
+				])
+			)
 		},
 		storageRates: {
 			basis: {
