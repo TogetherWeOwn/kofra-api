@@ -8,7 +8,8 @@ use kofra_api_core::{
     idempotency::{self, Begin, Stored},
     ports::{
         After, AuditStore, DeletionRequest, Directory, IdempotencyStore, MemberRecord,
-        MemberStatus, PortError, RateLimiter, TokenRecord, WorkspaceRecord, WorkspaceState,
+        MemberStatus, Membership, PortError, RateLimiter, TokenRecord, WorkspaceRecord,
+        WorkspaceState,
     },
     ratelimit::{Decision, Policy, gcra},
     scope::{Role, ScopeSet},
@@ -86,6 +87,69 @@ fn token(r: &Row) -> Result<TokenRecord, DbError> {
     })
 }
 
+/// [`TOKEN_COLS`] of `api_tokens AS t`, named as in the table, for joins.
+const JOINED_TOKEN_COLS: &str = "t.id AS id, t.workspace_id AS workspace_id, \
+     t.user_id AS user_id, t.name AS name, t.secret_hash AS secret_hash, t.scopes AS scopes, \
+     t.buckets AS buckets, t.allowed_ips AS allowed_ips, t.agent AS agent, \
+     t.created_at AS created_at, t.expires_at AS expires_at, t.last_used_at AS last_used_at, \
+     t.revoked_at AS revoked_at, t.idempotency_key AS idempotency_key, \
+     t.idempotency_fingerprint AS idempotency_fingerprint";
+
+/// The columns [`membership`] reads, of `api_workspaces AS w` and
+/// `api_members AS m`.
+const MEMBERSHIP_COLS: &str = "w.id AS ws_id, w.tenant_id AS ws_tenant_id, \
+     w.state AS ws_state, m.role AS member_role, m.status AS member_status";
+
+fn workspace_state(state: &str) -> Result<WorkspaceState, DbError> {
+    Ok(match state {
+        "setting_up" => WorkspaceState::SettingUp,
+        "active" => WorkspaceState::Active,
+        "closed" => WorkspaceState::Closed,
+        _ => return Err(DbError::Other),
+    })
+}
+
+fn member(
+    workspace_id: String,
+    user_id: String,
+    role: &str,
+    status: &str,
+) -> Result<MemberRecord, DbError> {
+    Ok(MemberRecord {
+        workspace_id,
+        user_id,
+        role: Role::parse(role).ok_or(DbError::Other)?,
+        status: match status {
+            "active" => MemberStatus::Active,
+            "disabled" => MemberStatus::Disabled,
+            _ => return Err(DbError::Other),
+        },
+    })
+}
+
+/// The workspace and member of a row with [`MEMBERSHIP_COLS`] from a left
+/// join; the member's IDs are those the join matched on.
+fn membership(r: &Row, workspace_id: &str, user_id: &str) -> Result<Membership, DbError> {
+    let workspace = match r.opt_text("ws_id")? {
+        Some(id) => Some(WorkspaceRecord {
+            id,
+            tenant_id: r.opt_text("ws_tenant_id")?,
+            state: workspace_state(&r.text("ws_state")?)?,
+        }),
+        None => None,
+    };
+    let member = match r.opt_text("member_role")? {
+        Some(role) => Some(member(
+            workspace_id.to_owned(),
+            user_id.to_owned(),
+            &role,
+            &r.text("member_status")?,
+        )?),
+        None => None,
+    };
+    Ok(Membership { workspace, member })
+}
+
 fn to_json<T: serde::Serialize>(v: &T) -> Value {
     Value::Text(serde_json::to_string(v).unwrap_or_else(|_| "[]".into()))
 }
@@ -124,12 +188,7 @@ impl<D: Db> Directory for SqlDirectory<D> {
             Ok(WorkspaceRecord {
                 id: r.text("id")?,
                 tenant_id: r.opt_text("tenant_id")?,
-                state: match r.text("state")?.as_str() {
-                    "setting_up" => WorkspaceState::SettingUp,
-                    "active" => WorkspaceState::Active,
-                    "closed" => WorkspaceState::Closed,
-                    _ => return Err(DbError::Other),
-                },
+                state: workspace_state(&r.text("state")?)?,
             })
         })
     }
@@ -143,16 +202,52 @@ impl<D: Db> Directory for SqlDirectory<D> {
         )
         .await?;
         one(&d, |r| {
-            Ok(MemberRecord {
-                workspace_id: r.text("workspace_id")?,
-                user_id: r.text("user_id")?,
-                role: Role::parse(&r.text("role")?).ok_or(DbError::Other)?,
-                status: match r.text("status")?.as_str() {
-                    "active" => MemberStatus::Active,
-                    "disabled" => MemberStatus::Disabled,
-                    _ => return Err(DbError::Other),
-                },
-            })
+            member(
+                r.text("workspace_id")?,
+                r.text("user_id")?,
+                &r.text("role")?,
+                &r.text("status")?,
+            )
+        })
+    }
+
+    async fn membership(&self, workspace: &str, user: &str) -> Res<Membership> {
+        let d = run(
+            &self.db,
+            &format!(
+                "SELECT {MEMBERSHIP_COLS} FROM (SELECT ?1 AS workspace_id, ?2 AS user_id) AS k \
+                 LEFT JOIN api_workspaces AS w ON w.id = k.workspace_id \
+                 LEFT JOIN api_members AS m \
+                 ON m.workspace_id = k.workspace_id AND m.user_id = k.user_id"
+            ),
+            params![workspace, user],
+        )
+        .await?;
+        Ok(
+            one(&d, |r| membership(r, workspace, user))?.unwrap_or(Membership {
+                workspace: None,
+                member: None,
+            }),
+        )
+    }
+
+    async fn token_membership(&self, id: &str) -> Res<Option<(TokenRecord, Membership)>> {
+        let d = run(
+            &self.db,
+            &format!(
+                "SELECT {JOINED_TOKEN_COLS}, {MEMBERSHIP_COLS} FROM api_tokens AS t \
+                 LEFT JOIN api_workspaces AS w ON w.id = t.workspace_id \
+                 LEFT JOIN api_members AS m \
+                 ON m.workspace_id = t.workspace_id AND m.user_id = t.user_id \
+                 WHERE t.id = ?1"
+            ),
+            params![id],
+        )
+        .await?;
+        one(&d, |r| {
+            let t = token(r)?;
+            let m = membership(r, &t.workspace_id, &t.user_id)?;
+            Ok((t, m))
         })
     }
 

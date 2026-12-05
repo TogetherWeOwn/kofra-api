@@ -115,6 +115,78 @@ fn workspaces_and_members_read_back() {
     }
 }
 
+/// Authentication reads a token with its workspace and member, or a
+/// workspace with a member, in one statement that seeks only primary keys,
+/// and answers as the separate reads do.
+#[test]
+fn memberships_read_in_one_keyed_statement_as_the_reference() {
+    let db = db();
+    let mem = MemoryDirectory::default();
+    seed_directory(&db, &mem);
+    let rec = Rc::new(Recording {
+        db: Rc::clone(&db),
+        seen: Default::default(),
+    });
+    let sql = SqlDirectory::new(Rc::clone(&rec));
+    let mut rng = Rng(7);
+    // A member of the closed workspace (tokens need a member row).
+    db.exec(
+        "INSERT INTO api_members (workspace_id, user_id, role, status, created_at) \
+         VALUES ('ws_c', 'usr_1', 'owner', 'active', 1)",
+        &[],
+    );
+    mem.add_member("ws_c", "usr_1", Role::Owner, MemberStatus::Active);
+    let holders = [
+        ("ws_a", "usr_1"),
+        ("ws_a", "usr_2"),
+        ("ws_b", "usr_1"),
+        ("ws_b", "usr_2"),
+        ("ws_c", "usr_1"),
+    ];
+    for (n, (ws, user)) in (1..).zip(holders) {
+        let t = TokenRecord {
+            workspace_id: ws.into(),
+            user_id: user.into(),
+            idempotency_key: None,
+            idempotency_fingerprint: None,
+            ..a_token(&mut rng, n, T0)
+        };
+        block_on(sql.insert_token(&t)).unwrap();
+        block_on(mem.insert_token(&t)).unwrap();
+    }
+    assert!(block_on(sql.revoke_token("ws_a", "tok_0001", T0)).unwrap());
+    assert!(block_on(mem.revoke_token("ws_a", "tok_0001", T0)).unwrap());
+    let read = |f: &dyn Fn() -> String| {
+        rec.seen.borrow_mut().clear();
+        let what = f();
+        let seen = rec.seen.borrow();
+        assert_eq!(seen.len(), 1, "{what}: one statement");
+        let plan = plan(&db, &seen[0]);
+        assert!(!plan.contains("SCAN api_"), "{what}: {plan}");
+    };
+    for n in 0..=6 {
+        let id = format!("tok_{n:04}");
+        read(&|| {
+            let got = block_on(sql.token_membership(&id)).unwrap();
+            assert_eq!(got, block_on(mem.token_membership(&id)).unwrap(), "{id}");
+            assert_eq!(got.is_some(), (1..=5).contains(&n), "{id}");
+            id.clone()
+        });
+    }
+    for ws in ["ws_a", "ws_b", "ws_c", "ws_none"] {
+        for user in ["usr_1", "usr_2", "usr_3"] {
+            read(&|| {
+                assert_eq!(
+                    block_on(sql.membership(ws, user)).unwrap(),
+                    block_on(mem.membership(ws, user)).unwrap(),
+                    "{ws} {user}"
+                );
+                format!("{ws} {user}")
+            });
+        }
+    }
+}
+
 fn a_token(rng: &mut Rng, n: u32, now: u64) -> TokenRecord {
     let ws = *rng.pick(&["ws_a", "ws_b"]);
     let user = if ws == "ws_a" {
