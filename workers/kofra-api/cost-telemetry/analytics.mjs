@@ -271,18 +271,16 @@ export function normalize(response, dataset, scope) {
 	const rows = accounts[0]?.usage;
 	if (!Array.isArray(rows) || rows.length >= ROW_LIMIT) throw new Error('analytics coverage');
 
+	const dimensionFields = dataset.dimension.split(' ');
 	const result = { account: {}, resources: {}, maxSampleInterval: null, rowCount: rows.length };
 	if (dataset === datasets.r2Operations) result.getObjectVolumesIncluded = true;
 	for (const row of rows) {
 		const dimensions = row.dimensions;
-		const valid = dataset.dimension
-			.split(' ')
-			.every(
-				(field) =>
-					typeof dimensions[field] === 'string' ||
-					(field === 'storageClass' && dimensions[field] === null)
-			);
-		if (!valid) throw new Error('analytics dimension');
+		for (const field of dimensionFields) {
+			const value = dimensions[field];
+			if (typeof value !== 'string' && (field !== 'storageClass' || value !== null))
+				throw new Error('analytics dimension');
+		}
 		const role = dataset.role(dimensions, scope);
 		const usage = dataset.usage(row);
 		// The API Worker is reached through service bindings. Standard
