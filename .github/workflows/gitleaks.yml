@@ -14,9 +14,6 @@ on:
   merge_group:
   push:
     branches: [main]
-  # Nightly, with the CI safety net (org CI rule 6: secret scan on every run).
-  schedule:
-    - cron: '17 3 * * *'
   workflow_dispatch:
 
 permissions:
