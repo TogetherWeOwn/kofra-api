@@ -163,6 +163,7 @@ def rust_checks(changed):
 
 NODE_TEST_AREAS = {
     ".github/workflows/ci.yml": ("ci-routing",),
+    ".github/workflows/gitleaks.yml": ("ci-routing",),
     ".github/workflows/release.yml": ("release", "release-promotion", "request-log"),
     "tools/build.mjs": ("catalogue", "contract"),
     "tools/mock/": ("contract", "mock", "registry", "sdk-generate"),

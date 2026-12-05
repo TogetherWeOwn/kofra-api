@@ -143,6 +143,7 @@ def test_node_routing():
         "test/billing.test.mjs": {"billing"},
         "test/fixtures/cost-telemetry/cloudflare-day.json": {"cost-telemetry"},
         ".github/workflows/ci.yml": {"ci-routing"},
+        ".github/workflows/gitleaks.yml": {"ci-routing"},
         ".github/workflows/release.yml": {"release", "release-promotion", "request-log"},
         "workers/kofra-api/entry.mjs": {"credential-epoch", "request-log"},
         "workers/kofra-api/tools/invite.mjs": {"invite-script"},
