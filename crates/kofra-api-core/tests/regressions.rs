@@ -310,6 +310,42 @@ fn token_recovery_never_crosses_members_requests_or_the_key_lifetime() {
 }
 
 #[test]
+fn per_bucket_usage_serialization_keeps_scoped_pages_and_cursors() {
+    let h = setup();
+    h.api.ports.storage.add_bucket("t_a", "zzz-last", 4096, 2);
+    let (tok, _) = h.token(Tok {
+        buckets: Some(&["photos", "zzz-last"]),
+        ..Tok::default()
+    });
+
+    let first = h.call("GET", "/v1/usage/buckets?limit=1", &tok, None);
+    assert_eq!(first.status, 200);
+    let body = first.json_body();
+    assert_eq!(first.body, serde_json::to_vec(&body).unwrap());
+    let page: kofra_api_types::BucketUsageList = serde_json::from_value(body).unwrap();
+    assert_eq!(page.data.len(), 1);
+    assert_eq!(page.data[0].bucket.as_str(), "photos");
+    let cursor = page.next_cursor.unwrap();
+    let path = format!("/v1/usage/buckets?cursor={}&limit=1", cursor.as_str());
+    assert_eq!(
+        first.header("Link"),
+        Some(format!("<{path}>; rel=\"next\"").as_str())
+    );
+
+    let last = h.call("GET", &path, &tok, None);
+    assert_eq!(last.status, 200);
+    assert_eq!(last.header("Link"), None);
+    let body = last.json_body();
+    assert_eq!(last.body, serde_json::to_vec(&body).unwrap());
+    assert!(body.get("next_cursor").unwrap().is_null());
+    let page: kofra_api_types::BucketUsageList = serde_json::from_value(body).unwrap();
+    assert_eq!(page.data.len(), 1);
+    assert_eq!(page.data[0].bucket.as_str(), "zzz-last");
+    assert_eq!(page.data[0].object_count, 2);
+    assert_eq!(page.data[0].stored_bytes, 4096);
+}
+
+#[test]
 fn a_filtered_event_page_keeps_its_next_link() {
     let h = setup();
     let owner = h.owner();
