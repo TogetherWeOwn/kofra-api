@@ -451,7 +451,9 @@ impl<P: Ports> Api<P> {
         if handlers::refused_when_read_only(op_id)
             && tenant.access == kofra_api_types::AccountAccess::ReadOnly
         {
-            return Err(Problem::new("account_read_only"));
+            return Err(Problem::new("account_read_only").detail(
+                "The account is suspended in read-only mode, so this request cannot add data or credentials.",
+            ));
         }
         Ok(Some((tenant_id.to_owned(), tenant)))
     }

@@ -78,20 +78,42 @@ pub(super) async fn check_storage_write(
     workspace: &str,
 ) -> std::result::Result<(), kofra_api_core::problem::Problem> {
     use kofra_api_core::problem::Problem;
-    let allowed = async {
+    let refused = async {
         let account = db::account(db, workspace).await?;
         if unenrolled_write_allowed(account.as_ref(), checkout_allowed(env, workspace))? {
-            return Ok(true);
+            return Ok(None);
         }
         let policy = policy::Policy::read(env)?;
-        funding::write_allowed(account.as_ref(), &policy, now())
+        if funding::write_allowed(account.as_ref(), &policy, now())? {
+            return Ok(None);
+        }
+        write_refusal(account.as_ref()).map(Some)
     }
     .await;
-    match allowed {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(Problem::new("account_read_only")
-            .detail("A verified payment is required before issuing an upload key.")),
+    match refused {
+        Ok(None) => Ok(()),
+        Ok(Some(detail)) => Err(Problem::new("account_read_only").detail(detail)),
         Err(_) => Err(Problem::new("service_unavailable").retry_after(5)),
+    }
+}
+
+/// Why an enrolled workspace cannot issue a key that can write: a workspace
+/// that has never been billed needs its first checkout; any other (a first
+/// payment still being verified, or a lapsed plan) is sent to its plan and payment.
+fn write_refusal(account: Option<&Row>) -> BillingResult<&'static str> {
+    Ok(if ever_paid(account)? {
+        "This workspace has no verified payment for a current plan, so it cannot issue a key that can write; \
+         check the plan and payment under Billing in the console."
+    } else {
+        "This workspace has no verified payment yet, so it cannot issue a key that can write; \
+         complete checkout under Billing in the console."
+    })
+}
+
+fn ever_paid(account: Option<&Row>) -> BillingResult<bool> {
+    match account {
+        None => Ok(false),
+        Some(row) => Ok(row.i64("ever_billed")? != 0 || row.i64("payment_verified")? != 0),
     }
 }
 
@@ -101,10 +123,7 @@ fn unenrolled_write_allowed(account: Option<&Row>, enrolled: bool) -> BillingRes
     }
     // A Checkout attempt alone must not lock writes after enrollment ends.
     // Keep the billing policy for workspaces with a verified payment.
-    match account {
-        None => Ok(true),
-        Some(row) => Ok(row.i64("ever_billed")? == 0 && row.i64("payment_verified")? == 0),
-    }
+    Ok(!ever_paid(account)?)
 }
 
 pub(super) fn enabled(env: &Env) -> bool {
@@ -659,6 +678,28 @@ mod tests {
         assert!(!super::unenrolled_write_allowed(Some(&account(0, 0)), true).unwrap());
         assert!(!super::unenrolled_write_allowed(Some(&account(1, 0)), false).unwrap());
         assert!(!super::unenrolled_write_allowed(Some(&account(0, 1)), false).unwrap());
+    }
+
+    #[test]
+    fn a_refused_write_key_names_first_checkout_or_payment_recovery() {
+        let account = |billed: i64, verified: i64| {
+            super::Row(vec![
+                ("ever_billed".into(), billed.into()),
+                ("payment_verified".into(), verified.into()),
+            ])
+        };
+        let first = super::write_refusal(None).unwrap();
+        assert!(first.contains("no verified payment yet"), "{first}");
+        assert!(first.contains("complete checkout under Billing"), "{first}");
+        assert_eq!(super::write_refusal(Some(&account(0, 0))).unwrap(), first);
+        for (billed, verified) in [(1, 0), (0, 1), (1, 1)] {
+            let lapsed = super::write_refusal(Some(&account(billed, verified))).unwrap();
+            assert!(
+                lapsed.contains("no verified payment for a current plan"),
+                "{lapsed}"
+            );
+            assert!(lapsed.contains("under Billing in the console"), "{lapsed}");
+        }
     }
 
     pub(super) fn test_policy() -> super::policy::Policy {

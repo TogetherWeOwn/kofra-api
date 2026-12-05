@@ -113,10 +113,10 @@
     {
       "code": "account_read_only",
       "status": 403,
-      "title": "Account is read-only",
+      "title": "Account cannot add data",
       "retryable": false,
-      "hint": "Resolve the reason shown under Account in the console (often a payment); writes work again as soon as the account is active.",
-      "meaning": "The account is suspended in read-only mode. Reads, lists and deletes work; anything that adds data or credentials is refused.",
+      "hint": "For a payment, open Billing in the console to complete checkout or update the payment and retry once it is verified (which can take a minute after checkout); for a suspension, Account in the console shows the reason.",
+      "meaning": "Either the account is suspended in read-only mode, or its workspace has no verified payment for a current plan (before the first checkout completes, while a payment is being verified, or after a payment fails or the plan ends). A suspended account still reads, lists and deletes, and refuses anything that adds data or credentials. A workspace without a verified payment refuses to create a key, or set grants on a key, that can write; buckets and read-only keys still work. `detail` says which case applies.",
       "type": "https://kofra.app/docs/errors/account_read_only",
       "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/account_read_only.md"
     },
