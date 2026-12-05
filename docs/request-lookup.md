@@ -71,3 +71,24 @@ query-string redaction and automatic invocation logs disabled.
 
 For an S3 request, run the same steps on the S3 Worker with the filter
 `requestId equals <ray ID>`.
+
+## Public API HTTP error rates
+
+Run the aggregate report with Node.js 24 and a Cloudflare Workers Observability
+read token in `CLOUDFLARE_API_TOKEN`. Set `CLOUDFLARE_ACCOUNT_ID` and pass the
+Worker script name and a window of up to 24 hours within Workers Logs retention.
+
+```sh
+node tools/observability/api-http-report.mjs example-api 2026-01-01T00:00:00Z 2026-01-02T00:00:00Z
+```
+
+The denominator counts public HTTP responses with a retained response log.
+The report gives separate counts for HTTP 503 and other HTTP 5xx, with both rates
+expressed as fractions of that denominator. It queries only aggregate status
+counts. Console binding calls, scheduled invocations and errors generated before
+the application can write a response log fall outside this measure. Use
+Cloudflare invocation and edge analytics to check for those errors.
+
+An empty result has null rates. Verify that Workers Logs was enabled throughout
+the window before drawing conclusions. A result marked `estimated` used sampling.
+A failed query exits with an error.
