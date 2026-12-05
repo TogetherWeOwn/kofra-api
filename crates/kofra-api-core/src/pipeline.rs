@@ -150,6 +150,8 @@ pub enum ReplyBody {
     Json(serde_json::Value),
     /// A bucket list ready for serialization.
     BucketList(BucketListBody),
+    /// An API token list ready for serialization.
+    TokenList(handlers::TokenListBody),
     /// An object list ready for serialization.
     ObjectList(ObjectListBody),
     /// A per-bucket usage page ready for serialization.
@@ -232,6 +234,7 @@ impl Reply {
             Some(ReplyBody::AuditList(body)) => Response::json(self.status, body),
             Some(ReplyBody::Json(body)) => Response::json(self.status, body),
             Some(ReplyBody::BucketList(body)) => Response::json(self.status, body),
+            Some(ReplyBody::TokenList(body)) => Response::json(self.status, body),
             Some(ReplyBody::ObjectList(body)) => Response::json(self.status, body),
             Some(ReplyBody::BucketUsageList(body)) => Response::json(self.status, body),
             Some(ReplyBody::AccessKeyList(body)) => Response::json(self.status, body),
