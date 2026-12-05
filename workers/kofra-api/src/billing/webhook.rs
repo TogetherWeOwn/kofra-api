@@ -245,9 +245,9 @@ async fn reconcile(
         .then_some(event.created);
         apply_status(lease, &sub, &row, status, failed_at).await?;
         if let Some(at) = failed_at {
-            lease.queue_notice(&subscription_id, "payment_failed", at,
-                "A payment for your Kofra subscription failed. Open Billing in the Kofra console to update your payment details."
-            ).await?;
+            lease
+                .queue_payment_failure_notice(&subscription_id, at)
+                .await?;
         }
         if matches!(status, "past_due" | "unpaid")
             && let Ok(Some((item, storage_meter))) = verify_items(&sub, &row, &plan)

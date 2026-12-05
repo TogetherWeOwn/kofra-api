@@ -185,6 +185,66 @@ test('the release schema includes billing and isolates billing records', () => {
 	assert.equal(db.prepare('SELECT count(*) AS n FROM billing_webhook_events').get().n, 1);
 });
 
+test('payment retries share one notice, including out-of-order failures and webhook replays', () => {
+	const db = database();
+	const queue = db.prepare(
+		readFileSync('workers/kofra-api/src/billing/queue-payment-failure.sql', 'utf8')
+	);
+	const notices = db.prepare('SELECT due_at FROM billing_lifecycle_jobs WHERE message IS NOT NULL');
+	db.exec(`UPDATE billing_accounts SET subscription_id = 'sub_fixture', status = 'past_due',
+		payment_failed_at = 110, lease_token = 'lease_fixture', lease_until = 300`);
+	const enqueue = (at, now = 200) =>
+		queue.run('ws_one', 'lease_fixture', now, 'sub_fixture', at, 'Fixture notice').changes;
+	assert.equal(enqueue(110, 300), 0);
+	assert.equal(enqueue(110), 1);
+	assert.equal(enqueue(110), 0);
+	assert.equal(enqueue(120), 0);
+	db.exec('UPDATE billing_accounts SET payment_failed_at = 100');
+	assert.equal(enqueue(100), 0);
+	assert.deepEqual(
+		notices.all().map((row) => row.due_at),
+		[110]
+	);
+
+	db.exec("UPDATE billing_accounts SET status = 'active', payment_failed_at = NULL");
+	assert.equal(enqueue(130), 0);
+	db.exec("UPDATE billing_accounts SET status = 'past_due', payment_failed_at = 150");
+	assert.equal(enqueue(150), 1);
+	assert.deepEqual(
+		notices
+			.all()
+			.map((row) => row.due_at)
+			.sort(),
+		[110, 150]
+	);
+});
+
+test('notice delivery suppresses stale and duplicate dunning jobs already in the database', () => {
+	const db = database();
+	const current = db.prepare(
+		readFileSync('workers/kofra-api/src/billing/payment-failure-notice-current.sql', 'utf8')
+	);
+	db.exec(`UPDATE billing_accounts SET subscription_id = 'sub_fixture', status = 'past_due',
+		payment_failed_at = 100;
+		INSERT INTO billing_lifecycle_jobs (workspace_id, subscription_id, kind, due_at, message)
+		VALUES ('ws_one', 'sub_fixture', 'payment_failed', 90, 'An older failure'),
+		       ('ws_one', 'sub_fixture', 'payment_failed', 100, 'The first failure'),
+		       ('ws_one', 'sub_fixture', 'payment_failed', 110, 'A payment retry');`);
+	const eligible = (at) => current.get('ws_one', 'sub_fixture', at) !== undefined;
+	assert.equal(eligible(90), false);
+	assert.equal(eligible(100), true);
+	assert.equal(eligible(110), false);
+	// An older build could have already delivered the retry ahead of the first job.
+	db.exec('UPDATE billing_lifecycle_jobs SET notified_at = 120 WHERE due_at = 110');
+	assert.equal(eligible(100), false);
+	db.exec("UPDATE billing_accounts SET status = 'active', payment_failed_at = NULL");
+	assert.equal(eligible(110), false);
+	db.exec("UPDATE billing_accounts SET status = 'unpaid', payment_failed_at = 130");
+	assert.equal(eligible(110), false);
+	assert.equal(eligible(130), true);
+	assert.equal(current.get('ws_one', 'sub_other', 130), undefined);
+});
+
 test('self-serve is off by default and needs billing on', () => {
 	assert.equal(selfServeConfig('production', {}, { enabled: false }), false);
 	assert.equal(
