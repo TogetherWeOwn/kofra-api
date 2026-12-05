@@ -20,9 +20,12 @@ for (const [file, requiredJob] of [
 
 	test(`${file} isolates concurrent events even on the same PR head`, () => {
 		assert.equal(workflow.concurrency['cancel-in-progress'], false);
-		assert.match(workflow.concurrency.group, /github\.workflow/);
-		assert.match(workflow.concurrency.group, /github\.event\.pull_request\.number/);
-		assert.match(workflow.concurrency.group, /github\.event\.pull_request\.head\.sha/);
-		assert.match(workflow.concurrency.group, /github\.run_id/);
+		assert.equal(
+			workflow.concurrency.group,
+			'${{ github.workflow }}-' +
+				'${{ github.event.pull_request.number || github.event_name }}-' +
+				'${{ github.event.pull_request.head.sha || github.sha }}-' +
+				'${{ github.run_id }}'
+		);
 	});
 }
