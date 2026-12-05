@@ -3,9 +3,9 @@
 //! Totals and the daily series name no bucket, so a token limited to some
 //! buckets reads them whole; the per-bucket list shows only its buckets.
 
-use super::{open_cursor, page, to_json};
+use super::{open_cursor, page, page_with, to_json};
 use crate::{
-    pipeline::{Ctx, Reply},
+    pipeline::{Ctx, Reply, ReplyBody, UsageDayListBody},
     ports::{Ports, Storage},
     problem::Problem,
     validate::Query,
@@ -40,12 +40,14 @@ pub(super) async fn days<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Proble
         .storage()
         .usage_days(ctx.tenant_id()?, day.as_deref(), after.as_deref(), limit)
         .await?;
-    let data = got
-        .items
-        .iter()
-        .map(to_json)
-        .collect::<Result<Vec<_>, _>>()?;
-    page(ctx, &filters, data, got.next)
+    page_with(ctx, &filters, got.next, |next_cursor| Reply {
+        status: 200,
+        body: Some(ReplyBody::UsageDayList(UsageDayListBody {
+            data: got.items,
+            next_cursor: next_cursor.map(str::to_owned),
+        })),
+        ..Reply::default()
+    })
 }
 
 pub(super) async fn buckets<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {
