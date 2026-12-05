@@ -14,6 +14,17 @@ pub enum Ingress {
     Console,
 }
 
+/// Every request header the pipeline reads. The runtime shell copies only
+/// these into [`Request::headers`] (the others only cost time to copy), so a
+/// header read anywhere else must be added here first: a debug build refuses
+/// the read ([`Request::header_values`]), and the pipeline's tests run in one.
+pub const READ_HEADERS: [&str; 4] = [
+    "Authorization",
+    crate::idempotency::HEADER,
+    "User-Agent",
+    "Content-Type",
+];
+
 /// One HTTP request.
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -50,6 +61,10 @@ impl Request {
 
     /// Every value of the header `name` (any case).
     pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        debug_assert!(
+            READ_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name)),
+            "header {name} is not in READ_HEADERS, so the Worker does not pass it on"
+        );
         self.headers
             .iter()
             .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
@@ -118,5 +133,28 @@ impl Response {
     /// The body parsed as JSON, or `Null` when it is empty or not JSON.
     pub fn json_body(&self) -> serde_json::Value {
         serde_json::from_slice(&self.body).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_listed_headers_are_read_in_any_case() {
+        let mut r = Request::new("GET", "/v1/account");
+        r.headers
+            .push(("authorization".into(), "Bearer kofra_tok_x".into()));
+        for name in READ_HEADERS {
+            assert!(r.header(&name.to_ascii_uppercase()).is_ok());
+        }
+        assert_eq!(r.header("Authorization"), Ok(Some("Bearer kofra_tok_x")));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "not in READ_HEADERS")]
+    fn a_header_the_shell_does_not_pass_on_cannot_be_read() {
+        let _ = Request::new("GET", "/v1/account").header("Cookie");
     }
 }
