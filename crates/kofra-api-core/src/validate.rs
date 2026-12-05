@@ -209,14 +209,22 @@ impl Query {
 /// characters), so it can go into a `Link` header as it is.
 pub fn encode(v: &str) -> String {
     let mut out = String::with_capacity(v.len());
-    for b in v.bytes() {
+    push_encoded(&mut out, v);
+    out
+}
+
+/// Appends a percent-encoded query value to an existing buffer.
+pub(crate) fn push_encoded(out: &mut String, value: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for b in value.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(char::from(b));
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0f)]));
         }
     }
-    out
 }
 
 /// Escapes a JSON pointer token (RFC 6901).
