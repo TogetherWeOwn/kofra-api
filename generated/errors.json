@@ -205,8 +205,8 @@
       "status": 409,
       "title": "Bucket already exists",
       "retryable": false,
-      "hint": "Choose another name, or use the existing bucket.",
-      "meaning": "The workspace already has a bucket with this name.",
+      "hint": "Use the existing bucket if it appears in your workspace, or choose a different name and send the new request with a new Idempotency-Key.",
+      "meaning": "The bucket name is already in use on the S3 service.",
       "type": "https://kofra.app/docs/errors/bucket_already_exists",
       "docs_url": "https://kofra.app/docs/errors/bucket_already_exists.md"
     },

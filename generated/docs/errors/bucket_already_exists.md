@@ -4,11 +4,11 @@ Code: `bucket_already_exists`
 HTTP status: 409
 Retryable: no, not without a change
 
-The workspace already has a bucket with this name.
+The bucket name is already in use on the S3 service.
 
 ## What to do
 
-Choose another name, or use the existing bucket.
+Use the existing bucket if it appears in your workspace, or choose a different name and send the new request with a new Idempotency-Key.
 
 ## Example
 
@@ -24,8 +24,8 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "title": "Bucket already exists",
   "status": 409,
   "code": "bucket_already_exists",
-  "detail": "A bucket named \"photos\" already exists.",
-  "hint": "Choose another name, or use the existing bucket.",
+  "detail": "The bucket name \"photos\" is already in use.",
+  "hint": "Use the existing bucket if it appears in your workspace, or choose a different name and send the new request with a new Idempotency-Key.",
   "docs_url": "https://kofra.app/docs/errors/bucket_already_exists.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
