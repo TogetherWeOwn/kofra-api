@@ -8,7 +8,7 @@ name: ci
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened]
   # Merge queue validation: every required check must report on the queue's
   # temporary merge commit.
   merge_group:
@@ -22,12 +22,12 @@ on:
 permissions:
   contents: read
 
-# PR runs cancel superseded runs of the same PR. Every other event gets its
-# own group (run id): a shared group would cancel older PENDING runs even
-# with cancel-in-progress false.
+# Drafts already run CI. Marking a PR ready leaves those checks in place.
+# Include the run ID so repeated events on the same head cannot displace
+# one another, even while pending.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event_name }}-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_id }}
+  cancel-in-progress: false
 
 env:
   CARGO_INCREMENTAL: '0'

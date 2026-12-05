@@ -6,7 +6,7 @@ name: gitleaks
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened]
   # Merge queue validation: `gitleaks` is a required check, so it
   # must report on merge_group. Queue runs take the merged-policy branch
   # below (event is not pull_request), which is the correct policy for the
@@ -19,11 +19,11 @@ on:
 permissions:
   contents: read
 
-# PR runs cancel superseded runs of the same PR; every other event gets its
-# own group so no main or queue run is ever cancelled (see ci.yml).
+# Drafts already run Gitleaks. Marking a PR ready leaves that scan in place.
+# Give each run its own group so a repeated event cannot displace a pending scan.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event_name }}-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   gitleaks:
