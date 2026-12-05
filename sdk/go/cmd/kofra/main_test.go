@@ -71,6 +71,69 @@ func TestHelpGoesToStdout(t *testing.T) {
 	}
 }
 
+func TestKeyCreateHelp(t *testing.T) {
+	r := cli(t, nil, "", "keys", "create", "--help")
+	if r.code != exitOK || r.stderr != "" {
+		t.Fatalf("help: exit %d, stderr %q", r.code, r.stderr)
+	}
+	const examplePrefix = "  kofra keys create --body '"
+	_, example, ok := strings.Cut(r.stdout, examplePrefix)
+	if !ok {
+		t.Fatalf("missing copyable command in help: %s", r.stdout)
+	}
+	body, _, ok := strings.Cut(example, "'\n")
+	if !ok {
+		t.Fatalf("missing end of example command: %s", example)
+	}
+	for _, want := range []string{"keys:write", "Kofra console", "Read and write", "s3_endpoint", "secret_access_key", "shown only once"} {
+		if !strings.Contains(r.stdout, want) {
+			t.Errorf("help lacks %q: %s", want, r.stdout)
+		}
+	}
+	r = cli(t, mockEnv(t), "", "keys", "create", "--body", body, "--json")
+	var key struct {
+		ID              string `json:"id"`
+		S3Endpoint      string `json:"s3_endpoint"`
+		SecretAccessKey string `json:"secret_access_key"`
+	}
+	if err := json.Unmarshal([]byte(r.stdout), &key); r.code != exitOK || err != nil || key.ID == "" || key.S3Endpoint == "" || key.SecretAccessKey == "" {
+		t.Fatalf("example failed: exit %d, decode error %v, stderr %q", r.code, err, r.stderr)
+	}
+}
+
+func TestKeyCreateConfirmationGuidance(t *testing.T) {
+	const problem = `{"code":"confirmation_required","detail":"A person must confirm this action in the console.","docs_url":"https://docs.example.test/errors/confirmation_required","hint":"Do this in the console.","request_id":"req_example","retryable":false,"status":403,"title":"Confirmation required","type":"about:blank"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, problem)
+	}))
+	defer srv.Close()
+	env := map[string]string{"KOFRA_API_TOKEN": "kofra_tok_test_1", "KOFRA_API_URL": srv.URL}
+	for _, jsonMode := range []bool{false, true} {
+		args := []string{"keys", "create", "--body", `{"grants":[{"bucket":"backups","access":"read_write"}]}`}
+		if jsonMode {
+			args = append(args, "--json")
+		}
+		r := cli(t, env, "", args...)
+		if r.code != exitAPI || !strings.Contains(r.stderr, "select Read and write for your bucket") || !strings.Contains(r.stderr, "request_id: req_example") {
+			t.Errorf("key creation: exit %d, stderr %q", r.code, r.stderr)
+		}
+		var compact bytes.Buffer
+		if jsonMode {
+			if err := json.Compact(&compact, []byte(r.stdout)); err != nil || compact.String() != problem {
+				t.Errorf("expected the original problem JSON, got %q (%v)", r.stdout, err)
+			}
+		} else if r.stdout != "" {
+			t.Errorf("unexpected stdout: %q", r.stdout)
+		}
+	}
+	r := cli(t, env, "", "buckets", "delete", "backups", "--yes")
+	if r.code != exitAPI || !strings.Contains(r.stderr, "Do this in the console.") || strings.Contains(r.stderr, "Read and write") {
+		t.Errorf("bucket deletion: exit %d, stderr %q", r.code, r.stderr)
+	}
+}
+
 func TestDestructiveNeedsYes(t *testing.T) {
 	env := mockEnv(t)
 	for _, c := range commands {
