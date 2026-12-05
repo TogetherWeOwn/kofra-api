@@ -71,6 +71,7 @@ test('reads one invoice and a bounded line list, and reports quantities without 
 	const { run, calls, input } = fixture();
 	assert.deepEqual(await run(), {
 		status: 'invoice_match',
+		invoiceStatus: 'paid',
 		periodStart: input.period.period_start,
 		periodEnd: input.period.period_end,
 		storage: { reportMb: 450, invoiceMb: 450, summary: 'summary_match', outcome: 'quantity_match' },
@@ -101,9 +102,18 @@ test('matching invoice quantities still require confirmed meter delivery', async
 	assert.equal(result.storage.outcome, 'quantity_match');
 });
 
+test('compares finalized uncollectible invoices and reports collection status', async () => {
+	const { invoice, run } = fixture();
+	invoice.status = 'uncollectible';
+	const result = await run();
+	assert.equal(result.status, 'invoice_match');
+	assert.equal(result.invoiceStatus, 'uncollectible');
+});
+
 test('refuses partial, wrong-mode, wrong-customer and unfinalized invoice evidence', async () => {
 	for (const patch of [
 		{ status: 'draft' },
+		{ status: 'void' },
 		{ billing_reason: 'subscription_update' },
 		{ customer: 'cus_other' },
 		{
@@ -128,7 +138,9 @@ test('keeps missing zero, split periods, prorations and fractional quantities in
 		(lines) => lines.push(lines[1]),
 		(lines) => lines[1].period.end--,
 		(lines) => (lines[1].parent.subscription_item_details.proration = true),
-		(lines) => (lines[1].quantity_decimal = '0.1')
+		(lines) => (lines[1].invoice = 'in_other'),
+		(lines) => (lines[1].quantity_decimal = '0.1'),
+		(lines) => (lines[1].quantity = 1)
 	]) {
 		const { lines, run } = fixture();
 		alter(lines.data);
@@ -137,6 +149,15 @@ test('keeps missing zero, split periods, prorations and fractional quantities in
 		assert.equal(result.download.outcome, 'line_unverified');
 		assert.equal(result.download.invoiceMb, null);
 	}
+});
+
+test('a missing report stays inconclusive even when the invoice line has zero quantity', async () => {
+	const { input, run } = fixture();
+	input.period.download = { meter: 'download', outcome: 'report_missing', report_mb: null };
+	const result = await run();
+	assert.equal(result.status, 'review_required');
+	assert.equal(result.download.invoiceMb, 0);
+	assert.equal(result.download.reportMb, null);
 });
 
 test('performs no Stripe requests before the period comparison is complete', async () => {
@@ -158,5 +179,5 @@ test('the CLI rejects a missing key without printing private input', () => {
 	);
 	assert.equal(child.status, 1);
 	assert.equal(child.stdout, '');
-	assert.match(child.stderr, /^Set a restricted Stripe invoice read key/u);
+	assert.equal(child.stderr, 'Set a restricted Stripe invoice read key for the requested mode.\n');
 });

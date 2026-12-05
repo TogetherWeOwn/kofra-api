@@ -48,7 +48,9 @@ node tools/observability/meter-invoice-readback.mjs test < "$invoice_check_input
 ```
 
 The command reads the invoice and its line items from Stripe. It reports
-quantities in decimal MB without printing Stripe IDs or customer details.
+the invoice status and quantities in decimal MB without printing Stripe IDs or
+customer details. The invoice status indicates whether it is open, paid or
+uncollectible.
 `invoice_match` (exit 0) requires both metered lines to match their reports and
 both meter summaries to confirm delivery. `review_required` (exit 2) includes
 quantity mismatches, missing or ambiguous lines, and unconfirmed delivery.

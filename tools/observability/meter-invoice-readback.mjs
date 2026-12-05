@@ -86,7 +86,7 @@ export async function meterInvoiceReadback(input, live, request) {
 		result.parent?.type !== 'subscription_details' ||
 		result.parent.subscription_details?.subscription !== subscription ||
 		result.billing_reason !== 'subscription_cycle' ||
-		!['open', 'paid'].includes(result.status) ||
+		!['open', 'paid', 'uncollectible'].includes(result.status) ||
 		!units(result.status_transitions?.finalized_at) ||
 		result.status_transitions.finalized_at < period.period_end
 	)
@@ -119,6 +119,7 @@ export async function meterInvoiceReadback(input, live, request) {
 	});
 	return {
 		status: matches ? 'invoice_match' : 'review_required',
+		invoiceStatus: result.status,
 		periodStart: period.period_start,
 		periodEnd: period.period_end,
 		...results
