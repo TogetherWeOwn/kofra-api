@@ -18,6 +18,38 @@ use crate::{
     problem::{FieldError, Problem},
 };
 
+/// Adds request-specific guidance to the field reported by the body decoder.
+pub(super) fn grant_problem(mut problem: Problem) -> Problem {
+    if problem.code != "validation_failed" {
+        return problem;
+    }
+    for field in &mut problem.errors {
+        if !matches!(field.code.as_str(), "invalid_value" | "missing") {
+            continue;
+        }
+        let Some(path) = field.pointer.strip_prefix("/grants/") else {
+            if field.pointer == "/grants" {
+                field.detail = format!(
+                    "Provide an array of {} to {} grants and list each bucket only once.",
+                    t::bounded::Grants::MIN,
+                    t::bounded::Grants::MAX
+                );
+            }
+            continue;
+        };
+        let detail = match path.split_once('/').map(|(_, property)| property) {
+            None => "Provide an object with a `bucket` and `access`.",
+            Some("bucket") => "Use a bucket name from GET /v1/buckets.",
+            Some("access") => {
+                "Use `read` to list and read objects or `read_write` to also write and delete objects."
+            }
+            _ => continue,
+        };
+        field.detail = detail.to_owned();
+    }
+    problem
+}
+
 fn key_param<P: Ports>(ctx: &Ctx<'_, P>) -> Result<String, Problem> {
     let id = param(ctx, "key_id")?;
     t::AccessKeyId::try_from(id.clone()).map_err(|_| {
