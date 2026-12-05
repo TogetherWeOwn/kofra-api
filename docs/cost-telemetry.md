@@ -71,6 +71,14 @@ A component is `null` when its activity coverage is incomplete or when the
 fetch count is missing, partial or zero. The combined rate is available when
 all four components are available.
 
+`managementPlane.listUsd` breaks out the API and console Workers, D1 row
+activity and D1 storage. `apiCron` prices scheduled invocations and CPU as
+a subset of `apiWorker`. `total` adds the two Workers and two D1 components
+already included in the infrastructure estimate. Shared subscriptions and
+storage-plane resources are outside this subtotal. Each component requires
+coverage of its source on every day of the selected period. A covered zero
+remains zero. `total` is `null` if any of its four components is unavailable.
+
 ## Read the report
 
 Bind an operator or pricing backend to `CostTelemetry`. Call
