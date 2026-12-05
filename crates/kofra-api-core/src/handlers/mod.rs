@@ -90,8 +90,8 @@ pub fn decode_input(op_id: &str, req: &Request) -> Result<Input, Problem> {
         "buckets.create" => {
             Input::BucketCreate(validate::json_body(req).map_err(bucket_name_problem)?)
         }
-        "keys.create" => Input::KeyCreate(validate::json_body(req)?),
-        "keys.update" => Input::KeyUpdate(validate::json_body(req)?),
+        "keys.create" => Input::KeyCreate(validate::json_body(req).map_err(keys::grant_problem)?),
+        "keys.update" => Input::KeyUpdate(validate::json_body(req).map_err(keys::grant_problem)?),
         "objects.presign" => Input::Presign(validate::json_body(req)?),
         "tokens.create" => Input::TokenCreate(validate::json_body(req)?),
         _ => Input::None,

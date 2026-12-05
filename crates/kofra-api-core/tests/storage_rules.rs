@@ -15,6 +15,71 @@ use kofra_api_types as t;
 use pollster::block_on;
 use serde_json::json;
 
+#[test]
+fn access_key_grant_errors_explain_how_to_fix_the_field() {
+    let cases = [
+        (json!([]), "/grants", "1 to 32 grants"),
+        (
+            json!(vec![json!({"bucket": "photos", "access": "read"}); 33]),
+            "/grants",
+            "1 to 32 grants",
+        ),
+        (
+            json!([
+                {"bucket": "photos", "access": "read"},
+                {"bucket": "photos", "access": "read_write"},
+            ]),
+            "/grants",
+            "list each bucket only once",
+        ),
+        (
+            json!([null]),
+            "/grants/0",
+            "object with a `bucket` and `access`",
+        ),
+        (
+            json!([{"bucket": "My_Photos", "access": "read"}]),
+            "/grants/0/bucket",
+            "GET /v1/buckets",
+        ),
+        (
+            json!([{"bucket": "photos", "access": "write"}]),
+            "/grants/0/access",
+            "`read_write` to also write and delete objects",
+        ),
+    ];
+    for (method, path) in [("POST", "/v1/keys"), ("PATCH", "/v1/keys/KF7Q2M8X4T7R5N0B")] {
+        let h = setup();
+        let owner = h.owner();
+        for (grants, pointer, guidance) in &cases {
+            let r = h.call(method, path, &owner, Some(json!({"grants": grants})));
+            assert_eq!(r.status, 400, "{method} {pointer}");
+            assert_eq!(code(&r), "validation_failed");
+            let body = r.json_body();
+            let field = &body["errors"][0];
+            assert_eq!(field["pointer"], *pointer, "{method} {field}");
+            assert_eq!(field["code"], "invalid_value");
+            assert!(
+                field["detail"].as_str().unwrap().contains(guidance),
+                "{method} {field}"
+            );
+        }
+        let r = h.call(
+            method,
+            path,
+            &owner,
+            Some(json!({"grants": [{"bucket": "photos"}]})),
+        );
+        assert_eq!(r.status, 400);
+        assert_eq!(code(&r), "validation_failed");
+        let body = r.json_body();
+        let field = &body["errors"][0];
+        assert_eq!(field["pointer"], "/grants/0/access");
+        assert_eq!(field["code"], "missing");
+        assert!(field["detail"].as_str().unwrap().contains("`read` to list"));
+    }
+}
+
 const ACT: Acting<'static> = Acting {
     tenant: "t_a",
     principal: "usr_owner",
