@@ -5,8 +5,9 @@ mod common;
 
 use common::*;
 use kofra_api_core::{
+    audit::{ActorType, AuditRecord, Outcome},
     handlers,
-    ports::{PortError, StorageError, WorkspaceState},
+    ports::{AuditStore, PortError, StorageError, WorkspaceState},
     ratelimit,
 };
 use kofra_api_types as t;
@@ -174,6 +175,55 @@ fn every_write_has_an_audit_row_written_before_it_runs() {
         rows.last().and_then(|r| r.target.clone()),
         r.json_body()["id"].as_str().map(str::to_owned)
     );
+}
+
+#[test]
+fn audit_page_preserves_the_public_json_bytes() {
+    let h = setup();
+    let owner = h.owner();
+    let row = AuditRecord {
+        id: "aud_00000000000000000000000001".into(),
+        workspace_id: "ws_a".into(),
+        created_at_ms: 1_763_546_400_123,
+        actor_type: ActorType::Agent,
+        actor_id: Some("usr_owner".into()),
+        credential_id: Some("tok_00000000000000000000000001".into()),
+        operation: "objects.presign".into(),
+        target: Some("photos/été \"sample\".jpg".into()),
+        dry_run: false,
+        outcome: Outcome::Pending,
+        status: None,
+        code: None,
+        request_id: "req_example".into(),
+        ip: None,
+        user_agent: Some("Example/1".into()),
+    };
+    pollster::block_on(h.api.ports.audit.begin(&row)).unwrap();
+
+    let reply = h.call("GET", "/v1/audit", &owner, None);
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.header("Content-Type"), Some("application/json"));
+    assert_eq!(reply.header("Link"), None);
+    let expected = json!({
+        "data": [{
+            "actor_id": "usr_owner",
+            "actor_type": "agent",
+            "code": null,
+            "created_at": "2025-11-19T10:00:00Z",
+            "credential_id": "tok_00000000000000000000000001",
+            "dry_run": false,
+            "id": "aud_00000000000000000000000001",
+            "ip": null,
+            "operation": "objects.presign",
+            "outcome": "pending",
+            "request_id": "req_example",
+            "status": null,
+            "target": "photos/été \"sample\".jpg",
+            "user_agent": "Example/1",
+        }],
+        "next_cursor": null,
+    });
+    assert_eq!(reply.body, serde_json::to_vec(&expected).unwrap());
 }
 
 #[test]
