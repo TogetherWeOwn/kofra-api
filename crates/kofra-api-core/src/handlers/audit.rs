@@ -1,10 +1,10 @@
 //! `audit.list`: the workspace's audit rows, newest first.
 
-use super::{open_cursor, page};
+use super::{open_cursor, page_with};
 use crate::{
-    audit::AuditFilter,
+    audit::{AuditFilter, AuditListBody},
     cursor::{parse_time_position, time_position},
-    pipeline::{Ctx, Reply},
+    pipeline::{Ctx, Reply, ReplyBody},
     ports::{AuditStore, Ports},
     problem::Problem,
     validate::Query,
@@ -69,12 +69,14 @@ pub(super) async fn list<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Proble
     } else {
         None
     };
-    page(
-        ctx,
-        &filters,
-        rows.iter().map(|r| r.to_json()).collect(),
-        next,
-    )
+    page_with(ctx, &filters, next, |next_cursor| Reply {
+        status: 200,
+        body: Some(ReplyBody::AuditList(AuditListBody {
+            data: rows,
+            next_cursor: next_cursor.map(str::to_owned),
+        })),
+        ..Reply::default()
+    })
 }
 
 #[cfg(test)]

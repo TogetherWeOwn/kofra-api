@@ -8,7 +8,8 @@
 //! Requests that cannot be tied to a workspace (no valid credential) are not
 //! in any workspace's log.
 
-use serde_json::{Value, json};
+use serde::{Serialize, Serializer, ser::SerializeStruct};
+use serde_json::Value;
 
 use crate::timefmt;
 
@@ -109,22 +110,47 @@ pub struct AuditRecord {
 impl AuditRecord {
     /// The row as the contract's `AuditEntry`.
     pub fn to_json(&self) -> Value {
-        json!({
-            "id": self.id,
-            "created_at": timefmt::format(self.created_at_ms),
-            "actor_type": self.actor_type.as_str(),
-            "actor_id": self.actor_id,
-            "credential_id": self.credential_id,
-            "operation": self.operation,
-            "target": self.target,
-            "dry_run": self.dry_run,
-            "outcome": self.outcome.as_str(),
-            "status": self.status,
-            "code": self.code,
-            "request_id": self.request_id,
-            "ip": self.ip,
-            "user_agent": self.user_agent,
-        })
+        serde_json::to_value(AuditEntry(self)).expect("audit entry contains only JSON primitives")
+    }
+}
+
+/// A page of audit history in the public response shape.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditListBody {
+    #[serde(serialize_with = "serialize_entries")]
+    pub(crate) data: Vec<AuditRecord>,
+    pub(crate) next_cursor: Option<String>,
+}
+
+fn serialize_entries<S: Serializer>(
+    rows: &[AuditRecord],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(rows.iter().map(AuditEntry))
+}
+
+struct AuditEntry<'a>(&'a AuditRecord);
+
+impl Serialize for AuditEntry<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let row = self.0;
+        // Keep the key order of the JSON map this response used previously.
+        let mut entry = serializer.serialize_struct("AuditEntry", 14)?;
+        entry.serialize_field("actor_id", &row.actor_id)?;
+        entry.serialize_field("actor_type", row.actor_type.as_str())?;
+        entry.serialize_field("code", &row.code)?;
+        entry.serialize_field("created_at", &timefmt::format(row.created_at_ms))?;
+        entry.serialize_field("credential_id", &row.credential_id)?;
+        entry.serialize_field("dry_run", &row.dry_run)?;
+        entry.serialize_field("id", &row.id)?;
+        entry.serialize_field("ip", &row.ip)?;
+        entry.serialize_field("operation", &row.operation)?;
+        entry.serialize_field("outcome", row.outcome.as_str())?;
+        entry.serialize_field("request_id", &row.request_id)?;
+        entry.serialize_field("status", &row.status)?;
+        entry.serialize_field("target", &row.target)?;
+        entry.serialize_field("user_agent", &row.user_agent)?;
+        entry.end()
     }
 }
 
