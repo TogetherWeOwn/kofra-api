@@ -65,18 +65,19 @@ test('request IDs have the Rust IDs’ shape and sort by time', () => {
 
 test('a success is logged once with its ID, ray, operation and numbers', async () => {
 	const id = 'req_01m8sm127aj2a4f4pehy6e45q5';
+	const original = new Response('{"buckets":[]}', {
+		status: 200,
+		headers: {
+			[REQUEST_ID_HEADER]: id,
+			[OPERATION_HEADER]: 'buckets.list',
+			'content-length': '14'
+		}
+	});
 	const { response, line } = await serve(
 		request(undefined, { 'content-length': '0' }),
-		async () =>
-			new Response('{"buckets":[]}', {
-				status: 200,
-				headers: {
-					[REQUEST_ID_HEADER]: id,
-					[OPERATION_HEADER]: 'buckets.list',
-					'content-length': '14'
-				}
-			})
+		async () => original
 	);
+	assert.equal(response, original);
 	assert.equal(response.status, 200);
 	assert.equal(response.headers.get(REQUEST_ID_HEADER), id);
 	assert.equal(response.headers.get(OPERATION_HEADER), null, 'the operation header never leaves');
@@ -94,6 +95,17 @@ test('a success is logged once with its ID, ray, operation and numbers', async (
 		bytesOut: 14,
 		errorClass: null
 	});
+});
+
+test('an immutable redirect keeps its status and location and gets a request ID', async () => {
+	const location = 'https://api.example.test/v1/buckets';
+	const redirect = Response.redirect(location, 307);
+	const { response, line } = await serve(request(), async () => redirect);
+	assert.equal(response.status, 307);
+	assert.equal(response.headers.get('Location'), location);
+	assert.match(response.headers.get(REQUEST_ID_HEADER), ID);
+	assert.equal(line.requestId, response.headers.get(REQUEST_ID_HEADER));
+	assert.equal(redirect.headers.get(REQUEST_ID_HEADER), null);
 });
 
 test('a problem answer is logged under its problem code', async () => {
