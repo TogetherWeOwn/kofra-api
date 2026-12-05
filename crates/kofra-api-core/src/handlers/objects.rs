@@ -10,7 +10,7 @@ use crate::{
     pipeline::{Ctx, ObjectListBody, Reply, ReplyBody},
     ports::{Ports, Storage},
     problem::Problem,
-    validate::Query,
+    validate::{Query, push_encoded},
 };
 
 /// Longest `prefix`, in bytes (the contract's object key limit).
@@ -30,22 +30,19 @@ pub(super) fn filters(q: &Query) -> Result<(Option<String>, Option<String>), Pro
 /// The filters as a query string, percent-encoded so that it is both an
 /// unambiguous cursor binding and safe to put in the `Link` URL.
 fn encoded_filters(prefix: Option<&str>, delimiter: Option<&str>) -> String {
-    [("prefix", prefix), ("delimiter", delimiter)]
-        .iter()
-        .filter_map(|(n, v)| v.map(|v| format!("{n}={}", encode(v))))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-/// Percent-encodes every byte except the RFC 3986 unreserved characters.
-fn encode(v: &str) -> String {
-    let mut out = String::with_capacity(v.len());
-    for b in v.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
+    let capacity = prefix.map_or(0, |v| "prefix=".len() + v.len())
+        + delimiter.map_or(0, |v| "&delimiter=".len() + v.len());
+    let mut out = String::with_capacity(capacity);
+    if let Some(prefix) = prefix {
+        out.push_str("prefix=");
+        push_encoded(&mut out, prefix);
+    }
+    if let Some(delimiter) = delimiter {
+        if prefix.is_some() {
+            out.push('&');
         }
+        out.push_str("delimiter=");
+        push_encoded(&mut out, delimiter);
     }
     out
 }
@@ -136,6 +133,11 @@ mod tests {
     #[test]
     fn filters_are_percent_encoded_and_unambiguous() {
         assert_eq!(encoded_filters(None, None), "");
+        assert_eq!(encoded_filters(None, Some("/")), "delimiter=%2F");
+        assert_eq!(
+            encoded_filters(Some("abc-._~+%😀"), None),
+            "prefix=abc-._~%2B%25%F0%9F%98%80"
+        );
         assert_eq!(
             encoded_filters(Some("a&delimiter=/"), None),
             "prefix=a%26delimiter%3D%2F"
