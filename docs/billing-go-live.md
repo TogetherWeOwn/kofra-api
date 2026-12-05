@@ -131,6 +131,9 @@ normally hours before the period ends.
   Checkout. Later periods cover the UTC days from the day they start up to, but not including, the day they end. On renewal the next period bills that day, so each day is billed once. When a subscription ends, its last partial day is not billed.
 - Nothing is sent in the last five minutes of a period. A late event is dated when
   it is sent and billed on the subscription's next invoice.
+- Before sending, the Worker reads the metered subscription item from Stripe.
+  If the candidate timestamp falls outside the current Stripe period, or the
+  read fails, the event stays pending within the existing retry window.
 - An event for an ended or replaced subscription is logged and left for
   reconciliation.
 - A report never covers a day an earlier report covered, even after a billing cycle

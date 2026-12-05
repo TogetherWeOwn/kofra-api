@@ -9,7 +9,7 @@ use serde::Deserialize;
 use time::{Date, OffsetDateTime, Time, macros::format_description};
 use worker::Env;
 
-use super::{BillingResult, Fault, Plan, db, now, policy::Policy, stripe, stripe_config};
+use super::{BillingResult, Fault, Plan, db, now, policy::Policy, stripe, stripe_config, webhook};
 use crate::StoragePlane;
 
 const DAY: i64 = 86_400;
@@ -341,7 +341,9 @@ pub(super) async fn report(
         .await?;
     }
     let pending = db::run(db,
-        "SELECT r.*,
+        "SELECT r.*, p.subscription_id,
+           CASE r.meter WHEN 'download' THEN p.download_meter_id
+                        WHEN 'storage' THEN p.storage_meter_id END AS meter_id,
            (SELECT min(at) FROM (
               SELECT end_at AS at FROM (
                 SELECT q.end_at FROM billing_usage_periods AS q
@@ -601,20 +603,36 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
     // billing it, so the retry is dated now and billed on the subscription's
     // next invoice. If the earlier attempt did arrive, Stripe refuses the
     // repeated identifier until the 23-hour cut-off.
-    let mut event_at = row.i64("event_at")?;
-    if dated_end.is_some_and(|end| time >= end) {
-        event_at = time;
+    let event_at = row.i64("event_at")?;
+    let delivery_at = if dated_end.is_some_and(|end| time >= end) {
+        time
+    } else {
+        event_at
+    };
+    let customer = row.text("customer_id")?;
+    // Stripe can close a period before a webhook updates D1. Confirm the
+    // timestamp against the actual metered item before sending or re-dating.
+    let window = webhook::meter_window(
+        stripe,
+        &row.text("subscription_id")?,
+        &customer,
+        &row.text("meter_id")?,
+    )
+    .await?;
+    if !window.contains(&delivery_at) {
+        return Err(Fault::Unavailable);
+    }
+    if event_at != delivery_at {
         db::run(
             db,
             "UPDATE billing_meter_reports SET event_at = ?2 WHERE identifier = ?1",
-            vec![(&identifier).into(), event_at.into()],
+            vec![(&identifier).into(), delivery_at.into()],
         )
         .await?;
     }
-    let timestamp = event_at.to_string();
+    let timestamp = delivery_at.to_string();
     let quantity = row.i64("quantity")?.to_string();
     let event = row.text("event_name")?;
-    let customer = row.text("customer_id")?;
     let key = format!("{identifier}-{timestamp}");
     let fields = [
         ("identifier", identifier.as_str()),
@@ -623,6 +641,10 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
         ("payload[stripe_customer_id]", &customer),
         ("payload[value]", &quantity),
     ];
+    let send_at = now();
+    if !window.contains(&send_at) || window.end - send_at <= CLOSE_HOLD_SECS {
+        return Ok(());
+    }
     // Abandon the request well inside the hold before the period closes, so
     // Stripe either receives it while the period is open or not at all.
     let send = stripe.post::<serde_json::Value>("/billing/meter_events", &fields, Some(&key));

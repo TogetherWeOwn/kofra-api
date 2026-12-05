@@ -2,6 +2,7 @@ use super::funding::{self, Invoice};
 use kofra_store::{Db, Row};
 use serde::Deserialize;
 use serde_json::Value;
+use std::ops::Range;
 use worker::Env;
 
 use super::{
@@ -572,6 +573,68 @@ async fn get_subscription(
     Ok(sub)
 }
 
+#[derive(Deserialize)]
+struct MeterSubscription {
+    id: String,
+    customer: String,
+    livemode: bool,
+    status: String,
+    cancel_at: Option<i64>,
+    items: Items,
+}
+
+impl MeterSubscription {
+    fn meter_window(
+        &self,
+        id: &str,
+        customer: &str,
+        live: bool,
+        meter: &str,
+    ) -> BillingResult<Range<i64>> {
+        if self.id != id
+            || self.customer != customer
+            || self.livemode != live
+            || !matches!(self.status.as_str(), "active" | "past_due")
+            || self.items.has_more
+        {
+            return Err(Fault::Unavailable);
+        }
+        let mut matches = self
+            .items
+            .data
+            .iter()
+            .filter(|item| item.price.meter() == Some(meter));
+        let item = matches.next().ok_or(Fault::Unavailable)?;
+        if matches.next().is_some() || item.current_period_start <= 0 {
+            return Err(Fault::Unavailable);
+        }
+        let end = self.cancel_at.map_or(item.current_period_end, |at| {
+            at.min(item.current_period_end)
+        });
+        Ok(item.current_period_start..end)
+    }
+}
+
+pub(super) async fn meter_window(
+    stripe: &stripe::Stripe,
+    id: &str,
+    customer: &str,
+    meter: &str,
+) -> BillingResult<Range<i64>> {
+    if !stripe::object_id(id, "sub_") {
+        return Err(Fault::Unavailable);
+    }
+    let path = format!("/subscriptions/{id}");
+    let read = stripe.get::<MeterSubscription>(&path);
+    let deadline = worker::Delay::from(std::time::Duration::from_secs(5));
+    match futures_util::future::select(Box::pin(read), Box::pin(deadline)).await {
+        futures_util::future::Either::Left((answer, _)) => {
+            answer?.meter_window(id, customer, stripe.live, meter)
+        }
+        futures_util::future::Either::Right(_) => Err(Fault::Unavailable),
+    }
+}
+
 fn verify_items<'a>(
     sub: &'a Subscription,
     row: &Row,
@@ -614,6 +677,56 @@ fn verify_items<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meter_window_is_taken_from_the_matching_subscription_item() {
+        let item = |meter, start, end| {
+            serde_json::json!({
+                "price": {"id": "price_fixture", "recurring": {"meter": meter}},
+                "current_period_start": start,
+                "current_period_end": end
+            })
+        };
+        let mut subscription = serde_json::json!({
+            "id": "sub_fixture",
+            "customer": "cus_fixture",
+            "livemode": false,
+            "status": "active",
+            "items": {"data": [item("mtr_storage", 50, 100), item("mtr_download", 60, 110)],
+                      "has_more": false}
+        });
+        let window = |value: &Value| {
+            let sub: MeterSubscription = serde_json::from_value(value.clone()).unwrap();
+            sub.meter_window("sub_fixture", "cus_fixture", false, "mtr_download")
+        };
+        assert_eq!(window(&subscription).unwrap(), 60..110);
+        subscription["cancel_at"] = 80.into();
+        assert_eq!(window(&subscription).unwrap(), 60..80);
+
+        for (field, different) in [
+            ("id", "sub_other".into()),
+            ("customer", "cus_other".into()),
+            ("livemode", true.into()),
+            ("status", "canceled".into()),
+            (
+                "items",
+                serde_json::json!({"data": [item("mtr_download", 60, 110)], "has_more": true}),
+            ),
+            (
+                "items",
+                serde_json::json!({"data": [item("mtr_storage", 50, 100)], "has_more": false}),
+            ),
+            (
+                "items",
+                serde_json::json!({"data": [item("mtr_download", 60, 110), item("mtr_download", 30, 80)],
+                                   "has_more": false}),
+            ),
+        ] {
+            let mut answer = subscription.clone();
+            answer[field] = different;
+            assert!(window(&answer).is_err(), "{field}");
+        }
+    }
     use std::fmt::Write;
 
     use hmac::{Hmac, Mac};
