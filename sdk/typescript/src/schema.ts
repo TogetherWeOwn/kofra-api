@@ -76,7 +76,7 @@ export interface paths {
         put?: never;
         /**
          * Create a bucket
-         * @description Creates an empty bucket. Bucket names are unique within the workspace.
+         * @description Creates an empty bucket. Bucket names must be unique on the Kofra S3 service.
          *
          *     Scopes: `buckets:write`.
          */

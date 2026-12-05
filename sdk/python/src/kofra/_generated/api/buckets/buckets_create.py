@@ -148,7 +148,7 @@ def sync_detailed(
 ) -> Response[Bucket | Problem]:
     """ Create a bucket
 
-     Creates an empty bucket. Bucket names are unique within the workspace.
+     Creates an empty bucket. Bucket names must be unique on the Kofra S3 service.
 
     Scopes: `buckets:write`.
 
@@ -186,7 +186,7 @@ def sync(
 ) -> Bucket | Problem | None:
     """ Create a bucket
 
-     Creates an empty bucket. Bucket names are unique within the workspace.
+     Creates an empty bucket. Bucket names must be unique on the Kofra S3 service.
 
     Scopes: `buckets:write`.
 
@@ -219,7 +219,7 @@ async def asyncio_detailed(
 ) -> Response[Bucket | Problem]:
     """ Create a bucket
 
-     Creates an empty bucket. Bucket names are unique within the workspace.
+     Creates an empty bucket. Bucket names must be unique on the Kofra S3 service.
 
     Scopes: `buckets:write`.
 
@@ -257,7 +257,7 @@ async def asyncio(
 ) -> Bucket | Problem | None:
     """ Create a bucket
 
-     Creates an empty bucket. Bucket names are unique within the workspace.
+     Creates an empty bucket. Bucket names must be unique on the Kofra S3 service.
 
     Scopes: `buckets:write`.
 

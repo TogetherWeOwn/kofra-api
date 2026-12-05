@@ -1400,7 +1400,7 @@ paths:
         - Buckets
       summary: Create a bucket
       description: |-
-        Creates an empty bucket. Bucket names are unique within the workspace.
+        Creates an empty bucket. Bucket names must be unique on the Kofra S3 service.
 
         Scopes: `buckets:write`.
       x-kofra-scopes:
@@ -1667,8 +1667,8 @@ paths:
                     title: Bucket already exists
                     status: 409
                     code: bucket_already_exists
-                    detail: A bucket named "photos" already exists.
-                    hint: Choose another name, or use the existing bucket.
+                    detail: The bucket name "photos" is already in use.
+                    hint: Use the existing bucket if it appears in your workspace, or choose a different name and send the new request with a new Idempotency-Key.
                     docs_url: https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/bucket_already_exists.md
                     request_id: req_01jd3examplerequestid0000
                     retryable: false
