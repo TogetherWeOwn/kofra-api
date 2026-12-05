@@ -763,17 +763,37 @@ impl<D: Db> RateLimiter for SqlRate<D> {
         let burst = u64::from(policy.quota.max(1)) * interval;
         // `gcra` in one conditional write: the new arrival time is
         // max(tat, now) + interval, accepted while it is at most `burst`
-        // ahead of now. A refused take writes nothing; the read in the same
-        // transaction gives the time the refusal is computed from.
+        // ahead of now. A refused take writes nothing and reads the time the
+        // refusal is computed from.
+        let write = || {
+            Stmt::new(
+                "INSERT INTO api_rate_limits (key, policy, tat) SELECT ?1, ?2, ?3 + ?4 WHERE ?4 <= ?5 \
+                 ON CONFLICT (key, policy) DO UPDATE SET tat = max(api_rate_limits.tat, ?3) + ?4 \
+                 WHERE max(api_rate_limits.tat, ?3) + ?4 - ?3 <= ?5 RETURNING tat",
+                params![key, policy.name, now_ms, interval, burst],
+            )
+        };
+        // The decision for a write that stored `new_tat`: `gcra` for a stored
+        // time one interval before it.
+        let allowed = |new_tat: u64| {
+            let (decision, next) = gcra(Some(new_tat - interval), policy, now_ms);
+            if decision.allowed && next == Some(new_tat) {
+                Ok(decision)
+            } else {
+                Err(PortError::Internal)
+            }
+        };
+        // An allowed take is one statement: the write returns the new time.
+        let first = self.db.run(&write()).await.map_err(port_error)?;
+        if let Some(new_tat) = one(&first, |r| r.u64("tat"))? {
+            return allowed(new_tat);
+        }
+        // Refused. The write again, with the read in the same transaction: a
+        // time that moved since is still decided from one state.
         let done = self
             .db
             .batch(&[
-                Stmt::new(
-                    "INSERT INTO api_rate_limits (key, policy, tat) SELECT ?1, ?2, ?3 + ?4 WHERE ?4 <= ?5 \
-                     ON CONFLICT (key, policy) DO UPDATE SET tat = max(api_rate_limits.tat, ?3) + ?4 \
-                     WHERE max(api_rate_limits.tat, ?3) + ?4 - ?3 <= ?5 RETURNING tat",
-                    params![key, policy.name, now_ms, interval, burst],
-                ),
+                write(),
                 Stmt::new(
                     "SELECT tat FROM api_rate_limits WHERE key = ?1 AND policy = ?2",
                     params![key, policy.name],
@@ -783,13 +803,7 @@ impl<D: Db> RateLimiter for SqlRate<D> {
             .map_err(port_error)?;
         let first = done.first().ok_or(PortError::Internal)?;
         if let Some(new_tat) = one(first, |r| r.u64("tat"))? {
-            // The decision `gcra` gives for a stored time one interval
-            // before the new one.
-            let (decision, next) = gcra(Some(new_tat - interval), policy, now_ms);
-            if decision.allowed && next == Some(new_tat) {
-                return Ok(decision);
-            }
-            return Err(PortError::Internal);
+            return allowed(new_tat);
         }
         let tat = one(done.get(1).ok_or(PortError::Internal)?, |r| r.u64("tat"))?;
         match gcra(tat, policy, now_ms) {

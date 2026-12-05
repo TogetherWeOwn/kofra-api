@@ -480,6 +480,57 @@ fn rate_limits_match_gcra_over_random_calls() {
     }
 }
 
+/// Counts the calls that reach the database.
+struct Counting {
+    inner: Rc<SqliteDb>,
+    runs: std::cell::Cell<u32>,
+    batches: std::cell::Cell<u32>,
+}
+
+impl kofra_store::Db for Counting {
+    async fn run(
+        &self,
+        stmt: &kofra_store::Stmt,
+    ) -> Result<kofra_store::Done, kofra_store::DbError> {
+        self.runs.set(self.runs.get() + 1);
+        self.inner.run(stmt).await
+    }
+    async fn batch(
+        &self,
+        stmts: &[kofra_store::Stmt],
+    ) -> Result<Vec<kofra_store::Done>, kofra_store::DbError> {
+        self.batches.set(self.batches.get() + 1);
+        self.inner.batch(stmts).await
+    }
+}
+
+#[test]
+fn an_allowed_take_is_one_statement_and_only_a_refusal_reads() {
+    let counting = Rc::new(Counting {
+        inner: db(),
+        runs: 0.into(),
+        batches: 0.into(),
+    });
+    let sql = SqlRate::new(Rc::clone(&counting));
+    let policy = Policy {
+        name: "tiny",
+        quota: 2,
+        window_secs: 1,
+    };
+    for _ in 0..2 {
+        assert!(block_on(sql.take("tok_a", &policy, T0)).unwrap().allowed);
+    }
+    assert_eq!((counting.runs.get(), counting.batches.get()), (2, 0));
+    // The refusal writes nothing, and the time it is computed from is read
+    // in the same transaction as the write it retries.
+    let before = counting.inner.rows("SELECT tat FROM api_rate_limits", &[]);
+    assert!(!block_on(sql.take("tok_a", &policy, T0)).unwrap().allowed);
+    assert_eq!((counting.runs.get(), counting.batches.get()), (3, 1));
+    let after = counting.inner.rows("SELECT tat FROM api_rate_limits", &[]);
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].u64("tat").unwrap(), after[0].u64("tat").unwrap());
+}
+
 #[test]
 fn the_purge_deletes_only_what_has_expired() {
     const DAY: u64 = 86_400_000;
