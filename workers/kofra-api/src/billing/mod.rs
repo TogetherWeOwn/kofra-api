@@ -22,9 +22,10 @@ use std::{collections::BTreeMap, rc::Rc};
 use kofra_api_core::{
     auth,
     http::{Ingress, Request},
-    ports::{Env as _, RateLimiter as _},
+    ports::{Env as _, RateLimiter as _, Storage as _},
     scope::Role,
 };
+use kofra_api_types::AccountAccess;
 use kofra_store::{Db, DbError, Row};
 use serde_json::json;
 use worker::{Env, Response, Result};
@@ -401,20 +402,22 @@ async fn state(
         .transpose()?
         .flatten();
     let current = usage::current(storage, tenant).await;
-    let ready = usage::checkout_ready(storage, tenant, current.as_ref()).await;
+    let storage_limit = current.as_ref().and_then(|usage| usage.storage_limit_bytes);
     let configured =
         stripe_config(env).is_ok() && price(env, "STRIPE_PRICE_DOWNLOAD_OVERAGE").is_ok();
     let options = if checkout_allowed(env, workspace) {
-        plan_options(
-            db,
-            env,
-            policy,
-            current.as_ref().and_then(|usage| usage.storage_limit_bytes),
-        )
-        .await?
+        plan_options(db, env, policy, storage_limit).await?
     } else {
         Vec::new()
     };
+    let can_start_checkout =
+        configured && !options.is_empty() && matches!(status.as_str(), "none" | "checkout_pending");
+    let ready = usage::checkout_ready(storage, tenant, current.as_ref()).await
+        && (!can_start_checkout
+            || storage.tenant(tenant).await.is_ok_and(|tenant| {
+                tenant.access == AccountAccess::Full
+                    && (!production(env) || tenant.limits.storage_bytes == storage_limit)
+            }));
     let preferred_plan = options
         .iter()
         .find(|option| option["founders_spots_left"].as_u64() != Some(0))
@@ -432,7 +435,7 @@ async fn state(
         "status": status,
         "plan": active_plan.map(|plan| plan.label),
         "capacity_status": capacity_status,
-        "checkout": ready && configured && !options.is_empty() && (status == "none" || status == "checkout_pending"),
+        "checkout": ready && can_start_checkout,
         "checkout_unavailable": !ready,
         "portal": configured && customer.is_some(),
         "preferred_plan": preferred_plan,
