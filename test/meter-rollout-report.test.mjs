@@ -52,7 +52,7 @@ test('queries only fixed billing cron messages and returns weighted log counts',
 		});
 		assert.deepEqual(event, {
 			key: '$workers.eventType',
-			value: 'cron',
+			value: 'scheduled',
 			type: 'string',
 			operation: 'eq'
 		});

@@ -51,7 +51,7 @@ export async function meterRolloutReport({ account, token, worker, start, end },
 				parameters: {
 					filters: [
 						filter('$metadata.service', worker),
-						filter('$workers.eventType', 'cron'),
+						filter('$workers.eventType', 'scheduled'),
 						{
 							kind: 'group',
 							filterCombination: 'or',
