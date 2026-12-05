@@ -45,6 +45,11 @@ function daysBetween([start, end]) {
 	);
 }
 
+function listCost(metric, quantity) {
+	const rate = prices.rates[metric];
+	return (quantity * rate.usd) / rate.per;
+}
+
 function coverageFor(days, rows) {
 	const observedDays = new Set(rows.map(({ day }) => day));
 	const missingDays = days.filter((day) => !observedDays.has(day));
@@ -102,11 +107,7 @@ function costLines(days, rows, fromMonthStart) {
 				accountQuantity,
 				projectQuantity: project,
 				resources: quantities,
-				observedListUsd: !status.observedDays
-					? null
-					: billable
-						? (project * rate.usd) / rate.per
-						: 0,
+				observedListUsd: !status.observedDays ? null : billable ? listCost(metric, project) : 0,
 				accountOverageUsd: !complete ? null : billable ? overage(accountQuantity, rate) : 0,
 				projectMarginalUsd: !complete
 					? null
@@ -131,10 +132,10 @@ function sumCost(lines, metrics, ready, field = 'observedListUsd') {
 const divide = (cost, units) => (cost === null || !units ? null : cost / units);
 
 function roleListCost(lines, metrics, role) {
-	return metrics.reduce((sum, metric) => {
-		const rate = prices.rates[metric];
-		return sum + ((lines[metric].resources[role] ?? 0) * rate.usd) / rate.per;
-	}, 0);
+	return metrics.reduce(
+		(sum, metric) => sum + listCost(metric, lines[metric].resources[role] ?? 0),
+		0
+	);
 }
 
 export function buildReport({
@@ -195,6 +196,16 @@ export function buildReport({
 	const activityUsd = activityCosts.includes(null)
 		? null
 		: activityCosts.reduce((total, cost) => total + cost, 0);
+	const workersCovered = ready('workers');
+	const managementCosts = {
+		apiWorker: workersCovered ? roleListCost(lines, sourceMetrics.workers, 'api') : null,
+		consoleWorker: workersCovered ? roleListCost(lines, sourceMetrics.workers, 'console') : null,
+		d1Activity: activityBySource.d1,
+		d1Storage: sumCost(lines, sourceMetrics.d1Storage, ready('d1Storage'))
+	};
+	const managementComponents = Object.values(managementCosts);
+	const apiCron = totals.api?.cronInvocations ?? 0;
+	const apiCronCpuMs = totals.api?.cronCpuMs ?? 0;
 	const physicalGbMonths = r2Metrics.reduce(
 		(sum, metric) => sum + lines[metric].projectQuantity,
 		0
@@ -269,8 +280,8 @@ export function buildReport({
 		problems,
 		lines,
 		invocations: {
-			apiCron: totals.api?.cronInvocations ?? 0,
-			apiCronCpuMs: totals.api?.cronCpuMs ?? 0,
+			apiCron,
+			apiCronCpuMs,
 			storageCron: totals.storage?.cronInvocations ?? 0,
 			storageCronCpuMs: totals.storage?.cronCpuMs ?? 0,
 			storageFetch: fetchInvocations
@@ -295,6 +306,17 @@ export function buildReport({
 				infrastructureMarginalUsd === null || storageBackendUsd === null
 					? null
 					: infrastructureMarginalUsd + storageBackendUsd
+		},
+		managementPlane: {
+			listUsd: {
+				...managementCosts,
+				apiCron: workersCovered
+					? listCost('workerRequests', apiCron) + listCost('workerCpuMs', apiCronCpuMs)
+					: null,
+				total: managementComponents.includes(null)
+					? null
+					: managementComponents.reduce((sum, cost) => sum + cost, 0)
+			}
 		},
 		unitCosts: {
 			r2PhysicalGbMonths: physicalGbMonths,

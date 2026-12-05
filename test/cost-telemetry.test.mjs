@@ -526,6 +526,48 @@ test('requires a covered positive fetch count for every activity rate', async (t
 	assert.deepEqual(zero.unitCosts.activityUsdPerMillionStorageFetchesBySource, unavailable);
 });
 
+test('reports covered management costs with API cron included once', async (t) => {
+	const { sql, env } = setup(t);
+	const costs = async () => {
+		const response = await serveCostReport(new Request(reportPath), env, now);
+		assert.equal(response.status, 200);
+		return (await response.json()).managementPlane.listUsd;
+	};
+	await collect(
+		now,
+		env,
+		cloudflare(env, (dataset, day) => dataset === 'd1Storage' && day === second)
+	);
+	const incomplete = await costs();
+	assert.equal(incomplete.d1Storage, null);
+	assert.equal(incomplete.total, null);
+	await collect(now, env, cloudflare(env));
+	const complete = await costs();
+	const expected = {
+		apiWorker: 0.0010274,
+		consoleWorker: 0.000026,
+		d1Activity: 0.000704,
+		d1Storage: 0.0006,
+		apiCron: 0.001024,
+		total: 0.0023574
+	};
+	for (const [component, usd] of Object.entries(expected)) {
+		assert.ok(Math.abs(complete[component] - usd) < 1e-12, component);
+		if (component !== 'd1Storage' && component !== 'total') {
+			assert.equal(incomplete[component], complete[component]);
+		}
+	}
+	sql
+		.prepare(
+			`UPDATE cost_analytics_days
+			SET usage = json_remove(usage, '$.resources.api', '$.resources.console')
+			WHERE dataset IN ('workers', 'd1', 'd1Storage')`
+		)
+		.run();
+	const zero = Object.fromEntries(Object.keys(expected).map((component) => [component, 0]));
+	assert.deepEqual(await costs(), zero);
+});
+
 test('uses 30 days for both R2 storage and its logical storage denominator', async (t) => {
 	const { sql, env } = setup(t);
 	for (const month of ['2026-02', '2026-12']) {
