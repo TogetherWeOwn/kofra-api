@@ -1425,7 +1425,7 @@ type ClientInterface interface {
 
 	// BucketsCreateWithBody Create a bucket
 	//
-	// Creates an empty bucket. Bucket names are unique within the workspace.
+	// Creates an empty bucket. Bucket names must be unique on the S3 service.
 	//
 	// Scopes: `buckets:write`.
 	//
@@ -1436,7 +1436,7 @@ type ClientInterface interface {
 
 	// BucketsCreate Create a bucket
 	//
-	// Creates an empty bucket. Bucket names are unique within the workspace.
+	// Creates an empty bucket. Bucket names must be unique on the S3 service.
 	//
 	// Scopes: `buckets:write`.
 	//
@@ -1891,7 +1891,7 @@ func (c *Client) BucketsList(ctx context.Context, params *BucketsListParams, req
 
 // BucketsCreateWithBody Create a bucket
 //
-// Creates an empty bucket. Bucket names are unique within the workspace.
+// Creates an empty bucket. Bucket names must be unique on the S3 service.
 //
 // Scopes: `buckets:write`.
 //
@@ -1912,7 +1912,7 @@ func (c *Client) BucketsCreateWithBody(ctx context.Context, params *BucketsCreat
 
 // BucketsCreate Create a bucket
 //
-// Creates an empty bucket. Bucket names are unique within the workspace.
+// Creates an empty bucket. Bucket names must be unique on the S3 service.
 //
 // Scopes: `buckets:write`.
 //
@@ -4053,7 +4053,7 @@ type ClientWithResponsesInterface interface {
 
 	// BucketsCreateWithBodyWithResponse Create a bucket
 	//
-	// Creates an empty bucket. Bucket names are unique within the workspace.
+	// Creates an empty bucket. Bucket names must be unique on the S3 service.
 	//
 	// Scopes: `buckets:write`.
 	//
@@ -4064,7 +4064,7 @@ type ClientWithResponsesInterface interface {
 
 	// BucketsCreateWithResponse Create a bucket
 	//
-	// Creates an empty bucket. Bucket names are unique within the workspace.
+	// Creates an empty bucket. Bucket names must be unique on the S3 service.
 	//
 	// Scopes: `buckets:write`.
 	//
@@ -8896,7 +8896,7 @@ func (c *ClientWithResponses) BucketsListWithResponse(ctx context.Context, param
 
 // BucketsCreateWithBodyWithResponse Create a bucket
 //
-// Creates an empty bucket. Bucket names are unique within the workspace.
+// Creates an empty bucket. Bucket names must be unique on the S3 service.
 //
 // Scopes: `buckets:write`.
 //
@@ -8913,7 +8913,7 @@ func (c *ClientWithResponses) BucketsCreateWithBodyWithResponse(ctx context.Cont
 
 // BucketsCreateWithResponse Create a bucket
 //
-// Creates an empty bucket. Bucket names are unique within the workspace.
+// Creates an empty bucket. Bucket names must be unique on the S3 service.
 //
 // Scopes: `buckets:write`.
 //
