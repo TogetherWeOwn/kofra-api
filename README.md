@@ -103,11 +103,12 @@ Set `S3_TTFB_PROBE_BUCKET` and `S3_TTFB_PROBE_ENDPOINT` there and enable samplin
 
 The workflow serializes runs per environment and only writes the reserved key `lanes/s3ttfbprobe/sample`.
 It verifies cleanup before each sample and in a separate recovery job after failed or timed-out runs.
-The cleanup readback verifies that the sample is absent through S3. Backing storage follows the
-gateway's normal retention and reclamation policy.
+The cleanup readback verifies that the sample is absent through S3. Before enabling recurring samples,
+verify that the gateway can reclaim retired backing data for this bucket. A successful S3 deletion
+can leave retired data and catalogue records behind.
 To retire the fixture, turn off sampling, let the active run finish, and dispatch the workflow with
-`check=s3-cleanup`. After the cleanup readback, revoke the S3 key, remove both secrets, and retire the
-empty fixture through the storage management tools.
+`check=s3-cleanup`. After the cleanup readback, revoke the S3 key and remove both secrets. Retire the
+bucket through the storage management tools once the gateway confirms its catalogue records are gone.
 
 ## Working on it
 
