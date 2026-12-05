@@ -279,7 +279,10 @@ fn lists_refuse_bad_queries_and_follow_cursors() {
     let h = setup();
     let owner = h.owner();
     let r = h.call("GET", "/v1/buckets?limit=1", &owner, None);
+    let contract: kofra_api_types::BucketList = serde_json::from_slice(&r.body).unwrap();
     let body = r.json_body();
+    assert_eq!(r.body, serde_json::to_vec(&body).unwrap());
+    assert_eq!(body, serde_json::to_value(contract).unwrap());
     assert_eq!(body["data"][0]["name"], "backups");
     let c = body["next_cursor"].as_str().expect("cursor").to_owned();
     assert_eq!(

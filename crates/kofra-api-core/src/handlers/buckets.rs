@@ -6,10 +6,10 @@
 
 use kofra_api_types as t;
 
-use super::{Input, open_cursor, page, param, plan, to_json};
+use super::{Input, open_cursor, page_with, param, plan, to_json};
 use crate::{
     confirm,
-    pipeline::{Ctx, Reply},
+    pipeline::{BucketListBody, Ctx, Reply, ReplyBody},
     ports::{Ports, Reach, Storage},
     problem::{FieldError, Problem},
 };
@@ -38,26 +38,29 @@ pub(super) async fn list<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Proble
     // A bucket limit can hide a whole storage page; read on (bounded) so a
     // client is not handed an empty page that looks like the end.
     for _ in 0..super::SCAN_PAGES {
-        let got = ctx
+        let mut got = ctx
             .api
             .ports
             .storage()
             .buckets(ctx.tenant_id()?, after.as_deref(), limit)
             .await?;
-        for item in got
-            .items
-            .iter()
-            .filter(|x| ctx.principal.bucket_allowed(x.name.as_str()))
-        {
-            data.push(to_json(item)?);
-        }
+        got.items
+            .retain(|bucket| ctx.principal.bucket_allowed(bucket.name.as_str()));
         next = got.next;
-        if !data.is_empty() || next.is_none() {
+        if !got.items.is_empty() || next.is_none() {
+            data = got.items;
             break;
         }
         after.clone_from(&next);
     }
-    page(ctx, "", data, next)
+    page_with(ctx, "", next, |next_cursor| Reply {
+        status: 200,
+        body: Some(ReplyBody::BucketList(BucketListBody {
+            data,
+            next_cursor: next_cursor.map(str::to_owned),
+        })),
+        ..Reply::default()
+    })
 }
 
 pub(super) async fn create<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {
