@@ -1,13 +1,17 @@
 name: Onboarding probe
 
-# Times a new customer's path from opening an invite link to the first signed API request,
-# through the deployed console and API, with release smoke fixtures that are erased afterwards.
-# Runs only where the release's ephemeral fixture smoke is configured.
+# Times both the new customer path through the console and API and the signed S3 object path.
+# Each check has a separate fixture and environment switch.
 on:
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch:
     inputs:
+      check:
+        description: Check to run
+        type: choice
+        options: [onboarding, s3, s3-cleanup]
+        default: onboarding
       target:
         description: Environment to probe
         type: choice
@@ -30,6 +34,7 @@ concurrency:
 
 jobs:
   probe:
+    if: github.event_name == 'schedule' || inputs.check == 'onboarding'
     name: Probe ${{ inputs.target || 'production' }}
     runs-on: ubuntu-latest
     # No sample starts after 10 minutes; the last one may wait 3 minutes for its workspace and
@@ -72,7 +77,7 @@ jobs:
     name: Erase probe fixtures (${{ inputs.target || 'production' }})
     needs: probe
     # Environment variables are not available to a job-level `if`: the step checks the switch.
-    if: always()
+    if: always() && (github.event_name == 'schedule' || inputs.check == 'onboarding')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: ${{ inputs.target || 'production' }}
@@ -92,3 +97,68 @@ jobs:
           CONSOLE_SMOKE_OPERATOR_TOKEN: ${{ secrets.CONSOLE_SMOKE_OPERATOR_TOKEN }}
           ONBOARD_PROBE_RECOVER_RUN: ${{ inputs.recover }}
         run: node tools/release/onboard-probe.mjs --erase
+
+  s3_probe:
+    name: Probe first S3 object byte
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.check == 's3')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: ${{ inputs.target || 'production' }}
+      deployment: false
+    outputs:
+      started: ${{ steps.mark.outputs.started }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - if: vars.S3_TTFB_PROBE_ENABLED == 'true'
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - id: mark
+        if: vars.S3_TTFB_PROBE_ENABLED == 'true'
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - name: Measure first S3 object byte and verify removal
+        if: vars.S3_TTFB_PROBE_ENABLED == 'true'
+        env:
+          S3_ENDPOINT: ${{ vars.S3_TTFB_PROBE_ENDPOINT }}
+          S3_TTFB_PROBE_TARGET: ${{ inputs.target || 'production' }}
+          S3_TTFB_PROBE_BUCKET: ${{ vars.S3_TTFB_PROBE_BUCKET }}
+          S3_TTFB_PROBE_KEY_ID: ${{ secrets.S3_TTFB_PROBE_KEY_ID }}
+          S3_TTFB_PROBE_KEY_SECRET: ${{ secrets.S3_TTFB_PROBE_KEY_SECRET }}
+        run: node tools/release/s3-ttfb-probe.mjs --run
+
+  s3_cleanup:
+    name: Recover S3 probe object
+    # A separate time budget covers an interrupted PUT or a timed-out probe job.
+    if: always() && github.ref == 'refs/heads/main' && (inputs.check == 's3-cleanup' || needs.s3_probe.result == 'failure' || needs.s3_probe.result == 'cancelled')
+    needs: s3_probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: ${{ inputs.target || 'production' }}
+      deployment: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - if: inputs.check == 's3-cleanup' || needs.s3_probe.outputs.started == 'true' || vars.S3_TTFB_PROBE_ENABLED == 'true'
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Recover the reserved sample key
+        if: inputs.check == 's3-cleanup' || needs.s3_probe.outputs.started == 'true' || vars.S3_TTFB_PROBE_ENABLED == 'true'
+        env:
+          S3_ENDPOINT: ${{ vars.S3_TTFB_PROBE_ENDPOINT }}
+          S3_TTFB_PROBE_TARGET: ${{ inputs.target || 'production' }}
+          S3_TTFB_PROBE_BUCKET: ${{ vars.S3_TTFB_PROBE_BUCKET }}
+          S3_TTFB_PROBE_KEY_ID: ${{ secrets.S3_TTFB_PROBE_KEY_ID }}
+          S3_TTFB_PROBE_KEY_SECRET: ${{ secrets.S3_TTFB_PROBE_KEY_SECRET }}
+        run: node tools/release/s3-ttfb-probe.mjs --cleanup

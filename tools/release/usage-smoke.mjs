@@ -67,10 +67,12 @@ export async function checkSignedInUsage(settings, fetch = globalThis.fetch, add
 		expectStatus(await request('/sign-out', { _csrf: csrf }), 303, 'Console sign-out');
 	};
 
+	const signInStarted = performance.now();
 	const signIn = await request('/sign-in?next=%2Fusage', {
 		email: settings.CONSOLE_SMOKE_EMAIL,
 		password: settings.CONSOLE_SMOKE_PASSWORD
 	});
+	const signInHeadersMs = Math.round(performance.now() - signInStarted);
 	const session = signIn.headers
 		.getSetCookie()
 		.map((cookie) => cookie.split(';', 1)[0])
@@ -81,13 +83,21 @@ export async function checkSignedInUsage(settings, fetch = globalThis.fetch, add
 		if (!session || signIn.headers.get('location') !== '/usage') {
 			throw new SmokeError('The console smoke account did not complete sign-in');
 		}
+		console.log(`Console smoke sign-in headers_ms=${signInHeadersMs}`);
 		for (const { path, marker } of pages) {
+			const started = performance.now();
 			const response = await request(path);
+			const headersMs = Math.round(performance.now() - started);
 			expectStatus(response, 200, `Signed-in ${path}`);
-			if (!(await response.text()).includes(marker)) {
+			const html = await response.text();
+			const bodyCompleteMs = Math.round(performance.now() - started);
+			if (!html.includes(marker)) {
 				const content = path === USAGE.path ? 'workspace usage' : 'the expected page content';
 				throw new SmokeError(`Signed-in ${path} did not render ${content}`);
 			}
+			console.log(
+				`Console smoke page=${path} headers_ms=${headersMs} body_complete_ms=${bodyCompleteMs}`
+			);
 		}
 	} catch (error) {
 		if (session) await endSession().catch(() => undefined);

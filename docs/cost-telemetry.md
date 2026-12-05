@@ -40,11 +40,48 @@ allowances. It calculates two estimates from observed usage.
   cost unset. Actual bills may use a different renewal date or contract.
 
 The fixed monthly costs are prorated over calendar days at the configured plan
-price. The report holds these costs outside the storage and activity pools. The
-model covers the listed infrastructure. A price that recovers total operating
-cost must also include AI spend and any other vendor charges. Request cost per
-million uses storage Worker fetch invocations as the denominator and includes
-background activity in the numerator.
+price. The report holds these costs outside the storage and activity pools.
+For launch margin analysis, use `listUsd.infrastructureWithStorageBackend`,
+which adds the prorated `listUsd.storageBackend` fee to the infrastructure
+subtotal. The combined estimate is `null` if the fee is unconfigured or the
+subtotal is unavailable. An explicitly configured zero fee counts as known.
+The estimate covers the listed infrastructure. A price that recovers total
+operating cost must also include AI spend and any other vendor charges.
+
+For month-to-date or closed-month operating estimates, `marginalUsd.storage`
+and `marginalUsd.activity` sum the project's estimated contribution to account
+overage. `marginalUsd.infrastructure` adds the same prorated Workers and
+PlanetScale fees used in `listUsd`. `marginalUsd.infrastructureWithStorageBackend`
+also adds the configured recurring storage backend fee. The pools require
+complete coverage of their billed sources from the first UTC day of the month.
+A month-to-date report applies the full monthly allowances to usage through
+the last closed UTC day.
+An unpriced account-wide R2 operation or storage class can leave the affected
+pool and both marginal infrastructure estimates unset. The estimate with the
+backend fee also requires that fee to be known. A `day` report leaves all
+marginal totals unset.
+
+`unitCosts.activityUsdPerMillionStorageFetchesBySource` breaks the activity
+estimate into Workers requests and CPU (`workers`), D1 rows read and written
+(`d1`), R2 operations and retrieval (`r2`), and Queues and Durable Object
+activity (`other`). Each component uses the same covered storage Worker fetch
+count and includes background activity for its scoped resources. This is a
+project-level activity rate, with storage and subscriptions reported separately.
+A component is `null` when its activity coverage is incomplete or when the
+fetch count is missing, partial or zero. The combined rate is available when
+all four components are available.
+
+`managementPlane.listUsd` breaks out the API and console Workers, D1 row
+activity and D1 storage. `apiCron` prices scheduled invocations and CPU as
+a subset of `apiWorker`. `total` adds the two Workers and two D1 components
+already included in the infrastructure estimate. Shared subscriptions and
+storage-plane resources are outside this subtotal. Each component requires
+coverage of its source on every day of the selected period. A covered zero
+remains zero. `total` is `null` if any of its four components is unavailable.
+The Worker estimate assigns the request charge for service-binding calls to the
+calling Worker and CPU to the Worker that used it. The daily snapshots record API
+fetch totals by script and event type, leaving direct public API ingress request
+charges unpriced in this estimate.
 
 ## Read the report
 
@@ -73,7 +110,8 @@ subscription and configured recurring storage backend fees. Hyperdrive is
 included in the subscription. Variable R2 storage is split between hot cache
 and SAFETY, then divided by covered logical TB-months at list rates. A dated
 catalogue snapshot can supply the denominator when workspace coverage is
-incomplete. The 1, 10, 50 and 100 TB views allocate the fixed total over each
+incomplete. Both the physical R2 and logical storage totals use 30 days per
+month for this ratio. The 1, 10, 50 and 100 TB views allocate the fixed total over each
 capacity and retain the observed R2-to-logical storage ratio. Cache occupancy,
 pinned copies and database plan changes can change the actual rates. Other
 provider storage charges remain visible as separate report lines.
@@ -111,6 +149,45 @@ samples from within the report period are required. The ratio uses paired list
 cost and body-byte totals and reports an approximate 95% confidence range.
 The Worker estimate covers GET requests and CPU. R2 operations and Worker
 observations describe different parts of the request path.
+
+### Compare complete UTC periods
+
+1. Pick a nonempty interval `[from, until)` with both bounds at midnight UTC
+   and `until` at or before today's UTC date. Use `day` for one closed day,
+   `month` for a closed calendar month, or the report's returned `from` and
+   `until` for month to date. Compare days to days, closed months to closed
+   months, or matching elapsed days for month-to-date comparisons. For the
+   latest closed day, check after the collector's 02:15 UTC refresh and check
+   again if a required source is missing.
+2. Read the report without `workspace`. Where there is no authorized report
+   caller, use a bounded, read-only lookup of the existing daily cost
+   aggregates by UTC date. For each required `analyticsCoverage` source, check
+   that `observedDays` equals the expected day count and `missingDays` is
+   empty. Check the relevant `problems` and the rate itself. A source may
+   record zero after a successful query. A missing row is a gap, including a
+   day with no streamed-body points. Keep the missing dates and any sampling
+   interval or change in instrumentation with the baseline.
+3. Use the same numerator, denominator, resource scope and price basis in
+   both periods. Record `priceAsOf` for list rates and recalculate at a common
+   price basis if rates changed. Use period totals divided by period GB
+   (`1 GB = 10^9 bytes`). A zero denominator or an unavailable required input
+   leaves the rate unavailable. Keep modeled rates, list rates and account
+   marginal estimates labeled with their own basis.
+
+| Rate or cost input                      | Evidence needed for the selected period                                                                                                                                                                           |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Bucket GET USD per streamed object GB   | `r2Operations` and `streamedDownloads` each cover every day. Every R2 snapshot includes GET volumes, with classified operations and no missing GET volume. Weighted streamed bytes must sum to more than zero.    |
+| Provider GET USD per R2 response GB     | The same R2 operation and volume checks apply. The R2 payload total must be positive. Use `downloads.r2ReadRates.measured` for this denominator.                                                                  |
+| Worker GET USD per streamed object GB   | Use `downloads.readWorkerRate` with at least 30 valid paired GET samples dated inside the period. Compare the sample source, workload and confidence range. Whole-Worker daily requests and CPU cover other work. |
+| Infrastructure list cost for the period | Check daily Workers, D1 activity and storage, R2 operations and storage, queues, and Durable Objects requests, compute and storage. Require no R2 pricing problems and both prorated fixed plan lines.            |
+
+The provider-only rate can be available when the streamed rate is missing.
+Declared GET response bytes and a modeled 16 MiB response cannot fill that
+gap. For a download margin input, record the bucket GET and paired Worker rates
+with their coverage. Leave the combined input unavailable if either is missing.
+At-rest rates use GB-months or TB-months with their own logical or physical
+storage coverage. Keep recurring backend fees, ingest, payment fees and other
+vendor charges visible when checking the wider margin model.
 
 ## Pricing calculator
 
@@ -155,9 +232,10 @@ The daily refresh can email the owner when the month-to-date cost estimate excee
 revenue by more than `SPEND_ALERT_USD`, which defaults to $25. Configure
 `SPEND_ALERT_OWNER_EMAIL` and supply a reconciled USD revenue snapshot through
 `SPEND_COLLECTED_REVENUE_MTD`. The snapshot includes `month`, the exclusive UTC date `until` and
-integer `collectedCents`. The check uses the same date range as the cost report. Incomplete cost
-or revenue data skips the alert. This check runs from the telemetry schedule and does not change
-sign-up, storage or billing admission.
+integer `collectedCents`. The check compares revenue with `listUsd.infrastructure` for the
+same date range. Incomplete cost or revenue data skips the alert. This check runs
+from the telemetry schedule and does not change sign-up, storage or billing
+admission.
 
 ## Enable through a reviewed release
 
@@ -187,8 +265,8 @@ sign-up, storage or billing admission.
    before granting it the private binding.
 3. Keep the production flag off during the reviewed schema release. Take a
    backup and verify the isolated restore and rollback rehearsal. Run the
-   protected workflow with `target=production`, the verified staging run ID and
-   `telemetry_schema=true`. This action applies and verifies only the telemetry
+   protected workflow with `target=production`, the reviewed `staging_run`,
+   `staging_sha`, and `staging_digest`, and `telemetry_schema=true`. This action applies and verifies only the telemetry
    migration on an existing API database. Check that the action succeeds before
    enabling collection.
 4. Set `COST_TELEMETRY_ENABLED=true` in the production environment and promote

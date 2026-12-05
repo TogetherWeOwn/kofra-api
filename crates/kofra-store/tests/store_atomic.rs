@@ -566,11 +566,23 @@ fn workspace_creation_respects_the_owner_cap_in_one_statement() {
     assert!(block_on(s.store.insert_workspace(&ws("ws_3"), &owner("ws_3"), 2)).unwrap());
     assert_eq!(block_on(s.store.owned_workspaces("usr_a")).unwrap(), 2);
     // Provisioning claims: one per window, only while setting up.
-    assert!(block_on(s.store.claim_provisioning("ws_2", T0, T0)).unwrap());
-    assert!(!block_on(s.store.claim_provisioning("ws_2", T0 - 1, T0 + 5)).unwrap());
-    assert!(block_on(s.store.claim_provisioning("ws_2", T0, T0 + 6)).unwrap());
+    assert!(block_on(s.store.claim_provisioning("ws_2", T0)).unwrap());
+    assert!(
+        !block_on(
+            s.store
+                .claim_provisioning("ws_2", T0 + PROVISION_RETRY_MS - 1)
+        )
+        .unwrap()
+    );
+    assert!(block_on(s.store.claim_provisioning("ws_2", T0 + PROVISION_RETRY_MS)).unwrap());
     block_on(s.store.set_tenant("ws_2", "t_1")).unwrap();
-    assert!(!block_on(s.store.claim_provisioning("ws_2", u64::MAX >> 12, T0 + 7)).unwrap());
+    assert!(
+        !block_on(
+            s.store
+                .claim_provisioning("ws_2", T0 + 2 * PROVISION_RETRY_MS)
+        )
+        .unwrap()
+    );
     let rows = s.db.rows(
         "SELECT state, tenant_id FROM api_workspaces WHERE id = 'ws_2'",
         &[],
@@ -700,7 +712,7 @@ fn workspaces_still_setting_up_come_newest_first_once_due() {
     for (id, at) in [("ws_b", T0 + 2), ("ws_a", T0 + 1), ("ws_c", T0 + 3)] {
         add_setting_up(&s, id, at);
     }
-    assert!(block_on(s.store.claim_provisioning("ws_b", T0, T0 + 10)).unwrap());
+    assert!(block_on(s.store.claim_provisioning("ws_b", T0 + 10)).unwrap());
     block_on(s.store.set_tenant("ws_c", "t_c")).unwrap();
     // ws_b was just tried: it waits PROVISION_RETRY_MS; ws_a never was.
     assert_eq!(due(&s, T0 + 10, 10), vec![("ws_a".to_owned(), None)]);
@@ -834,12 +846,12 @@ fn stuck_workspaces_back_off_and_never_hold_back_a_new_one() {
     for i in 0..12 {
         let id = format!("ws_old{i:02}");
         add_setting_up(&s, &id, T0);
-        assert!(block_on(s.store.claim_provisioning(&id, T0 + DAY, T0 + DAY)).unwrap());
+        assert!(block_on(s.store.claim_provisioning(&id, T0 + DAY)).unwrap());
     }
     // A new workspace whose first attempt failed a moment later.
     let new_at = T0 + DAY + 5_000;
     add_setting_up(&s, "ws_new", new_at);
-    assert!(block_on(s.store.claim_provisioning("ws_new", new_at, new_at)).unwrap());
+    assert!(block_on(s.store.claim_provisioning("ws_new", new_at)).unwrap());
     assert!(due(&s, new_at + PROVISION_RETRY_MS - 1, 10).is_empty());
     assert_eq!(
         due(&s, new_at + PROVISION_RETRY_MS, 10),
@@ -855,6 +867,14 @@ fn stuck_workspaces_back_off_and_never_hold_back_a_new_one() {
     let all = due(&s, T0 + DAY + PROVISION_RETRY_MAX_MS, 10);
     assert_eq!(all.len(), 10);
     assert_eq!(all[0].0, "ws_new");
+    // Both the cron and session paths must claim again against the current
+    // clock even if they had already read this workspace as due.
+    let deadline = T0 + DAY + PROVISION_RETRY_MAX_MS;
+    assert!(
+        s.unchanged(|| !block_on(s.store.claim_provisioning("ws_old00", deadline - 1)).unwrap())
+    );
+    assert!(block_on(s.store.claim_provisioning("ws_old00", deadline)).unwrap());
+    assert!(s.unchanged(|| !block_on(s.store.claim_provisioning("ws_old00", deadline)).unwrap()));
     // Backoff is half the age at the attempt, within its bounds.
     assert_eq!(provision_backoff_ms(0), PROVISION_RETRY_MS);
     assert_eq!(
@@ -868,7 +888,7 @@ fn a_saturated_retry_queue_still_serves_the_longest_overdue() {
     let s = setup();
     // One old workspace whose wait is long over.
     add_setting_up(&s, "ws_old", T0);
-    assert!(block_on(s.store.claim_provisioning("ws_old", T0, T0)).unwrap());
+    assert!(block_on(s.store.claim_provisioning("ws_old", T0)).unwrap());
     // Twelve newer ones, never tried, all due: more than one batch.
     let later = T0 + 10 * PROVISION_RETRY_MS;
     for i in 0..12 {

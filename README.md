@@ -47,6 +47,21 @@ Conventions (all in the contract's `info.description`): bearer API tokens with s
 every write, `dry_run=true` on every delete, `Kofra-Request-Id` and `RateLimit` headers on every response,
 unknown request fields refused.
 
+## Paired API and console releases
+
+Dispatch `release.yml` from `main` with `target=staging`. The stage logs the two source commits
+and verifies the paired archive. Record the successful staging run ID, API commit SHA, and
+`sha256:` archive digest for release review.
+
+Dispatch production from `main` with `staging_run`, `staging_sha`, and `staging_digest` set to the
+reviewed values. Production checks the staging run and archive, uses the deployment scripts from
+the staged API commit, and can proceed while either repository advances. The production environment
+link points to the deployed API commit. Schema-only runs link to their workflow run.
+
+Release review records the serving API and console versions beside the staged pair. Recheck
+those versions under the production lease before dispatch. If the serving pair changed, refresh
+the release review. An intentional downgrade goes through the reviewed rollback procedure.
+
 ## Signed-in release checks
 
 Set `CONSOLE_SMOKE_EPHEMERAL=true` in the protected release environment once its storage
@@ -77,10 +92,35 @@ workspace, creates a read-only API token and requests the bucket list. The run s
 p50, p95 and max for both elapsed time from opening the invite link and time in each phase. It
 measures response headers and the first body byte separately. The run fails when the p95 from
 opening the invite link to the first body byte exceeds `ONBOARD_PROBE_BUDGET_MS` (60 s when unset).
-Each sample is erased as soon as it
-finishes, and a separate cleanup job, with its own time limit, erases anything left. To retry an interrupted cleanup, pass the earlier
-run ID and attempt as `recover`. Test fixtures have zero storage quota, so this measures the API
+Each sample has a three-minute deadline from the invite request through the first response byte.
+After each successful or failed journey, the probe has up to five minutes to erase the fixture.
+A separate cleanup job, with its own time limit, erases anything left. To retry an interrupted
+cleanup, pass the earlier run ID and attempt as `recover`. Test fixtures have zero storage quota, so this measures the API
 bucket-list response. Measuring time to the first S3 object byte requires an upload-capable fixture.
+
+For the marketing and billing event baseline, see the [self-serve funnel readback](docs/conversion-report.md).
+
+## S3 first-byte probe
+
+The `s3` check in the `Onboarding probe` workflow measures the signed public S3 path from a GitHub-hosted
+runner every six hours. Each run uploads 32 synthetic bytes, checks the bytes returned by a full GET, deletes the object,
+and verifies that a signed HEAD returns 404. The Actions summary and structured log report PUT response
+headers, GET response headers, and the first GET body byte in milliseconds. This is a read immediately
+after a write, so it measures the newly written object path.
+
+Provision a separate synthetic tenant and an empty bucket in each environment through the existing
+storage management tools. Name the bucket `kofra-s3-probe-<environment>-<random-suffix>` with 8 to 24
+lowercase alphanumeric characters in the suffix. Create one S3 key with a single read-write grant on
+that bucket. Use no other buckets or applications in the tenant. Keep the key ID and secret in
+`S3_TTFB_PROBE_KEY_ID` and `S3_TTFB_PROBE_KEY_SECRET` in the corresponding protected GitHub environment.
+Set `S3_TTFB_PROBE_BUCKET` and `S3_TTFB_PROBE_ENDPOINT` there and enable sampling with
+`S3_TTFB_PROBE_ENABLED=true` after staging verification and production release approval.
+
+The workflow serializes runs per environment and only writes the reserved key `lanes/s3ttfbprobe/sample`.
+It verifies cleanup before each sample and in a separate recovery job after failed or timed-out runs.
+To retire the fixture, turn off sampling, let the active run finish, and dispatch the workflow with
+`check=s3-cleanup`. After the cleanup readback, revoke the S3 key, remove both secrets, and retire the
+empty fixture through the storage management tools.
 
 ## Working on it
 

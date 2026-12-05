@@ -68,6 +68,10 @@ export function request(origin, fetch, path, headers, body) {
 	});
 }
 
+export function withRequestSignal(fetch, signal) {
+	return (input, init) => fetch(input, { ...init, signal: AbortSignal.any([init.signal, signal]) });
+}
+
 export function operator(settings, fetch, path, body) {
 	return request(
 		settings.api,
@@ -266,9 +270,10 @@ async function erase(settings, run, fetch) {
 }
 
 /** Erases one smoke fixture by address; an address with no fixture is already done. */
-export async function eraseFixture(settings, email, fetch) {
+export async function eraseFixture(settings, email, fetch, signal) {
+	const eraseFetch = signal ? withRequestSignal(fetch, signal) : fetch;
 	for (let attempt = 0; attempt < 8; attempt++) {
-		const response = await operator(settings, fetch, '/operator/v1/fixtures/erase', { email });
+		const response = await operator(settings, eraseFetch, '/operator/v1/fixtures/erase', { email });
 		const body = await response.json();
 		// The Worker could not erase everything, or erased the rows but could not count them again:
 		// a repeat would answer 404 and hide that, so these are final.
@@ -283,7 +288,7 @@ export async function eraseFixture(settings, email, fetch) {
 				Number.isSafeInteger(body.retry_after) && body.retry_after >= 0 && body.retry_after <= 120,
 				'The erase drain returned an invalid retry interval'
 			);
-			await delay(body.retry_after * 1000 + 500);
+			await delay(body.retry_after * 1000 + 500, undefined, { signal });
 			continue;
 		}
 		expect(response, 200, 'Erase smoke fixture');
@@ -312,7 +317,7 @@ export async function eraseFixture(settings, email, fetch) {
 			);
 			console.log(`Smoke tenants ${storage.smoke_tenants.before} -> 0`);
 		}
-		const readback = await operator(settings, fetch, '/operator/v1/fixtures/erase', { email });
+		const readback = await operator(settings, eraseFetch, '/operator/v1/fixtures/erase', { email });
 		expect(readback, 404, 'Erased fixture readback');
 		assert(
 			(await readback.json()).error === 'fixture_not_found',

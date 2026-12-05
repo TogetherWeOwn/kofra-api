@@ -8,6 +8,7 @@ use kofra_account::{
     memory::StubTenancy,
     model::{InviteRecord, Purpose, SessionRecord, WorkspaceState},
     ports::Store,
+    service::ProvisioningRetries,
     totp,
 };
 use serde_json::{Value, json};
@@ -796,6 +797,70 @@ fn a_failed_provisioning_is_retried_on_resolve_after_a_minute() {
         h.ports().store.all_workspaces()[0].state,
         WorkspaceState::Active
     );
+}
+
+#[test]
+fn scheduled_provisioning_counts_workspace_outcomes() {
+    let h = Harness::new(SignupMode::Invite);
+    let session = h.signed_up("ada");
+    let tenancy = &h.ports().tenancy;
+    tenancy.fail_next.set(2);
+    for name in ["First workspace", "Second workspace"] {
+        let workspace = h.call(
+            "POST",
+            "workspaces",
+            Some(&session),
+            Some(json!({"name": name})),
+        );
+        assert_eq!(workspace.status, 201);
+        assert_eq!(workspace.body["state"], "setting_up");
+    }
+    let retry = || pollster::block_on(h.acc.retry_provisioning(10)).unwrap();
+    assert_eq!(retry(), ProvisioningRetries::default());
+
+    h.advance(MINUTE);
+    tenancy.fail_next.set(1);
+    assert_eq!(
+        retry(),
+        ProvisioningRetries {
+            active: 1,
+            pending: 1,
+            closed: 0
+        }
+    );
+    assert_eq!(retry(), ProvisioningRetries::default());
+
+    h.advance(MINUTE);
+    tenancy.gone.set(true);
+    assert_eq!(
+        retry(),
+        ProvisioningRetries {
+            active: 0,
+            pending: 0,
+            closed: 1
+        }
+    );
+    assert_eq!(retry(), ProvisioningRetries::default());
+}
+
+#[test]
+fn session_refresh_respects_the_longer_provisioning_backoff() {
+    let h = Harness::new(SignupMode::Invite);
+    let session = h.signed_up("ada");
+    h.ports().tenancy.fail_next.set(2);
+    let w = h.call("POST", "workspaces", Some(&session), Some(json!({"name": "W"})));
+    assert_eq!(w.status, 201);
+    assert_eq!(w.body["state"], "setting_up");
+
+    h.advance(4 * MINUTE);
+    let resolve = || h.call("POST", "session/resolve", Some(&session), None);
+    assert_eq!(resolve().body["workspaces"][0]["state"], "setting_up");
+    assert_eq!(h.ports().tenancy.fail_next.get(), 0);
+
+    h.advance(2 * MINUTE - 1);
+    assert_eq!(resolve().body["workspaces"][0]["state"], "setting_up");
+    h.advance(1);
+    assert_eq!(resolve().body["workspaces"][0]["state"], "active");
 }
 
 #[test]

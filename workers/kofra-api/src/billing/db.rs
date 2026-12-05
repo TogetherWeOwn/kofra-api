@@ -237,6 +237,25 @@ impl<'a, D: Db> Lease<'a, D> {
         Ok(())
     }
 
+    pub async fn queue_payment_failure_notice(
+        &self,
+        subscription: &str,
+        failed_at: i64,
+    ) -> BillingResult<()> {
+        let queued = self
+            .fenced(
+                include_str!("queue-payment-failure.sql"),
+                vec![subscription.into(), failed_at.into(),
+                    "A payment for your Kofra subscription failed. Open Billing in the Kofra console to manage your payment method and review the unpaid invoice.".into()],
+            )
+            .await?;
+        if !queued {
+            // An existing notice is success. A lost lease must fail the webhook so Stripe retries.
+            self.update("lease_until = lease_until", vec![]).await?;
+        }
+        Ok(())
+    }
+
     pub async fn finish<T>(self, outcome: BillingResult<T>) -> BillingResult<T> {
         run(
             self.db,

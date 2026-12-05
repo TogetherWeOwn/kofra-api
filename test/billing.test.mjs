@@ -185,6 +185,66 @@ test('the release schema includes billing and isolates billing records', () => {
 	assert.equal(db.prepare('SELECT count(*) AS n FROM billing_webhook_events').get().n, 1);
 });
 
+test('payment retries share one notice, including out-of-order failures and webhook replays', () => {
+	const db = database();
+	const queue = db.prepare(
+		readFileSync('workers/kofra-api/src/billing/queue-payment-failure.sql', 'utf8')
+	);
+	const notices = db.prepare('SELECT due_at FROM billing_lifecycle_jobs WHERE message IS NOT NULL');
+	db.exec(`UPDATE billing_accounts SET subscription_id = 'sub_fixture', status = 'past_due',
+		payment_failed_at = 110, lease_token = 'lease_fixture', lease_until = 300`);
+	const enqueue = (at, now = 200) =>
+		queue.run('ws_one', 'lease_fixture', now, 'sub_fixture', at, 'Fixture notice').changes;
+	assert.equal(enqueue(110, 300), 0);
+	assert.equal(enqueue(110), 1);
+	assert.equal(enqueue(110), 0);
+	assert.equal(enqueue(120), 0);
+	db.exec('UPDATE billing_accounts SET payment_failed_at = 100');
+	assert.equal(enqueue(100), 0);
+	assert.deepEqual(
+		notices.all().map((row) => row.due_at),
+		[110]
+	);
+
+	db.exec("UPDATE billing_accounts SET status = 'active', payment_failed_at = NULL");
+	assert.equal(enqueue(130), 0);
+	db.exec("UPDATE billing_accounts SET status = 'past_due', payment_failed_at = 150");
+	assert.equal(enqueue(150), 1);
+	assert.deepEqual(
+		notices
+			.all()
+			.map((row) => row.due_at)
+			.sort(),
+		[110, 150]
+	);
+});
+
+test('notice delivery suppresses stale and duplicate dunning jobs already in the database', () => {
+	const db = database();
+	const current = db.prepare(
+		readFileSync('workers/kofra-api/src/billing/payment-failure-notice-current.sql', 'utf8')
+	);
+	db.exec(`UPDATE billing_accounts SET subscription_id = 'sub_fixture', status = 'past_due',
+		payment_failed_at = 100;
+		INSERT INTO billing_lifecycle_jobs (workspace_id, subscription_id, kind, due_at, message)
+		VALUES ('ws_one', 'sub_fixture', 'payment_failed', 90, 'An older failure'),
+		       ('ws_one', 'sub_fixture', 'payment_failed', 100, 'The first failure'),
+		       ('ws_one', 'sub_fixture', 'payment_failed', 110, 'A payment retry');`);
+	const eligible = (at) => current.get('ws_one', 'sub_fixture', at) !== undefined;
+	assert.equal(eligible(90), false);
+	assert.equal(eligible(100), true);
+	assert.equal(eligible(110), false);
+	// An older build could have already delivered the retry ahead of the first job.
+	db.exec('UPDATE billing_lifecycle_jobs SET notified_at = 120 WHERE due_at = 110');
+	assert.equal(eligible(100), false);
+	db.exec("UPDATE billing_accounts SET status = 'active', payment_failed_at = NULL");
+	assert.equal(eligible(110), false);
+	db.exec("UPDATE billing_accounts SET status = 'unpaid', payment_failed_at = 130");
+	assert.equal(eligible(110), false);
+	assert.equal(eligible(130), true);
+	assert.equal(current.get('ws_one', 'sub_other', 130), undefined);
+});
+
 test('self-serve is off by default and needs billing on', () => {
 	assert.equal(selfServeConfig('production', {}, { enabled: false }), false);
 	assert.equal(
@@ -450,10 +510,10 @@ test('requires an approved catalog and accepts custom metered and fixed-term pro
 
 // The reporter's SQL, read from the Worker source so the test runs the shipped
 // statements against the real schema.
-function reporterQuery(marker) {
+function reporterQuery(marker, end = '",') {
 	const source = readFileSync('workers/kofra-api/src/billing/usage.rs', 'utf8');
 	const open = source.indexOf('"', source.indexOf(marker));
-	return source.slice(open + 1, source.indexOf('",', open));
+	return source.slice(open + 1, source.indexOf(end, open));
 }
 
 test('a cycle reset never bills a day twice, whatever order its webhook arrives in', () => {
@@ -502,15 +562,11 @@ test('a cycle reset never bills a day twice, whatever order its webhook arrives 
 	assert.equal(pending.all(0, 0, now)[0].live, 0);
 	// A run that read its bounds before the stale report committed can't
 	// insert a report over the same days.
-	const source = readFileSync('workers/kofra-api/src/billing/usage.rs', 'utf8');
-	const overlap = source.slice(
-		source.indexOf('"', source.indexOf('const NO_OVERLAP')) + 1,
-		source.indexOf('";', source.indexOf('const NO_OVERLAP'))
-	);
+	const guard = reporterQuery('const CAN_ENQUEUE', '";');
 	const insert = db.prepare(
 		`INSERT INTO billing_meter_reports
 		   (identifier, workspace_id, start_at, meter, event_name, quantity, event_at, customer_id)
-		 SELECT ?1, ?2, ?3, 'download', 'e', 1, ?4, 'cus_fixture' WHERE ${overlap}`
+		 SELECT ?1, ?2, ?3, 'download', 'e', 1, ?4, 'cus_fixture' WHERE ${guard}`
 	);
 	const params = (from, to) => ({
 		1: `kofra-${from}`,
@@ -522,4 +578,69 @@ test('a cycle reset never bills a day twice, whatever order its webhook arrives 
 	});
 	assert.equal(insert.run(params(midnight + 14 * day, midnight + 45 * day)).changes, 0);
 	assert.equal(insert.run(params(midnight + 31 * day, midnight + 45 * day)).changes, 1);
+	const schedule = db.prepare(
+		reporterQuery('"UPDATE billing_usage_periods SET next_check_at = ?3')
+	);
+	assert.equal(schedule.run('ws_one', reset, -1).changes, 0);
+});
+
+test('meter retries preserve the timestamp used by the acknowledged attempt', () => {
+	const db = database();
+	db.exec(`
+		INSERT INTO billing_usage_periods
+		  (workspace_id, start_at, end_at, customer_id, subscription_id, plan, plan_snapshot, download_meter_id)
+		VALUES ('ws_one', 100, 200, 'cus_fixture', 'sub_fixture', 'payg', '{}', 'mtr_fixture');
+		INSERT INTO billing_meter_reports
+		VALUES ('kofra-download', 'ws_one', 100, 'download', 'e', 1, 150, 'cus_fixture'),
+		       ('kofra-storage', 'ws_one', 100, 'storage', 'e', 1, 151, 'cus_fixture');
+		INSERT INTO billing_meter_delivery
+		VALUES ('kofra-download', 155, 201, NULL),
+		       ('kofra-storage', 155, 201, NULL);
+	`);
+	const redate = db.prepare(reporterQuery('"UPDATE billing_meter_reports SET event_at = ?2'));
+	const accept = db.prepare(reporterQuery('"UPDATE billing_meter_delivery SET accepted_at = ?2'));
+	const read = db.prepare(
+		`SELECT event_at, accepted_at FROM billing_meter_reports
+		 JOIN billing_meter_delivery USING (identifier) WHERE identifier = ?`
+	);
+
+	assert.equal(redate.run('kofra-download', 202, 150).changes, 1);
+	assert.equal(redate.run('kofra-download', 203, 150).changes, 0, 'stale rollover loses');
+	assert.equal(
+		accept.run('kofra-download', 204, 150).changes,
+		0,
+		'stale response stays unconfirmed'
+	);
+	assert.deepEqual({ ...read.get('kofra-download') }, { event_at: 202, accepted_at: null });
+	assert.equal(accept.run('kofra-download', 205, 202).changes, 1);
+	assert.equal(accept.run('kofra-download', 206, 202).changes, 0, 'keep the first acknowledgment');
+	assert.deepEqual({ ...read.get('kofra-download') }, { event_at: 202, accepted_at: 205 });
+
+	assert.equal(accept.run('kofra-storage', 199, 151).changes, 1);
+	assert.equal(redate.run('kofra-storage', 202, 151).changes, 0, 'acknowledgment wins first');
+	assert.deepEqual({ ...read.get('kofra-storage') }, { event_at: 151, accepted_at: 199 });
+});
+
+test('a retired window cannot be retried or reported by a stale cron run', () => {
+	const db = database();
+	const due = db.prepare(reporterQuery('"SELECT w.tenant_id, p.*'));
+	const schedule = db.prepare(
+		reporterQuery('"UPDATE billing_usage_periods SET next_check_at = ?3')
+	);
+	const day = 86400;
+	const midnight = 20_000 * day;
+	const start = midnight - day + 3600;
+	const end = start + 3600;
+	db.prepare(
+		`INSERT INTO billing_usage_periods
+		 (workspace_id, start_at, end_at, customer_id, subscription_id, plan, plan_snapshot, download_meter_id)
+		 VALUES ('ws_one', ?, ?, 'cus_fixture', 'sub_a', 'payg', '{}', 'mtr')`
+	).run(start, end);
+
+	assert.equal(due.all(midnight, midnight - 34 * day, midnight + day).length, 1);
+	assert.equal(schedule.run('ws_one', start, -1).changes, 1);
+	assert.equal(schedule.run('ws_one', start, midnight + 3600).changes, 0);
+	assert.equal(due.all(midnight + day, midnight - 33 * day, midnight + 2 * day).length, 0);
+	const guard = db.prepare(`SELECT 1 WHERE ${reporterQuery('const CAN_ENQUEUE', '";')}`);
+	assert.equal(guard.get({ 2: 'ws_one', 3: start, 9: midnight - day, 10: midnight }), undefined);
 });

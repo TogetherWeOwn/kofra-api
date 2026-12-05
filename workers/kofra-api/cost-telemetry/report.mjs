@@ -3,7 +3,8 @@ import { r2ReadRates, readWorkerRate, storageUnitRates } from './unit-costs.mjs'
 import prices from './prices.json' with { type: 'json' };
 
 const DAY_MS = 86_400_000;
-const GB_MONTH = 30e9;
+const STORAGE_MONTH_DAYS = 30;
+const GB_MONTH = STORAGE_MONTH_DAYS * 1e9;
 
 const sourceMetrics = {
 	workers: ['workerRequests', 'workerCpuMs'],
@@ -25,6 +26,13 @@ const sourceMetrics = {
 	hyperdrive: ['hyperdriveQueries']
 };
 
+const activitySources = {
+	workers: ['workers'],
+	d1: ['d1'],
+	r2: ['r2Operations'],
+	other: ['queues', 'doRequests', 'doCompute']
+};
+
 function overage(quantity, rate) {
 	const units = Math.max(0, quantity - rate.included) / rate.per;
 	return (rate.rounded ? Math.ceil(units) : units) * rate.usd;
@@ -35,6 +43,11 @@ function daysBetween([start, end]) {
 	return Array.from({ length: (Date.parse(end) - first) / DAY_MS }, (_, i) =>
 		new Date(first + i * DAY_MS).toISOString().slice(0, 10)
 	);
+}
+
+function listCost(metric, quantity) {
+	const rate = prices.rates[metric];
+	return (quantity * rate.usd) / rate.per;
 }
 
 function coverageFor(days, rows) {
@@ -94,11 +107,7 @@ function costLines(days, rows, fromMonthStart) {
 				accountQuantity,
 				projectQuantity: project,
 				resources: quantities,
-				observedListUsd: !status.observedDays
-					? null
-					: billable
-						? (project * rate.usd) / rate.per
-						: 0,
+				observedListUsd: !status.observedDays ? null : billable ? listCost(metric, project) : 0,
 				accountOverageUsd: !complete ? null : billable ? overage(accountQuantity, rate) : 0,
 				projectMarginalUsd: !complete
 					? null
@@ -111,22 +120,22 @@ function costLines(days, rows, fromMonthStart) {
 	return { lines, coverage, totals, problems };
 }
 
-function sumCost(lines, metrics, ready) {
+function sumCost(lines, metrics, ready, field = 'observedListUsd') {
 	const billed = metrics.filter(
 		(metric) => prices.rates[metric].billed !== false && prices.rates[metric].usd > 0
 	);
-	return ready && billed.every((metric) => lines[metric].observedListUsd !== null)
-		? billed.reduce((sum, metric) => sum + lines[metric].observedListUsd, 0)
+	return ready && billed.every((metric) => lines[metric][field] !== null)
+		? billed.reduce((sum, metric) => sum + lines[metric][field], 0)
 		: null;
 }
 
 const divide = (cost, units) => (cost === null || !units ? null : cost / units);
 
 function roleListCost(lines, metrics, role) {
-	return metrics.reduce((sum, metric) => {
-		const rate = prices.rates[metric];
-		return sum + ((lines[metric].resources[role] ?? 0) * rate.usd) / rate.per;
-	}, 0);
+	return metrics.reduce(
+		(sum, metric) => sum + listCost(metric, lines[metric].resources[role] ?? 0),
+		0
+	);
 }
 
 export function buildReport({
@@ -156,20 +165,53 @@ export function buildReport({
 		days.length > 0 &&
 		sources.every((key) => analyticsCoverage[key].missingDays.length === 0 && !problems[key]);
 	const r2Metrics = sourceMetrics.r2Storage;
-	const storageMetrics = [...r2Metrics, ...sourceMetrics.d1Storage, ...sourceMetrics.doStorage];
-	const activityMetrics = Object.keys(lines).filter((metric) => !storageMetrics.includes(metric));
+	const storageSources = ['r2Storage', 'd1Storage', 'doStorage'];
+	const storageMetrics = storageSources.flatMap((source) => sourceMetrics[source]);
+	const allActivitySources = Object.values(activitySources).flat();
 	const r2Usd = sumCost(lines, r2Metrics, ready('r2Storage'));
-	const storageUsd = sumCost(lines, storageMetrics, ready('r2Storage', 'd1Storage', 'doStorage'));
-	const activityUsd = sumCost(
+	const storageUsd = sumCost(lines, storageMetrics, ready(...storageSources));
+	const marginalStorageUsd = sumCost(
 		lines,
-		activityMetrics,
-		ready('workers', 'd1', 'r2Operations', 'queues', 'doRequests', 'doCompute')
+		storageMetrics,
+		ready(...storageSources),
+		'projectMarginalUsd'
 	);
+	const marginalActivityUsd = sumCost(
+		lines,
+		allActivitySources.flatMap((source) => sourceMetrics[source]),
+		ready(...allActivitySources),
+		'projectMarginalUsd'
+	);
+	const activityBySource = Object.fromEntries(
+		Object.entries(activitySources).map(([source, inputs]) => [
+			source,
+			sumCost(
+				lines,
+				inputs.flatMap((dataset) => sourceMetrics[dataset]),
+				ready(...inputs)
+			)
+		])
+	);
+	const activityCosts = Object.values(activityBySource);
+	const activityUsd = activityCosts.includes(null)
+		? null
+		: activityCosts.reduce((total, cost) => total + cost, 0);
+	const workersCovered = ready('workers');
+	const managementCosts = {
+		apiWorker: workersCovered ? roleListCost(lines, sourceMetrics.workers, 'api') : null,
+		consoleWorker: workersCovered ? roleListCost(lines, sourceMetrics.workers, 'console') : null,
+		d1Activity: activityBySource.d1,
+		d1Storage: sumCost(lines, sourceMetrics.d1Storage, ready('d1Storage'))
+	};
+	const managementComponents = Object.values(managementCosts);
+	const apiCron = totals.api?.cronInvocations ?? 0;
+	const apiCronCpuMs = totals.api?.cronCpuMs ?? 0;
 	const physicalGbMonths = r2Metrics.reduce(
 		(sum, metric) => sum + lines[metric].projectQuantity,
 		0
 	);
 	const fetchInvocations = totals.storage?.fetchInvocations ?? 0;
+	const millionFetches = ready('workers') ? fetchInvocations / 1e6 : null;
 	const missingWorkspaceDays = days.filter(
 		(day) => !coverage.some((row) => row.day === day && row.complete === 1)
 	);
@@ -180,13 +222,17 @@ export function buildReport({
 	const workspaceGbMonths = samples.reduce((sum, row) => sum + row.stored_bytes / GB_MONTH, 0);
 	const workersBaseUsd = (prices.workersBaseUsdPerMonth * days.length) / monthDays;
 	const planetScaleUsd = (scope.planetScaleUsdPerMonth * days.length) / monthDays;
+	const storageBackendUsd =
+		scope.storageBackendUsdPerMonth === undefined
+			? null
+			: (scope.storageBackendUsdPerMonth * days.length) / monthDays;
 	const portfolio = scope.portfolioStorage;
 	const inPeriod =
 		portfolio && portfolio.observedOn >= bounds[0] && portfolio.observedOn < bounds[1];
 	const logicalTbMonths = canAllocate
-		? (managedGbMonths * 30) / monthDays / 1000
+		? managedGbMonths / 1000
 		: inPeriod
-			? (portfolio.storedTb * days.length) / monthDays
+			? (portfolio.storedTb * days.length) / STORAGE_MONTH_DAYS
 			: null;
 	const downloadSamplePoints = downloadRows.reduce((sum, row) => sum + row.usage.rowCount, 0);
 	const downloadedGb = ready('downloads')
@@ -219,6 +265,10 @@ export function buildReport({
 		storageUsd === null || activityUsd === null
 			? null
 			: storageUsd + activityUsd + workersBaseUsd + planetScaleUsd;
+	const infrastructureMarginalUsd =
+		marginalStorageUsd === null || marginalActivityUsd === null
+			? null
+			: marginalStorageUsd + marginalActivityUsd + workersBaseUsd + planetScaleUsd;
 
 	return {
 		month,
@@ -230,8 +280,8 @@ export function buildReport({
 		problems,
 		lines,
 		invocations: {
-			apiCron: totals.api?.cronInvocations ?? 0,
-			apiCronCpuMs: totals.api?.cronCpuMs ?? 0,
+			apiCron,
+			apiCronCpuMs,
 			storageCron: totals.storage?.cronInvocations ?? 0,
 			storageCronCpuMs: totals.storage?.cronCpuMs ?? 0,
 			storageFetch: fetchInvocations
@@ -241,13 +291,44 @@ export function buildReport({
 			activity: activityUsd,
 			workersBase: workersBaseUsd,
 			planetScale: planetScaleUsd,
-			infrastructure: infrastructureListUsd
+			storageBackend: storageBackendUsd,
+			infrastructure: infrastructureListUsd,
+			infrastructureWithStorageBackend:
+				infrastructureListUsd === null || storageBackendUsd === null
+					? null
+					: infrastructureListUsd + storageBackendUsd
+		},
+		marginalUsd: {
+			storage: marginalStorageUsd,
+			activity: marginalActivityUsd,
+			infrastructure: infrastructureMarginalUsd,
+			infrastructureWithStorageBackend:
+				infrastructureMarginalUsd === null || storageBackendUsd === null
+					? null
+					: infrastructureMarginalUsd + storageBackendUsd
+		},
+		managementPlane: {
+			listUsd: {
+				...managementCosts,
+				apiCron: workersCovered
+					? listCost('workerRequests', apiCron) + listCost('workerCpuMs', apiCronCpuMs)
+					: null,
+				total: managementComponents.includes(null)
+					? null
+					: managementComponents.reduce((sum, cost) => sum + cost, 0)
+			}
 		},
 		unitCosts: {
 			r2PhysicalGbMonths: physicalGbMonths,
 			r2UsdPerPhysicalGbMonth: divide(r2Usd, physicalGbMonths),
 			storageUsdPerManagedGbMonth: canAllocate ? divide(storageUsd, managedGbMonths) : null,
-			activityUsdPerMillionStorageFetches: divide(activityUsd, fetchInvocations / 1e6)
+			activityUsdPerMillionStorageFetches: divide(activityUsd, millionFetches),
+			activityUsdPerMillionStorageFetchesBySource: Object.fromEntries(
+				Object.entries(activityBySource).map(([source, cost]) => [
+					source,
+					divide(cost, millionFetches)
+				])
+			)
 		},
 		storageRates: {
 			basis: {

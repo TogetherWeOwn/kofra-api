@@ -8,48 +8,61 @@ name: ci
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened]
   # Merge queue validation: every required check must report on the queue's
   # temporary merge commit.
   merge_group:
   push:
     branches: [main]
-  # Nightly full run: catches drift no PR causes (new advisories, runtime).
+  # Weekly full run: catches drift no PR causes (new advisories, runtime).
   schedule:
-    - cron: '17 3 * * *'
+    - cron: '17 3 * * 0'
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# PR runs cancel superseded runs of the same PR. Every other event gets its
-# own group (run id): a shared group would cancel older PENDING runs even
-# with cancel-in-progress false.
+# Drafts already run CI. Marking a PR ready leaves those checks in place.
+# Include the run ID so repeated events on the same head cannot displace
+# one another, even while pending.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event_name }}-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_id }}
+  cancel-in-progress: false
 
 env:
   CARGO_INCREMENTAL: '0'
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Change detection (org CI standard): which areas a pull request touches.
-  # A full-run path (dependency manifests, lockfiles, toolchain and tooling
-  # config, workflows) or an unclassified path forces a full run. `contract`
-  # runs on every change, because prettier and the F7 deny-list check every
-  # file, Markdown included. `rust` runs on a pull request when the `rust`
-  # area (the crates, xtask, Cargo files, the toolchain, and the contract
-  # sources and artefacts the types are generated from) or a full-run path
-  # changed, and always on every other event. `sdk` follows the same rule
-  # with the `sdk` area (the SDKs, their generator, the mock they are tested
-  # against, and the contract sources and artefacts they are generated from).
+  # The Node suite covers Worker modules and release tools as well as the
+  # contract. Rust checks also read release sources. Contract sources and
+  # generated artefacts feed all three suites. Standalone Markdown and
+  # reStructuredText still get lint and F7 without building or testing.
+  # Unclassified paths and shared inputs force a full run.
   changes:
     name: changes
     uses: TogetherWeOwn/.github/.github/workflows/changes.yml@649943c1ed8a1af8f8760e075f3923237dd72e50 # v0.14.0
     with:
-      areas-json: '{"docs":["**.md","docs/**"],"contract":["openapi/**","errors/**","registry/**","generated/**","tools/**","test/**","migrations/**"],"rust":["crates/**","workers/**","migrations/**","xtask/**","Cargo.toml","Cargo.lock","rust-toolchain.toml","openapi/**","errors/**","registry/**","tools/build.mjs","generated/**"],"sdk":["sdk/**","tools/sdk/**","tools/mock/**",".node-version","openapi/**","errors/**","registry/**","generated/**"]}'
-      full-run-globs-json: '["package.json","**/package.json","pnpm-lock.yaml","**/pnpm-lock.yaml","pnpm-workspace.yaml","**/pnpm-workspace.yaml",".npmrc","**/.npmrc",".node-version","redocly.yaml","eslint.config.js","prettier.config.js",".prettierignore",".gitignore",".gitattributes",".editorconfig","Cargo.toml","**/Cargo.toml","Cargo.lock","**/Cargo.lock",".cargo/**","**/.cargo/**","rust-toolchain*","**/rust-toolchain*","osv-scanner.toml",".gitleaks.toml",".github/**"]'
+      areas-json: >-
+        {"docs":["**.md","**.rst","LICENSE"],
+        "contract":["openapi/**","errors/**","registry/**","generated/**","tools/**.mjs","test/**","scripts/**.mjs",
+        "workers/**.mjs","workers/**.rs","workers/**.sql","workers/**.sh","workers/**.toml","workers/**.json"],
+        "rust":["crates/**.rs","crates/**.hex","xtask/**.rs","openapi/**","errors/**","registry/**","generated/**",
+        "workers/**.mjs","workers/**.rs","workers/**.sql","workers/**.sh","workers/**.toml","workers/**.json",
+        "tools/release/deploy.mjs","test/release.test.mjs"],
+        "sdk":["sdk/**.ts","sdk/**.py","sdk/**.go","sdk/**.json","sdk/**.yaml","tools/sdk/**.mjs",
+        "openapi/**","errors/**","registry/**","generated/**"],
+        "cli":["sdk/go/**.go","sdk/go/**.yaml","tools/sdk/**.mjs","openapi/**","errors/**","registry/**","generated/**"]}
+      full-run-globs-json: >-
+        ["package.json","**/package.json","pnpm-lock.yaml","**/pnpm-lock.yaml","pnpm-workspace.yaml","**/pnpm-workspace.yaml",
+        ".npmrc","**/.npmrc",".node-version","redocly.yaml","eslint.config.js","prettier.config.js",".prettierignore",
+        ".gitignore",".gitattributes",".editorconfig","Cargo.toml","**/Cargo.toml","Cargo.lock","**/Cargo.lock",
+        ".cargo/**","**/.cargo/**","rust-toolchain*","**/rust-toolchain*","*.lock","go.mod","**/go.mod","go.sum","**/go.sum",
+        "go.work","**/go.work","go.work.sum","**/go.work.sum","pyproject.toml","**/pyproject.toml",
+        "tsconfig*.json","**/tsconfig*.json",".python-version","**/.python-version","osv-scanner.toml",".gitleaks.toml",
+        ".github/**","migrations/**","shared/**","common/**","crates/shared/**","sdk/shared/**",
+        "crates/kofra-api-types/**","crates/mgmt-types/**",
+        "tools/build.mjs","tools/f7/**","tools/mock/**"]
       docs-areas-json: '["docs"]'
 
   public-pr-security:
@@ -65,8 +78,11 @@ jobs:
 
   workflow-lint:
     name: workflow lint (actionlint, zizmor)
+    needs: [changes]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      LINT_ONLY: ${{ github.event_name == 'pull_request' && needs.changes.outputs.full_run == 'false' && !fromJSON(needs.changes.outputs.areas).contract }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,6 +111,22 @@ jobs:
         run: '"$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes='
       - name: zizmor
         run: '"$RUNNER_TEMP/zizmor" --offline --no-config --no-ignores .github/workflows'
+      # Prettier, ESLint and F7 cover the whole tree even when the contract
+      # build and tests are skipped.
+      - if: env.LINT_ONLY == 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - if: env.LINT_ONLY == 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - if: env.LINT_ONLY == 'true'
+        name: Lint and scan the tree
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec prettier --check .
+          pnpm exec eslint .
+          pnpm run f7
 
   deps:
     name: dependency scan (osv-scanner)
@@ -124,6 +156,8 @@ jobs:
 
   contract:
     name: contract (build check, lint, tests, F7 deny-list)
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.full_run == 'true' || fromJSON(needs.changes.outputs.areas).contract
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -246,6 +280,7 @@ jobs:
           fi
           go test ./...
       - name: Cross-build the CLI
+        if: github.event_name != 'pull_request' || needs.changes.outputs.full_run == 'true' || fromJSON(needs.changes.outputs.areas).cli
         working-directory: sdk/go
         env:
           CGO_ENABLED: '0'
@@ -267,24 +302,18 @@ jobs:
       - run: |
           # Fail closed. `changes` must succeed. The PR-only security caller
           # must succeed on pull_request and be skipped on any other event.
-          # `rust` must succeed when its gate says it is due (any event other
-          # than pull_request, a full run, or a change in the `rust` area) and
-          # be skipped otherwise; `sdk` likewise with the `sdk` area. Every
-          # other job must succeed.
+          # Each suite must succeed when due and be skipped otherwise.
+          # Every other job must succeed.
           if ! jq -e --arg event "$CI_EVENT_NAME" '
             . as $n |
-            ($event != "pull_request" or
-              $n.changes.outputs.full_run == "true" or
-              ($n.changes.outputs.areas | fromjson | .rust == true)) as $rust_due |
-            ($event != "pull_request" or
-              $n.changes.outputs.full_run == "true" or
-              ($n.changes.outputs.areas | fromjson | .sdk == true)) as $sdk_due |
             ($n | length) > 1 and
             $n.changes.result == "success" and
             $n["public-pr-security"].result == (if $event == "pull_request" then "success" else "skipped" end) and
-            $n.rust.result == (if $rust_due then "success" else "skipped" end) and
-            $n.sdk.result == (if $sdk_due then "success" else "skipped" end) and
-            ($n | del(.["public-pr-security"], .rust, .sdk) | all(.[]; .result == "success"))
+            all(["contract", "rust", "sdk"][]; . as $job |
+              ($event != "pull_request" or $n.changes.outputs.full_run == "true" or
+                ($n.changes.outputs.areas | fromjson | .[$job] == true)) as $due |
+              $n[$job].result == (if $due then "success" else "skipped" end)) and
+            ($n | del(.["public-pr-security"], .contract, .rust, .sdk) | all(.[]; .result == "success"))
           ' <<< "$NEEDS_JSON" > /dev/null; then
             echo "ci-ok: a required job did not succeed"
             exit 1

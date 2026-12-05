@@ -265,6 +265,14 @@ pub enum Provisioned {
     Closed,
 }
 
+/// Outcomes from a completed scheduled provisioning batch.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ProvisioningRetries {
+    pub active: usize,
+    pub pending: usize,
+    pub closed: usize,
+}
+
 /// Every link purpose.
 const ALL_PURPOSES: [Purpose; 3] = [Purpose::Verify, Purpose::Reset, Purpose::EmailChange];
 
@@ -1101,7 +1109,7 @@ impl<P: Ports> Accounts<P> {
     // ----- sessions -----------------------------------------------------
 
     /// `POST /session/resolve`. Also retries provisioning of the user's
-    /// workspaces that are still setting up (at most once a minute each).
+    /// workspaces whose next attempt is due.
     pub async fn resolve(&self, token: Option<&str>) -> Result<Resolved> {
         let (session, user) = self.session(token, Want::Any).await?;
         let store = self.ports.store();
@@ -1111,16 +1119,15 @@ impl<P: Ports> Accounts<P> {
         } else {
             Vec::new()
         };
-        if session.stage == Stage::Full
-            && workspaces
-                .iter()
-                .any(|(w, _)| w.state == WorkspaceState::SettingUp)
-        {
-            for (w, _) in &workspaces {
-                if w.state == WorkspaceState::SettingUp {
-                    self.provision(&w.id).await?;
-                }
+        let now = self.now();
+        let mut retried = false;
+        for (w, _) in &workspaces {
+            if w.state == WorkspaceState::SettingUp && provision_due_at(w) <= now {
+                self.provision(&w.id).await?;
+                retried = true;
             }
+        }
+        if retried {
             workspaces = store.memberships(&user.id).await?;
         }
         let needs = if session.stage == Stage::SecondStep {
@@ -1658,17 +1665,13 @@ impl<P: Ports> Accounts<P> {
         Ok(found)
     }
 
-    /// One provisioning attempt for a workspace, unless another ran in the
-    /// last [`PROVISION_RETRY_MS`]. Once storage returns a tenant ID, the
+    /// One provisioning attempt for a workspace when its backoff has elapsed
+    /// ([`provision_due_at`]). Once storage returns a tenant ID, the
     /// workspace becomes active. The workspace ID lets a retry find the
     /// same tenant if the account store did not record the first answer.
     pub async fn provision(&self, workspace_id: &str) -> Result<Provisioned> {
         let store = self.ports.store();
-        let now = self.now();
-        if !store
-            .claim_provisioning(workspace_id, now.saturating_sub(PROVISION_RETRY_MS), now)
-            .await?
-        {
+        if !store.claim_provisioning(workspace_id, self.now()).await? {
             return Ok(Provisioned::Pending);
         }
         let owners = store.owners(workspace_id).await?;
@@ -1709,16 +1712,21 @@ impl<P: Ports> Accounts<P> {
     /// For the shell's cron: one attempt for up to `limit` workspaces still
     /// setting up whose next attempt is due ([`provision_backoff_ms`]),
     /// shared between the newest and the longest overdue ([`retry_batch`]).
-    pub async fn retry_provisioning(&self, limit: usize) -> Result<()> {
+    pub async fn retry_provisioning(&self, limit: usize) -> Result<ProvisioningRetries> {
         let due = self
             .ports
             .store()
             .workspaces_setting_up(self.now(), limit)
             .await?;
+        let mut outcomes = ProvisioningRetries::default();
         for w in due {
-            self.provision(&w.id).await?;
+            match self.provision(&w.id).await? {
+                Provisioned::Active => outcomes.active += 1,
+                Provisioned::Pending => outcomes.pending += 1,
+                Provisioned::Closed => outcomes.closed += 1,
+            }
         }
-        Ok(())
+        Ok(outcomes)
     }
 
     /// `GET /security-log`.

@@ -131,10 +131,16 @@ normally hours before the period ends.
   Checkout. Later periods cover the UTC days from the day they start up to, but not including, the day they end. On renewal the next period bills that day, so each day is billed once. When a subscription ends, its last partial day is not billed.
 - Nothing is sent in the last five minutes of a period. A late event is dated when
   it is sent and billed on the subscription's next invoice.
+- Before sending, the Worker reads the metered subscription item from Stripe.
+  If the candidate timestamp falls outside the current Stripe period, or the
+  read fails, the event stays pending within the existing retry window.
 - An event for an ended or replaced subscription is logged and left for
   reconciliation.
 - A report never covers a day an earlier report covered, even after a billing cycle
   reset.
+- The meter queue retires a period once its recorded bounds prove that no UTC
+  day is left for that period to bill. Periods awaiting daily usage or an earlier
+  webhook can still be retried.
 
 Staging may set `BILLING_METER_EVENTS_ENABLED=true`. Production meter delivery stays
 off until the live invoice reconciliation and activation review are complete.
@@ -168,7 +174,7 @@ endpoint never retries delivery or edits an invoice.
 
 Release the exact staging artifact with `BILLING_ENABLED=false`. Apply the billing
 schema in a separate protected `release.yml` run with `target=production`, the
-successful `staging_run`, and `billing_schema=true`. Follow the production backup
+reviewed `staging_run`, `staging_sha`, and `staging_digest`, and `billing_schema=true`. Follow the production backup
 and restore rehearsal before the schema run. It snapshots D1, applies
 `0006_billing.sql` and `0010_funnel_first_put.sql`, and verifies both migrations
 without deploying either Worker. The staging migration names carry forward, so

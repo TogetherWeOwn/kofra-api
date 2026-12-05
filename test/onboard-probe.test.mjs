@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { signUpWithInvite } from '../tools/release/fixture-smoke.mjs';
 import {
@@ -99,7 +99,7 @@ test('cleanup retries each address, goes on past failures and reports them at th
 				'gone@fixtures.kofra.invalid'
 			],
 			fetch,
-			async () => {}
+			{ pause: async () => {} }
 		),
 		/1 probe fixture\(s\) could not be erased/
 	);
@@ -134,7 +134,7 @@ test('a mistyped recovery run still erases this run, then fails; a run refuses i
 	);
 });
 
-test('the probe reads the first signed response byte, then erases each sample', async (t) => {
+async function probeFixture(t) {
 	const env = await environment(t, 2);
 	const invite = `/signup?invite=${'x'.repeat(43)}`;
 	const erased = [];
@@ -233,18 +233,150 @@ test('the probe reads the first signed response byte, then erases each sample', 
 		return send(init);
 	};
 	t.mock.method(console, 'log', () => {});
+	return { env, fetch, calls, erased, canceled: () => canceled };
+}
+
+test('the probe reads the first signed response byte, then erases each sample', async (t) => {
+	const { env, fetch, calls, erased, canceled } = await probeFixture(t);
 	await runOnboardProbe(env, '--run', fetch);
 	assert.equal(calls.length, 0);
-	assert.equal(canceled, 2);
+	assert.equal(canceled(), 2);
 	assert.deepEqual(erased, [probeAddress('123:1', 0), probeAddress('123:1', 1)]);
 	const summary = await readFile(env.GITHUB_STEP_SUMMARY, 'utf8');
-	assert.match(summary, /2 samples\. p95 \d+\.\d s, budget 60\.0 s: within\./);
+	assert.match(summary, /2 of 2 requested samples completed and erased\./);
+	assert.match(summary, /p95 \d+\.\d s, budget 60\.0 s: within\./);
 	assert.match(summary, /\| first_api_call \|/);
 	assert.match(summary, /\| first_api_byte \|/);
 	assert.match(summary, /\| Read first bucket-list response byte \| \d+ \| \d+ \| \d+ \|/);
 	assert.doesNotMatch(summary, /fixtures\.kofra\.invalid|synthetic/);
 	// The erase mode finds nothing left of this run.
 	await runOnboardProbe(env, '--erase', fetch);
+});
+
+test('an elapsed start budget reports only completed samples and fails the run', async (t) => {
+	const { env, fetch, erased, canceled } = await probeFixture(t);
+	const now = Date.now();
+	// Expire the start budget after the first sample, past its workspace readiness checks.
+	t.mock.method(Date, 'now', () => now + (erased.length > 0 ? 600_000 : 0));
+	await assert.rejects(runOnboardProbe(env, '--run', fetch), /completed 1 of 2 samples/);
+	assert.equal(canceled(), 1);
+	assert.deepEqual(erased, [probeAddress('123:1', 0)]);
+	const summary = await readFile(env.GITHUB_STEP_SUMMARY, 'utf8');
+	assert.match(summary, /1 of 2 requested samples completed and erased\./);
+	assert.match(summary, /The time limit for starting another sample elapsed\./);
+	assert.match(summary, /Completed samples reached p95/);
+	assert.doesNotMatch(summary, /within/);
+});
+
+test('a failed journey erases its fixture and reports its last safe milestone', async (t) => {
+	const { env, fetch, erased } = await probeFixture(t);
+	const probe = (input, init) =>
+		new URL(input).pathname === '/tokens/new'
+			? Promise.reject(new Error('synthetic private response data'))
+			: fetch(input, init);
+	await assert.rejects(runOnboardProbe(env, '--run', probe), /synthetic private response data/);
+	const summary = await readFile(env.GITHUB_STEP_SUMMARY, 'utf8');
+	assert.match(summary, /0 of 2 requested samples completed and erased\./);
+	assert.match(
+		summary,
+		/Sample 1 stopped during journey\. Last completed milestone was workspace_ready\./
+	);
+	assert.match(summary, /No timing results\./);
+	assert.doesNotMatch(summary, /private response data|fixtures\.kofra\.invalid|\| p95/);
+	assert.deepEqual(erased, [probeAddress('123:1', 0)]);
+});
+
+test('the journey deadline aborts a stalled response body and leaves cleanup its own signal', async (t) => {
+	const { env, fetch, erased } = await probeFixture(t);
+	const deadline = new AbortController();
+	const requestSignal = new AbortController().signal;
+	t.mock.method(AbortSignal, 'timeout', (ms) => (ms === 180_000 ? deadline.signal : requestSignal));
+	let bodyAborted = false;
+	const probe = (input, init) => {
+		const { pathname } = new URL(input);
+		assert.ok(!init.signal.aborted);
+		if (pathname !== '/v1/buckets') return fetch(input, init);
+		return new Response(
+			new ReadableStream({
+				start(stream) {
+					init.signal.addEventListener(
+						'abort',
+						() => {
+							bodyAborted = true;
+							stream.error(init.signal.reason);
+						},
+						{ once: true }
+					);
+					setImmediate(() => {
+						deadline.abort();
+						if (!bodyAborted) stream.close();
+					});
+				}
+			})
+		);
+	};
+	await assert.rejects(runOnboardProbe(env, '--run', probe), /exceeded its three-minute deadline/);
+	assert.ok(bodyAborted);
+	assert.deepEqual(erased, [probeAddress('123:1', 0)]);
+	const summary = await readFile(env.GITHUB_STEP_SUMMARY, 'utf8');
+	assert.match(summary, /Last completed milestone was first_api_call\./);
+	assert.match(summary, /0 of 2 requested samples completed and erased\./);
+});
+
+test('a failed immediate erase is reported alongside the original journey failure', async (t) => {
+	const env = await environment(t, 1);
+	t.mock.method(console, 'log', () => {});
+	t.mock.method(console, 'error', () => {});
+	const fetch = async (input) =>
+		new URL(input).pathname === '/operator/v1/fixtures/erase'
+			? response({ error: 'fixture_erase_incomplete' }, 409)
+			: response({}, 503);
+	await assert.rejects(runOnboardProbe(env, '--run', fetch), /Mint probe invite returned HTTP 503/);
+	const summary = await readFile(env.GITHUB_STEP_SUMMARY, 'utf8');
+	assert.match(summary, /Last completed milestone was none\./);
+	assert.match(summary, /Immediate fixture erasure failed\. Check the separate erase job\./);
+});
+
+test('a repeated erase drain is bounded and reported even after a successful journey', async (t) => {
+	const { env, fetch } = await probeFixture(t);
+	const deadline = new AbortController();
+	const timeout = AbortSignal.timeout;
+	t.mock.method(AbortSignal, 'timeout', (ms) => (ms === 300_000 ? deadline.signal : timeout(ms)));
+	let eraseRequests = 0;
+	const probe = (input, init) => {
+		if (new URL(input).pathname !== '/operator/v1/fixtures/erase') return fetch(input, init);
+		assert.ok(!init.signal.aborted);
+		eraseRequests++;
+		setImmediate(() => deadline.abort());
+		return response({ retry_after: 120 }, 202);
+	};
+	await assert.rejects(
+		runOnboardProbe(env, '--run', probe),
+		/erasure exceeded its five-minute deadline/
+	);
+	assert.equal(eraseRequests, 1);
+	const summary = await readFile(env.GITHUB_STEP_SUMMARY, 'utf8');
+	assert.match(
+		summary,
+		/Sample 1 stopped during cleanup\. Last completed milestone was first_api_byte/
+	);
+	assert.match(summary, /Immediate fixture erasure failed\. Check the separate erase job\./);
+});
+
+test('a summary write failure preserves the original journey error', async (t) => {
+	const env = await environment(t, 1);
+	env.GITHUB_STEP_SUMMARY = dirname(env.GITHUB_STEP_SUMMARY);
+	t.mock.method(console, 'log', () => {});
+	const diagnostic = t.mock.method(console, 'error', () => {});
+	const fetch = async (input) =>
+		new URL(input).pathname === '/operator/v1/fixtures/erase'
+			? response({ error: 'fixture_not_found' }, 404)
+			: response({}, 503);
+	await assert.rejects(runOnboardProbe(env, '--run', fetch), /Mint probe invite returned HTTP 503/);
+	assert.deepEqual(
+		diagnostic.mock.calls.map(({ arguments: args }) => args),
+		[['Onboarding probe summary could not be written']]
+	);
 });
 
 test('a sign-up that lands on /start already has its workspace', async () => {
@@ -281,7 +413,7 @@ test('an erase the API reports incomplete is not retried into a false success', 
 		return response({ error: 'fixture_not_found' }, 404);
 	};
 	await assert.rejects(
-		eraseAll(settings, ['kept@fixtures.kofra.invalid'], fetch, async () => {}),
+		eraseAll(settings, ['kept@fixtures.kofra.invalid'], fetch, { pause: async () => {} }),
 		/1 probe fixture\(s\) could not be erased/
 	);
 	assert.equal(calls, 1);
@@ -300,7 +432,9 @@ test("the Worker's incomplete-erase answers are final, never retried into a 404"
 				: response({ error: 'fixture_not_found' }, 404);
 		};
 		await assert.rejects(
-			eraseAll({ api, token: operator }, ['kept@fixtures.kofra.invalid'], fetch, async () => {}),
+			eraseAll({ api, token: operator }, ['kept@fixtures.kofra.invalid'], fetch, {
+				pause: async () => {}
+			}),
 			/1 probe fixture\(s\) could not be erased/
 		);
 		assert.equal(calls, 1, error);

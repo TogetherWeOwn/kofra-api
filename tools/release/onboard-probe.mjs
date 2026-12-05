@@ -7,8 +7,8 @@
 //
 // Settings are the release fixture smoke's (PUBLIC_API_HOST, CONSOLE_ORIGIN, the Access client and
 // CONSOLE_SMOKE_OPERATOR_TOKEN, GITHUB_RUN_ID/ATTEMPT). ONBOARD_PROBE_BUDGET_MS (default 60000)
-// fails the run when the p95 of the total is above it. The report has timings only: no address,
-// token or response data.
+// fails the run when the p95 of the total is above it or the run is incomplete. The report contains
+// timings, sample counts and fixed milestone names.
 import { createHash, randomBytes } from 'node:crypto';
 import { appendFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -25,13 +25,14 @@ import {
 	operator,
 	redirectTo,
 	request,
-	signUpWithInvite
+	signUpWithInvite,
+	withRequestSignal
 } from './fixture-smoke.mjs';
 
 const MAX_SAMPLES = 8; // the API allows 10 sign-ups per client address an hour
-const READY_TIMEOUT_MS = 180_000;
-// No sample starts after this much of a run: the worst sample (readiness timeout plus its erase
-// drain) still ends well inside the job's 20 minutes. Cleanup also has its own job.
+const JOURNEY_TIMEOUT_MS = 180_000;
+const INLINE_ERASE_TIMEOUT_MS = 5 * 60_000;
+// Leave time in the job for the last journey and its erase drain. Cleanup also has its own job.
 const START_BUDGET_MS = 10 * 60_000;
 const ERASE_ATTEMPTS = 3;
 const releaseRun = /^[1-9][0-9]{0,18}:[1-9][0-9]{0,5}$/;
@@ -59,21 +60,22 @@ export function probeAddress(run, i) {
  * Erases every address, retrying each a few times and going on past failures; throws once at the
  * end if any address could not be erased.
  */
-export async function eraseAll(settings, addresses, fetch, pause = delay) {
+export async function eraseAll(settings, addresses, fetch, { pause = delay, signal } = {}) {
 	let failed = 0;
 	for (const email of addresses) {
 		for (let attempt = 1; ; attempt++) {
 			try {
-				await eraseFixture(settings, email, fetch);
+				await eraseFixture(settings, email, fetch, signal);
 				break;
 			} catch (error) {
+				signal?.throwIfAborted();
 				// An erase the API answered as incomplete is final for this address; anything else
 				// (an outage, a busy drain) is tried again.
 				if (error instanceof ErasureIncomplete || attempt >= ERASE_ATTEMPTS) {
 					failed++;
 					break;
 				}
-				await pause(2_000 * attempt);
+				await pause(2_000 * attempt, undefined, { signal });
 			}
 		}
 	}
@@ -100,14 +102,12 @@ function budget(env) {
 }
 
 /** Waits until Overview shows the workspace instead of the setting-up notice. */
-async function workspaceReady(client) {
-	const until = Date.now() + READY_TIMEOUT_MS;
+async function workspaceReady(client, signal) {
 	for (;;) {
 		const page = await client('/');
 		if (page.status === 200 && !/workspace is being set up/i.test(await page.text())) return;
 		assert(page.status === 200, `Overview returned HTTP ${page.status} while setting up`);
-		assert(Date.now() < until, 'The workspace was not ready in time');
-		await delay(500);
+		await delay(500, undefined, { signal });
 	}
 }
 
@@ -156,8 +156,7 @@ async function firstApiCall(client, settings, password, fetch, mark) {
 }
 
 /** One sample: milliseconds from opening the invite link to the end of each step. */
-async function sample(env, settings, i, fetch) {
-	const email = probeAddress(settings.run, i);
+async function sample(env, settings, email, fetch, signal, completed) {
 	const password = `A9!${randomBytes(30).toString('base64url')}`;
 	const minted = expect(
 		await operator(settings, fetch, '/operator/v1/invites', {
@@ -177,7 +176,11 @@ async function sample(env, settings, i, fetch) {
 	const signup = url.pathname + url.search;
 	const at = {};
 	const opened = performance.now();
-	const mark = (step) => (at[step] = Math.round(performance.now() - opened));
+	completed('invite_minted');
+	const mark = (step) => {
+		at[step] = Math.round(performance.now() - opened);
+		completed(step);
+	};
 	const page = expect(await client(signup), 200, 'Sign-up form');
 	const legalVersion =
 		/name="legal_version"\s+value="(\d{4}-\d{2}-\d{2})"/.exec(await page.text())?.[1] ?? '';
@@ -188,7 +191,7 @@ async function sample(env, settings, i, fetch) {
 		{ email, password, name: 'Onboarding probe', legal_version: legalVersion },
 		mark
 	);
-	await workspaceReady(client);
+	await workspaceReady(client, signal);
 	mark('workspace_ready');
 	await firstApiCall(client, settings, password, fetch, mark);
 	return at;
@@ -219,10 +222,29 @@ export function report(results, budgetMs) {
 
 function markdown(r, target) {
 	const s = (ms) => (ms / 1000).toFixed(1);
-	return [
+	const lines = [
 		`### Onboarding probe (${target}): invite link to first signed API response byte`,
 		'',
-		`${r.samples} samples. p95 ${s(r.p95_ms)} s, budget ${s(r.budget_ms)} s: ${r.ok ? 'within' : 'OVER'}.`,
+		`${r.samples} of ${r.requested_samples} requested samples completed and erased.`,
+		''
+	];
+	if (r.stopped?.reason === 'start_budget') {
+		lines.push('The time limit for starting another sample elapsed.', '');
+	} else if (r.stopped) {
+		const { sample, reason, last_completed: lastCompleted } = r.stopped;
+		lines.push(
+			`Sample ${sample} stopped during ${reason}. Last completed milestone was ${lastCompleted}.`,
+			''
+		);
+		if (r.stopped.cleanup_failed)
+			lines.push('Immediate fixture erasure failed. Check the separate erase job.', '');
+	}
+	if (r.samples === 0) return [...lines, 'No timing results.', ''].join('\n');
+	return [
+		...lines,
+		r.stopped
+			? `Completed samples reached p95 ${s(r.p95_ms)} s.`
+			: `p95 ${s(r.p95_ms)} s, budget ${s(r.budget_ms)} s: ${r.ok ? 'within' : 'OVER'}.`,
 		'',
 		'| Step (from opening the invite link) | p50 s | p95 s | max s |',
 		'| --- | ---: | ---: | ---: |',
@@ -260,24 +282,75 @@ export async function runOnboardProbe(env, mode, fetch = globalThis.fetch) {
 		'Invalid earlier probe run'
 	);
 	const n = samples(env);
+	const budgetMs = budget(env);
 	const started = Date.now();
 	assert(
 		env.CONSOLE_SMOKE_ACCESS_ID && env.CONSOLE_SMOKE_ACCESS_SECRET,
 		'Missing console Access token'
 	);
 	const results = [];
-	for (let i = 0; i < n && Date.now() - started < START_BUDGET_MS; i++) {
-		const at = await sample(env, settings, i, fetch);
-		results.push(at);
-		console.log(JSON.stringify({ sample: i, ...at }));
-		// Each sample is erased at once, so a run never holds more than one fixture.
-		await eraseAll(settings, [probeAddress(settings.run, i)], fetch);
+	let stopped = { reason: 'start_budget' };
+	let r;
+	let summaryError;
+	try {
+		for (let i = 0; i < n && Date.now() - started < START_BUDGET_MS; i++) {
+			stopped = { reason: 'journey', sample: i + 1, last_completed: 'none' };
+			const email = probeAddress(settings.run, i);
+			const deadline = AbortSignal.timeout(JOURNEY_TIMEOUT_MS);
+			const journeyFetch = withRequestSignal(fetch, deadline);
+			let at;
+			try {
+				at = await sample(env, settings, email, journeyFetch, deadline, (step) => {
+					stopped.last_completed = step;
+				});
+				console.log(JSON.stringify({ sample: i, ...at }));
+				stopped.reason = 'cleanup';
+			} catch (error) {
+				if (deadline.aborted)
+					throw new FixtureSmokeError('The onboarding journey exceeded its three-minute deadline');
+				throw error;
+			} finally {
+				// Erase even when a request failed after reaching the server. Use fresh request signals.
+				const eraseDeadline = AbortSignal.timeout(INLINE_ERASE_TIMEOUT_MS);
+				await eraseAll(settings, [email], fetch, { signal: eraseDeadline }).catch((error) => {
+					stopped.cleanup_failed = true;
+					if (at) {
+						if (eraseDeadline.aborted)
+							throw new FixtureSmokeError(
+								'Immediate fixture erasure exceeded its five-minute deadline'
+							);
+						throw error;
+					}
+					console.error('Immediate onboarding probe fixture erasure failed');
+				});
+			}
+			results.push(at);
+			stopped = { reason: 'start_budget' };
+		}
+	} finally {
+		const timing = results.length
+			? report(results, budgetMs)
+			: { samples: 0, p95_ms: null, budget_ms: budgetMs };
+		const complete = results.length === n;
+		r = {
+			...timing,
+			requested_samples: n,
+			stopped: complete ? null : stopped,
+			ok: complete && timing.ok
+		};
+		console.log(JSON.stringify({ report: r }));
+		if (env.GITHUB_STEP_SUMMARY) {
+			try {
+				await appendFile(env.GITHUB_STEP_SUMMARY, markdown(r, new URL(settings.api).hostname));
+			} catch (error) {
+				summaryError = error;
+				if (!r.ok) console.error('Onboarding probe summary could not be written');
+			}
+		}
 	}
-	const r = report(results, budget(env));
-	console.log(JSON.stringify({ report: r }));
-	if (env.GITHUB_STEP_SUMMARY)
-		await appendFile(env.GITHUB_STEP_SUMMARY, markdown(r, new URL(settings.api).hostname));
+	assert(results.length === n, `Onboarding probe completed ${results.length} of ${n} samples`);
 	assert(r.ok, `Onboarding p95 ${r.p95_ms} ms is over the ${r.budget_ms} ms budget`);
+	if (summaryError) throw summaryError;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

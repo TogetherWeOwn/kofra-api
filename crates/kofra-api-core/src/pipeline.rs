@@ -134,13 +134,39 @@ impl<P: Ports> Ctx<'_, P> {
     }
 }
 
+/// A JSON body returned by a handler.
+#[derive(Debug, Clone)]
+pub enum ReplyBody {
+    /// A JSON value assembled by a handler.
+    Json(serde_json::Value),
+    /// An object list ready for serialization.
+    ObjectList(ObjectListBody),
+    /// An access-key list ready for serialization.
+    AccessKeyList(AccessKeyListBody),
+}
+
+/// One object listing page in the public response shape.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ObjectListBody {
+    pub(crate) data: Vec<kofra_api_types::ObjectSummary>,
+    pub(crate) next_cursor: Option<String>,
+    pub(crate) prefixes: Vec<String>,
+}
+
+/// One access-key listing page in the public response shape.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AccessKeyListBody {
+    pub(crate) data: Vec<kofra_api_types::AccessKey>,
+    pub(crate) next_cursor: Option<String>,
+}
+
 /// A handler's answer.
 #[derive(Debug, Clone, Default)]
 pub struct Reply {
     /// Status.
     pub status: u16,
     /// JSON body.
-    pub body: Option<serde_json::Value>,
+    pub body: Option<ReplyBody>,
     /// The body to store for an idempotent replay when it differs from
     /// `body` (a secret replaced by `null`).
     pub replay_body: Option<serde_json::Value>,
@@ -159,7 +185,7 @@ impl Reply {
     pub fn json(status: u16, body: serde_json::Value) -> Self {
         Self {
             status,
-            body: Some(body),
+            body: Some(ReplyBody::Json(body)),
             ..Self::default()
         }
     }
@@ -174,7 +200,9 @@ impl Reply {
 
     fn response(&self) -> Response {
         let mut r = match &self.body {
-            Some(b) => Response::json(self.status, b),
+            Some(ReplyBody::Json(body)) => Response::json(self.status, body),
+            Some(ReplyBody::ObjectList(body)) => Response::json(self.status, body),
+            Some(ReplyBody::AccessKeyList(body)) => Response::json(self.status, body),
             None => Response::empty(self.status),
         };
         for (n, v) in &self.headers {
