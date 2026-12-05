@@ -22,18 +22,32 @@ on:
 permissions:
   contents: read
 
-# Drafts already run CI. Marking a PR ready leaves those checks in place.
-# Include the run ID so repeated events on the same head cannot displace
-# one another, even while pending.
+# Supersede older commits of each PR. Preserve every exact main run for release.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event_name }}-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_id }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_INCREMENTAL: '0'
   CARGO_TERM_COLOR: always
 
 jobs:
+  gitleaks:
+    name: ${{ github.event_name == 'pull_request' && 'gitleaks' || 'gitleaks (PR only)' }}
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history: a secret added then removed on the same branch is
+          # still a leak, and a shallow clone hides it.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan the full Git history
+        run: bash .github/scripts/scan-git-history.sh
+
   # The Node suite covers Worker modules and release tools as well as the
   # contract. Rust checks also read release sources. Contract sources and
   # generated artefacts feed all three suites. Standalone Markdown and
@@ -45,6 +59,7 @@ jobs:
     with:
       areas-json: >-
         {"docs":["**.md","**.rst","LICENSE"],
+        "workflow":[".github/**"],
         "contract":["openapi/**","errors/**","registry/**","generated/**","tools/**.mjs","test/**","scripts/**.mjs",
         "workers/**.mjs","workers/**.rs","workers/**.sql","workers/**.sh","workers/**.toml","workers/**.json"],
         "rust":["crates/**.rs","crates/**.hex","xtask/**.rs","openapi/**","errors/**","registry/**","generated/**",
@@ -79,9 +94,13 @@ jobs:
   workflow-lint:
     name: workflow lint (actionlint, zizmor)
     needs: [changes]
+    if: >-
+      github.event_name != 'pull_request' || fromJSON(needs.changes.outputs.areas).workflow ||
+      (needs.changes.outputs.full_run == 'false' && !fromJSON(needs.changes.outputs.areas).contract)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
+      WORKFLOW_CHANGED: ${{ github.event_name != 'pull_request' || fromJSON(needs.changes.outputs.areas).workflow }}
       LINT_ONLY: ${{ github.event_name == 'pull_request' && needs.changes.outputs.full_run == 'false' && !fromJSON(needs.changes.outputs.areas).contract }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -90,6 +109,7 @@ jobs:
       # Bump each version together with its SHA-256 from the release's
       # checksum file, never on its own.
       - name: Install actionlint and zizmor
+        if: env.WORKFLOW_CHANGED == 'true'
         env:
           ACTIONLINT_VERSION: 1.7.12
           ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
@@ -108,8 +128,10 @@ jobs:
           echo "${ZIZMOR_SHA256}  ${z}" | sha256sum --check -
           tar -xzf "$z" -C "$RUNNER_TEMP" zizmor
       - name: actionlint
+        if: env.WORKFLOW_CHANGED == 'true'
         run: '"$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes='
       - name: zizmor
+        if: env.WORKFLOW_CHANGED == 'true'
         run: '"$RUNNER_TEMP/zizmor" --offline --no-config --no-ignores .github/workflows'
       # Prettier, ESLint and F7 cover the whole tree even when the contract
       # build and tests are skipped.
@@ -119,7 +141,7 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
-          cache: pnpm
+          package-manager-cache: false
       - if: env.LINT_ONLY == 'true'
         name: Lint and scan the tree
         run: |
@@ -128,7 +150,10 @@ jobs:
           pnpm exec eslint .
           pnpm run f7
 
+  # The central PR security workflow scans for newly introduced advisories.
+  # Main and the weekly run still scan all dependencies for known advisories.
   deps:
+    if: github.event_name != 'pull_request'
     name: dependency scan (osv-scanner)
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -156,8 +181,12 @@ jobs:
 
   contract:
     name: contract (build check, lint, tests, F7 deny-list)
-    needs: [changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.full_run == 'true' || fromJSON(needs.changes.outputs.areas).contract
+    needs: [changes, gitleaks, workflow-lint]
+    if: >-
+      !cancelled() && needs.changes.result == 'success' &&
+      (needs.workflow-lint.result == 'success' || needs.workflow-lint.result == 'skipped') &&
+      (github.event_name != 'pull_request' || needs.gitleaks.result == 'success') &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.full_run == 'true' || fromJSON(needs.changes.outputs.areas).contract)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -168,8 +197,25 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
-          cache: pnpm
+          package-manager-cache: false
+      - &pnpm-store
+        name: Find pnpm store
+        id: pnpm-store
+        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+      - &pnpm-restore
+        name: Restore pnpm store
+        id: pnpm-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: node-cache-Linux-x64-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
       - run: pnpm install --frozen-lockfile
+      - name: Save pnpm store from main
+        if: github.ref == 'refs/heads/main' && steps.pnpm-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: ${{ steps.pnpm-restore.outputs.cache-primary-key }}
       # The published contract, error pages and catalogue are generated from
       # openapi/ and errors/; a stale generated/ fails here.
       - run: pnpm run build:check
@@ -182,8 +228,14 @@ jobs:
 
   rust:
     name: rust (fmt, clippy, tests, wasm32, types match contract)
-    needs: [changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.full_run == 'true' || fromJSON(needs.changes.outputs.areas).rust
+    needs: [changes, gitleaks, workflow-lint]
+    if: >-
+      !cancelled() && needs.changes.result == 'success' &&
+      (needs.workflow-lint.result == 'success' || needs.workflow-lint.result == 'skipped') &&
+      (github.event_name != 'pull_request' || needs.gitleaks.result == 'success') &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.full_run == 'true' || fromJSON(needs.changes.outputs.areas).rust)
+    env:
+      RUN_WORKER_E2E: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -193,6 +245,8 @@ jobs:
       # rust-toolchain.toml pins the version, components and the wasm32 target.
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       # The Rust types are generated from generated/openapi.json; drift fails.
       - run: cargo run --locked -q -p xtask -- check
@@ -201,35 +255,58 @@ jobs:
       - run: cargo test --locked --workspace
       # The contract-derived types, the API core and the account service must
       # build for the Workers target.
-      - run: cargo build --locked -p kofra-api-types -p kofra-api-core -p kofra-account --target wasm32-unknown-unknown --release
+      - if: env.RUN_WORKER_E2E == 'true'
+        run: cargo build --locked -p kofra-api-types -p kofra-api-core -p kofra-account --target wasm32-unknown-unknown --release
       # The SQL store runs in the Workers shell too. Only its library: its
       # tests run on a bundled native SQLite.
       - run: cargo clippy --locked -p kofra-store --lib --target wasm32-unknown-unknown -- -D warnings
-      - run: cargo build --locked -p kofra-store --target wasm32-unknown-unknown --release
+      - if: env.RUN_WORKER_E2E == 'true'
+        run: cargo build --locked -p kofra-store --target wasm32-unknown-unknown --release
       - run: cargo clippy --locked -p kofra-api-worker --lib --target wasm32-unknown-unknown -- -D warnings
       # The Worker itself: built as it is deployed, then run end to end on
       # the local Workers runtime with a fresh local D1 (workers/kofra-api/e2e).
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - if: env.RUN_WORKER_E2E == 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - if: env.RUN_WORKER_E2E == 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+          package-manager-cache: false
+      - name: Find pnpm store
+        if: env.RUN_WORKER_E2E == 'true'
+        id: pnpm-store
+        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+      - name: Restore pnpm store
+        if: env.RUN_WORKER_E2E == 'true'
+        id: pnpm-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: node-cache-Linux-x64-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+      - if: env.RUN_WORKER_E2E == 'true'
+        run: pnpm install --frozen-lockfile
       # The build tools come from Cargo (checksummed) and the pnpm lockfile
       # only; build.sh refuses a wasm-bindgen that does not match Cargo.lock
       # and runs no download step of worker-build (workers/kofra-api/build.sh).
-      - run: cargo install --locked worker-build@0.8.7 wasm-bindgen-cli@0.2.130
+      - if: env.RUN_WORKER_E2E == 'true'
+        run: cargo install --locked worker-build@0.8.7 wasm-bindgen-cli@0.2.130
       - name: Build the Worker
+        if: env.RUN_WORKER_E2E == 'true'
         working-directory: workers/kofra-api
         run: ./build.sh
       - name: Worker end to end (local runtime and D1)
+        if: env.RUN_WORKER_E2E == 'true'
         working-directory: workers/kofra-api
         run: node --test e2e/run.mjs
 
   sdk:
     name: sdk (regenerate, TypeScript, Python, Go, CLI cross-build)
-    needs: [changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.full_run == 'true' || fromJSON(needs.changes.outputs.areas).sdk
+    needs: [changes, gitleaks, workflow-lint]
+    if: >-
+      !cancelled() && needs.changes.result == 'success' &&
+      (needs.workflow-lint.result == 'success' || needs.workflow-lint.result == 'skipped') &&
+      (github.event_name != 'pull_request' || needs.gitleaks.result == 'success') &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.full_run == 'true' || fromJSON(needs.changes.outputs.areas).sdk)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -240,12 +317,30 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
-          cache: pnpm
+          package-manager-cache: false
+      - *pnpm-store
+      - *pnpm-restore
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: sdk/go/go.mod
-          cache-dependency-path: sdk/go/go.sum
+          cache: false
+      - name: Find Go cache directories
+        id: go-cache
+        run: |
+          {
+            echo "paths<<EOF"
+            go env GOCACHE GOMODCACHE
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+      - name: Restore Go caches
+        id: go-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-cache.outputs.paths }}
+          key: go-sdk-Linux-x64-${{ hashFiles('sdk/go/go.mod', 'sdk/go/go.sum') }}
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
       - run: pnpm install --frozen-lockfile
       # The SDKs' generated layers and the CLI table come from the contract
       # with pinned generators; any drift or stray file fails here.
@@ -292,28 +387,35 @@ jobs:
             done
           done
 
+      - name: Save Go caches from main
+        if: github.ref == 'refs/heads/main' && steps.go-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-cache.outputs.paths }}
+          key: ${{ steps.go-restore.outputs.cache-primary-key }}
+
   ci-ok:
     name: ci-ok
-    needs: [changes, public-pr-security, workflow-lint, deps, contract, rust, sdk]
+    needs: [gitleaks, changes, public-pr-security, workflow-lint, deps, contract, rust, sdk]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - run: |
-          # Fail closed. `changes` must succeed. The PR-only security caller
-          # must succeed on pull_request and be skipped on any other event.
-          # Each suite must succeed when due and be skipped otherwise.
-          # Every other job must succeed.
+          # Fail closed. Each job must succeed when due and skip only when out of scope.
           if ! jq -e --arg event "$CI_EVENT_NAME" '
             . as $n |
-            ($n | length) > 1 and
             $n.changes.result == "success" and
-            $n["public-pr-security"].result == (if $event == "pull_request" then "success" else "skipped" end) and
+            ($event != "pull_request" or ($n.changes.outputs.areas | fromjson | .workflow) or
+              ($n.changes.outputs.full_run == "false" and ($n.changes.outputs.areas | fromjson | .contract == false))) as $lint_due |
+            $n["workflow-lint"].result == (if $lint_due then "success" else "skipped" end) and
+            all(["gitleaks", "public-pr-security"][]; . as $job |
+              $n[$job].result == (if $event == "pull_request" then "success" else "skipped" end)) and
+            $n.deps.result == (if $event == "pull_request" then "skipped" else "success" end) and
             all(["contract", "rust", "sdk"][]; . as $job |
               ($event != "pull_request" or $n.changes.outputs.full_run == "true" or
                 ($n.changes.outputs.areas | fromjson | .[$job] == true)) as $due |
-              $n[$job].result == (if $due then "success" else "skipped" end)) and
-            ($n | del(.["public-pr-security"], .contract, .rust, .sdk) | all(.[]; .result == "success"))
+              $n[$job].result == (if $due then "success" else "skipped" end))
           ' <<< "$NEEDS_JSON" > /dev/null; then
             echo "ci-ok: a required job did not succeed"
             exit 1
