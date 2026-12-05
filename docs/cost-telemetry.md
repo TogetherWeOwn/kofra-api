@@ -42,9 +42,17 @@ allowances. It calculates two estimates from observed usage.
 The fixed monthly costs are prorated over calendar days at the configured plan
 price. The report holds these costs outside the storage and activity pools. The
 model covers the listed infrastructure. A price that recovers total operating
-cost must also include AI spend and any other vendor charges. Request cost per
-million uses storage Worker fetch invocations as the denominator and includes
-background activity in the numerator.
+cost must also include AI spend and any other vendor charges.
+
+`unitCosts.activityUsdPerMillionStorageFetchesBySource` breaks the activity
+estimate into Workers requests and CPU (`workers`), D1 rows read and written
+(`d1`), R2 operations and retrieval (`r2`), and Queues and Durable Object
+activity (`other`). Each component uses the same covered storage Worker fetch
+count and includes background activity for its scoped resources. This is a
+project-level activity rate, with storage and subscriptions reported separately.
+A component is `null` when its activity coverage is incomplete or when the
+fetch count is missing, partial or zero. The combined rate is available when
+all four components are available.
 
 ## Read the report
 
