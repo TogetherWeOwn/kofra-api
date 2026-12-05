@@ -242,6 +242,9 @@ test(
 		]) {
 			const response = await fetch(`${BASE}${path}`);
 			assert.equal(response.status, status);
+			if (entry !== 'cost_report') {
+				assert.equal(response.headers.get('Content-Type'), 'application/problem+json');
+			}
 			assert.equal(response.headers.has('Kofra-Body-Bytes'), false);
 			const id = response.headers.get('Kofra-Request-Id');
 			assert.ok(id);
@@ -709,6 +712,7 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 			assert.equal(usage.json.open_uploads.measured, false);
 		}
 		assert.equal(buckets.status, 200, `buckets: ${buckets.json?.code}`);
+		assert.equal(buckets.headers.get('Content-Type'), 'application/json');
 		assert.deepEqual(buckets.json.data, []);
 		assert.ok(buckets.headers.get('ratelimit'));
 		assert.equal(keys.status, 200, `keys: ${keys.json?.code}`);
@@ -759,6 +763,7 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 				const keyPath = `/v1/keys/${key.json.id}`;
 				const revoke = await call('DELETE', keyPath, { token: cs });
 				assert.equal(revoke.status, 204, revoke.json?.code);
+				assert.equal(revoke.headers.has('Content-Type'), false);
 			}
 			const keysAfterRevoke = await call('GET', '/v1/keys', { token: cs });
 			assert.equal(keysAfterRevoke.status, 200, keysAfterRevoke.json?.code);

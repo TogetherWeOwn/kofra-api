@@ -408,13 +408,11 @@ async fn plain(mut req: Request, method: String, url: &worker::Url) -> Result<Op
 }
 
 fn respond(status: u16, headers: &[(String, String)], body: Vec<u8>) -> Result<Response> {
-    let h = worker::Headers::new();
+    let response = Response::builder().with_status(status).fixed(body);
     for (n, v) in headers {
-        h.append(n, v)?;
+        response.headers().append(n, v)?;
     }
-    Ok(Response::from_bytes(body)?
-        .with_status(status)
-        .with_headers(h))
+    Ok(response)
 }
 
 fn set_body_bytes(response: &mut Response) {
