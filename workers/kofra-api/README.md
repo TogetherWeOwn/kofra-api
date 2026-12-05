@@ -43,9 +43,13 @@ Cron, every minute: expired outbox mail is deleted and workspaces still setting
 up are retried. In the run scheduled for the first minute of each hour, every
 other expired row is deleted (`kofra_store::purge`).
 
-The `provisioning_retries` log records the number of workspaces each completed
-batch made active, left pending, or closed. A pending result means the batch did
-not settle that workspace. Empty batches log once an hour.
+The `provisioning_retries` log counts the results returned by provisioning
+attempts in a completed batch. An `active` result follows a successful tenant
+creation response and workspace update call. A `closed` result follows a
+permanent storage refusal and workspace close call. A `pending` result leaves
+the outcome undecided by this attempt, including when another request claimed
+the retry. Use the workspace state to check whether a specific workspace is
+ready. Empty batches log once an hour.
 
 ## Storage
 
