@@ -42,8 +42,8 @@ test('fixture tokens are random, distinct and only ever on stdin', async () => {
 		assert.ok(!step.command.join(' ').includes(tokens.confirmed));
 	}
 	assert.deepEqual(JSON.parse(steps[0].input), {
-		STORAGE_MGMT_TOKEN: tokens.standard,
-		STORAGE_MGMT_TOKEN_CONFIRMED: tokens.confirmed
+		FIXTURE_TOKEN: tokens.standard,
+		FIXTURE_TOKEN_RW: tokens.confirmed
 	});
 	assert.deepEqual(
 		steps.slice(1).map((step) => [step.command[3], step.input]),
@@ -63,7 +63,7 @@ test('fixture tokens are random, distinct and only ever on stdin', async () => {
 		log: (line) => lines.push(line)
 	});
 	assert.equal(ran.length, 5);
-	const secret = JSON.parse(ran[0].input).STORAGE_MGMT_TOKEN;
+	const secret = JSON.parse(ran[0].input).FIXTURE_TOKEN;
 	assert.ok(lines.every((line) => !line.includes(secret)));
 	await assert.rejects(
 		main('--deploy', {}, { run: () => true, log: () => {} }),

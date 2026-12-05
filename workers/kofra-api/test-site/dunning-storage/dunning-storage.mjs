@@ -38,8 +38,8 @@ export function newTokens(random = randomBytes) {
 /** The deploy commands. Each value travels in `input`, never in the argument list. */
 export function deploySteps(tokens) {
 	const secrets = JSON.stringify({
-		STORAGE_MGMT_TOKEN: tokens.standard,
-		STORAGE_MGMT_TOKEN_CONFIRMED: tokens.confirmed
+		FIXTURE_TOKEN: tokens.standard,
+		FIXTURE_TOKEN_RW: tokens.confirmed
 	});
 	const setSecret = (name, input) => ({
 		label: `Set staging secret ${name}`,
