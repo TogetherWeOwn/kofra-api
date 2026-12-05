@@ -12,6 +12,11 @@ pub(super) struct Stripe {
     pub(super) env: Env,
 }
 
+pub(super) enum MeterEventDelivery {
+    Acknowledged,
+    Duplicate,
+}
+
 impl Stripe {
     pub(super) async fn get<T: DeserializeOwned>(&self, path: &str) -> BillingResult<T> {
         self.call(path, None, None).await
@@ -48,6 +53,40 @@ impl Stripe {
         self.call(path, Some(fields), idempotency).await
     }
 
+    pub(super) async fn meter_event(
+        &self,
+        identifier: &str,
+        fields: &[(&str, &str)],
+        idempotency: &str,
+    ) -> BillingResult<MeterEventDelivery> {
+        let mut response = self
+            .request(
+                Method::Post,
+                "/billing/meter_events",
+                Some(fields),
+                Some(idempotency),
+            )
+            .await?;
+        match response.status_code() {
+            200 => {
+                let answer: serde_json::Value = response.json().await?;
+                if answer["identifier"] != identifier || answer["livemode"] != self.live {
+                    return Err(Fault::Unavailable);
+                }
+                Ok(MeterEventDelivery::Acknowledged)
+            }
+            400 => {
+                let answer = response.json().await?;
+                if duplicate_identifier(&answer, identifier) {
+                    Ok(MeterEventDelivery::Duplicate)
+                } else {
+                    Err(Fault::Unavailable)
+                }
+            }
+            _ => Err(Fault::Unavailable),
+        }
+    }
+
     async fn call<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -75,6 +114,23 @@ impl Stripe {
         fields: Option<&[(&str, &str)]>,
         idempotency: Option<&str>,
     ) -> BillingResult<T> {
+        let mut response = self.request(method, path, fields, idempotency).await?;
+        if response.status_code() == 404 {
+            return Err(Fault::NotFound);
+        }
+        if response.status_code() != 200 {
+            return Err(Fault::Unavailable);
+        }
+        Ok(response.json().await?)
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        fields: Option<&[(&str, &str)]>,
+        idempotency: Option<&str>,
+    ) -> BillingResult<worker::Response> {
         let headers = Headers::new();
         headers.set("Authorization", &format!("Bearer {}", self.key))?;
         headers.set("Stripe-Version", "2026-11-18.endive")?;
@@ -93,15 +149,25 @@ impl Stripe {
         init.with_headers(headers);
         let url = format!("https://api.stripe.com/v1{path}");
         let request = Request::new_with_init(&url, &init)?;
-        let mut response = crate::private_fetch::send(&self.env, &request).await?;
-        if response.status_code() == 404 {
-            return Err(Fault::NotFound);
-        }
-        if response.status_code() != 200 {
-            return Err(Fault::Unavailable);
-        }
-        Ok(response.json().await?)
+        Ok(crate::private_fetch::send(&self.env, &request).await?)
     }
+}
+
+fn duplicate_identifier(answer: &serde_json::Value, identifier: &str) -> bool {
+    let error = &answer["error"];
+    if error["type"] != "invalid_request_error" {
+        return false;
+    }
+    // Stripe v1 has returned this error without a machine-readable code.
+    // Require the whole submitted identifier and leave unknown errors retryable.
+    error["message"]
+        .as_str()
+        .and_then(|message| message.strip_prefix("An event already exists with identifier "))
+        .is_some_and(|value| {
+            let value = value.strip_suffix('.').unwrap_or(value);
+            value == identifier
+                || value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) == Some(identifier)
+        })
 }
 
 pub(super) fn object_id(value: &str, prefix: &str) -> bool {
@@ -178,4 +244,36 @@ pub(super) fn verify(secret: &[u8], header: &str, body: &[u8], now: i64) -> bool
         .filter(|(name, _)| *name == "v1")
         .filter_map(|(_, tag)| digest(tag))
         .any(|tag| mac.clone().verify_slice(&tag).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stripe_v1_duplicate_must_name_the_exact_meter_identifier() {
+        let id = "kofra-example-1796411000-storage";
+        let invalid_request = |message: String| json!({"error": {"type": "invalid_request_error", "message": message}});
+        assert!(duplicate_identifier(
+            &invalid_request(format!("An event already exists with identifier '{id}'.")),
+            id,
+        ));
+        assert!(duplicate_identifier(
+            &invalid_request(format!("An event already exists with identifier {id}")),
+            id,
+        ));
+        for message in [
+            format!("An event already exists with identifier {id}-other"),
+            format!("An event already exists with identifier {id}. Another error."),
+            format!("Invalid value for {id}"),
+        ] {
+            assert!(!duplicate_identifier(&invalid_request(message), id));
+        }
+        assert!(!duplicate_identifier(
+            &json!({"error": {"type": "idempotency_error", "message": format!("An event already exists with identifier {id}")}}),
+            id,
+        ));
+        assert!(!duplicate_identifier(&json!({"error": {}}), id));
+    }
 }

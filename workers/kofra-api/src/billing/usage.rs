@@ -21,6 +21,7 @@ const EMPTY_PERIOD: i64 = -1;
 const CLOSE_HOLD_SECS: i64 = 300;
 /// A meter event request is abandoned after this long, well inside the hold.
 const SEND_DEADLINE_SECS: u64 = 60;
+const RETRY_WINDOW_SECS: i64 = 23 * 3600;
 
 pub(super) async fn current(storage: &StoragePlane, tenant: &str) -> Option<Usage> {
     if matches!(storage, StoragePlane::Stub(_)) {
@@ -370,7 +371,7 @@ pub(super) async fn report(
          WHERE r.event_at > ?1 AND d.accepted_at IS NULL
            AND (d.first_attempt_at IS NULL OR d.first_attempt_at > ?2)
          ORDER BY coalesce(d.last_attempt_at, 0), r.event_at, r.identifier LIMIT 8",
-        vec![(time - 34 * DAY).into(), (time - 23 * 3600).into(), time.into()]).await?.rows;
+        vec![(time - 34 * DAY).into(), (time - RETRY_WINDOW_SECS).into(), time.into()]).await?.rows;
     for row in pending {
         if deliver(db, &stripe, &row).await.is_err() {
             worker::console_error!("cron: billing meter event delivery failed");
@@ -581,7 +582,7 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
     // Stripe deduplicates for 24 hours. After that, an ambiguous attempt
     // requires a manual reconciliation with the meter summary.
     if delivery.opt_u64("accepted_at")?.is_some()
-        || time >= delivery.i64("first_attempt_at")? + 23 * 3600
+        || time >= delivery.i64("first_attempt_at")? + RETRY_WINDOW_SECS
     {
         return Ok(());
     }
@@ -589,20 +590,13 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
     // subscription has no next invoice of its own, and a late event would land
     // on another subscription's. Such an event is left for reconciliation.
     if row.opt_u64("live")? != Some(1) {
-        worker::console_error!("cron: billing usage left for reconciliation");
-        return db::run(
-            db,
-            "UPDATE billing_meter_delivery SET first_attempt_at = ?2 WHERE identifier = ?1",
-            vec![(&identifier).into(), (time - 23 * 3600).into()],
-        )
-        .await
-        .map(|_| ());
+        return leave_for_reconciliation(db, identifier, time).await;
     }
     // A retry keeps its time, and so its idempotent replay, while the period it
     // is dated in is open. After that Stripe would accept the event without
     // billing it, so the retry is dated now and billed on the subscription's
     // next invoice. If the earlier attempt did arrive, Stripe refuses the
-    // repeated identifier until the 23-hour cut-off.
+    // repeated identifier, which we can leave for reconciliation immediately.
     let mut event_at = row.i64("event_at")?;
     let original_at = event_at;
     if dated_end.is_some_and(|end| time >= end) {
@@ -652,14 +646,14 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
     }
     // Abandon the request well inside the hold before the period closes, so
     // Stripe either receives it while the period is open or not at all.
-    let send = stripe.post::<serde_json::Value>("/billing/meter_events", &fields, Some(&key));
+    let send = stripe.meter_event(&identifier, &fields, &key);
     let timer = worker::Delay::from(std::time::Duration::from_secs(SEND_DEADLINE_SECS));
     let answer = match futures_util::future::select(Box::pin(send), Box::pin(timer)).await {
         futures_util::future::Either::Left((answer, _)) => answer?,
         futures_util::future::Either::Right(_) => return Err(Fault::Unavailable),
     };
-    if answer["identifier"] != identifier || answer["livemode"] != stripe.live {
-        return Err(Fault::Unavailable);
+    if matches!(answer, stripe::MeterEventDelivery::Duplicate) {
+        return leave_for_reconciliation(db, identifier, time).await;
     }
     // A reply for an older timestamp cannot confirm the report's new one.
     db::run(
@@ -669,6 +663,26 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
         vec![identifier.into(), now().into(), event_at.into()],
     )
     .await?;
+    Ok(())
+}
+
+async fn leave_for_reconciliation(
+    db: &impl Db,
+    identifier: String,
+    time: i64,
+) -> BillingResult<()> {
+    // Expire retries without recording an acknowledgment. A Stripe duplicate
+    // gives us neither the original event time nor the invoice it reached.
+    let retired = db::run(
+        db,
+        "UPDATE billing_meter_delivery SET first_attempt_at = min(first_attempt_at, ?2)
+         WHERE identifier = ?1 AND accepted_at IS NULL",
+        vec![identifier.into(), (time - RETRY_WINDOW_SECS).into()],
+    )
+    .await?;
+    if retired.changes > 0 {
+        worker::console_error!("cron: billing usage left for reconciliation");
+    }
     Ok(())
 }
 
