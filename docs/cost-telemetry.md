@@ -187,8 +187,8 @@ sign-up, storage or billing admission.
    before granting it the private binding.
 3. Keep the production flag off during the reviewed schema release. Take a
    backup and verify the isolated restore and rollback rehearsal. Run the
-   protected workflow with `target=production`, the verified staging run ID and
-   `telemetry_schema=true`. This action applies and verifies only the telemetry
+   protected workflow with `target=production`, the reviewed `staging_run`,
+   `staging_sha`, and `staging_digest`, and `telemetry_schema=true`. This action applies and verifies only the telemetry
    migration on an existing API database. Check that the action succeeds before
    enabling collection.
 4. Set `COST_TELEMETRY_ENABLED=true` in the production environment and promote

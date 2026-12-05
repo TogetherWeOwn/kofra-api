@@ -47,6 +47,17 @@ Conventions (all in the contract's `info.description`): bearer API tokens with s
 every write, `dry_run=true` on every delete, `Kofra-Request-Id` and `RateLimit` headers on every response,
 unknown request fields refused.
 
+## Paired API and console releases
+
+Dispatch `release.yml` from `main` with `target=staging`. The stage logs the two source commits
+and verifies the paired archive. Record the successful staging run ID, API commit SHA, and
+`sha256:` archive digest for release review.
+
+Dispatch production from `main` with `staging_run`, `staging_sha`, and `staging_digest` set to the
+reviewed values. Production checks the staging run and archive, uses the deployment scripts from
+the staged API commit, and can proceed while either repository advances. The production environment
+link points to the deployed API commit. Schema-only runs link to their workflow run.
+
 ## Signed-in release checks
 
 Set `CONSOLE_SMOKE_EPHEMERAL=true` in the protected release environment once its storage
