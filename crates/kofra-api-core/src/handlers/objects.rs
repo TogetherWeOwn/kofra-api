@@ -5,11 +5,9 @@
 //! `objects.presign`: a presigned download URL, minted by storage for the
 //! member's principal and checked there against that principal's grant.
 
-use serde_json::Value;
-
 use super::{Input, buckets::bucket_param, open_cursor, page_with, to_json};
 use crate::{
-    pipeline::{Ctx, Reply},
+    pipeline::{Ctx, ObjectListBody, Reply, ReplyBody},
     ports::{Ports, Storage},
     problem::Problem,
     validate::Query,
@@ -76,16 +74,15 @@ pub(super) async fn list<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Proble
     if got.objects.len() + got.prefixes.len() > limit {
         return Err(Problem::new("internal_error"));
     }
-    let mut data = Vec::with_capacity(got.objects.len());
-    for o in &got.objects {
-        data.push(to_json(o)?);
-    }
-    let mut extra = serde_json::Map::new();
-    extra.insert(
-        "prefixes".into(),
-        Value::Array(got.prefixes.into_iter().map(Value::String).collect()),
-    );
-    page_with(ctx, &filters, data, extra, got.next)
+    page_with(ctx, &filters, got.next, |next_cursor| Reply {
+        status: 200,
+        body: Some(ReplyBody::ObjectList(ObjectListBody {
+            data: got.objects,
+            next_cursor: next_cursor.map(str::to_owned),
+            prefixes: got.prefixes,
+        })),
+        ..Reply::default()
+    })
 }
 
 pub(super) async fn presign<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {
@@ -115,6 +112,26 @@ pub(super) async fn presign<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Pro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_object_list_matches_contract_serialization() {
+        let page = ObjectListBody {
+            data: vec![kofra_api_types::ObjectSummary {
+                key: "photos/été \"2026\".jpg".parse().unwrap(),
+                last_modified_at: kofra_api_types::Timestamp("2026-12-04T12:34:56Z".into()),
+                size_bytes: i64::MAX,
+            }],
+            next_cursor: Some("example".into()),
+            prefixes: vec!["photos/été/".into()],
+        };
+        let value = to_json(&page).unwrap();
+        let contract: kofra_api_types::ObjectList = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&page).unwrap(),
+            serde_json::to_vec(&value).unwrap()
+        );
+        assert_eq!(to_json(&contract).unwrap(), value);
+    }
 
     #[test]
     fn filters_are_percent_encoded_and_unambiguous() {

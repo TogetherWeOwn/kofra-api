@@ -286,18 +286,21 @@ fn page<P: Ports>(
     data: Vec<Value>,
     next: Option<String>,
 ) -> Result<Reply, Problem> {
-    page_with(ctx, filters, data, serde_json::Map::new(), next)
+    page_with(ctx, filters, next, |next_cursor| {
+        let mut body = serde_json::Map::new();
+        body.insert("data".into(), Value::Array(data));
+        body.insert("next_cursor".into(), serde_json::json!(next_cursor));
+        Reply::json(200, Value::Object(body))
+    })
 }
 
-/// A list answer with more top-level fields beside `data` and
-/// `next_cursor`. `filters` must be percent-encoded: it goes into the `Link`
-/// URL as it is.
+/// Builds the page with a sealed cursor and adds the matching `Link` header.
+/// `filters` must be percent-encoded: it goes into the `Link` URL as it is.
 fn page_with<P: Ports>(
     ctx: &Ctx<'_, P>,
     filters: &str,
-    data: Vec<Value>,
-    extra: serde_json::Map<String, Value>,
     next: Option<String>,
+    reply: impl FnOnce(Option<&str>) -> Reply,
 ) -> Result<Reply, Problem> {
     let next_cursor = match next {
         Some(pos) => Some(
@@ -310,10 +313,7 @@ fn page_with<P: Ports>(
         ),
         None => None,
     };
-    let mut body = extra;
-    body.insert("data".into(), Value::Array(data));
-    body.insert("next_cursor".into(), serde_json::json!(next_cursor));
-    let mut reply = Reply::json(200, Value::Object(body));
+    let mut reply = reply(next_cursor.as_deref());
     if let Some(c) = &next_cursor {
         // The request path, not the template: it carries the path parameters.
         let mut link = format!("<{}?cursor={c}", ctx.req.path);

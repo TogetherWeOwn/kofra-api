@@ -254,12 +254,9 @@ pub(super) async fn create<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
         let mut shown = to_json(&existing);
         shown["token"] = Value::Null;
         return Ok(Reply {
-            status: 201,
-            body: Some(shown.clone()),
-            replay_body: Some(shown),
-            headers: Vec::new(),
+            replay_body: Some(shown.clone()),
             created: Some(existing.id),
-            no_store: false,
+            ..Reply::json(201, shown)
         });
     }
     Ok(reveal(&record, secret))
@@ -271,12 +268,9 @@ fn reveal(record: &TokenRecord, secret: String) -> Reply {
     shown["token"] = Value::String(secret);
     replay["token"] = Value::Null;
     Reply {
-        status: 201,
-        body: Some(shown),
         replay_body: Some(replay),
-        headers: Vec::new(),
         created: Some(record.id.clone()),
-        no_store: false,
+        ..Reply::json(201, shown)
     }
 }
 
