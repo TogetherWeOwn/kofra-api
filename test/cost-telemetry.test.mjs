@@ -187,6 +187,30 @@ test('normalizes recorded analytics by role and refuses truncated or partial env
 	);
 });
 
+test('only storage class may be null in an analytics dimension', () => {
+	const normalizeDimensions = (dimensions) =>
+		normalize(
+			{
+				data: {
+					viewer: { accounts: [{ usage: [{ dimensions, sum: { requests: 2 } }] }] }
+				}
+			},
+			datasets.r2Operations,
+			scope
+		);
+	const dimensions = { bucketName: scope.cacheBucket, actionType: 'GetObject', storageClass: null };
+	assert.deepEqual(normalizeDimensions(dimensions).resources, {
+		cache: { r2UnclassifiedRequests: 2 }
+	});
+	for (const invalid of [
+		{ ...dimensions, bucketName: null },
+		{ ...dimensions, actionType: 1 },
+		{ ...dimensions, storageClass: undefined }
+	]) {
+		assert.throws(() => normalizeDimensions(invalid), /analytics dimension/);
+	}
+});
+
 test('refuses a provider redirect without resending the token', async () => {
 	let calls = 0;
 	await assert.rejects(
