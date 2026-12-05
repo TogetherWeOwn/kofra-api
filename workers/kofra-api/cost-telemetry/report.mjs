@@ -197,6 +197,10 @@ export function buildReport({
 	const workspaceGbMonths = samples.reduce((sum, row) => sum + row.stored_bytes / GB_MONTH, 0);
 	const workersBaseUsd = (prices.workersBaseUsdPerMonth * days.length) / monthDays;
 	const planetScaleUsd = (scope.planetScaleUsdPerMonth * days.length) / monthDays;
+	const storageBackendUsd =
+		scope.storageBackendUsdPerMonth === undefined
+			? null
+			: (scope.storageBackendUsdPerMonth * days.length) / monthDays;
 	const portfolio = scope.portfolioStorage;
 	const inPeriod =
 		portfolio && portfolio.observedOn >= bounds[0] && portfolio.observedOn < bounds[1];
@@ -258,7 +262,12 @@ export function buildReport({
 			activity: activityUsd,
 			workersBase: workersBaseUsd,
 			planetScale: planetScaleUsd,
-			infrastructure: infrastructureListUsd
+			storageBackend: storageBackendUsd,
+			infrastructure: infrastructureListUsd,
+			infrastructureWithStorageBackend:
+				infrastructureListUsd === null || storageBackendUsd === null
+					? null
+					: infrastructureListUsd + storageBackendUsd
 		},
 		unitCosts: {
 			r2PhysicalGbMonths: physicalGbMonths,

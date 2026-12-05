@@ -40,9 +40,13 @@ allowances. It calculates two estimates from observed usage.
   cost unset. Actual bills may use a different renewal date or contract.
 
 The fixed monthly costs are prorated over calendar days at the configured plan
-price. The report holds these costs outside the storage and activity pools. The
-model covers the listed infrastructure. A price that recovers total operating
-cost must also include AI spend and any other vendor charges.
+price. The report holds these costs outside the storage and activity pools.
+For launch margin analysis, use `listUsd.infrastructureWithStorageBackend`,
+which adds the prorated `listUsd.storageBackend` fee to the infrastructure
+subtotal. The combined estimate is `null` if the fee is unconfigured or the
+subtotal is unavailable. An explicitly configured zero fee counts as known.
+The estimate covers the listed infrastructure. A price that recovers total
+operating cost must also include AI spend and any other vendor charges.
 
 `unitCosts.activityUsdPerMillionStorageFetchesBySource` breaks the activity
 estimate into Workers requests and CPU (`workers`), D1 rows read and written
@@ -203,9 +207,10 @@ The daily refresh can email the owner when the month-to-date cost estimate excee
 revenue by more than `SPEND_ALERT_USD`, which defaults to $25. Configure
 `SPEND_ALERT_OWNER_EMAIL` and supply a reconciled USD revenue snapshot through
 `SPEND_COLLECTED_REVENUE_MTD`. The snapshot includes `month`, the exclusive UTC date `until` and
-integer `collectedCents`. The check uses the same date range as the cost report. Incomplete cost
-or revenue data skips the alert. This check runs from the telemetry schedule and does not change
-sign-up, storage or billing admission.
+integer `collectedCents`. The check compares revenue with `listUsd.infrastructure` for the
+same date range. Incomplete cost or revenue data skips the alert. This check runs
+from the telemetry schedule and does not change sign-up, storage or billing
+admission.
 
 ## Enable through a reviewed release
 

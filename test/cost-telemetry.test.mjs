@@ -387,6 +387,11 @@ test('reports marginal and list costs and allocates only covered storage', async
 	assert.equal(report.invocations.storageFetch, 20000);
 	assert.equal(report.unitCosts.r2UsdPerPhysicalGbMonth, 0.015);
 	assert.equal(report.listUsd.planetScale, 1.6);
+	assert.equal(report.listUsd.storageBackend, 0.4);
+	assert.equal(
+		report.listUsd.infrastructureWithStorageBackend,
+		report.listUsd.infrastructure + 0.4
+	);
 	const bySource = report.unitCosts.activityUsdPerMillionStorageFetchesBySource;
 	assert.deepEqual(Object.keys(bySource), ['workers', 'd1', 'r2', 'other']);
 	assert.ok(Math.abs(bySource.workers - 1.58267) < 1e-12);
@@ -430,6 +435,7 @@ test('reports marginal and list costs and allocates only covered storage', async
 	const oneDay = await dayResponse.json();
 	assert.equal(oneDay.lines.r2StandardGbMonth.projectMarginalUsd, null);
 	assert.equal(oneDay.lines.r2StandardGbMonth.projectQuantity, 21);
+	assert.equal(oneDay.listUsd.storageBackend, 0.2);
 	const firstDay = await (
 		await serveCostReport(new Request(reportPath + '?day=' + first), env, now)
 	).json();
@@ -454,6 +460,8 @@ test('reports marginal and list costs and allocates only covered storage', async
 	).json();
 	assert.equal(incomplete.workspace.r2StorageAllocationUsd, null);
 	assert.equal(incomplete.listUsd.infrastructure, null);
+	assert.equal(incomplete.listUsd.storageBackend, 0.4);
+	assert.equal(incomplete.listUsd.infrastructureWithStorageBackend, null);
 	assert.equal(incomplete.unitCosts.activityUsdPerMillionStorageFetches, null);
 	assert.deepEqual(incomplete.unitCosts.activityUsdPerMillionStorageFetchesBySource, {
 		...bySource,
@@ -521,6 +529,24 @@ test('uses 30 days for both R2 storage and its logical storage denominator', asy
 		assert.equal(snapshot.storageRates.basis.logicalTbMonths, 4 / 30);
 		assert.ok(Math.abs(snapshot.storageRates.variableR2UsdPerTbMonth.total - 4.725) < 1e-9);
 	}
+});
+
+test('period infrastructure costs distinguish an unknown backend fee from zero', async (t) => {
+	const { env } = setup(t);
+	await collect(now, env, cloudflare(env));
+	const listUsd = async (storageBackendUsdPerMonth) => {
+		env.COST_TELEMETRY_SCOPE = JSON.stringify({ ...scope, storageBackendUsdPerMonth });
+		const response = await serveCostReport(new Request(reportPath), env, now);
+		assert.equal(response.status, 200);
+		return (await response.json()).listUsd;
+	};
+	const unconfigured = await listUsd(undefined);
+	assert.ok(unconfigured.infrastructure > 0);
+	assert.equal(unconfigured.storageBackend, null);
+	assert.equal(unconfigured.infrastructureWithStorageBackend, null);
+	const knownZero = await listUsd(0);
+	assert.equal(knownZero.storageBackend, 0);
+	assert.equal(knownZero.infrastructureWithStorageBackend, unconfigured.infrastructure);
 });
 
 test('prices R2 GET attempts on streamed days with no R2 response bytes', async (t) => {
