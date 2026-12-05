@@ -78,7 +78,7 @@ p50, p95 and max for both elapsed time from opening the invite link and time in 
 measures response headers and the first body byte separately. The run fails when the p95 from
 opening the invite link to the first body byte exceeds `ONBOARD_PROBE_BUDGET_MS` (60 s when unset).
 Each sample has a three-minute deadline from the invite request through the first response byte.
-The probe tries to erase the fixture immediately after each successful or failed journey.
+After each successful or failed journey, the probe has up to five minutes to erase the fixture.
 A separate cleanup job, with its own time limit, erases anything left. To retry an interrupted
 cleanup, pass the earlier run ID and attempt as `recover`. Test fixtures have zero storage quota, so this measures the API
 bucket-list response. Measuring time to the first S3 object byte requires an upload-capable fixture.

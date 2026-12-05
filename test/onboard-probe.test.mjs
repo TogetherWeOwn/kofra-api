@@ -99,7 +99,7 @@ test('cleanup retries each address, goes on past failures and reports them at th
 				'gone@fixtures.kofra.invalid'
 			],
 			fetch,
-			async () => {}
+			{ pause: async () => {} }
 		),
 		/1 probe fixture\(s\) could not be erased/
 	);
@@ -289,8 +289,9 @@ test('a failed journey erases its fixture and reports its last safe milestone', 
 test('the journey deadline aborts a stalled response body and leaves cleanup its own signal', async (t) => {
 	const { env, fetch, erased } = await probeFixture(t);
 	const deadline = new AbortController();
-	const timeout = AbortSignal.timeout;
-	t.mock.method(AbortSignal, 'timeout', (ms) => (ms === 180_000 ? deadline.signal : timeout(ms)));
+	const requestSignal = new AbortController().signal;
+	t.mock.method(AbortSignal, 'timeout', (ms) => (ms === 180_000 ? deadline.signal : requestSignal));
+	let bodyAborted = false;
 	const probe = (input, init) => {
 		const { pathname } = new URL(input);
 		assert.ok(!init.signal.aborted);
@@ -298,15 +299,24 @@ test('the journey deadline aborts a stalled response body and leaves cleanup its
 		return new Response(
 			new ReadableStream({
 				start(stream) {
-					init.signal.addEventListener('abort', () => stream.error(init.signal.reason), {
-						once: true
+					init.signal.addEventListener(
+						'abort',
+						() => {
+							bodyAborted = true;
+							stream.error(init.signal.reason);
+						},
+						{ once: true }
+					);
+					setImmediate(() => {
+						deadline.abort();
+						if (!bodyAborted) stream.close();
 					});
-					setImmediate(() => deadline.abort());
 				}
 			})
 		);
 	};
 	await assert.rejects(runOnboardProbe(env, '--run', probe), /exceeded its three-minute deadline/);
+	assert.ok(bodyAborted);
 	assert.deepEqual(erased, [probeAddress('123:1', 0)]);
 	const summary = await readFile(env.GITHUB_STEP_SUMMARY, 'utf8');
 	assert.match(summary, /Last completed milestone was first_api_call\./);
@@ -324,6 +334,32 @@ test('a failed immediate erase is reported alongside the original journey failur
 	await assert.rejects(runOnboardProbe(env, '--run', fetch), /Mint probe invite returned HTTP 503/);
 	const summary = await readFile(env.GITHUB_STEP_SUMMARY, 'utf8');
 	assert.match(summary, /Last completed milestone was none\./);
+	assert.match(summary, /Immediate fixture erasure failed\. Check the separate erase job\./);
+});
+
+test('a repeated erase drain is bounded and reported even after a successful journey', async (t) => {
+	const { env, fetch } = await probeFixture(t);
+	const deadline = new AbortController();
+	const timeout = AbortSignal.timeout;
+	t.mock.method(AbortSignal, 'timeout', (ms) => (ms === 300_000 ? deadline.signal : timeout(ms)));
+	let eraseRequests = 0;
+	const probe = (input, init) => {
+		if (new URL(input).pathname !== '/operator/v1/fixtures/erase') return fetch(input, init);
+		assert.ok(!init.signal.aborted);
+		eraseRequests++;
+		setImmediate(() => deadline.abort());
+		return response({ retry_after: 120 }, 202);
+	};
+	await assert.rejects(
+		runOnboardProbe(env, '--run', probe),
+		/erasure exceeded its five-minute deadline/
+	);
+	assert.equal(eraseRequests, 1);
+	const summary = await readFile(env.GITHUB_STEP_SUMMARY, 'utf8');
+	assert.match(
+		summary,
+		/Sample 1 stopped during cleanup\. Last completed milestone was first_api_byte/
+	);
 	assert.match(summary, /Immediate fixture erasure failed\. Check the separate erase job\./);
 });
 
@@ -377,7 +413,7 @@ test('an erase the API reports incomplete is not retried into a false success', 
 		return response({ error: 'fixture_not_found' }, 404);
 	};
 	await assert.rejects(
-		eraseAll(settings, ['kept@fixtures.kofra.invalid'], fetch, async () => {}),
+		eraseAll(settings, ['kept@fixtures.kofra.invalid'], fetch, { pause: async () => {} }),
 		/1 probe fixture\(s\) could not be erased/
 	);
 	assert.equal(calls, 1);
@@ -396,7 +432,9 @@ test("the Worker's incomplete-erase answers are final, never retried into a 404"
 				: response({ error: 'fixture_not_found' }, 404);
 		};
 		await assert.rejects(
-			eraseAll({ api, token: operator }, ['kept@fixtures.kofra.invalid'], fetch, async () => {}),
+			eraseAll({ api, token: operator }, ['kept@fixtures.kofra.invalid'], fetch, {
+				pause: async () => {}
+			}),
 			/1 probe fixture\(s\) could not be erased/
 		);
 		assert.equal(calls, 1, error);

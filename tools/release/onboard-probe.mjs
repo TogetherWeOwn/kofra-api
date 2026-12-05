@@ -25,11 +25,13 @@ import {
 	operator,
 	redirectTo,
 	request,
-	signUpWithInvite
+	signUpWithInvite,
+	withRequestSignal
 } from './fixture-smoke.mjs';
 
 const MAX_SAMPLES = 8; // the API allows 10 sign-ups per client address an hour
 const JOURNEY_TIMEOUT_MS = 180_000;
+const INLINE_ERASE_TIMEOUT_MS = 5 * 60_000;
 // Leave time in the job for the last journey and its erase drain. Cleanup also has its own job.
 const START_BUDGET_MS = 10 * 60_000;
 const ERASE_ATTEMPTS = 3;
@@ -58,21 +60,22 @@ export function probeAddress(run, i) {
  * Erases every address, retrying each a few times and going on past failures; throws once at the
  * end if any address could not be erased.
  */
-export async function eraseAll(settings, addresses, fetch, pause = delay) {
+export async function eraseAll(settings, addresses, fetch, { pause = delay, signal } = {}) {
 	let failed = 0;
 	for (const email of addresses) {
 		for (let attempt = 1; ; attempt++) {
 			try {
-				await eraseFixture(settings, email, fetch);
+				await eraseFixture(settings, email, fetch, signal);
 				break;
 			} catch (error) {
+				signal?.throwIfAborted();
 				// An erase the API answered as incomplete is final for this address; anything else
 				// (an outage, a busy drain) is tried again.
 				if (error instanceof ErasureIncomplete || attempt >= ERASE_ATTEMPTS) {
 					failed++;
 					break;
 				}
-				await pause(2_000 * attempt);
+				await pause(2_000 * attempt, undefined, { signal });
 			}
 		}
 	}
@@ -294,8 +297,7 @@ export async function runOnboardProbe(env, mode, fetch = globalThis.fetch) {
 			stopped = { reason: 'journey', sample: i + 1, last_completed: 'none' };
 			const email = probeAddress(settings.run, i);
 			const deadline = AbortSignal.timeout(JOURNEY_TIMEOUT_MS);
-			const journeyFetch = (input, init) =>
-				fetch(input, { ...init, signal: AbortSignal.any([init.signal, deadline]) });
+			const journeyFetch = withRequestSignal(fetch, deadline);
 			let at;
 			try {
 				at = await sample(env, settings, email, journeyFetch, deadline, (step) => {
@@ -309,9 +311,16 @@ export async function runOnboardProbe(env, mode, fetch = globalThis.fetch) {
 				throw error;
 			} finally {
 				// Erase even when a request failed after reaching the server. Use fresh request signals.
-				await eraseAll(settings, [email], fetch).catch((error) => {
-					if (at) throw error;
+				const eraseDeadline = AbortSignal.timeout(INLINE_ERASE_TIMEOUT_MS);
+				await eraseAll(settings, [email], fetch, { signal: eraseDeadline }).catch((error) => {
 					stopped.cleanup_failed = true;
+					if (at) {
+						if (eraseDeadline.aborted)
+							throw new FixtureSmokeError(
+								'Immediate fixture erasure exceeded its five-minute deadline'
+							);
+						throw error;
+					}
 					console.error('Immediate onboarding probe fixture erasure failed');
 				});
 			}
