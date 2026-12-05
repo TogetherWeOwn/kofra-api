@@ -10,8 +10,8 @@ const config = {
 	end: '2026-01-02T00:00:00Z'
 };
 
-function aggregate(status, count, sampleInterval = 1) {
-	return { count, sampleInterval, groups: [{ key: 'status', value: status }] };
+function aggregate(status, value, sampleInterval = 1) {
+	return { value, sampleInterval, groups: [{ key: 'status', value: status }] };
 }
 
 function reportResponse(aggregates, abrLevel = 1) {
@@ -49,18 +49,18 @@ test('queries only public request aggregates and reports separate 503 and other 
 			aggregate(200, 15),
 			aggregate(404, 2),
 			aggregate(500, 1),
-			aggregate(503, 2, 2)
+			{ ...aggregate(503, 4, 2), count: 2 }
 		]);
 	});
 	assert.deepEqual(report, {
 		worker: config.worker,
 		start: config.start,
 		end: config.end,
-		responses: 20,
-		unavailable503: 2,
+		responses: 22,
+		unavailable503: 4,
 		other5xx: 1,
-		rate503: 0.1,
-		rateOther5xx: 0.05,
+		rate503: 4 / 22,
+		rateOther5xx: 1 / 22,
 		estimated: true
 	});
 });

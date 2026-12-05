@@ -91,4 +91,5 @@ Cloudflare invocation and edge analytics to check for those errors.
 
 An empty result has null rates. Verify that Workers Logs was enabled throughout
 the window before drawing conclusions. A result marked `estimated` used sampling.
+The report uses [Cloudflare's sampling-weighted count calculation](https://developers.cloudflare.com/api/resources/workers/subresources/observability/subresources/telemetry/methods/query/).
 A failed query exits with an error.

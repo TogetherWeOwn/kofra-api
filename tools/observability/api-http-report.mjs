@@ -78,7 +78,8 @@ export async function apiHttpReport({ account, token, worker, start, end }, fetc
 	let unavailable503 = 0;
 	let other5xx = 0;
 	const statuses = new Set();
-	for (const { count, groups, sampleInterval } of calculation.aggregates) {
+	// The provider's count calculation is already weighted by sample interval.
+	for (const { value: count, groups, sampleInterval } of calculation.aggregates) {
 		const status = groups?.[0]?.value;
 		if (
 			groups?.length !== 1 ||
