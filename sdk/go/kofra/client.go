@@ -247,7 +247,7 @@ func checkResponse(resp *http.Response, body []byte) error {
 			Code:      fmt.Sprintf("http_%d", resp.StatusCode),
 			Detail:    fmt.Sprintf("The API answered HTTP %d without a problem body.", resp.StatusCode),
 			Hint:      "Retry later; if it persists, contact support with the Kofra-Request-Id header.",
-			DocsUrl:   "https://kofra.app/docs/errors/index.md",
+			DocsUrl:   "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/index.md",
 			RequestId: resp.Header.Get("Kofra-Request-Id"),
 			Retryable: resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable,
 		}

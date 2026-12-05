@@ -135,6 +135,19 @@ func TestNetworkErrorsAreRetried(t *testing.T) {
 	}
 }
 
+func TestNonJSONErrorLinksToErrorGuide(t *testing.T) {
+	s := &script{answers: []answer{{status: 502, body: "<html>bad gateway</html>"}}}
+	_, err := scripted(t, s, kofra.WithMaxRetries(0)).Buckets.List(context.Background(), nil)
+	var kerr *kofra.Error
+	if !errors.As(err, &kerr) {
+		t.Fatalf("expected a Kofra error, got %v", err)
+	}
+	const guide = "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/index.md"
+	if kerr.Status != 502 || kerr.Problem.Code != "http_502" || kerr.Problem.DocsUrl != guide {
+		t.Fatalf("unexpected problem: %+v", kerr.Problem)
+	}
+}
+
 func TestEmpty2xxIsSuccess(t *testing.T) {
 	s := &script{answers: []answer{{status: 202}}}
 	body, err := scripted(t, s).Do(context.Background(), http.MethodPost, "/v1/account/deletion/cancel", nil, nil)
