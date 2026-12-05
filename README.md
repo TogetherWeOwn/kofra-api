@@ -84,6 +84,28 @@ bucket-list response. Measuring time to the first S3 object byte requires an upl
 
 For the marketing and billing event baseline, see the [self-serve funnel readback](docs/conversion-report.md).
 
+## S3 first-byte probe
+
+The `s3` check in the `Onboarding probe` workflow measures the signed public S3 path from a GitHub-hosted
+runner every six hours. Each run uploads 32 synthetic bytes, checks the bytes returned by a full GET, deletes the object,
+and verifies that a signed HEAD returns 404. The Actions summary and structured log report PUT response
+headers, GET response headers, and the first GET body byte in milliseconds. This is a read immediately
+after a write, so it measures the newly written object path.
+
+Provision a separate synthetic tenant and an empty bucket in each environment through the existing
+storage management tools. Name the bucket `kofra-s3-probe-<environment>-<random-suffix>` with 8 to 24
+lowercase alphanumeric characters in the suffix. Create one S3 key with a single read-write grant on
+that bucket. Use no other buckets or applications in the tenant. Keep the key ID and secret in
+`S3_TTFB_PROBE_KEY_ID` and `S3_TTFB_PROBE_KEY_SECRET` in the corresponding protected GitHub environment.
+Set `S3_TTFB_PROBE_BUCKET` and `S3_TTFB_PROBE_ENDPOINT` there and enable sampling with
+`S3_TTFB_PROBE_ENABLED=true` after staging verification and production release approval.
+
+The workflow serializes runs per environment and only writes the reserved key `lanes/s3ttfbprobe/sample`.
+It verifies cleanup before each sample and in a separate recovery job after failed or timed-out runs.
+To retire the fixture, turn off sampling, let the active run finish, and dispatch the workflow with
+`check=s3-cleanup`. After the cleanup readback, revoke the S3 key, remove both secrets, and retire the
+empty fixture through the storage management tools.
+
 ## Working on it
 
 ```sh
