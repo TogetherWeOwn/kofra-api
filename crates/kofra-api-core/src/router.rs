@@ -56,8 +56,13 @@ fn match_template<'p>(
     template: &'static str,
     path: &'p str,
 ) -> Option<Vec<(&'static str, &'p str)>> {
-    let mut t = template.split('/');
-    let mut p = path.split('/');
+    let Some(parameter) = template.find("/{") else {
+        return (template == path).then(Vec::new);
+    };
+    // Match the literal prefix, including the slash before the parameter.
+    let (prefix, suffix) = template.split_at(parameter + 1);
+    let mut t = suffix.split('/');
+    let mut p = path.strip_prefix(prefix)?.split('/');
     let mut params = Vec::new();
     loop {
         match (t.next(), p.next()) {
@@ -148,5 +153,24 @@ mod tests {
                 .param("bucket"),
             Some("a/b")
         );
+    }
+
+    #[test]
+    fn matches_parameter_paths_only_after_the_complete_literal_prefix() {
+        let m = route("GET", "/v1/buckets/backups/objects").expect("matches");
+        assert_eq!(m.op.id, "objects.list");
+        assert_eq!(m.param("bucket"), Some("backups"));
+
+        for path in [
+            "/v1/bucketsx/backups/objects",
+            "/v1/buckets//objects",
+            "/v1/buckets/backups/objects/",
+            "/v1/buckets/backups/objects/extra",
+        ] {
+            assert_eq!(
+                route("GET", path).expect_err("unmatched path").code,
+                "not_found"
+            );
+        }
     }
 }
