@@ -240,6 +240,15 @@ matching revenue snapshot skips the alert. This check runs
 from the telemetry schedule and does not change sign-up, storage or billing
 admission.
 
+Set the recipient and revenue snapshot as secrets in the protected GitHub
+release environment. A release with telemetry enabled passes both secrets to
+the API Worker. Set the optional threshold as the environment variable
+`SPEND_ALERT_USD`. To turn the alert off, remove both secrets and run the
+protected release again. That release clears the previous alert settings on
+the Worker. A revenue snapshot only applies to its stated UTC cutoff. A daily
+alert requires refreshing that snapshot through a protected release for each
+new cutoff.
+
 ## Enable through a reviewed release
 
 1. Supply a dedicated account-scoped Analytics Read token as the target

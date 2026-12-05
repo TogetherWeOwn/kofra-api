@@ -80,7 +80,8 @@ export async function collect(scheduledTime, env, fetcher = fetch) {
 				).bind(cutoff),
 				env.DB.prepare('DELETE FROM cost_workspace_coverage WHERE day < ?1').bind(cutoff)
 			]);
-			if (env.SPEND_ALERT_OWNER_EMAIL) {
+			const spendAlertRecipient = env.SPEND_ALERT_OWNER_EMAIL;
+			if (spendAlertRecipient && spendAlertRecipient !== 'off') {
 				try {
 					const report = await serveCostReport(
 						new Request('https://cost.internal/internal/cost/v1/report'),

@@ -30,6 +30,8 @@ test('private deployment settings use masked GitHub secret values', () => {
 		'DMCA_AGENT',
 		'COST_TELEMETRY_SCOPE',
 		'COST_TELEMETRY_ANALYTICS_TOKEN',
+		'SPEND_ALERT_OWNER_EMAIL',
+		'SPEND_COLLECTED_REVENUE_MTD',
 		'BILLING_ALLOWED_ACCOUNTS',
 		'STRIPE_SECRET_KEY',
 		'STRIPE_WEBHOOK_SECRET',
@@ -63,6 +65,12 @@ const enableTelemetry = {
 	COST_TELEMETRY_ENABLED: 'true',
 	COST_TELEMETRY_SCOPE: JSON.stringify(telemetryScope),
 	COST_TELEMETRY_ANALYTICS_TOKEN: telemetryToken
+};
+const spendAlertOff = { SPEND_ALERT_OWNER_EMAIL: 'off', SPEND_COLLECTED_REVENUE_MTD: 'off' };
+const spendAlertRevenue = { month: '2026-01', until: '2026-01-10', collectedCents: 500 };
+const spendAlertFixture = {
+	SPEND_ALERT_OWNER_EMAIL: `ops${'@'}example.com`,
+	SPEND_COLLECTED_REVENUE_MTD: JSON.stringify(spendAlertRevenue)
 };
 
 const sellerFixture = {
@@ -310,7 +318,7 @@ test('only the console receives the Web Analytics token', (t) => {
 	assert.match(secretUploads[0], /api\/wrangler\.release\.json$/);
 	assert.match(secretUploads[1], /console\/worker\/wrangler\.release\.json$/);
 	assert.deepEqual(readEachUpload(), [
-		{ ...sellerFixture, OPERATOR_TOKEN_SHA256: 'off' },
+		{ ...sellerFixture, ...spendAlertOff, OPERATOR_TOKEN_SHA256: 'off' },
 		{ KOFRA_WEB_ANALYTICS_TOKEN: token }
 	]);
 	assert.ok(!result.stdout.includes(token));
@@ -651,6 +659,7 @@ test('the console smoke workspace stays protected when the token canary is off',
 	assert.equal(api.vars.TOKEN_CANARY_ENABLED, 'false');
 	assert.deepEqual(readUploadedSecrets(), {
 		...sellerFixture,
+		...spendAlertOff,
 		CONSOLE_SMOKE_WORKSPACE: smokeWorkspace,
 		OPERATOR_TOKEN_SHA256: 'off'
 	});
@@ -802,6 +811,7 @@ for (const target of ['staging', 'production']) {
 		assert.equal(console.vars.COST_TELEMETRY_ENABLED, undefined);
 		assert.deepEqual(readUploadedSecrets(), {
 			...sellerFixture,
+			...spendAlertOff,
 			COST_TELEMETRY_SCOPE: enableTelemetry.COST_TELEMETRY_SCOPE,
 			COST_TELEMETRY_ANALYTICS_TOKEN: telemetryToken,
 			OPERATOR_TOKEN_SHA256: 'off'
@@ -814,17 +824,107 @@ for (const target of ['staging', 'production']) {
 	});
 }
 
+test('the protected release puts spend-alert settings on the API only', (t) => {
+	const settings = {
+		...enableTelemetry,
+		...spendAlertFixture,
+		SPEND_ALERT_USD: '9.25',
+		KOFRA_WEB_ANALYTICS_TOKEN: 'e'.repeat(32)
+	};
+	const enabled = release(t, 'production', existingSchema, settings, true);
+	assert.equal(enabled.result.status, 0, enabled.result.stderr);
+	assert.equal(enabled.api.vars.SPEND_ALERT_USD, '9.25');
+	assert.equal(enabled.console.vars.SPEND_ALERT_USD, undefined);
+	const [apiSecrets, consoleSecrets] = enabled.readEachUpload();
+	for (const [name, value] of Object.entries(spendAlertFixture)) {
+		assert.equal(apiSecrets[name], value);
+		assert.equal(consoleSecrets[name], undefined);
+		for (const output of [
+			enabled.result.stdout,
+			enabled.result.stderr,
+			enabled.commands(),
+			JSON.stringify({ api: enabled.api, console: enabled.console })
+		]) {
+			assert.ok(!output.includes(value));
+		}
+	}
+
+	const removed = release(t, 'production', existingSchema, enableTelemetry, true);
+	const disabled = release(t, 'production', existingSchema, {
+		...settings,
+		COST_TELEMETRY_ENABLED: 'false'
+	});
+	for (const run of [removed, disabled]) {
+		assert.equal(run.result.status, 0, run.result.stderr);
+		const [apiSecrets] = run.readEachUpload();
+		for (const [name, value] of Object.entries(spendAlertOff)) {
+			assert.equal(apiSecrets[name], value);
+		}
+		assert.equal(run.api.vars.SPEND_ALERT_USD, undefined);
+	}
+
+	const defaultLimit = release(
+		t,
+		'production',
+		existingSchema,
+		{
+			...settings,
+			SPEND_ALERT_USD: ''
+		},
+		true
+	);
+	assert.equal(defaultLimit.result.status, 0, defaultLimit.result.stderr);
+	assert.equal(defaultLimit.api.vars.SPEND_ALERT_USD, undefined);
+});
+
+test('invalid or partial spend-alert configuration refuses deployment', (t) => {
+	for (const [overrides, invalid] of [
+		[{ SPEND_COLLECTED_REVENUE_MTD: '' }, 'SPEND_COLLECTED_REVENUE_MTD'],
+		[{ SPEND_ALERT_OWNER_EMAIL: '' }, 'SPEND_ALERT_OWNER_EMAIL'],
+		[{ SPEND_ALERT_OWNER_EMAIL: `ops${'@'}invalid` }, 'SPEND_ALERT_OWNER_EMAIL'],
+		[{ MAIL_FROM: `ops${'@'}invalid` }, 'MAIL_FROM'],
+		[{ SPEND_ALERT_USD: '9.250' }, 'SPEND_ALERT_USD'],
+		...[
+			'not json',
+			'{}',
+			JSON.stringify({ ...spendAlertRevenue, collectedCents: -1 }),
+			JSON.stringify({ ...spendAlertRevenue, collectedCents: Number.MAX_SAFE_INTEGER + 1 }),
+			JSON.stringify({ ...spendAlertRevenue, until: '2026-01-32' }),
+			JSON.stringify({ ...spendAlertRevenue, until: '2026-02-02' })
+		].map((revenue) => [{ SPEND_COLLECTED_REVENUE_MTD: revenue }, 'SPEND_COLLECTED_REVENUE_MTD'])
+	]) {
+		const refused = release(
+			t,
+			'production',
+			existingSchema,
+			{ ...enableTelemetry, ...spendAlertFixture, ...overrides },
+			true
+		);
+		assert.equal(refused.result.status, 1);
+		assert.match(refused.result.stderr, new RegExp(invalid));
+		assert.equal(refused.commands(), '');
+	}
+});
+
 test('the operator token hash is uploaded as a secret and checked', (t) => {
 	// Unset, the release overwrites any earlier hash: the interface turns off.
 	const off = release(t, 'production', []);
 	assert.equal(off.result.status, 0, off.result.stderr);
-	assert.deepEqual(off.readUploadedSecrets(), { ...sellerFixture, OPERATOR_TOKEN_SHA256: 'off' });
+	assert.deepEqual(off.readUploadedSecrets(), {
+		...sellerFixture,
+		...spendAlertOff,
+		OPERATOR_TOKEN_SHA256: 'off'
+	});
 	const hash = 'e'.repeat(64);
 	const { result, api, console, commands, readUploadedSecrets } = release(t, 'production', [], {
 		OPERATOR_TOKEN_SHA256: hash
 	});
 	assert.equal(result.status, 0, result.stderr);
-	assert.deepEqual(readUploadedSecrets(), { ...sellerFixture, OPERATOR_TOKEN_SHA256: hash });
+	assert.deepEqual(readUploadedSecrets(), {
+		...sellerFixture,
+		...spendAlertOff,
+		OPERATOR_TOKEN_SHA256: hash
+	});
 	for (const output of [result.stdout, result.stderr, commands(), JSON.stringify({ api, console })])
 		assert.equal(output.includes(hash), false);
 	for (const bad of ['E'.repeat(64), 'e'.repeat(63), 'not a hash']) {
