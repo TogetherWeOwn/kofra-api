@@ -392,6 +392,15 @@ test('reports marginal and list costs and allocates only covered storage', async
 		report.listUsd.infrastructureWithStorageBackend,
 		report.listUsd.infrastructure + 0.4
 	);
+	assert.equal(report.marginalUsd.storage, 0.48);
+	assert.ok(Math.abs(report.marginalUsd.activity - 4.507482) < 1e-12);
+	assert.ok(
+		Math.abs(report.marginalUsd.infrastructure - (0.48 + 4.507482 + (29 * 2) / 30)) < 1e-12
+	);
+	assert.equal(
+		report.marginalUsd.infrastructureWithStorageBackend,
+		report.marginalUsd.infrastructure + 0.4
+	);
 	const bySource = report.unitCosts.activityUsdPerMillionStorageFetchesBySource;
 	assert.deepEqual(Object.keys(bySource), ['workers', 'd1', 'r2', 'other']);
 	assert.ok(Math.abs(bySource.workers - 1.58267) < 1e-12);
@@ -440,9 +449,16 @@ test('reports marginal and list costs and allocates only covered storage', async
 		await serveCostReport(new Request(reportPath + '?day=' + first), env, now)
 	).json();
 	assert.equal(firstDay.lines.r2StandardGbMonth.projectMarginalUsd, null);
+	assert.deepEqual(firstDay.marginalUsd, {
+		storage: null,
+		activity: null,
+		infrastructure: null,
+		infrastructureWithStorageBackend: null
+	});
 	sql.prepare("DELETE FROM cost_analytics_days WHERE dataset IN ('analytics', 'hyperdrive')").run();
 	const withoutUnbilled = await (await serveCostReport(new Request(reportPath), env, now)).json();
 	assert.equal(withoutUnbilled.listUsd.activity, report.listUsd.activity);
+	assert.deepEqual(withoutUnbilled.marginalUsd, report.marginalUsd);
 	sql
 		.prepare(
 			`UPDATE cost_analytics_days SET usage = json_remove(usage, '$.getObjectVolumesIncluded')
@@ -462,6 +478,12 @@ test('reports marginal and list costs and allocates only covered storage', async
 	assert.equal(incomplete.listUsd.infrastructure, null);
 	assert.equal(incomplete.listUsd.storageBackend, 0.4);
 	assert.equal(incomplete.listUsd.infrastructureWithStorageBackend, null);
+	assert.deepEqual(incomplete.marginalUsd, {
+		storage: report.marginalUsd.storage,
+		activity: null,
+		infrastructure: null,
+		infrastructureWithStorageBackend: null
+	});
 	assert.equal(incomplete.unitCosts.activityUsdPerMillionStorageFetches, null);
 	assert.deepEqual(incomplete.unitCosts.activityUsdPerMillionStorageFetchesBySource, {
 		...bySource,
@@ -534,19 +556,70 @@ test('uses 30 days for both R2 storage and its logical storage denominator', asy
 test('period infrastructure costs distinguish an unknown backend fee from zero', async (t) => {
 	const { env } = setup(t);
 	await collect(now, env, cloudflare(env));
-	const listUsd = async (storageBackendUsdPerMonth) => {
+	const report = async (storageBackendUsdPerMonth) => {
 		env.COST_TELEMETRY_SCOPE = JSON.stringify({ ...scope, storageBackendUsdPerMonth });
 		const response = await serveCostReport(new Request(reportPath), env, now);
 		assert.equal(response.status, 200);
-		return (await response.json()).listUsd;
+		return response.json();
 	};
-	const unconfigured = await listUsd(undefined);
-	assert.ok(unconfigured.infrastructure > 0);
-	assert.equal(unconfigured.storageBackend, null);
-	assert.equal(unconfigured.infrastructureWithStorageBackend, null);
-	const knownZero = await listUsd(0);
-	assert.equal(knownZero.storageBackend, 0);
-	assert.equal(knownZero.infrastructureWithStorageBackend, unconfigured.infrastructure);
+	const unconfigured = await report(undefined);
+	const knownZero = await report(0);
+	assert.equal(unconfigured.listUsd.storageBackend, null);
+	assert.equal(knownZero.listUsd.storageBackend, 0);
+	for (const estimate of ['listUsd', 'marginalUsd']) {
+		assert.ok(unconfigured[estimate].infrastructure > 0);
+		assert.equal(unconfigured[estimate].infrastructureWithStorageBackend, null);
+		assert.equal(
+			knownZero[estimate].infrastructureWithStorageBackend,
+			unconfigured[estimate].infrastructure
+		);
+	}
+});
+
+test('an unclassified account-wide R2 operation leaves marginal activity unavailable', async (t) => {
+	const { sql, env } = setup(t);
+	await collect(now, env, cloudflare(env));
+	sql
+		.prepare(
+			`UPDATE cost_analytics_days
+			SET usage = json_set(usage, '$.account.r2UnclassifiedRequests', 1)
+			WHERE dataset = 'r2Operations' AND day = ?`
+		)
+		.run(second);
+	const report = await (await serveCostReport(new Request(reportPath), env, now)).json();
+	assert.ok(report.listUsd.infrastructureWithStorageBackend > 0);
+	assert.equal(
+		report.analyticsCoverage.r2Operations.marginalEstimateUnavailable,
+		'unclassified_r2_operations'
+	);
+	assert.deepEqual(report.marginalUsd, {
+		storage: 0.48,
+		activity: null,
+		infrastructure: null,
+		infrastructureWithStorageBackend: null
+	});
+});
+
+test('an unclassified account-wide R2 storage class leaves marginal storage unavailable', async (t) => {
+	const { sql, env } = setup(t);
+	await collect(now, env, cloudflare(env));
+	sql
+		.prepare(
+			`UPDATE cost_analytics_days
+			SET usage = json_set(usage, '$.account.r2UnclassifiedGbMonth', 1)
+			WHERE dataset = 'r2Storage' AND day = ?`
+		)
+		.run(second);
+	const report = await (await serveCostReport(new Request(reportPath), env, now)).json();
+	assert.ok(report.listUsd.infrastructureWithStorageBackend > 0);
+	assert.equal(
+		report.analyticsCoverage.r2Storage.marginalEstimateUnavailable,
+		'storage_class_or_minimum_duration'
+	);
+	assert.equal(report.marginalUsd.storage, null);
+	assert.ok(report.marginalUsd.activity > 0);
+	assert.equal(report.marginalUsd.infrastructure, null);
+	assert.equal(report.marginalUsd.infrastructureWithStorageBackend, null);
 });
 
 test('prices R2 GET attempts on streamed days with no R2 response bytes', async (t) => {

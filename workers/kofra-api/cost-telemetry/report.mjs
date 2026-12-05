@@ -119,12 +119,12 @@ function costLines(days, rows, fromMonthStart) {
 	return { lines, coverage, totals, problems };
 }
 
-function sumCost(lines, metrics, ready) {
+function sumCost(lines, metrics, ready, field = 'observedListUsd') {
 	const billed = metrics.filter(
 		(metric) => prices.rates[metric].billed !== false && prices.rates[metric].usd > 0
 	);
-	return ready && billed.every((metric) => lines[metric].observedListUsd !== null)
-		? billed.reduce((sum, metric) => sum + lines[metric].observedListUsd, 0)
+	return ready && billed.every((metric) => lines[metric][field] !== null)
+		? billed.reduce((sum, metric) => sum + lines[metric][field], 0)
 		: null;
 }
 
@@ -164,9 +164,23 @@ export function buildReport({
 		days.length > 0 &&
 		sources.every((key) => analyticsCoverage[key].missingDays.length === 0 && !problems[key]);
 	const r2Metrics = sourceMetrics.r2Storage;
-	const storageMetrics = [...r2Metrics, ...sourceMetrics.d1Storage, ...sourceMetrics.doStorage];
+	const storageSources = ['r2Storage', 'd1Storage', 'doStorage'];
+	const storageMetrics = storageSources.flatMap((source) => sourceMetrics[source]);
+	const allActivitySources = Object.values(activitySources).flat();
 	const r2Usd = sumCost(lines, r2Metrics, ready('r2Storage'));
-	const storageUsd = sumCost(lines, storageMetrics, ready('r2Storage', 'd1Storage', 'doStorage'));
+	const storageUsd = sumCost(lines, storageMetrics, ready(...storageSources));
+	const marginalStorageUsd = sumCost(
+		lines,
+		storageMetrics,
+		ready(...storageSources),
+		'projectMarginalUsd'
+	);
+	const marginalActivityUsd = sumCost(
+		lines,
+		allActivitySources.flatMap((source) => sourceMetrics[source]),
+		ready(...allActivitySources),
+		'projectMarginalUsd'
+	);
 	const activityBySource = Object.fromEntries(
 		Object.entries(activitySources).map(([source, inputs]) => [
 			source,
@@ -240,6 +254,10 @@ export function buildReport({
 		storageUsd === null || activityUsd === null
 			? null
 			: storageUsd + activityUsd + workersBaseUsd + planetScaleUsd;
+	const infrastructureMarginalUsd =
+		marginalStorageUsd === null || marginalActivityUsd === null
+			? null
+			: marginalStorageUsd + marginalActivityUsd + workersBaseUsd + planetScaleUsd;
 
 	return {
 		month,
@@ -268,6 +286,15 @@ export function buildReport({
 				infrastructureListUsd === null || storageBackendUsd === null
 					? null
 					: infrastructureListUsd + storageBackendUsd
+		},
+		marginalUsd: {
+			storage: marginalStorageUsd,
+			activity: marginalActivityUsd,
+			infrastructure: infrastructureMarginalUsd,
+			infrastructureWithStorageBackend:
+				infrastructureMarginalUsd === null || storageBackendUsd === null
+					? null
+					: infrastructureMarginalUsd + storageBackendUsd
 		},
 		unitCosts: {
 			r2PhysicalGbMonths: physicalGbMonths,
