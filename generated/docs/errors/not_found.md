@@ -8,7 +8,7 @@ The path does not name an operation of this API version.
 
 ## What to do
 
-Check the path against the API reference at https://api.kofra.app/openapi.json.
+Check the path against the [API reference](https://kofra.app/docs/api).
 
 ## Example
 
@@ -25,8 +25,8 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "status": 404,
   "code": "not_found",
   "detail": "There is no operation at this path.",
-  "hint": "Check the path against the API reference at https://api.kofra.app/openapi.json.",
-  "docs_url": "https://kofra.app/docs/errors/not_found.md",
+  "hint": "Check the path against the [API reference](https://kofra.app/docs/api).",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/not_found.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

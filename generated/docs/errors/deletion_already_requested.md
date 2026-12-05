@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "deletion_already_requested",
   "detail": "A deletion of this account was requested at 2026-11-19T10:00:00Z.",
   "hint": "A request still waiting for confirmation can be cancelled with POST /v1/account/deletion/cancel.",
-  "docs_url": "https://kofra.app/docs/errors/deletion_already_requested.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/deletion_already_requested.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

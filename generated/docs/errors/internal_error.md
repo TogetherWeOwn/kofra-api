@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "internal_error",
   "detail": "The request could not be completed.",
   "hint": "Contact support and quote the `request_id`; repeating the same request is not expected to help.",
-  "docs_url": "https://kofra.app/docs/errors/internal_error.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/internal_error.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

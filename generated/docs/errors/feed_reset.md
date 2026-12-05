@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "feed_reset",
   "detail": "The cursor belongs to an earlier event feed.",
   "hint": "Re-read the current state (GET /v1/account, /v1/keys, /v1/usage), then read the feed again without a cursor.",
-  "docs_url": "https://kofra.app/docs/errors/feed_reset.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/feed_reset.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "validation_failed",
   "detail": "The request has 1 invalid field.",
   "hint": "Fix each field listed in `errors` (the `pointer` names it), then send the request again.",
-  "docs_url": "https://kofra.app/docs/errors/validation_failed.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/validation_failed.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

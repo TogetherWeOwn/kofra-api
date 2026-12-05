@@ -92,6 +92,9 @@ def test_a_non_json_error_body_is_a_kofra_error(slept):
     with pytest.raises(KofraError) as err:
         client(script, max_retries=0).buckets.list()
     assert err.value.status == 503 and err.value.code == "http_503" and err.value.hint
+    assert err.value.docs_url == (
+        "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/index.md"
+    )
 
 
 def test_retries_are_bounded(slept):

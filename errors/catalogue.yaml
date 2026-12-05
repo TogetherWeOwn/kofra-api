@@ -114,7 +114,7 @@ errors:
     title: No such endpoint
     retryable: false
     meaning: The path does not name an operation of this API version.
-    hint: Check the path against the API reference at https://api.kofra.app/openapi.json.
+    hint: Check the path against the [API reference](https://kofra.app/docs/api).
     detail_example: 'There is no operation at this path.'
   - code: bucket_not_found
     status: 404
@@ -151,7 +151,7 @@ errors:
     title: Request body is too large
     retryable: false
     meaning: Management requests carry small JSON bodies. Object data is never sent to this API; it goes to the S3 endpoint.
-    hint: Send a smaller body; upload object data through the S3 endpoint or a presigned URL instead.
+    hint: Use a smaller JSON body for management requests or the S3 endpoint with a write-capable S3 key for uploads.
     detail_example: 'The request body is larger than 64 KiB.'
   - code: unsupported_media_type
     status: 415

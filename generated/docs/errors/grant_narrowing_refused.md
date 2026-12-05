@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "grant_narrowing_refused",
   "detail": "The key has read_write on \"photos\"; it cannot be narrowed to read.",
   "hint": "Create a new key with the narrower access, move your tools to it, then revoke the old key.",
-  "docs_url": "https://kofra.app/docs/errors/grant_narrowing_refused.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/grant_narrowing_refused.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

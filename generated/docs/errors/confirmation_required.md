@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "confirmation_required",
   "detail": "Deleting a bucket needs a confirmation in the console.",
   "hint": "Do this in the console; a script that must write or delete objects without a person uses an S3 access key instead.",
-  "docs_url": "https://kofra.app/docs/errors/confirmation_required.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/confirmation_required.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

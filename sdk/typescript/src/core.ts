@@ -252,7 +252,7 @@ function toProblem(res: Response, text: string): Problem {
 		code: `http_${res.status}`,
 		detail: `The API answered HTTP ${res.status} without a problem body.`,
 		hint: 'Retry later; if it persists, contact support with the Kofra-Request-Id header.',
-		docs_url: 'https://kofra.app/docs/errors/index.md',
+		docs_url: 'https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/index.md',
 		request_id: res.headers.get('kofra-request-id') ?? '',
 		retryable: res.status === 429 || res.status === 503
 	};

@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "key_limit_reached",
   "detail": "The workspace already has 20 active access keys.",
   "hint": "Revoke an access key you no longer use with DELETE /v1/keys/{key_id}, then create the new one.",
-  "docs_url": "https://kofra.app/docs/errors/key_limit_reached.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/key_limit_reached.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }

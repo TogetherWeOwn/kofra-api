@@ -26,7 +26,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "code": "unsupported_media_type",
   "detail": "The body was sent as text/plain.",
   "hint": "Send the body as JSON with the header `Content-Type: application/json`.",
-  "docs_url": "https://kofra.app/docs/errors/unsupported_media_type.md",
+  "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/unsupported_media_type.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false
 }
