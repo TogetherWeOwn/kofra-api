@@ -2957,7 +2957,7 @@
           "Buckets"
         ],
         "summary": "Delete a bucket",
-        "description": "Deletes an empty bucket and every access key grant on it. A bucket that\nstill holds objects is refused with `bucket_not_empty`; delete the\nobjects through the S3 endpoint first. Deletion is final and requires\nconfirmation in the console (`confirmation_required`). A dry run\nneeds only `buckets:delete`.\n\nScopes: `buckets:delete`.",
+        "description": "Deletes an empty bucket and every access key grant on it. If you get\n`bucket_not_empty`, use your S3 client to remove objects, versions and\ndelete markers and abort unfinished multipart uploads. If those lists\nare empty, wait for cleanup to finish. Use a new `Idempotency-Key`\nfor the next deletion attempt after cleanup.\n\nDeletion is final and requires confirmation in the console\n(`confirmation_required`). A dry run needs only `buckets:delete` and\nchecks the current object count.\n\nScopes: `buckets:delete`.",
         "x-kofra-scopes": [
           "buckets:delete"
         ],
@@ -3335,7 +3335,7 @@
                       "status": 409,
                       "code": "bucket_not_empty",
                       "detail": "Bucket \"photos\" still holds 1,204 objects.",
-                      "hint": "Delete every object in the bucket with your S3 tool, then delete the bucket again.",
+                      "hint": "Remove objects, versions and delete markers, and abort unfinished multipart uploads with your S3 tool before retrying with a new idempotency key.",
                       "docs_url": "https://kofra.app/docs/errors/bucket_not_empty.md",
                       "request_id": "req_01jd3examplerequestid0000",
                       "retryable": false

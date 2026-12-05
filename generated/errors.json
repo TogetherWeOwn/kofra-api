@@ -215,8 +215,8 @@
       "status": 409,
       "title": "Bucket is not empty",
       "retryable": false,
-      "hint": "Delete every object in the bucket with your S3 tool, then delete the bucket again.",
-      "meaning": "A bucket can be deleted only when it holds no objects. Objects are deleted through the S3 endpoint.",
+      "hint": "Remove objects, versions and delete markers, and abort unfinished multipart uploads with your S3 tool before retrying with a new idempotency key.",
+      "meaning": "Object versions, delete markers and unfinished multipart uploads can block bucket deletion even when no objects are listed. If all of those S3 listings are empty, wait for cleanup to finish before trying again.",
       "type": "https://kofra.app/docs/errors/bucket_not_empty",
       "docs_url": "https://kofra.app/docs/errors/bucket_not_empty.md"
     },
