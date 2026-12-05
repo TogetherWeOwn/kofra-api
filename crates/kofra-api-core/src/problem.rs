@@ -6,10 +6,10 @@
 //! client. Upstream errors become a catalogue code before they reach this
 //! module ([`crate::ports::StorageError`]).
 
-use std::{collections::HashMap, sync::OnceLock};
+use std::{borrow::Cow, collections::HashMap, sync::OnceLock};
 
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::http::Response;
 
@@ -68,14 +68,14 @@ pub fn catalogue() -> &'static HashMap<String, Entry> {
 }
 
 /// One field-level error (`errors[]` in the problem body).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FieldError {
-    /// JSON pointer, or `#query/<name>`, `#path/<name>`, `#header/<name>`.
-    pub pointer: String,
     /// Machine name of the field error.
     pub code: String,
     /// One sentence for people.
     pub detail: String,
+    /// JSON pointer, or `#query/<name>`, `#path/<name>`, `#header/<name>`.
+    pub pointer: String,
 }
 
 impl FieldError {
@@ -87,6 +87,23 @@ impl FieldError {
             detail: detail.into(),
         }
     }
+}
+
+// Keep the field order of the previous JSON object, including in FieldError.
+#[derive(Serialize)]
+struct ProblemBody<'a> {
+    code: &'a str,
+    detail: &'a str,
+    docs_url: &'a str,
+    #[serde(skip_serializing_if = "<[FieldError]>::is_empty")]
+    errors: &'a [FieldError],
+    hint: &'a str,
+    request_id: &'a str,
+    retryable: bool,
+    status: u16,
+    title: &'a str,
+    #[serde(rename = "type")]
+    type_uri: &'a str,
 }
 
 /// An error answer, before it is rendered.
@@ -164,41 +181,28 @@ impl Problem {
     /// [`PROBLEM_HEADER`].
     pub fn render(&self, request_id: &str) -> Response {
         let cat = catalogue();
-        let (entry, detail) = match cat.get(self.code) {
-            Some(e) => (
-                e,
-                self.detail
-                    .clone()
-                    .unwrap_or_else(|| format!("{}.", e.title)),
-            ),
-            None => match cat.get("internal_error") {
-                Some(e) => (e, format!("{}.", e.title)),
-                None => {
-                    // The catalogue is compiled in; this is unreachable unless
-                    // the build is broken. Answer without any body text.
-                    return Response::empty(500);
-                }
-            },
+        let Some(entry) = cat.get(self.code).or_else(|| cat.get("internal_error")) else {
+            // The catalogue is compiled in; this is unreachable unless
+            // the build is broken. Answer without any body text.
+            return Response::empty(500);
         };
-        let mut body = json!({
-            "type": entry.type_uri,
-            "title": entry.title,
-            "status": entry.status,
-            "code": entry.code,
-            "detail": detail,
-            "hint": entry.hint,
-            "docs_url": entry.docs_url,
-            "request_id": request_id,
-            "retryable": entry.retryable,
-        });
-        if !self.errors.is_empty() && entry.code == self.code {
-            body["errors"] = Value::Array(
-                self.errors
-                    .iter()
-                    .map(|e| json!({ "pointer": e.pointer, "code": e.code, "detail": e.detail }))
-                    .collect(),
-            );
-        }
+        let known_code = entry.code == self.code;
+        let detail = match (known_code, self.detail.as_deref()) {
+            (true, Some(detail)) => Cow::Borrowed(detail),
+            _ => Cow::Owned(format!("{}.", entry.title)),
+        };
+        let body = ProblemBody {
+            code: &entry.code,
+            detail: &detail,
+            docs_url: &entry.docs_url,
+            errors: if known_code { &self.errors } else { &[] },
+            hint: &entry.hint,
+            request_id,
+            retryable: entry.retryable,
+            status: entry.status,
+            title: &entry.title,
+            type_uri: &entry.type_uri,
+        };
         let mut resp = Response::json(entry.status, &body);
         resp.set_header("Content-Type", "application/problem+json");
         // For the request log line only: `entry.mjs` reads and removes it.
@@ -214,7 +218,7 @@ impl Problem {
             };
             resp.set_header("WWW-Authenticate", challenge);
         }
-        if entry.code == self.code {
+        if known_code {
             for (n, v) in &self.headers {
                 resp.set_header(n, v.clone());
             }
@@ -242,15 +246,59 @@ mod tests {
     fn a_code_outside_the_catalogue_becomes_internal_error() {
         let r = Problem::new("no_such_code")
             .detail("raw upstream text")
+            .errors(vec![FieldError::new(
+                "/x",
+                "invalid_value",
+                "raw field text",
+            )])
+            .header("X-Extra", "raw header text")
             .render("req_x");
         let body = r.json_body();
         assert_eq!(r.status, 500);
         assert_eq!(body["code"], "internal_error");
         assert!(!String::from_utf8_lossy(&r.body).contains("raw upstream text"));
+        assert!(body.get("errors").is_none());
+        assert_eq!(r.header("X-Extra"), None);
         // The log line's error class is the code the client got.
         assert_eq!(r.header(PROBLEM_HEADER), Some("internal_error"));
         let r = Problem::new("not_found").render("req_x");
         assert_eq!(r.header(PROBLEM_HEADER), Some("not_found"));
+    }
+
+    #[test]
+    fn a_validation_problem_preserves_wire_bytes() {
+        use serde_json::json;
+
+        let code = "validation_failed";
+        let request_id = "req_test";
+        let detail = "Use a valid \"café\" name.\n";
+        let errors = vec![
+            FieldError::new("/name", "invalid_value", "Use one line.\n"),
+            FieldError::new("/region", "required", "Choose a region."),
+        ];
+        let response = Problem::new(code)
+            .detail(detail)
+            .errors(errors)
+            .render(request_id);
+        let entry = &catalogue()[code];
+        let expected = json!({
+            "code": code,
+            "detail": detail,
+            "docs_url": entry.docs_url,
+            "errors": [
+                {"code": "invalid_value", "detail": "Use one line.\n", "pointer": "/name"},
+                {"code": "required", "detail": "Choose a region.", "pointer": "/region"},
+            ],
+            "hint": entry.hint,
+            "request_id": request_id,
+            "retryable": entry.retryable,
+            "status": entry.status,
+            "title": entry.title,
+            "type": entry.type_uri,
+        });
+        assert_eq!(response.body, serde_json::to_vec(&expected).unwrap());
+        let response = Problem::new(code).render(request_id);
+        assert!(response.json_body().get("errors").is_none());
     }
 
     #[test]
