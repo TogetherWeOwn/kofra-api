@@ -3,7 +3,7 @@
 //! Totals and the daily series name no bucket, so a token limited to some
 //! buckets reads them whole; the per-bucket list shows only its buckets.
 
-use super::{open_cursor, page, page_with, to_json};
+use super::{open_cursor, page_with, to_json};
 use crate::{
     pipeline::{Ctx, Reply, ReplyBody, UsageDayListBody},
     ports::{Ports, Storage},
