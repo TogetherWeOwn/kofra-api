@@ -622,12 +622,18 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
         return Err(Fault::Unavailable);
     }
     if event_at != original_at {
-        db::run(
+        // A concurrent run can re-date or acknowledge the report while the
+        // Stripe lookup is in flight. Its persisted timestamp wins.
+        let updated = db::run(
             db,
-            "UPDATE billing_meter_reports SET event_at = ?2 WHERE identifier = ?1",
-            vec![(&identifier).into(), event_at.into()],
+            "UPDATE billing_meter_reports SET event_at = ?2 WHERE identifier = ?1 AND event_at = ?3
+             AND EXISTS (SELECT 1 FROM billing_meter_delivery WHERE identifier = ?1 AND accepted_at IS NULL)",
+            vec![(&identifier).into(), event_at.into(), original_at.into()],
         )
         .await?;
+        if updated.changes != 1 {
+            return Ok(());
+        }
     }
     let timestamp = event_at.to_string();
     let quantity = row.i64("quantity")?.to_string();
@@ -655,8 +661,14 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
     if answer["identifier"] != identifier || answer["livemode"] != stripe.live {
         return Err(Fault::Unavailable);
     }
-    db::run(db, "UPDATE billing_meter_delivery SET accepted_at = ?2 WHERE identifier = ?1 AND accepted_at IS NULL",
-        vec![identifier.into(), now().into()]).await?;
+    // A reply for an older timestamp cannot confirm the report's new one.
+    db::run(
+        db,
+        "UPDATE billing_meter_delivery SET accepted_at = ?2 WHERE identifier = ?1 AND accepted_at IS NULL
+         AND EXISTS (SELECT 1 FROM billing_meter_reports WHERE identifier = ?1 AND event_at = ?3)",
+        vec![identifier.into(), now().into(), event_at.into()],
+    )
+    .await?;
     Ok(())
 }
 
