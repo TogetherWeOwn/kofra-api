@@ -12,26 +12,25 @@ conversion reporting.
 | `paid`           | A subscription first observed active with a verified payment            |
 | `first_put`      | A paid workspace first observed with an object during a first-PUT check |
 
-Query the environment's dataset with a Cloudflare Analytics Engine read-only token.
-For staging use `kofra_funnel_staging`. Replace the two example timestamps with the
-start and exclusive end of the report in UTC. The example spans seven complete days.
-Run the query for each step in the table using the same timestamps. The query sums
-Analytics Engine's sampling weights to estimate event totals.
+Set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_ANALYTICS_TOKEN` in your environment
+with a Cloudflare Analytics Engine read-only token. Run the report from the
+repository root. Choose `production` or `staging`. Set `FROM_UTC` and `TO_UTC` to
+the inclusive start and exclusive end in `YYYY-MM-DD` format within the last
+31 complete UTC days.
 
-```sql
-SELECT COUNT() AS sampled_points, SUM(_sample_interval) AS estimated_events
-FROM kofra_funnel_production
-WHERE timestamp >= toDateTime('2026-01-01 00:00:00')
-  AND timestamp < toDateTime('2026-01-08 00:00:00')
-  AND blob1 = 'pricing_view'
-FORMAT JSON
+```sh
+node tools/funnel-report.mjs production "$FROM_UTC" "$TO_UTC"
 ```
 
+The JSON report includes daily and whole-window totals for each step.
+`sampled_points` counts observations. `estimated_events` sums their Analytics Engine
+sampling weights. Zero sampled points means the query found no observations for
+that step and day. A failed query exits with an error.
+
 Record the UTC bounds, the checkout state during the window, and the estimated
-counts. Zero sampled points on a successful query means there were no observations
-of that step. A query failure means the report is unavailable. The API only emits
-the three downstream events with self-serve on. Before launch, use the result to
-check that the pricing signal is arriving and label downstream conversion unavailable.
+counts. The API emits the three downstream events while self-serve is on.
+Before launch, use the result to check that the pricing signal is arriving and
+label downstream conversion unavailable.
 
 For a complete window with verified event coverage and public checkout enabled,
 divide the payment total by the Checkout session total. Leave the rate unavailable
