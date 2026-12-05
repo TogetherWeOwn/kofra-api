@@ -35,6 +35,8 @@ const (
 	exitOK    = 0
 	exitAPI   = 1
 	exitUsage = 2
+
+	uploadKeyGuidance = "For uploads, open Access keys in the Kofra console, choose Create access key, and select Read and write for your bucket."
 )
 
 func main() {
@@ -127,7 +129,7 @@ func run(ctx context.Context, argv []string, stdin io.Reader, stdout, stderr io.
 	}
 	out, err := client.Do(ctx, inv.cmd.method, path, inv.query, body)
 	if err != nil {
-		return reportError(err, inv.json, stdout, stderr)
+		return reportError(err, inv, stdout, stderr)
 	}
 	if err := render(stdout, inv, out); err != nil {
 		fmt.Fprintf(stderr, "kofra: %s\n", err)
@@ -288,7 +290,7 @@ func readBody(spec string, stdin io.Reader) (json.RawMessage, error) {
 	return json.RawMessage(data), nil
 }
 
-func reportError(err error, asJSON bool, stdout, stderr io.Writer) int {
+func reportError(err error, inv *invocation, stdout, stderr io.Writer) int {
 	var kerr *kofra.Error
 	if !errors.As(err, &kerr) {
 		msg := err.Error()
@@ -299,7 +301,7 @@ func reportError(err error, asJSON bool, stdout, stderr io.Writer) int {
 		return exitAPI
 	}
 	p := kerr.Problem
-	if asJSON {
+	if inv.json {
 		if b, jerr := json.MarshalIndent(p, "", "  "); jerr == nil {
 			fmt.Fprintf(stdout, "%s\n", b)
 		}
@@ -310,7 +312,11 @@ func reportError(err error, asJSON bool, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "  %s: %s (%s)\n", e.Pointer, e.Detail, e.Code)
 		}
 	}
-	fmt.Fprintf(stderr, "hint: %s\n", p.Hint)
+	hint := p.Hint
+	if inv.cmd.operation == "keys.create" && p.Code == "confirmation_required" {
+		hint = uploadKeyGuidance
+	}
+	fmt.Fprintf(stderr, "hint: %s\n", hint)
 	fmt.Fprintf(stderr, "request_id: %s\n", p.RequestId)
 	return exitAPI
 }
@@ -667,6 +673,19 @@ func commandUsage(w io.Writer, c *command) {
 		fmt.Fprintln(w, "  --yes          required: this cannot be undone")
 	}
 	fmt.Fprintln(w, "  --json         print the API's JSON answer")
+	if c.operation == "keys.create" {
+		fmt.Fprint(w, `
+Use a Kofra API token with keys:write to create a read-only key. Replace backups
+with the name of your existing bucket:
+  kofra keys create --body '{"grants":[{"bucket":"backups","access":"read"}]}'
+
+In your S3 client, use s3_endpoint as the endpoint, id as the access key ID,
+and secret_access_key as the secret. Save the secret securely when the key is
+created. It is shown only once.
+
+`)
+		fmt.Fprintln(w, uploadKeyGuidance)
+	}
 }
 
 func hasString(list []string, s string) bool {
