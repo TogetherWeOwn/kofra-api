@@ -46,6 +46,8 @@ pub(super) async fn days<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Proble
 }
 
 pub(super) async fn buckets<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {
+    use crate::pipeline::{BucketUsageListBody, ReplyBody};
+
     let limit = ctx.query.limit()?;
     let mut after = open_cursor(ctx, "")?;
     let mut data = Vec::new();
@@ -59,18 +61,23 @@ pub(super) async fn buckets<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Pro
             .storage()
             .usage_buckets(ctx.tenant_id()?, after.as_deref(), limit)
             .await?;
-        for item in got
-            .items
-            .iter()
-            .filter(|x| ctx.principal.bucket_allowed(x.bucket.as_str()))
-        {
-            data.push(to_json(item)?);
-        }
+        data.extend(
+            got.items
+                .into_iter()
+                .filter(|x| ctx.principal.bucket_allowed(x.bucket.as_str())),
+        );
         next = got.next;
         if !data.is_empty() || next.is_none() {
             break;
         }
         after.clone_from(&next);
     }
-    page(ctx, "", data, next)
+    super::page_with(ctx, "", next, |next_cursor| Reply {
+        status: 200,
+        body: Some(ReplyBody::BucketUsageList(BucketUsageListBody {
+            data,
+            next_cursor: next_cursor.map(str::to_owned),
+        })),
+        ..Reply::default()
+    })
 }
