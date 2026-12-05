@@ -138,6 +138,29 @@ export default {
 				}
 			]);
 		}
+		if (method === 'POST' && route === '/objects/list') {
+			const { bucket_id, prefix } = await request.json();
+			if (bucket_id !== tenant.bucket?.id) return refusal(404, 'bucket_not_found');
+			if (prefix === 'busy')
+				return new Response(null, { status: 503, headers: { 'Retry-After': '11' } });
+			const bytes = new TextEncoder().encode(
+				JSON.stringify({
+					objects: [{ key: 'été.jpg', size_bytes: 4096, last_modified_ms: 1763856000000 }],
+					prefixes: [],
+					next: null
+				})
+			);
+			// Split inside the first é to exercise reassembly before decoding.
+			const split = bytes.indexOf(0xc3) + 1;
+			const stream = new ReadableStream({
+				start(controller) {
+					controller.enqueue(bytes.subarray(0, split));
+					controller.enqueue(bytes.subarray(split));
+					controller.close();
+				}
+			});
+			return new Response(stream, { headers: { 'Content-Type': 'application/json' } });
+		}
 		if (
 			method !== 'GET' &&
 			(!/^usr_[a-z0-9]+$/.test(headers.get('Kofra-Acting-Owner-Ref') ?? '') ||

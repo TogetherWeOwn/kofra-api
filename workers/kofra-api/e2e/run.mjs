@@ -726,6 +726,19 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 				listed.json.data.map((b) => b.name),
 				['photos']
 			);
+			const objects = '/v1/buckets/photos/objects';
+			const streamed = await call('GET', objects, { token: cs });
+			assert.equal(streamed.status, 200, streamed.json?.code);
+			assert.deepEqual(streamed.json.data, [
+				{ key: 'été.jpg', size_bytes: 4096, last_modified_at: '2025-11-23T00:00:00Z' }
+			]);
+			assert.deepEqual(streamed.json.prefixes, []);
+			assert.equal(streamed.json.next_cursor, null);
+
+			const busy = await call('GET', `${objects}?prefix=busy`, { token: cs });
+			assert.equal(busy.status, 503, busy.json?.code);
+			assert.equal(busy.json.code, 'service_unavailable');
+			assert.equal(busy.headers.get('retry-after'), '11');
 			for (const access of ['read', 'read_write']) {
 				const key = await call('POST', '/v1/keys', {
 					token: cs,
