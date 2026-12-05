@@ -43,6 +43,10 @@ Cron, every minute: expired outbox mail is deleted and workspaces still setting
 up are retried. In the run scheduled for the first minute of each hour, every
 other expired row is deleted (`kofra_store::purge`).
 
+The `provisioning_retries` log records the number of workspaces each completed
+batch made active, left pending, or closed. A pending result includes a workspace
+whose retry was claimed by another invocation. Empty batches log once an hour.
+
 ## Storage
 
 The management plane is off by default. New workspaces stay `setting_up`

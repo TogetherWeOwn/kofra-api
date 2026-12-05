@@ -265,6 +265,14 @@ pub enum Provisioned {
     Closed,
 }
 
+/// Outcomes from a completed scheduled provisioning batch.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ProvisioningRetries {
+    pub active: usize,
+    pub pending: usize,
+    pub closed: usize,
+}
+
 /// Every link purpose.
 const ALL_PURPOSES: [Purpose; 3] = [Purpose::Verify, Purpose::Reset, Purpose::EmailChange];
 
@@ -1704,16 +1712,21 @@ impl<P: Ports> Accounts<P> {
     /// For the shell's cron: one attempt for up to `limit` workspaces still
     /// setting up whose next attempt is due ([`provision_backoff_ms`]),
     /// shared between the newest and the longest overdue ([`retry_batch`]).
-    pub async fn retry_provisioning(&self, limit: usize) -> Result<()> {
+    pub async fn retry_provisioning(&self, limit: usize) -> Result<ProvisioningRetries> {
         let due = self
             .ports
             .store()
             .workspaces_setting_up(self.now(), limit)
             .await?;
+        let mut outcomes = ProvisioningRetries::default();
         for w in due {
-            self.provision(&w.id).await?;
+            match self.provision(&w.id).await? {
+                Provisioned::Active => outcomes.active += 1,
+                Provisioned::Pending => outcomes.pending += 1,
+                Provisioned::Closed => outcomes.closed += 1,
+            }
         }
-        Ok(())
+        Ok(outcomes)
     }
 
     /// `GET /security-log`.
