@@ -194,6 +194,35 @@ mod tests {
     }
 
     #[test]
+    fn a_path_outside_v1_gets_the_api_hint_only_when_v1_would_reach_an_operation() {
+        // The router never sees these paths, so the shell asks it for the
+        // answer to `Target::NotFound`.
+        let detail = |ingress, method, path: &str| {
+            assert_eq!(target(ingress, path), Target::NotFound, "{path}");
+            kofra_api_core::router::not_found(method, path).detail
+        };
+        assert_eq!(
+            detail(Ingress::Public, "POST", "/objects/presign").as_deref(),
+            Some("No such endpoint. Paths in this API start with `/v1`.")
+        );
+        assert_eq!(
+            detail(Ingress::Public, "GET", "/objects/presign").as_deref(),
+            Some("No such endpoint. Paths in this API start with `/v1`. That path takes POST.")
+        );
+        // The private interfaces and the closed routes are not mentioned.
+        for path in [
+            "/account/v1/",
+            "/account/v1/workspaces",
+            "/operator/v1",
+            "/billing/v1/webhook",
+            "/public/v1/plans/",
+            "/",
+        ] {
+            assert_eq!(detail(Ingress::Public, "GET", path), None, "{path}");
+        }
+    }
+
+    #[test]
     fn large_declared_bodies_are_not_read() {
         assert!(body_allowed(None));
         assert!(body_allowed(Some("1048576")));
