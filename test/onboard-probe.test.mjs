@@ -268,7 +268,7 @@ test('an elapsed start budget reports only completed samples and fails the run',
 	assert.doesNotMatch(summary, /within/);
 });
 
-test('a failed journey reports its last safe milestone and can still be cleaned up', async (t) => {
+test('a failed journey erases its fixture and reports its last safe milestone', async (t) => {
 	const { env, fetch, erased } = await probeFixture(t);
 	const probe = (input, init) =>
 		new URL(input).pathname === '/tokens/new'
@@ -283,8 +283,48 @@ test('a failed journey reports its last safe milestone and can still be cleaned 
 	);
 	assert.match(summary, /No timing results\./);
 	assert.doesNotMatch(summary, /private response data|fixtures\.kofra\.invalid|\| p95/);
-	await runOnboardProbe(env, '--erase', fetch);
-	assert.ok(erased.includes(probeAddress('123:1', 0)));
+	assert.deepEqual(erased, [probeAddress('123:1', 0)]);
+});
+
+test('the journey deadline aborts a stalled response body and leaves cleanup its own signal', async (t) => {
+	const { env, fetch, erased } = await probeFixture(t);
+	const deadline = new AbortController();
+	const timeout = AbortSignal.timeout;
+	t.mock.method(AbortSignal, 'timeout', (ms) => (ms === 180_000 ? deadline.signal : timeout(ms)));
+	const probe = (input, init) => {
+		const { pathname } = new URL(input);
+		assert.ok(!init.signal.aborted);
+		if (pathname !== '/v1/buckets') return fetch(input, init);
+		return new Response(
+			new ReadableStream({
+				start(stream) {
+					init.signal.addEventListener('abort', () => stream.error(init.signal.reason), {
+						once: true
+					});
+					setImmediate(() => deadline.abort());
+				}
+			})
+		);
+	};
+	await assert.rejects(runOnboardProbe(env, '--run', probe), /exceeded its three-minute deadline/);
+	assert.deepEqual(erased, [probeAddress('123:1', 0)]);
+	const summary = await readFile(env.GITHUB_STEP_SUMMARY, 'utf8');
+	assert.match(summary, /Last completed milestone was first_api_call\./);
+	assert.match(summary, /0 of 2 requested samples completed and erased\./);
+});
+
+test('a failed immediate erase is reported alongside the original journey failure', async (t) => {
+	const env = await environment(t, 1);
+	t.mock.method(console, 'log', () => {});
+	t.mock.method(console, 'error', () => {});
+	const fetch = async (input) =>
+		new URL(input).pathname === '/operator/v1/fixtures/erase'
+			? response({ error: 'fixture_erase_incomplete' }, 409)
+			: response({}, 503);
+	await assert.rejects(runOnboardProbe(env, '--run', fetch), /Mint probe invite returned HTTP 503/);
+	const summary = await readFile(env.GITHUB_STEP_SUMMARY, 'utf8');
+	assert.match(summary, /Last completed milestone was none\./);
+	assert.match(summary, /Immediate fixture erasure failed\. Check the separate erase job\./);
 });
 
 test('a summary write failure preserves the original journey error', async (t) => {
@@ -292,7 +332,10 @@ test('a summary write failure preserves the original journey error', async (t) =
 	env.GITHUB_STEP_SUMMARY = dirname(env.GITHUB_STEP_SUMMARY);
 	t.mock.method(console, 'log', () => {});
 	const diagnostic = t.mock.method(console, 'error', () => {});
-	const fetch = async () => response({}, 503);
+	const fetch = async (input) =>
+		new URL(input).pathname === '/operator/v1/fixtures/erase'
+			? response({ error: 'fixture_not_found' }, 404)
+			: response({}, 503);
 	await assert.rejects(runOnboardProbe(env, '--run', fetch), /Mint probe invite returned HTTP 503/);
 	assert.deepEqual(
 		diagnostic.mock.calls.map(({ arguments: args }) => args),
