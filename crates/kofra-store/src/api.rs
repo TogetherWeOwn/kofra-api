@@ -505,23 +505,34 @@ impl<D: Db> IdempotencyStore for SqlIdempotency<D> {
         ttl_ms: u64,
     ) -> Res<Begin> {
         // One conditional write claims a new key, an expired record, or a
-        // pending record of the same request whose lease ran out; the read in
-        // the same transaction classifies a refusal.
+        // pending record of the same request whose lease ran out.
+        let claim = || {
+            Stmt::new(
+                "INSERT INTO api_idempotency (workspace_id, key, fingerprint, claimed_at, state) \
+                 VALUES (?1, ?2, ?3, ?4, 'pending') ON CONFLICT (workspace_id, key) DO UPDATE SET \
+                 fingerprint = excluded.fingerprint, claimed_at = excluded.claimed_at, \
+                 state = 'pending', status = NULL, headers = NULL, body = NULL \
+                 WHERE ?4 - api_idempotency.claimed_at >= ?6 \
+                    OR (api_idempotency.fingerprint = excluded.fingerprint \
+                        AND api_idempotency.state = 'pending' \
+                        AND ?4 - api_idempotency.claimed_at >= ?5) \
+                 RETURNING claimed_at",
+                params![workspace, key, fingerprint, now_ms, lease_ms, ttl_ms],
+            )
+        };
+        // A new claim is one statement.
+        let first = self.db.run(&claim()).await.map_err(port_error)?;
+        if !first.rows.is_empty() {
+            return Ok(Begin::Started {
+                claimed_at_ms: now_ms,
+            });
+        }
+        // Refused. The claim again, with the read in the same transaction, so
+        // a record that moved since is still classified from one state.
         let done = self
             .db
             .batch(&[
-                Stmt::new(
-                    "INSERT INTO api_idempotency (workspace_id, key, fingerprint, claimed_at, state) \
-                     VALUES (?1, ?2, ?3, ?4, 'pending') ON CONFLICT (workspace_id, key) DO UPDATE SET \
-                     fingerprint = excluded.fingerprint, claimed_at = excluded.claimed_at, \
-                     state = 'pending', status = NULL, headers = NULL, body = NULL \
-                     WHERE ?4 - api_idempotency.claimed_at >= ?6 \
-                        OR (api_idempotency.fingerprint = excluded.fingerprint \
-                            AND api_idempotency.state = 'pending' \
-                            AND ?4 - api_idempotency.claimed_at >= ?5) \
-                     RETURNING claimed_at",
-                    params![workspace, key, fingerprint, now_ms, lease_ms, ttl_ms],
-                ),
+                claim(),
                 Stmt::new(
                     "SELECT fingerprint, state, status, headers, body FROM api_idempotency \
                      WHERE workspace_id = ?1 AND key = ?2",
