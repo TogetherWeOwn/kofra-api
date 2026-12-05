@@ -81,7 +81,8 @@ subscription and configured recurring storage backend fees. Hyperdrive is
 included in the subscription. Variable R2 storage is split between hot cache
 and SAFETY, then divided by covered logical TB-months at list rates. A dated
 catalogue snapshot can supply the denominator when workspace coverage is
-incomplete. The 1, 10, 50 and 100 TB views allocate the fixed total over each
+incomplete. Both the physical R2 and logical storage totals use 30 days per
+month for this ratio. The 1, 10, 50 and 100 TB views allocate the fixed total over each
 capacity and retain the observed R2-to-logical storage ratio. Cache occupancy,
 pinned copies and database plan changes can change the actual rates. Other
 provider storage charges remain visible as separate report lines.
