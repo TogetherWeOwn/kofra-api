@@ -105,7 +105,8 @@ def sync_detailed(
 ) -> Response[Problem | Usage]:
     """ Get current usage
 
-     Current stored bytes, upload and download totals, and how close they are to the account's limits.
+     Current stored bytes, remaining storage allocation when known, and upload and download totals.
+    Each counter's `measured` field indicates whether its values are available.
 
     Scopes: `usage:read`.
 
@@ -135,7 +136,8 @@ def sync(
 ) -> Problem | Usage | None:
     """ Get current usage
 
-     Current stored bytes, upload and download totals, and how close they are to the account's limits.
+     Current stored bytes, remaining storage allocation when known, and upload and download totals.
+    Each counter's `measured` field indicates whether its values are available.
 
     Scopes: `usage:read`.
 
@@ -160,7 +162,8 @@ async def asyncio_detailed(
 ) -> Response[Problem | Usage]:
     """ Get current usage
 
-     Current stored bytes, upload and download totals, and how close they are to the account's limits.
+     Current stored bytes, remaining storage allocation when known, and upload and download totals.
+    Each counter's `measured` field indicates whether its values are available.
 
     Scopes: `usage:read`.
 
@@ -190,7 +193,8 @@ async def asyncio(
 ) -> Problem | Usage | None:
     """ Get current usage
 
-     Current stored bytes, upload and download totals, and how close they are to the account's limits.
+     Current stored bytes, remaining storage allocation when known, and upload and download totals.
+    Each counter's `measured` field indicates whether its values are available.
 
     Scopes: `usage:read`.
 

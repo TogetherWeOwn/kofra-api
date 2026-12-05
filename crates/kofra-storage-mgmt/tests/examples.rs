@@ -297,7 +297,7 @@ fn revoke_key() {
 }
 
 #[test]
-fn usage_answers_a_part_not_built_yet_as_used_zero_with_no_limit() {
+fn usage_marks_unavailable_counters_without_changing_their_placeholders() {
     let u = run(vec![step("usage")], async |s| s.usage(TENANT).await).unwrap();
     assert_eq!((u.stored_bytes, u.object_count), (52_428_800, 42));
     assert_eq!(u.storage_limit_bytes, Some(10_737_418_240));
@@ -306,12 +306,15 @@ fn usage_answers_a_part_not_built_yet_as_used_zero_with_no_limit() {
         (0, None)
     );
     assert_eq!(u.upload_24h.remaining_bytes, None);
+    assert_eq!(u.upload_24h.measured, Some(false));
     assert_eq!(
         (u.downloads.used_bytes, u.downloads.allowance_bytes),
         (0, None)
     );
     assert_eq!(u.downloads.over_bytes, 0);
+    assert_eq!(u.downloads.measured, Some(false));
     assert_eq!((u.open_uploads.count, u.open_uploads.limit), (0, 0));
+    assert_eq!(u.open_uploads.measured, Some(false));
 }
 
 #[test]

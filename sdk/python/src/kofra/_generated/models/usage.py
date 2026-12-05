@@ -8,6 +8,7 @@ from attrs import field as _attrs_field
 
 from ..types import UNSET, Unset
 
+from ..types import UNSET, Unset
 from typing import cast
 import datetime
 
@@ -37,6 +38,8 @@ class Usage:
             upload_24h (Upload24H): Uploads in the current 24-hour window.
             downloads (Downloads): Downloads in the current billing period.
             open_uploads (OpenUploads): Multipart uploads started and not yet completed or aborted.
+            storage_remaining_bytes (int | Unset): Storage allocation minus stored bytes, floored at zero. Omitted when the
+                allocation is unknown or absent. Other upload limits and write restrictions may still apply.
      """
 
     as_of: datetime.datetime
@@ -47,6 +50,7 @@ class Usage:
     upload_24h: Upload24H
     downloads: Downloads
     open_uploads: OpenUploads
+    storage_remaining_bytes: int | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
 
@@ -79,6 +83,8 @@ class Usage:
 
         open_uploads = self.open_uploads.to_dict()
 
+        storage_remaining_bytes = self.storage_remaining_bytes
+
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
@@ -92,6 +98,8 @@ class Usage:
             "downloads": downloads,
             "open_uploads": open_uploads,
         })
+        if storage_remaining_bytes is not UNSET:
+            field_dict["storage_remaining_bytes"] = storage_remaining_bytes
 
         return field_dict
 
@@ -154,6 +162,8 @@ class Usage:
 
 
 
+        storage_remaining_bytes = d.pop("storage_remaining_bytes", UNSET)
+
         usage = cls(
             as_of=as_of,
             stored_bytes=stored_bytes,
@@ -163,6 +173,7 @@ class Usage:
             upload_24h=upload_24h,
             downloads=downloads,
             open_uploads=open_uploads,
+            storage_remaining_bytes=storage_remaining_bytes,
         )
 
 

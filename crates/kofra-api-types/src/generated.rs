@@ -1152,6 +1152,9 @@ impl ::std::convert::TryFrom<::std::string::String> for DeletionStatus {
 pub struct Downloads {
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub allowance_bytes: ::std::option::Option<i64>,
+    ///If false, `period_start`, `used_bytes`, and `over_bytes` are placeholders. An omitted flag means measurement availability is unknown.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub measured: ::std::option::Option<bool>,
     pub over_bytes: i64,
     pub period_start: Timestamp,
     pub used_bytes: i64,
@@ -1684,6 +1687,9 @@ impl<'de> ::serde::Deserialize<'de> for ObjectSummaryKey {
 pub struct OpenUploads {
     pub count: i64,
     pub limit: i64,
+    ///If false, `count` and `limit` are placeholders. An omitted flag means measurement availability is unknown.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub measured: ::std::option::Option<bool>,
 }
 ///An operation of this API, for example `buckets.create`.
 #[derive(::serde::Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -2544,6 +2550,9 @@ impl<'de> ::serde::Deserialize<'de> for TokenName {
 pub struct Upload24h {
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub limit_bytes: ::std::option::Option<i64>,
+    ///If false, `used_bytes` and `resets_at` are placeholders. An omitted flag means measurement availability is unknown.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub measured: ::std::option::Option<bool>,
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub remaining_bytes: ::std::option::Option<i64>,
     pub resets_at: Timestamp,
@@ -2560,6 +2569,9 @@ pub struct Usage {
     pub over_limit: ::std::option::Option<OverLimit>,
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub storage_limit_bytes: ::std::option::Option<i64>,
+    ///Storage allocation minus stored bytes, floored at zero. Omitted when the allocation is unknown or absent. Other upload limits and write restrictions may still apply.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub storage_remaining_bytes: ::std::option::Option<i64>,
     pub stored_bytes: i64,
     pub upload_24h: Upload24h,
 }

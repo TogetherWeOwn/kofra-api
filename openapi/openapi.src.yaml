@@ -575,7 +575,10 @@ paths:
       operationId: usage.get
       tags: [Usage]
       summary: Get current usage
-      description: Current stored bytes, upload and download totals, and how close they are to the account's limits.
+      description: |
+        Current stored bytes, remaining storage allocation when known, and upload and download totals.
+        The `measured` flag in `upload_24h`, `downloads`, and `open_uploads` indicates whether that counter's values are available.
+        For per-day totals, use `GET /v1/usage/days`.
       x-kofra-scopes: [usage:read]
       x-kofra-success: 200
       responses:
@@ -592,18 +595,22 @@ paths:
                     stored_bytes: 442381631488
                     object_count: 18342
                     storage_limit_bytes: 1099511627776
+                    storage_remaining_bytes: 657129996288
                     over_limit: null
                     upload_24h:
+                      measured: true
                       limit_bytes: 214748364800
                       used_bytes: 5368709120
                       remaining_bytes: 209379655680
                       resets_at: '2026-11-20T00:00:00Z'
                     downloads:
+                      measured: true
                       period_start: '2026-11-01T00:00:00Z'
                       allowance_bytes: 1099511627776
                       used_bytes: 21474836480
                       over_bytes: 0
                     open_uploads:
+                      measured: true
                       count: 2
                       limit: 1000
 
@@ -1377,6 +1384,10 @@ components:
         storage_limit_bytes:
           type: [integer, 'null']
           minimum: 0
+        storage_remaining_bytes:
+          type: integer
+          minimum: 0
+          description: Storage allocation minus stored bytes, floored at zero. Omitted when the allocation is unknown or absent. Other upload limits and write restrictions may still apply.
         over_limit:
           oneOf:
             - $ref: '#/components/schemas/OverLimit'
@@ -1402,6 +1413,9 @@ components:
       description: Uploads in the current 24-hour window.
       required: [limit_bytes, used_bytes, remaining_bytes, resets_at]
       properties:
+        measured:
+          type: boolean
+          description: If false, `used_bytes` and `resets_at` are placeholders. An omitted flag means measurement availability is unknown.
         limit_bytes: { type: [integer, 'null'], minimum: 0 }
         used_bytes: { type: integer, minimum: 0 }
         remaining_bytes: { type: [integer, 'null'], minimum: 0 }
@@ -1412,6 +1426,9 @@ components:
       description: Downloads in the current billing period.
       required: [period_start, allowance_bytes, used_bytes, over_bytes]
       properties:
+        measured:
+          type: boolean
+          description: If false, `period_start`, `used_bytes`, and `over_bytes` are placeholders. An omitted flag means measurement availability is unknown.
         period_start: { $ref: '#/components/schemas/Timestamp' }
         allowance_bytes: { type: [integer, 'null'], minimum: 0 }
         used_bytes: { type: integer, minimum: 0 }
@@ -1422,6 +1439,9 @@ components:
       description: Multipart uploads started and not yet completed or aborted.
       required: [count, limit]
       properties:
+        measured:
+          type: boolean
+          description: If false, `count` and `limit` are placeholders. An omitted flag means measurement availability is unknown.
         count: { type: integer, minimum: 0 }
         limit: { type: integer, minimum: 0 }
 
