@@ -78,6 +78,10 @@ already included in the infrastructure estimate. Shared subscriptions and
 storage-plane resources are outside this subtotal. Each component requires
 coverage of its source on every day of the selected period. A covered zero
 remains zero. `total` is `null` if any of its four components is unavailable.
+The Worker estimate assigns the request charge for service-binding calls to the
+calling Worker and CPU to the Worker that used it. The daily snapshots record API
+fetch totals by script and event type, leaving direct public API ingress request
+charges unpriced in this estimate.
 
 ## Read the report
 
