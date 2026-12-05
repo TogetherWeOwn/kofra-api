@@ -29,4 +29,32 @@ Review delivery failures even when `leftForReconciliation` is zero. Delivery
 retries stop after 23 hours without a separate log entry.
 The log counts alone give no evidence of delivery or of the amounts invoiced.
 
+## Verify the finalized PAYG invoice
+
+Run the [closed-period comparison](billing-go-live.md#compare-a-closed-period-with-stripe)
+first. Put its complete `compared` response in the `period` field of a private
+JSON file. Find the Stripe `customer` and `subscription` on the same workspace's
+stored billing period. Use the Stripe `invoice` for the renewal immediately
+after that period. Set `prices.storage` and `prices.download` to the metered
+price IDs that applied to that subscription for the period, including the
+correct tax variant.
+
+Set `STRIPE_INVOICE_READ_KEY` to a mode-specific restricted Stripe key with
+Invoices Read permission. Use `test` for sandbox invoices and `live` for
+production invoices.
+
+```sh
+node tools/observability/meter-invoice-readback.mjs test < "$invoice_check_input"
+```
+
+The command reads the invoice and its line items from Stripe. It reports
+quantities in decimal MB without printing Stripe IDs or customer details.
+`invoice_match` (exit 0) requires both metered lines to match their reports and
+both meter summaries to confirm delivery. `review_required` (exit 2) includes
+quantity mismatches, missing or ambiguous lines, and unconfirmed delivery.
+A missing line is inconclusive even when the expected quantity is zero. Exit 1
+means the command could not verify the inputs, the finalized renewal invoice,
+or the completeness of its line list. Check the returned quantities and the
+invoice in Stripe before making a billing correction.
+
 [Workers Observability query reference](https://developers.cloudflare.com/api/resources/workers/subresources/observability/subresources/telemetry/methods/query/)
