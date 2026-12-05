@@ -35,7 +35,7 @@ jobs:
   gitleaks:
     name: ${{ github.event_name == 'pull_request' && 'gitleaks' || 'gitleaks (PR only)' }}
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,7 +97,7 @@ jobs:
     if: >-
       github.event_name != 'pull_request' || fromJSON(needs.changes.outputs.areas).workflow ||
       (needs.changes.outputs.full_run == 'false' && !fromJSON(needs.changes.outputs.areas).contract)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 5
     env:
       WORKFLOW_CHANGED: ${{ github.event_name != 'pull_request' || fromJSON(needs.changes.outputs.areas).workflow }}
@@ -155,7 +155,7 @@ jobs:
   deps:
     if: github.event_name != 'pull_request'
     name: dependency scan (osv-scanner)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -187,12 +187,25 @@ jobs:
       (needs.workflow-lint.result == 'success' || needs.workflow-lint.result == 'skipped') &&
       (github.event_name != 'pull_request' || needs.gitleaks.result == 'success') &&
       (github.event_name != 'pull_request' || needs.changes.outputs.full_run == 'true' || fromJSON(needs.changes.outputs.areas).contract)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The release-promotion tests run release.yml steps that call zip, unzip
+      # and jq. GitHub's image has them; a clean Boat runner may not.
+      - name: Install zip, unzip and jq when missing
+        run: |
+          set -euo pipefail
+          missing=()
+          for tool in zip unzip jq; do
+            command -v "$tool" > /dev/null || missing+=("$tool")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends "${missing[@]}"
+          fi
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -236,7 +249,7 @@ jobs:
       (github.event_name != 'pull_request' || needs.changes.outputs.full_run == 'true' || fromJSON(needs.changes.outputs.areas).rust)
     env:
       RUN_WORKER_E2E: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -307,7 +320,7 @@ jobs:
       (needs.workflow-lint.result == 'success' || needs.workflow-lint.result == 'skipped') &&
       (github.event_name != 'pull_request' || needs.gitleaks.result == 'success') &&
       (github.event_name != 'pull_request' || needs.changes.outputs.full_run == 'true' || fromJSON(needs.changes.outputs.areas).sdk)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -398,7 +411,7 @@ jobs:
     name: ci-ok
     needs: [gitleaks, changes, public-pr-security, workflow-lint, deps, contract, rust, sdk]
     if: ${{ always() }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - run: |
