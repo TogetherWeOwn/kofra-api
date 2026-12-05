@@ -99,7 +99,7 @@ fn parse<X: DeserializeOwned>(response: &Response) -> Result<X, StorageError> {
 }
 
 fn page<A, B>(
-    p: &w::Page<A>,
+    p: w::Page<A>,
     mut f: impl FnMut(&A) -> Result<Option<B>, StorageError>,
 ) -> Result<Page<B>, StorageError> {
     let mut items = Vec::with_capacity(p.items.len());
@@ -110,7 +110,7 @@ fn page<A, B>(
     }
     Ok(Page {
         items,
-        next: p.next.clone(),
+        next: p.next,
     })
 }
 
@@ -145,19 +145,19 @@ impl<T: Transport, E: Env> MgmtStorage<T, E> {
         }
     }
 
-    async fn send(&self, call: &Call) -> Result<Response, StorageError> {
+    async fn send(&self, call: Call) -> Result<Response, StorageError> {
         let token = self.tokens.token(call.pass);
         let mut req = Request {
             method: call.method,
-            path: call.path.clone(),
+            path: call.path,
             headers: vec![(headers::AUTHORIZATION, format!("Bearer {token}"))],
-            body: call.body.clone(),
+            body: call.body,
         };
-        if let Some(a) = &call.acting {
-            req.headers.push((headers::ACTING_OWNER_REF, a.clone()));
+        if let Some(actor) = call.acting {
+            req.headers.push((headers::ACTING_OWNER_REF, actor));
         }
-        if let Some(k) = &call.key {
-            req.headers.push((headers::IDEMPOTENCY_KEY, k.clone()));
+        if let Some(key) = call.key {
+            req.headers.push((headers::IDEMPOTENCY_KEY, key));
         }
         if req.body.is_some() {
             req.headers.push(("Content-Type", headers::JSON.to_owned()));
@@ -176,7 +176,7 @@ impl<T: Transport, E: Env> MgmtStorage<T, E> {
     }
 
     /// Sends `call` and parses a `2xx` answer as `X`.
-    async fn answer<X: DeserializeOwned>(&self, call: &Call) -> Result<X, StorageError> {
+    async fn answer<X: DeserializeOwned>(&self, call: Call) -> Result<X, StorageError> {
         let r = self.send(call).await?;
         if (200..300).contains(&r.status) {
             parse(&r)
@@ -186,7 +186,7 @@ impl<T: Transport, E: Env> MgmtStorage<T, E> {
     }
 
     /// Sends `call`, which answers `204`.
-    async fn done(&self, call: &Call) -> Result<(), StorageError> {
+    async fn done(&self, call: Call) -> Result<(), StorageError> {
         let r = self.send(call).await?;
         if (200..300).contains(&r.status) {
             Ok(())
@@ -208,7 +208,7 @@ impl<T: Transport, E: Env> MgmtStorage<T, E> {
         for chunk in names.chunks(mgmt_types::query::MAX_NAMES) {
             let q = BucketQuery::Names(chunk.iter().map(|n| (*n).to_owned()).collect());
             let p: w::Page<w::Bucket> = self
-                .answer(&Call::read(paths::with_query(
+                .answer(Call::read(paths::with_query(
                     path(paths::buckets(tenant))?,
                     &q.to_query(),
                 )))
@@ -243,7 +243,7 @@ impl<T: Transport, E: Env> MgmtStorage<T, E> {
 
     async fn read_key(&self, tenant: &str, id: &str) -> Result<w::Key, StorageError> {
         let p = paths::key(tenant, id).ok_or(StorageError::KeyNotFound)?;
-        let k: w::Key = self.answer(&Call::read(p)).await?;
+        let k: w::Key = self.answer(Call::read(p)).await?;
         if shape::shown(&k) {
             Ok(k)
         } else {
@@ -290,14 +290,14 @@ fn merge(current: &[w::Grant], wanted: &Wanted) -> Result<Option<Vec<w::GrantIn>
 impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
     async fn tenant(&self, tenant: &str) -> Result<Tenant, StorageError> {
         let tn: w::Tenant = self
-            .answer(&Call::read(path(paths::tenant(tenant))?))
+            .answer(Call::read(path(paths::tenant(tenant))?))
             .await?;
         Ok(shape::tenant(&tn))
     }
 
     async fn tenant_reach(&self, tenant: &str) -> Result<Reach, StorageError> {
         let r: w::Reach = self
-            .answer(&Call::read(path(paths::tenant_reach(tenant))?))
+            .answer(Call::read(path(paths::tenant_reach(tenant))?))
             .await?;
         Ok(shape::reach(&r))
     }
@@ -344,7 +344,7 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
             key: Some(self.write_key(&acting)),
             body: None,
         };
-        let tn: w::Tenant = self.answer(&call).await?;
+        let tn: w::Tenant = self.answer(call).await?;
         tn.deletion.as_ref().map(shape::deletion).ok_or(UPSTREAM)
     }
 
@@ -363,7 +363,7 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
             key: Some(self.write_key(&acting)),
             body: Some(json(&w::TenantRestore { deletion_seq })?),
         };
-        let _: w::Tenant = self.answer(&call).await?;
+        let _: w::Tenant = self.answer(call).await?;
         Ok(())
     }
 
@@ -375,12 +375,12 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
     ) -> Result<Page<t::Bucket>, StorageError> {
         let q = BucketQuery::Page(list(after, limit));
         let p: w::Page<w::Bucket> = self
-            .answer(&Call::read(paths::with_query(
+            .answer(Call::read(paths::with_query(
                 path(paths::buckets(tenant))?,
                 &q.to_query(),
             )))
             .await?;
-        page(&p, |b| shape::bucket(b).map(Some))
+        page(p, |b| shape::bucket(b).map(Some))
     }
 
     async fn bucket(&self, tenant: &str, name: &str) -> Result<t::Bucket, StorageError> {
@@ -404,7 +404,7 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
                 name: name.to_owned(),
             })?),
         };
-        let b: w::Bucket = self.answer(&call).await?;
+        let b: w::Bucket = self.answer(call).await?;
         shape::bucket(&b)
     }
 
@@ -422,7 +422,7 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
             key: Some(self.write_key(&acting)),
             body: None,
         };
-        self.done(&call).await
+        self.done(call).await
     }
 
     async fn keys(
@@ -436,12 +436,12 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
             list: list(after, limit),
         };
         let p: w::Page<w::Key> = self
-            .answer(&Call::read(paths::with_query(
+            .answer(Call::read(paths::with_query(
                 path(paths::keys(tenant))?,
                 &q.to_query(),
             )))
             .await?;
-        page(&p, shape::key)
+        page(p, shape::key)
     }
 
     async fn unrevoked_key_ids(
@@ -455,12 +455,12 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
             list: list(after, limit),
         };
         let p: w::Page<w::Key> = self
-            .answer(&Call::read(paths::with_query(
+            .answer(Call::read(paths::with_query(
                 path(paths::keys(tenant))?,
                 &q.to_query(),
             )))
             .await?;
-        page(&p, |k| {
+        page(p, |k| {
             Ok(
                 (k.kind == w::KeyKind::S3 && k.status != w::KeyStatus::Revoked)
                     .then(|| k.id.clone()),
@@ -500,7 +500,7 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
                     .collect(),
             })?),
         };
-        let created: w::KeyCreated = self.answer(&call).await?;
+        let created: w::KeyCreated = self.answer(call).await?;
         shape::key_created(&created, &self.s3_endpoint)
     }
 
@@ -552,7 +552,7 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
                     if_seq: current.seq,
                 })?),
             };
-            let r = self.send(&call).await?;
+            let r = self.send(call).await?;
             if (200..300).contains(&r.status) {
                 let k: w::Key = parse(&r)?;
                 return shape::key(&k)?.ok_or(StorageError::KeyNotFound);
@@ -577,13 +577,11 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
             key: Some(self.write_key(&acting)),
             body: None,
         };
-        self.done(&call).await
+        self.done(call).await
     }
 
     async fn usage(&self, tenant: &str) -> Result<t::Usage, StorageError> {
-        let u: w::Usage = self
-            .answer(&Call::read(path(paths::usage(tenant))?))
-            .await?;
+        let u: w::Usage = self.answer(Call::read(path(paths::usage(tenant))?)).await?;
         Ok(shape::usage(&u))
     }
 
@@ -604,7 +602,7 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
             list: list(after, limit),
         };
         let response = self
-            .send(&Call::read(paths::with_query(
+            .send(Call::read(paths::with_query(
                 path(paths::usage_days(tenant))?,
                 &q.to_query(),
             )))
@@ -622,7 +620,7 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
             return refused(&response);
         }
         let p: w::Page<w::UsageDay> = parse(&response)?;
-        page(&p, |d| Ok(Some(shape::usage_day(d))))
+        page(p, |d| Ok(Some(shape::usage_day(d))))
     }
 
     async fn usage_buckets(
@@ -632,12 +630,12 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
         limit: usize,
     ) -> Result<Page<t::BucketUsage>, StorageError> {
         let p: w::Page<w::BucketUsage> = self
-            .answer(&Call::read(paths::with_query(
+            .answer(Call::read(paths::with_query(
                 path(paths::usage_buckets(tenant))?,
                 &list(after, limit).to_query(),
             )))
             .await?;
-        page(&p, |b| shape::bucket_usage(b).map(Some))
+        page(p, |b| shape::bucket_usage(b).map(Some))
     }
 
     async fn events(
@@ -647,7 +645,7 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
         limit: usize,
     ) -> Result<(Vec<t::Event>, String), StorageError> {
         let p: w::EventPage = self
-            .answer(&Call::read(paths::with_query(
+            .answer(Call::read(paths::with_query(
                 path(paths::events(tenant))?,
                 &list(after, limit).to_query(),
             )))
@@ -683,7 +681,7 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
                 limit: self::limit(limit),
             })?),
         };
-        let p: w::ObjectPage = self.answer(&call).await?;
+        let p: w::ObjectPage = self.answer(call).await?;
         Ok(ObjectPage {
             objects: p
                 .objects
@@ -718,7 +716,7 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
                 expires_s: u32::from(request.expires_in_seconds.get()),
             })?),
         };
-        let p: w::Presigned = self.answer(&call).await?;
+        let p: w::Presigned = self.answer(call).await?;
         Ok(shape::presigned(&p))
     }
 }
