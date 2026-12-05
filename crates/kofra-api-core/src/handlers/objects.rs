@@ -5,12 +5,9 @@
 //! `objects.presign`: a presigned download URL, minted by storage for the
 //! member's principal and checked there against that principal's grant.
 
-use kofra_api_types::ObjectSummary;
-use serde_json::{Number, Value};
-
 use super::{Input, buckets::bucket_param, open_cursor, page_with, to_json};
 use crate::{
-    pipeline::{Ctx, Reply},
+    pipeline::{Ctx, ObjectListBody, Reply, ReplyBody},
     ports::{Ports, Storage},
     problem::Problem,
     validate::Query,
@@ -77,32 +74,15 @@ pub(super) async fn list<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Proble
     if got.objects.len() + got.prefixes.len() > limit {
         return Err(Problem::new("internal_error"));
     }
-    let data = got.objects.into_iter().map(object_value).collect();
-    let mut extra = serde_json::Map::new();
-    extra.insert(
-        "prefixes".into(),
-        Value::Array(got.prefixes.into_iter().map(Value::String).collect()),
-    );
-    page_with(ctx, &filters, data, extra, got.next)
-}
-
-// Move the owned strings into the page instead of copying them through
-// serde_json's Value serializer for every object.
-fn object_value(object: ObjectSummary) -> Value {
-    let ObjectSummary {
-        key,
-        last_modified_at,
-        size_bytes,
-    } = object;
-    Value::Object(
-        [
-            ("key".into(), Value::String(key.into())),
-            ("last_modified_at".into(), Value::String(last_modified_at.0)),
-            ("size_bytes".into(), Value::Number(Number::from(size_bytes))),
-        ]
-        .into_iter()
-        .collect(),
-    )
+    page_with(ctx, &filters, got.next, |next_cursor| Reply {
+        status: 200,
+        body: Some(ReplyBody::ObjectList(ObjectListBody {
+            data: got.objects,
+            next_cursor: next_cursor.map(str::to_owned),
+            prefixes: got.prefixes,
+        })),
+        ..Reply::default()
+    })
 }
 
 pub(super) async fn presign<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {
@@ -132,6 +112,26 @@ pub(super) async fn presign<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Pro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_object_list_matches_contract_serialization() {
+        let page = ObjectListBody {
+            data: vec![kofra_api_types::ObjectSummary {
+                key: "photos/été \"2026\".jpg".parse().unwrap(),
+                last_modified_at: kofra_api_types::Timestamp("2026-12-04T12:34:56Z".into()),
+                size_bytes: i64::MAX,
+            }],
+            next_cursor: Some("example".into()),
+            prefixes: vec!["photos/été/".into()],
+        };
+        let value = to_json(&page).unwrap();
+        let contract: kofra_api_types::ObjectList = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&page).unwrap(),
+            serde_json::to_vec(&value).unwrap()
+        );
+        assert_eq!(to_json(&contract).unwrap(), value);
+    }
 
     #[test]
     fn filters_are_percent_encoded_and_unambiguous() {

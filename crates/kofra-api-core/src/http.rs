@@ -84,7 +84,7 @@ pub struct Response {
 
 impl Response {
     /// A response with a JSON body.
-    pub fn json(status: u16, value: &serde_json::Value) -> Self {
+    pub fn json(status: u16, value: &impl serde::Serialize) -> Self {
         Self {
             status,
             headers: vec![("Content-Type".into(), "application/json".into())],

@@ -162,12 +162,9 @@ async fn issue<P: Ports>(
     let mut replay = shown.clone();
     replay["secret_access_key"] = Value::Null;
     Ok(Reply {
-        status: 201,
-        body: Some(shown),
         replay_body: Some(replay),
-        headers: Vec::new(),
         created: Some(created.id.to_string()),
-        no_store: false,
+        ..Reply::json(201, shown)
     })
 }
 
