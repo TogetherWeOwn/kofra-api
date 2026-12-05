@@ -8,12 +8,12 @@
 
 use serde_json::{Value, json};
 
-use super::{Input, open_cursor, page, param, plan};
+use super::{Input, open_cursor, page_with, param, plan};
 use crate::{
     cidr::IpRange,
     cursor::{parse_time_position, time_position},
     ids,
-    pipeline::{Ctx, Reply},
+    pipeline::{Ctx, Reply, ReplyBody},
     ports::{Directory, Env, Ports, Reach, TokenRecord},
     problem::{FieldError, Problem},
     scope::{Scope, ScopeSet},
@@ -69,6 +69,47 @@ fn buckets_covered(p: &crate::auth::Principal, t: &TokenRecord) -> bool {
             .is_some_and(|list| list.iter().all(|b| p.bucket_allowed(b)))
 }
 
+/// One API token list page ready for serialization.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TokenListBody {
+    data: Vec<ListedToken>,
+    next_cursor: Option<String>,
+}
+
+/// Public list fields in alphabetical order, matching the release Worker's JSON maps.
+#[derive(Debug, Clone, serde::Serialize)]
+struct ListedToken {
+    agent: bool,
+    allowed_ips: Option<Vec<String>>,
+    buckets: Option<Vec<String>>,
+    created_at: String,
+    created_by: String,
+    expires_at: String,
+    id: String,
+    last_used_at: Option<String>,
+    name: String,
+    scopes: Vec<Scope>,
+}
+
+impl From<TokenRecord> for ListedToken {
+    fn from(t: TokenRecord) -> Self {
+        Self {
+            agent: t.agent,
+            allowed_ips: t
+                .allowed_ips
+                .map(|ranges| ranges.iter().map(ToString::to_string).collect()),
+            buckets: t.buckets,
+            created_at: timefmt::format(t.created_at_ms),
+            created_by: t.user_id,
+            expires_at: timefmt::format(t.expires_at_ms),
+            id: t.id,
+            last_used_at: t.last_used_at_ms.map(timefmt::format),
+            name: t.name,
+            scopes: t.scopes.to_vec(),
+        }
+    }
+}
+
 pub(super) async fn list<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {
     let limit = ctx.query.limit()?;
     let mut after = match open_cursor(ctx, "")? {
@@ -95,13 +136,25 @@ pub(super) async fn list<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Proble
         } else {
             None
         };
-        data.extend(rows.iter().filter(|t| buckets_covered(p, t)).map(to_json));
+        data.extend(
+            rows.into_iter()
+                .filter(|t| buckets_covered(p, t))
+                .map(ListedToken::from),
+        );
         if !data.is_empty() || next.is_none() {
             break;
         }
         after.clone_from(&next);
     }
-    page(ctx, "", data, next.map(|(ms, id)| time_position(ms, &id)))
+    let next = next.map(|(ms, id)| time_position(ms, &id));
+    page_with(ctx, "", next, |next_cursor| Reply {
+        status: 200,
+        body: Some(ReplyBody::TokenList(TokenListBody {
+            data,
+            next_cursor: next_cursor.map(str::to_owned),
+        })),
+        ..Reply::default()
+    })
 }
 
 pub(super) async fn create<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {
