@@ -688,19 +688,29 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
             return;
         }
     };
-    let acc = accounts(&db, &s, &env, None);
-    if acc.retry_provisioning(10).await.is_err() {
-        worker::console_error!("cron: provisioning retry failed");
-    }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let scheduled_at = event.schedule().max(0.0) as u64;
-    if billing::enabled(&env)
-        && scheduled_at % 3_600_000 < 60_000
-        && billing::scheduled(&env, &db, &s).await.is_err()
-    {
+    let hourly = scheduled_at % 3_600_000 < 60_000;
+    let acc = accounts(&db, &s, &env, None);
+    match acc.retry_provisioning(10).await {
+        Ok(outcomes) if hourly || outcomes.active + outcomes.pending + outcomes.closed > 0 => {
+            worker::console_log!(
+                "{}",
+                serde_json::json!({
+                    "event": "provisioning_retries",
+                    "active": outcomes.active,
+                    "pending": outcomes.pending,
+                    "closed": outcomes.closed,
+                })
+            );
+        }
+        Ok(_) => {}
+        Err(_) => worker::console_error!("cron: provisioning retry failed"),
+    }
+    if billing::enabled(&env) && hourly && billing::scheduled(&env, &db, &s).await.is_err() {
         worker::console_error!("cron: billing work failed");
     }
-    if scheduled_at % 3_600_000 < 60_000 {
+    if hourly {
         let clear_client_data = env
             .var("AUDIT_CLIENT_DATA_RETENTION_ENABLED")
             .is_ok_and(|value| value.to_string() == "true");
