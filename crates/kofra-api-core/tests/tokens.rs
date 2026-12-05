@@ -360,7 +360,9 @@ fn token_list_serialization_matches_the_public_fields() {
     assert_eq!(listed.status, 200);
     let cursor = listed.json_body()["next_cursor"].clone();
     assert!(cursor.is_string());
-    let expected = json!({ "data": [row], "next_cursor": cursor });
+    let mut expected = json!({ "data": [row], "next_cursor": cursor });
+    // Match the release wire order even if workspace tests enable preserve_order.
+    expected.sort_all_objects();
     assert_eq!(listed.body, serde_json::to_vec(&expected).unwrap());
 }
 
