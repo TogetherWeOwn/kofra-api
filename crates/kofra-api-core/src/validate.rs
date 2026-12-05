@@ -324,12 +324,27 @@ pub fn json_body<T: DeserializeOwned>(req: &Request) -> Result<T, Problem> {
             Problem::new("validation_failed")
                 .detail("The request has 1 invalid field(s).")
                 .errors(vec![FieldError::new(
-                    at,
+                    at.clone(),
                     "invalid_value",
-                    "This value does not fit the field.",
+                    invalid_value_hint(&at),
                 )])
         }
     })
+}
+
+/// What a field that failed to decode should hold, where a generic answer
+/// would leave the caller guessing the accepted values.
+fn invalid_value_hint(pointer: &str) -> String {
+    use kofra_api_types::bounded::PresignLifetime;
+    match pointer {
+        "/expires_in_seconds" => format!(
+            "Use a whole number from {} to {} seconds, or omit expires_in_seconds to use {} seconds.",
+            PresignLifetime::MIN,
+            PresignLifetime::MAX,
+            PresignLifetime::DEFAULT_SECONDS,
+        ),
+        _ => "This value does not fit the field.".to_owned(),
+    }
 }
 
 #[cfg(test)]
