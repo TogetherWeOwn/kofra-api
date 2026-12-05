@@ -600,6 +600,28 @@ test('an unclassified account-wide R2 operation leaves marginal activity unavail
 	});
 });
 
+test('an unclassified account-wide R2 storage class leaves marginal storage unavailable', async (t) => {
+	const { sql, env } = setup(t);
+	await collect(now, env, cloudflare(env));
+	sql
+		.prepare(
+			`UPDATE cost_analytics_days
+			SET usage = json_set(usage, '$.account.r2UnclassifiedGbMonth', 1)
+			WHERE dataset = 'r2Storage' AND day = ?`
+		)
+		.run(second);
+	const report = await (await serveCostReport(new Request(reportPath), env, now)).json();
+	assert.ok(report.listUsd.infrastructureWithStorageBackend > 0);
+	assert.equal(
+		report.analyticsCoverage.r2Storage.marginalEstimateUnavailable,
+		'storage_class_or_minimum_duration'
+	);
+	assert.equal(report.marginalUsd.storage, null);
+	assert.ok(report.marginalUsd.activity > 0);
+	assert.equal(report.marginalUsd.infrastructure, null);
+	assert.equal(report.marginalUsd.infrastructureWithStorageBackend, null);
+});
+
 test('prices R2 GET attempts on streamed days with no R2 response bytes', async (t) => {
 	const { sql, env } = setup(t);
 	await collect(now, env, cloudflare(env));

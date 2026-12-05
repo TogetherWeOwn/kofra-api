@@ -54,6 +54,8 @@ overage. `marginalUsd.infrastructure` adds the same prorated Workers and
 PlanetScale fees used in `listUsd`. `marginalUsd.infrastructureWithStorageBackend`
 also adds the configured recurring storage backend fee. The pools require
 complete coverage of their billed sources from the first UTC day of the month.
+A month-to-date report applies the full monthly allowances to usage through
+the last closed UTC day.
 An unpriced account-wide R2 operation or storage class can leave the affected
 pool and both marginal infrastructure estimates unset. The estimate with the
 backend fee also requires that fee to be known. A `day` report leaves all
