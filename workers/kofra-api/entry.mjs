@@ -17,6 +17,8 @@ const MARK = 'KOFRA_CONSOLE_INGRESS';
 const PRIVATE_FETCH = 'KOFRA_PRIVATE_FETCH';
 function consoleIngress() {}
 
+// Adds functions only. The Rust handler reads its settings once per isolate,
+// so this must never vary a variable or secret between requests.
 function apiEnvironment(env, console = false) {
 	return new Proxy(env, {
 		get(target, key) {

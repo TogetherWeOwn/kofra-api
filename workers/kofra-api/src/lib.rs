@@ -185,11 +185,25 @@ impl kofra_account::ports::Ports for AccountPorts {
     }
 }
 
-fn settings(env: &Env) -> std::result::Result<Settings, BadSetting> {
-    Settings::parse(|name| {
+thread_local! {
+    /// The settings this isolate accepted. An isolate runs one Worker
+    /// version, whose variables and secrets cannot change, so they are read
+    /// and checked once instead of on every request.
+    static SETTINGS: std::cell::OnceCell<Rc<Settings>> = const { std::cell::OnceCell::new() };
+}
+
+/// The settings, read and checked on the isolate's first request. A refused
+/// setting is not kept: every request reads it again and is refused, with
+/// the setting at fault in its log line.
+fn settings(env: &Env) -> std::result::Result<Rc<Settings>, BadSetting> {
+    if let Some(s) = SETTINGS.with(|cell| cell.get().cloned()) {
+        return Ok(s);
+    }
+    let s = Rc::new(Settings::parse(|name| {
         let v = Reflect::get(env, &JsValue::from_str(name)).ok()?;
         v.as_string()
-    })
+    })?);
+    Ok(SETTINGS.with(|cell| Rc::clone(cell.get_or_init(|| s))))
 }
 
 /// The outbound function supplied by the JS entry point.
