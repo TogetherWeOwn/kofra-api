@@ -66,7 +66,12 @@ test('private fetch refuses unknown destinations and strips failure details', as
 			throw new Error('fixture-token');
 		})
 	};
-	const error = { message: 'Private outbound request failed' };
+	const error = (rejection) => {
+		assert.equal(rejection.message, 'Private outbound request failed');
+		assert.equal(rejection.cause, undefined);
+		assert.deepEqual(Object.keys(rejection), []);
+		return true;
+	};
 	await assert.rejects(privateFetch(env, new Request('https://example.invalid/fixture')), error);
 	assert.equal(calls, 0);
 	await assert.rejects(privateFetch(env, new Request('https://api.stripe.com/v1/fixture')), error);
@@ -101,4 +106,31 @@ test('private Turnstile requests return redirect responses without following the
 		})
 	);
 	assert.equal(response.status, 307);
+});
+
+test('private storage requests return redirects without resending the credentials or body', async () => {
+	const via = [];
+	const STORAGE_MGMT = {
+		async fetch(request, init) {
+			assert.equal(request.headers.get('Authorization'), 'Bearer fixture-token');
+			assert.equal(await request.text(), 'synthetic body');
+			via.push(init.redirect);
+			return Response.redirect('https://example.invalid/fixture', 307);
+		}
+	};
+	for (const env of [
+		{ API_VERSION: { id: 'fixture-version' }, PRIVATE_FETCH: loader(assert.fail), STORAGE_MGMT },
+		{ KOFRA_ENV: 'local', STORAGE_MGMT }
+	]) {
+		const response = await privateFetch(
+			env,
+			new Request('https://storage-mgmt.internal/fixture', {
+				method: 'POST',
+				headers: { Authorization: 'Bearer fixture-token' },
+				body: 'synthetic body'
+			})
+		);
+		assert.equal(response.status, 307);
+	}
+	assert.deepEqual(via, ['manual', 'manual']);
 });

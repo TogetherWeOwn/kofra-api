@@ -10,7 +10,7 @@ export default class extends WorkerEntrypoint {
 			const url = new URL(request.url);
 			switch (url.origin) {
 				case 'https://storage-mgmt.internal':
-					return await this.env.STORAGE_MGMT.fetch(request);
+					return await this.env.STORAGE_MGMT.fetch(request, { redirect: 'manual' });
 				case 'https://api.pwnedpasswords.com':
 					if (request.method === 'GET' && /^\\/range\\/[A-F0-9]{5}$/.test(url.pathname))
 						return await fetch(request, { redirect: 'manual' });
@@ -53,7 +53,7 @@ export async function privateFetch(env, request) {
 		// A protected release never makes a direct request if isolation fails.
 		if (env.KOFRA_ENV !== 'local') throw new Error('Private outbound binding unavailable');
 		return new URL(request.url).origin === 'https://storage-mgmt.internal'
-			? env.STORAGE_MGMT.fetch(request)
+			? env.STORAGE_MGMT.fetch(request, { redirect: 'manual' })
 			: fetch(request);
 	}
 	try {
