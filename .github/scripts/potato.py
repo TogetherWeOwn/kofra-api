@@ -43,7 +43,8 @@ def scan_commits(base, revision):
 
 
 
-HOOK_PATHS = {".github/scripts/potato.py", ".github/scripts/test-pre-push.py"}
+HOOK_PATHS = {".github/scripts/potato.py", ".github/scripts/potato.sh",
+              ".github/scripts/test-pre-push.py"}
 WORKFLOWS = ".github/workflows/"
 ACTIONS = ".github/actions/"
 ACTIONLINT_CONFIG = {".github/actionlint.yaml", ".github/actionlint.yml"}
@@ -234,7 +235,14 @@ def check_project(changed, head):
 def check_sdk_drift():
     # The sdk CI job regenerates the SDKs and the CLI table and fails on any
     # difference. The tree is clean here, so any change is drift.
-    pnpm("exec", "node", "tools/sdk/generate.mjs")
+    try:
+        pnpm("exec", "node", "tools/sdk/generate.mjs")
+    except (OSError, subprocess.CalledProcessError):
+        # The generator deletes its outputs before regenerating them. Put the
+        # committed files back so a failed run (no uv or go) leaves no damage.
+        git("restore", "--source=HEAD", "--staged", "--worktree", "--", "sdk/")
+        git("clean", "-fdq", "--", "sdk/")
+        raise
     drift = git("status", "--porcelain", "--untracked-files=normal").decode().strip()
     if drift:
         raise ValueError("SDK generation changed these files; review and commit them:\n" + drift)
@@ -242,14 +250,18 @@ def check_sdk_drift():
 
 def area(path):
     # A crate, worker, SDK or tool directory, or else the file itself.
+    # Migrations are numbered in merge order, so they form one area.
     parts = Path(path).parts
+    if parts[0] == "migrations":
+        return "migrations"
     return "/".join(parts[:2]) if len(parts) > 2 else path
 
 
 def check_base(base, changed):
     # Two PRs that each pass on their own base can break main together when
-    # both touch the same code (#147 and #152 left an import unused). When
-    # main has moved on in the same area, check against main instead.
+    # both touch the same code (#147 and #152 left an import unused). Reject
+    # the push when main has moved on in the same area. This compares with the
+    # last fetched origin/main; --prereview fetches first.
     main_changed = paths("diff", "--no-renames", "--name-only", "-z", base,
                          "refs/remotes/origin/main")
     overlap = sorted({area(path) for path in changed} & {area(path) for path in main_changed})
@@ -275,6 +287,8 @@ def check_size(revision):
 def prereview():
     # Run by t3-prereview-check before a review is requested: the pushed head
     # must still build together with the current main.
+    if git("status", "--porcelain", "--untracked-files=normal"):
+        raise ValueError("Commit and push local changes before requesting a review.")
     check("git", "fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main")
     head = git("rev-parse", "HEAD").decode().strip()
     base = git("merge-base", "refs/remotes/origin/main", head).decode().strip()

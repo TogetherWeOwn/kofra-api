@@ -101,6 +101,18 @@ def test_push():
         run("git", "commit", "-qam", "again", cwd=linked)
         assert "origin/main changed README.md" in run(*push, cwd=linked, succeeds=False)
         run("git", "reset", "-q", "--hard", pushed, cwd=linked)
+
+        # Main moving in a different area does not block the push.
+        run("git", "checkout", "-q", "-b", "unrelated", base, cwd=clone)
+        (clone / "NOTES.md").write_text("main changed another file\n")
+        run("git", "add", "NOTES.md", cwd=clone)
+        run("git", "commit", "-qm", "unrelated", cwd=clone)
+        unrelated = run("git", "rev-parse", "HEAD", cwd=clone).strip()
+        run("git", "checkout", "-q", "main", cwd=clone)
+        run("git", "update-ref", "refs/remotes/origin/main", unrelated, cwd=clone)
+        (linked / "README.md").write_text("branch changed only its own file\n")
+        run("git", "commit", "-qam", "own", cwd=linked)
+        assert "pre-push: passed" in run(*push, cwd=linked)
         run("git", "update-ref", "refs/remotes/origin/main", base, cwd=clone)
 
         # An invalid workflow must preserve an existing remote ref. Stub

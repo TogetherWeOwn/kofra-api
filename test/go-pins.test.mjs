@@ -45,3 +45,31 @@ test('the pinned version must match go.mod', () => {
 test('the checked-in workflows pin the go.mod release', () => {
 	assert.deepEqual(checkTree(fileURLToPath(new URL('..', import.meta.url))), []);
 });
+
+test('a go directive may carry a trailing comment', () => {
+	const goMod = 'module example.test/sdk\n\ngo 1.26.11 // pinned\n';
+	assert.deepEqual(setupGoProblems({ 'ci.yml': workflow(["go-version: '1.26.11'"]) }, goMod), []);
+});
+
+test('composite actions and anchored steps are checked too', () => {
+	const action = [
+		'runs:',
+		'  using: composite',
+		'  steps:',
+		'    - uses: actions/setup-go@0000000000000000000000000000000000000000',
+		'      with:',
+		'        go-version-file: sdk/go/go.mod'
+	].join('\n');
+	const anchored = [
+		'x-go: &go',
+		'  uses: actions/setup-go@0000000000000000000000000000000000000000',
+		"  with: { go-version: '' }",
+		'jobs:',
+		'  a:',
+		'    steps:',
+		'      - *go'
+	].join('\n');
+	const problems = setupGoProblems({ 'action.yml': action, 'anchor.yml': anchored }, GO_MOD);
+	assert.ok(problems.some((p) => p.startsWith('action.yml') && /got ''/.test(p)));
+	assert.ok(problems.some((p) => p.startsWith('anchor.yml') && /got ''/.test(p)));
+});

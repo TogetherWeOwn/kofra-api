@@ -4,7 +4,7 @@
 // otherwise gets an empty version and fails the sdk job before any Go runs.
 //
 // Usage: node tools/ci/go-pins.mjs   (exits 1 and lists each bad step)
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
@@ -13,7 +13,7 @@ const EXACT = /^\d+\.\d+\.\d+$/;
 
 /** The `go` directive of a go.mod, such as `1.26.11`. */
 export function goDirective(goMod) {
-	const match = /^go\s+(\S+)\s*$/m.exec(goMod);
+	const match = /^go\s+(\S+)\s*(?:\/\/.*)?$/m.exec(goMod);
 	if (!match) throw new Error('sdk/go/go.mod has no go directive');
 	return match[1];
 }
@@ -73,7 +73,7 @@ export function checkTree(root) {
 	return setupGoProblems(files, readFileSync(join(root, 'sdk/go/go.mod'), 'utf8'));
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	const problems = checkTree(join(fileURLToPath(new URL('.', import.meta.url)), '../..'));
 	for (const problem of problems) console.error(problem);
 	process.exit(problems.length ? 1 : 0);
