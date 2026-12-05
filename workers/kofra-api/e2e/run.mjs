@@ -706,6 +706,9 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		assert.ok(buckets.headers.get('ratelimit'));
 		assert.equal(keys.status, 200, `keys: ${keys.json?.code}`);
 		assert.deepEqual(keys.json.data, []);
+		const invalidLimit = await call('GET', '/v1/buckets?limit=%30', { token: cs });
+		assert.equal(invalidLimit.status, 400);
+		assert.equal(invalidLimit.json.code, 'validation_failed');
 	});
 
 	await t.test('the API answers console assertions and the tokens they make', async () => {

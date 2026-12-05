@@ -393,16 +393,13 @@ async fn read_body(req: &mut Request) -> Result<Option<Vec<u8>>> {
     Ok(Some(body))
 }
 
-async fn plain(mut req: Request) -> Result<Option<Plain>> {
-    let url = req.url()?;
+async fn plain(mut req: Request, method: String, url: &worker::Url) -> Result<Option<Plain>> {
     let headers = req.headers().entries().collect();
     let Some(body) = read_body(&mut req).await? else {
         return Ok(None);
     };
     Ok(Some(Plain {
-        // The method as sent: workers-rs maps methods it does not know to
-        // GET, which would answer `PROPFIND` as a read.
-        method: req.inner().method().to_ascii_uppercase(),
+        method,
         path: url.path().to_owned(),
         query: url.query().unwrap_or_default().to_owned(),
         headers,
@@ -492,21 +489,19 @@ async fn answer(
         Ingress::Public
     };
     let url = req.url()?;
-    let path = url.path().to_owned();
-    // The price list's cache key: this Worker's own hostname.
-    let plans_key = format!(
-        "https://{}{}",
-        url.host_str().unwrap_or_default(),
-        route::PLANS
-    );
-    let target = route::target(ingress, &path);
-    *operation = route::operation(target, &req.inner().method().to_ascii_uppercase(), &path);
+    let path = url.path();
+    // workers-rs maps unknown methods to GET. Keep the actual method so
+    // an unsupported method cannot be handled as a read.
+    let mut method = req.inner().method();
+    method.make_ascii_uppercase();
+    let target = route::target(ingress, path);
+    *operation = route::operation(target, &method, path);
     let self_serve = billing::self_serve(&env) && billing::enabled(&env);
     if target == Target::Plans
         && !self_serve
         && let Ok(catalog) = env.var("KOFRA_PREPAID_PLANS")
     {
-        return billing::prepaid_plans(&req.inner().method(), &catalog.to_string());
+        return billing::prepaid_plans(&method, &catalog.to_string());
     }
     let billing_closed = target == Target::Billing
         && (!billing::enabled(&env)
@@ -550,7 +545,7 @@ async fn answer(
             .and_then(|v| v.trim().parse().ok()),
         Ingress::Console => None,
     };
-    let Some(p) = plain(req).await? else {
+    let Some(p) = plain(req, method, &url).await? else {
         return problem("payload_too_large", None);
     };
     match target {
@@ -643,7 +638,11 @@ async fn answer(
             // One answer per colo for its `max-age`: the public list costs no
             // database read per request. Cache errors only skip the cache.
             let cache = worker::Cache::default();
-            let key = plans_key;
+            let key = format!(
+                "https://{}{}",
+                url.host_str().unwrap_or_default(),
+                route::PLANS
+            );
             if let Ok(Some(hit)) = cache.get(key.as_str(), false).await {
                 return Ok(hit);
             }
