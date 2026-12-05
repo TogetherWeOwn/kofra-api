@@ -70,6 +70,12 @@ export function countError(errors, entry, operation, errorClass, status) {
 	}
 }
 
+function stripLogHeaders(headers) {
+	headers.delete(OPERATION_HEADER);
+	headers.delete(PROBLEM_HEADER);
+	headers.delete(BODY_BYTES_HEADER);
+}
+
 /**
  * Answers `request` with `handle()` and writes its line. A throw is answered
  * `500 internal_error`; the line says `thrown` and reads nothing of the error.
@@ -99,12 +105,15 @@ export async function served(
 		request.method === 'HEAD' || response.body === null
 			? 0
 			: (length(response.headers, BODY_BYTES_HEADER) ?? length(response.headers));
-	// A copy, so the headers can change whatever made the answer; the body
-	// stream is passed on as it is and never read here.
-	response = new Response(response.body, response);
-	response.headers.delete(OPERATION_HEADER);
-	response.headers.delete(PROBLEM_HEADER);
-	response.headers.delete(BODY_BYTES_HEADER);
+	// The API constructs responses with writable headers. An immutable
+	// response (such as a redirect) needs a wrapper with writable headers.
+	try {
+		stripLogHeaders(response.headers);
+	} catch (error) {
+		if (!(error instanceof TypeError)) throw error;
+		response = new Response(response.body, response);
+		stripLogHeaders(response.headers);
+	}
 	response.headers.set(REQUEST_ID_HEADER, id);
 	const status = response.status;
 	let errorClass = null;
