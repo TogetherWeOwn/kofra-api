@@ -46,7 +46,7 @@
       "title": "Authentication required",
       "retryable": false,
       "hint": "Send `Authorization: Bearer <token>` with an API token from the console (Account, API tokens).",
-      "meaning": "The request has no `Authorization` header, or the bearer token in it is not a valid Kofra API token.",
+      "meaning": "The request has no `Authorization` header, the header is not `Bearer <token>`, or the bearer token in it is not a valid Kofra API token. The `detail` says which.",
       "type": "https://kofra.app/docs/errors/unauthenticated",
       "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/unauthenticated.md"
     },

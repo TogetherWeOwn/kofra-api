@@ -24,7 +24,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "title": "API token has expired",
   "status": 401,
   "code": "token_expired",
-  "detail": "The API token expired at 2026-11-01T00:00:00Z.",
+  "detail": "The API token expired at 2026-11-01T00:00:00Z. Create a new one in the console (Account, API tokens).",
   "hint": "Create a new API token in the console and use it in place of the expired one.",
   "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/token_expired.md",
   "request_id": "req_01jd3examplerequestid0000",

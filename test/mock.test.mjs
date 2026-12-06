@@ -425,6 +425,31 @@ test('a scheme other than Bearer gets the plain challenge; a bad Bearer token ge
 	}
 });
 
+test('every refused credential says which header to send or where to get a token', async () => {
+	const plain = 'Bearer realm="kofra"';
+	const invalid = 'Bearer realm="kofra", error="invalid_token"';
+	const none = await call('GET', '/v1/buckets', { token: '' });
+	assertProblem(none, 401, 'unauthenticated');
+	assert.match(
+		none.json.detail,
+		/no `Authorization` header\. Send `Authorization: Bearer <token>`\./
+	);
+	assert.equal(none.res.headers.get('www-authenticate'), plain);
+	for (const [token, says, challenge] of [
+		['Basic dXNlcjpwYXNz', /must start with `Bearer `/, plain],
+		['kofra_tok_abc', /must start with `Bearer `/, plain],
+		['Bearer', /no token after `Bearer`/, plain],
+		['Bearer kofra_tok_a kofra_tok_b', /contains whitespace/, invalid],
+		['Bearer nope', /Tokens start with `kofra_tok_`/, invalid]
+	]) {
+		const r = await call('GET', '/v1/buckets', { token });
+		assertProblem(r, 401, 'unauthenticated');
+		assert.match(r.json.detail, says, token);
+		assert.match(r.json.detail, /`Authorization: Bearer <token>`|\(Account, API tokens\)/, token);
+		assert.equal(r.res.headers.get('www-authenticate'), challenge, token);
+	}
+});
+
 test('Prefer quoted-string values are read whole, so separators inside quotes do nothing', async () => {
 	for (const prefer of ['custom="note; code; final"', 'custom="a, code=503"', 'x="\\"code=503\\""'])
 		assert.equal((await call('GET', '/v1/usage', { headers: { prefer } })).res.status, 200, prefer);
