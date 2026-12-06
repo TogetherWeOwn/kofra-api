@@ -46,7 +46,9 @@ fn invalid(pointer: &str, detail: &str) -> Problem {
 pub(super) fn verify<P: Ports>(ctx: &Ctx<'_, P>) -> Result<Reply, Problem> {
     let p = &ctx.principal;
     let (Some(id), Some(expiry)) = (p.token_id(), p.expires_at_ms) else {
-        return Err(Problem::new("unauthenticated"));
+        return Err(Problem::new("unauthenticated").detail(
+            "This operation checks an API token. Send one: `Authorization: Bearer <token>`.",
+        ));
     };
     Ok(Reply::json(
         200,

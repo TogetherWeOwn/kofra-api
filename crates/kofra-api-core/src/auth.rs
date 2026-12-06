@@ -280,31 +280,59 @@ fn open_assertion(key: &[u8; 32], value: &str, now_ms: u64) -> Option<Assertion>
     })
 }
 
-fn unauthenticated() -> Problem {
-    Problem::new("unauthenticated")
+/// What each 401 says, so that a caller who is new to the API sees which
+/// header to send and in what form. Every sentence is fixed text that
+/// names the header and the form, and never repeats what the caller sent.
+/// The first three mean no Bearer credential was sent (the plain
+/// challenge); the rest mean a token was sent but cannot be used.
+const NO_HEADER: &str =
+    "The request has no `Authorization` header. Send `Authorization: Bearer <token>`.";
+const NOT_BEARER: &str =
+    "The `Authorization` header must start with `Bearer `, as in `Authorization: Bearer <token>`.";
+const NO_TOKEN: &str =
+    "The `Authorization` header has no token after `Bearer`. Send `Authorization: Bearer <token>`.";
+const REPEATED_HEADER: &str = "The request has more than one `Authorization` header. Send one: `Authorization: Bearer <token>`.";
+const SPACED_TOKEN: &str =
+    "The bearer token contains whitespace. Send only the token: `Authorization: Bearer <token>`.";
+const MISSHAPEN_TOKEN: &str = "The bearer token is not shaped like a Kofra API token, which starts with `kofra_tok_`. Copy the whole token from the console (Account, API tokens).";
+const REFUSED_TOKEN: &str = "The bearer token is not a valid Kofra API token. Check that it is a current one from the console (Account, API tokens).";
+
+fn unauthenticated(detail: &'static str) -> Problem {
+    Problem::new("unauthenticated").detail(detail)
 }
 
-fn invalid() -> Problem {
+fn invalid(detail: &'static str) -> Problem {
     Problem::new("unauthenticated")
-        .detail("The bearer token is not a valid Kofra API token.")
+        .detail(detail)
         .invalid_token()
+}
+
+/// The refusal of a well-formed token that this request cannot use:
+/// unknown, wrong secret, revoked, wrong binding or an inactive member or
+/// workspace. One answer for all of them, so it tells a caller nothing
+/// about which one it was.
+fn refused() -> Problem {
+    invalid(REFUSED_TOKEN)
 }
 
 /// The bearer value of the request, or the refusal.
 fn bearer(req: &Request) -> Result<&str, Problem> {
     let value = match req.header("Authorization") {
         Ok(Some(v)) => v,
-        Ok(None) => return Err(unauthenticated()),
-        Err(_) => return Err(invalid()),
+        Ok(None) => return Err(unauthenticated(NO_HEADER)),
+        Err(_) => return Err(invalid(REPEATED_HEADER)),
     };
     let mut parts = value.splitn(2, ' ');
     let scheme = parts.next().unwrap_or_default();
     let rest = parts.next().unwrap_or_default().trim_start_matches(' ');
-    if !scheme.eq_ignore_ascii_case("bearer") || rest.is_empty() {
-        return Err(unauthenticated());
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Err(unauthenticated(NOT_BEARER));
+    }
+    if rest.is_empty() {
+        return Err(unauthenticated(NO_TOKEN));
     }
     if rest.bytes().any(|b| b.is_ascii_whitespace()) {
-        return Err(invalid());
+        return Err(invalid(SPACED_TOKEN));
     }
     Ok(rest)
 }
@@ -312,16 +340,16 @@ fn bearer(req: &Request) -> Result<&str, Problem> {
 /// The workspace and member a credential acts as, both in service.
 fn admitted(m: Membership) -> Result<(WorkspaceRecord, Role), Problem> {
     let Some(ws) = m.workspace else {
-        return Err(invalid());
+        return Err(refused());
     };
     if ws.state == WorkspaceState::Closed {
-        return Err(invalid());
+        return Err(refused());
     }
     let Some(member) = m.member else {
-        return Err(invalid());
+        return Err(refused());
     };
     if member.status != MemberStatus::Active {
-        return Err(invalid());
+        return Err(refused());
     }
     Ok((ws, member.role))
 }
@@ -337,9 +365,9 @@ pub async fn authenticate<P: Ports>(
     let dir = ports.directory();
     if value.starts_with(ASSERTION_PREFIX) {
         let (Ingress::Console, Some(key)) = (req.ingress, console_key) else {
-            return Err(invalid());
+            return Err(refused());
         };
-        let a = open_assertion(key, value, now_ms).ok_or_else(invalid)?;
+        let a = open_assertion(key, value, now_ms).ok_or_else(refused)?;
         let (workspace, role) = admitted(dir.membership(&a.workspace, &a.user).await?)?;
         return Ok(Principal {
             workspace,
@@ -356,16 +384,16 @@ pub async fn authenticate<P: Ports>(
         });
     }
     if req.ingress != Ingress::Public {
-        return Err(invalid());
+        return Err(refused());
     }
-    let presented = token::parse(value).ok_or_else(invalid)?;
+    let presented = token::parse(value).ok_or_else(|| invalid(MISSHAPEN_TOKEN))?;
     // The token, its workspace and member in one read: the membership is
     // looked at only once the secret matches.
     let Some((record, membership)) = dir.token_membership(&presented.id).await? else {
-        return Err(invalid());
+        return Err(refused());
     };
     if !token::matches(presented.token, &record.secret_hash) || record.revoked_at_ms.is_some() {
-        return Err(invalid());
+        return Err(refused());
     }
     if now_ms >= record.expires_at_ms {
         return Err(Problem::new("token_expired")

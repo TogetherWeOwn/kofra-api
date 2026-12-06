@@ -269,14 +269,40 @@ export function createMock({ spec = loadSpec(), errors = loadErrors() } = {}) {
 
 		// Authentication and scopes. The scheme name is case-insensitive (RFC 9110 11.1).
 		const auth = req.headers['authorization'];
-		if (auth === undefined) return fail('unauthenticated');
-		// Another scheme (or no scheme) is no Bearer credential at all: the plain
-		// challenge. A Bearer value that is not a token adds invalid_token.
-		const m = /^([A-Za-z]+) +(\S+)$/.exec(auth);
-		if (!m || m[1].toLowerCase() !== 'bearer') return fail('unauthenticated');
-		const token = m[2];
+		const SEND = '`Authorization: Bearer <token>`';
+		if (auth === undefined)
+			return fail('unauthenticated', {
+				detail: `The request has no \`Authorization\` header. Send ${SEND}.`
+			});
+		// Another scheme (or no scheme) or no token after it is no Bearer
+		// credential at all: the plain challenge. A Bearer value that is not
+		// a token adds invalid_token.
+		const space = auth.indexOf(' ');
+		const scheme = space < 0 ? auth : auth.slice(0, space);
+		const token = space < 0 ? '' : auth.slice(space).replace(/^ +/, '');
+		if (scheme.toLowerCase() !== 'bearer')
+			return fail('unauthenticated', {
+				detail: `The \`Authorization\` header must start with \`Bearer \`, as in ${SEND}.`
+			});
+		if (!token)
+			return fail('unauthenticated', {
+				detail: `The \`Authorization\` header has no token after \`Bearer\`. Send ${SEND}.`
+			});
+		if (/\s/.test(token))
+			return fail(
+				'unauthenticated',
+				{ detail: `The bearer token contains whitespace. Send only the token: ${SEND}.` },
+				{ 'WWW-Authenticate': challenge('token_expired') }
+			);
 		if (!/^kofra_tok_[A-Za-z0-9_]+$/.test(token))
-			return fail('unauthenticated', {}, { 'WWW-Authenticate': challenge('token_expired') });
+			return fail(
+				'unauthenticated',
+				{
+					detail:
+						'The bearer token is not shaped like a Kofra API token, which starts with `kofra_tok_`. Copy the whole token from the console (Account, API tokens).'
+				},
+				{ 'WWW-Authenticate': challenge('token_expired') }
+			);
 		if (token === 'kofra_tok_expired') return fail('token_expired');
 		const scopes = op.security?.[0]?.bearerAuth ?? [];
 		if (token.endsWith('_readonly')) {

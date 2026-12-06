@@ -46,9 +46,9 @@ errors:
     status: 401
     title: Authentication required
     retryable: false
-    meaning: The request has no `Authorization` header, or the bearer token in it is not a valid Kofra API token.
+    meaning: The request has no `Authorization` header, the header is not `Bearer <token>`, or the bearer token in it is not a valid Kofra API token. The `detail` says which.
     hint: 'Send `Authorization: Bearer <token>` with an API token from the console (Account, API tokens).'
-    detail_example: 'The request has no valid bearer token.'
+    detail_example: 'The request has no `Authorization` header. Send `Authorization: Bearer <token>`.'
   - code: token_expired
     status: 401
     title: API token has expired

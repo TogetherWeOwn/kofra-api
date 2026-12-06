@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use kofra_api_core::{
-    http::Ingress,
+    http::{Ingress, Response},
     ports::{Directory, MemberStatus, WorkspaceState},
     scope::Role,
 };
@@ -323,4 +323,117 @@ fn a_workspace_never_reaches_another_workspace() {
     let (_, id_a) = h.token(Tok::default());
     let r = h.call("DELETE", &format!("/v1/tokens/{id_a}"), &other, None);
     assert_eq!(code(&r), "token_not_found");
+}
+
+/// What a caller must be able to act on: the header and its form, or where to
+/// get a token.
+fn names_the_fix(detail: &str) -> bool {
+    detail.contains("`Authorization: Bearer <token>`") || detail.contains("(Account, API tokens)")
+}
+
+#[test]
+fn every_401_says_which_header_to_send_or_where_to_get_a_token() {
+    let h = setup();
+    let (good, id) = h.token(Tok::default());
+    let bucket_list = |headers: Vec<(&str, String)>| {
+        let mut r = h.req("GET", "/v1/buckets", None);
+        for (n, v) in headers {
+            r.headers.push((n.into(), v));
+        }
+        h.send(r)
+    };
+    let shape = "kofra_tok_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let cases: Vec<(&str, Response, &str)> = vec![
+        (
+            "no header",
+            bucket_list(vec![]),
+            "has no `Authorization` header",
+        ),
+        (
+            "another scheme",
+            bucket_list(vec![("Authorization", "Basic dXNlcjpwYXNz".into())]),
+            "must start with `Bearer `",
+        ),
+        (
+            "a bare token",
+            bucket_list(vec![("Authorization", good.clone())]),
+            "must start with `Bearer `",
+        ),
+        (
+            "an empty bearer",
+            bucket_list(vec![("Authorization", "Bearer ".into())]),
+            "no token after `Bearer`",
+        ),
+        (
+            "a bearer alone",
+            bucket_list(vec![("Authorization", "Bearer".into())]),
+            "no token after `Bearer`",
+        ),
+        (
+            "two headers",
+            bucket_list(vec![
+                ("Authorization", format!("Bearer {good}")),
+                ("Authorization", format!("Bearer {good}")),
+            ]),
+            "more than one `Authorization` header",
+        ),
+        (
+            "a token with a space",
+            bucket_list(vec![("Authorization", format!("Bearer {good} x"))]),
+            "contains whitespace",
+        ),
+        (
+            "not a token",
+            h.call("GET", "/v1/buckets", "not-a-token", None),
+            "starts with `kofra_tok_`",
+        ),
+        (
+            "a truncated token",
+            h.call("GET", "/v1/buckets", &good[..good.len() - 4], None),
+            "starts with `kofra_tok_`",
+        ),
+        (
+            "a bad checksum",
+            h.call("GET", "/v1/buckets", shape, None),
+            "starts with `kofra_tok_`",
+        ),
+        (
+            "a console assertion on the public hostname",
+            h.call("GET", "/v1/buckets", &h.console("usr_owner", "ws_a"), None),
+            "not a valid Kofra API token",
+        ),
+    ];
+    for (what, r, says) in cases {
+        let body = r.json_body();
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert_eq!(
+            (r.status, code(&r).as_str()),
+            (401, "unauthenticated"),
+            "{what}"
+        );
+        assert!(detail.contains(says), "{what}: {detail}");
+        assert!(names_the_fix(detail), "{what}: {detail}");
+        assert!(!detail.contains(&good), "{what} echoed the token");
+    }
+
+    // Refused for a reason the caller must not learn: one answer for all.
+    let forged = kofra_api_core::token::mint(id.trim_start_matches("tok_"), |b| b.fill(42));
+    pollster::block_on(h.api.ports.directory.revoke_token("ws_a", &id, h.now())).expect("revoke");
+    let mut answers = Vec::new();
+    for tok in [forged.as_str(), good.as_str()] {
+        let r = h.call("GET", "/v1/buckets", tok, None);
+        let body = r.json_body();
+        let detail = body["detail"].as_str().unwrap_or_default().to_owned();
+        assert!(names_the_fix(&detail), "{detail}");
+        answers.push((r.status, detail));
+    }
+    assert_eq!(answers[0], answers[1], "wrong secret and revoked differ");
+    assert!(answers[0].1.contains("not a valid Kofra API token"));
+
+    // Operations on a token need a token, not a console session.
+    let r = h.send(h.console_req("GET", "/v1/tokens/verify", "usr_owner"));
+    assert_eq!((r.status, code(&r).as_str()), (401, "unauthenticated"));
+    assert!(names_the_fix(
+        r.json_body()["detail"].as_str().unwrap_or_default()
+    ));
 }
