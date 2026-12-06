@@ -56,7 +56,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
-          for state in in_progress queued waiting; do
+          for state in in_progress queued waiting pending requested; do
             count=$(gh api "repos/$REPO/actions/workflows/release.yml/runs?status=$state&per_page=1" --jq .total_count)
             test "$count" = 0 || { echo "A release is $state: retry after it finishes."; exit 1; }
           done

@@ -212,10 +212,12 @@ gh run list -R TogetherWeOwn/kofra-api --workflow billing-dunning-probe.yml --li
    gh workflow run release.yml -R TogetherWeOwn/kofra-api --ref main -f target=staging
    ```
 
-   Wait for the restoring release to succeed (`gh run list -R TogetherWeOwn/kofra-api
---workflow release.yml --limit 1`, then `gh run watch <run-id> --exit-status -R
-TogetherWeOwn/kofra-api`). Only then delete the fixture, because until then the live
-   staging API still binds it:
+   Wait for the restoring release to succeed. The dispatch returns before the run exists, so
+   list the runs (`gh run list -R TogetherWeOwn/kofra-api --workflow release.yml --event
+workflow_dispatch --limit 3 --json databaseId,createdAt,status`) until one created after
+   the dispatch shows. Do not take the step 3 run. Then `gh run watch <run-id>
+--exit-status -R TogetherWeOwn/kofra-api`. Only then delete the fixture, because until then
+   the live staging API still binds it:
 
    ```sh
    node workers/kofra-api/test-site/dunning-storage/dunning-storage.mjs --delete
@@ -225,7 +227,7 @@ TogetherWeOwn/kofra-api`). Only then delete the fixture, because until then the 
    read back the fixture as absent. `--unset` runs only while the fixture Worker exists. The
    hourly test site sweep removes a forgotten fixture Worker after 24 idle hours, but it does
    not remove the staging settings that name it. If the sweep got there first, `--unset`
-   refuses. Check the four secrets were the fixture's, then delete them by hand
+   refuses. Check the four secrets were the fixture's (their updated times in `gh secret list` match the fixture deploy), then delete them by hand
    (`gh secret delete <name> --env staging -R TogetherWeOwn/kofra-api` for each of
    `STORAGE_SERVICE`, `STORAGE_ENTRYPOINT`, `STORAGE_MGMT_TOKEN` and
    `STORAGE_MGMT_TOKEN_CONFIRMED`), restore the variables and release staging, or the next
