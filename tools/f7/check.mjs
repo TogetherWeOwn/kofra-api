@@ -20,7 +20,8 @@
 //            plural).
 //
 // Plus two plain-text rules: no e-mail address outside the example, Kofra
-// role and release smoke fixture domains, and no home-directory path. File
+// role and release smoke fixture domains (and the company legal contact,
+// legal@two.gg), and no home-directory path. File
 // paths themselves are checked with the strict, short, e-mail and path
 // rules. It fails closed: a file that cannot be read, or that holds a NUL
 // byte without a binary extension, is a finding.
@@ -74,7 +75,7 @@ const COMMENT_EXT = new Set([
 ]);
 const COMMENT = /(?:^|\s)(?:\/\/+|#|\/\*+|\*)\s?(.*)$/;
 const EMAIL = /[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g;
-const EMAIL_OK = /@(example\.(com|org|net)|kofra\.(app|io)|fixtures\.kofra\.invalid)$/i;
+const EMAIL_OK = /(^legal@two\.gg$)|@(example\.(com|org|net)|kofra\.(app|io)|fixtures\.kofra\.invalid)$/i;
 // Home directories: /home/<name>, /Users/<name>, the root home, ~/<path>, and
 // Windows user folders, with single or doubled (escaped) separators. The root
 // home may end a sentence (a period not followed by a filename character).
@@ -237,7 +238,8 @@ export function scanText(path, text) {
 
 function listFiles(args, root) {
 	if (args.length === 0) {
-		return execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' })
+		// The contributor trust lists (.github/*.td) hold GitHub handles by design.
+		return execFileSync('git', ['ls-files', '-z', '--', ':!:.github/*.td'], { cwd: root, encoding: 'utf8' })
 			.split('\0')
 			.filter(Boolean);
 	}
