@@ -8,8 +8,7 @@ In short, for this repository:
 1. Work on a branch and open a pull request against `main`. Direct pushes and force pushes to `main` are
    blocked; pull requests are squash-merged.
 2. The PR title is a Conventional Commits header, for example `feat(contract): add bucket usage`.
-3. Before merging, require `ci-ok`, `gitleaks`, CodeQL and `pr-standards` and resolve every review
-   thread. PR CI checks affected suites and scans for new dependency advisories. Main CI also
+3. PR CI checks affected suites and scans for new dependency advisories. Main CI also
    runs the full dependency scan, release-mode Wasm builds and the local Worker/D1 integration tests.
 4. A contract change edits `openapi/openapi.src.yaml` or `errors/catalogue.yaml`, then runs `pnpm run build`
    and `cargo run -p xtask -- gen`, and commits the regenerated files. A new operation also needs a row in
