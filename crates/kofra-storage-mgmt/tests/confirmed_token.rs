@@ -155,9 +155,12 @@ fn the_confirmed_tokens_secret_is_read_only_by_the_settings() {
         found,
         [
             ".github/workflows/release.yml",
+            // The temporary storage test site's operator script sets the staging secret.
+            "test/dunning-storage.test.mjs",
             "test/release.test.mjs",
             "tools/release/deploy.mjs",
             "workers/kofra-api/src/config.rs",
+            "workers/kofra-api/test-site/dunning-storage/dunning-storage.mjs",
         ]
     );
 }
