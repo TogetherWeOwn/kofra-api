@@ -55,7 +55,7 @@ errors:
     retryable: false
     meaning: The API token was valid but has passed its expiry time.
     hint: Create a new API token in the console and use it in place of the expired one.
-    detail_example: 'The API token expired at 2026-11-01T00:00:00Z.'
+    detail_example: 'The API token expired at 2026-11-01T00:00:00Z. Create a new one in the console (Account, API tokens).'
 
   # 403
   - code: insufficient_scope

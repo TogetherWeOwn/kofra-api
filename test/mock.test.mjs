@@ -437,7 +437,7 @@ test('every refused credential says which header to send or where to get a token
 		['kofra_tok_abc', /must start with `Bearer `/],
 		['Bearer', /no token after `Bearer`/],
 		['Bearer kofra_tok_a kofra_tok_b', /contains whitespace/],
-		['Bearer nope', /starts with `kofra_tok_`/]
+		['Bearer nope', /Tokens start with `kofra_tok_`/]
 	]) {
 		const r = await call('GET', '/v1/buckets', { token });
 		assertProblem(r, 401, 'unauthenticated');

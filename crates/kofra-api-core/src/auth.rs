@@ -294,7 +294,7 @@ const NO_TOKEN: &str =
 const REPEATED_HEADER: &str = "The request has more than one `Authorization` header. Send one: `Authorization: Bearer <token>`.";
 const SPACED_TOKEN: &str =
     "The bearer token contains whitespace. Send only the token: `Authorization: Bearer <token>`.";
-const MISSHAPEN_TOKEN: &str = "The bearer token is not shaped like a Kofra API token, which starts with `kofra_tok_`. Copy the whole token from the console (Account, API tokens).";
+const MISSHAPEN_TOKEN: &str = "The bearer token is not a complete Kofra API token. Tokens start with `kofra_tok_`; copy the whole token from the console (Account, API tokens).";
 const REFUSED_TOKEN: &str = "The bearer token is not a valid Kofra API token. Check that it is a current one from the console (Account, API tokens).";
 
 fn unauthenticated(detail: &'static str) -> Problem {
@@ -398,7 +398,7 @@ pub async fn authenticate<P: Ports>(
     if now_ms >= record.expires_at_ms {
         return Err(Problem::new("token_expired")
             .detail(format!(
-                "The API token expired at {}.",
+                "The API token expired at {}. Create a new one in the console (Account, API tokens).",
                 crate::timefmt::format(record.expires_at_ms)
             ))
             .invalid_token());

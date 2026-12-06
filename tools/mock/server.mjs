@@ -288,7 +288,7 @@ export function createMock({ spec = loadSpec(), errors = loadErrors() } = {}) {
 			return fail('unauthenticated', {
 				detail: `The \`Authorization\` header has no token after \`Bearer\`. Send ${SEND}.`
 			});
-		if (/\s/.test(token))
+		if (/[ \t\n\f\r]/.test(token))
 			return fail(
 				'unauthenticated',
 				{ detail: `The bearer token contains whitespace. Send only the token: ${SEND}.` },
@@ -299,11 +299,15 @@ export function createMock({ spec = loadSpec(), errors = loadErrors() } = {}) {
 				'unauthenticated',
 				{
 					detail:
-						'The bearer token is not shaped like a Kofra API token, which starts with `kofra_tok_`. Copy the whole token from the console (Account, API tokens).'
+						'The bearer token is not a complete Kofra API token. Tokens start with `kofra_tok_`; copy the whole token from the console (Account, API tokens).'
 				},
 				{ 'WWW-Authenticate': challenge('token_expired') }
 			);
-		if (token === 'kofra_tok_expired') return fail('token_expired');
+		if (token === 'kofra_tok_expired')
+			return fail('token_expired', {
+				detail:
+					'The API token expired at 2026-11-01T00:00:00Z. Create a new one in the console (Account, API tokens).'
+			});
 		const scopes = op.security?.[0]?.bearerAuth ?? [];
 		if (token.endsWith('_readonly')) {
 			const missing = scopes.find((s) => !s.endsWith(':read'));
