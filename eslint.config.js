@@ -8,7 +8,9 @@ export default [
 			'generated/',
 			'target/',
 			'workers/kofra-api/build/',
-			'workers/kofra-api/.wrangler/'
+			'workers/kofra-api/.wrangler/',
+			// Rendered from the repository blueprint (the t3code standard); `node --test` runs them in CI.
+			'.github/scripts/'
 		]
 	},
 	js.configs.recommended,

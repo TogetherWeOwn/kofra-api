@@ -28,7 +28,7 @@
 // Usage: node tools/f7/check.mjs [paths...]   (default: every tracked file)
 // Exit 1 and one line per hit (file:line, class, the matched text) on failure.
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync, readdirSync } from 'node:fs';
+import { readFileSync, statSync, readdirSync, lstatSync, readlinkSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, join, relative, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -261,7 +261,11 @@ export function scanFiles(root, files) {
 		if (SELF.has(f) || BINARY_EXT.has(extname(f))) continue;
 		let text;
 		try {
-			text = readFileSync(join(root, f), 'utf8');
+			// A tracked symlink is stored as its target path, so that path is what is checked.
+			const full = join(root, f);
+			text = lstatSync(full).isSymbolicLink()
+				? readlinkSync(full, 'utf8')
+				: readFileSync(full, 'utf8');
 		} catch (err) {
 			findings.push({ path: f, line: 1, cls: 'unreadable', text: err.code ?? 'read error' });
 			continue;

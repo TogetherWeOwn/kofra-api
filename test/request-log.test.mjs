@@ -259,12 +259,9 @@ test('the internal error matches the catalogue', () => {
 
 test('the release bundle ships every module entry.mjs imports', () => {
 	const entry = readFileSync(new URL('../workers/kofra-api/entry.mjs', import.meta.url), 'utf8');
-	const release = readFileSync(
-		new URL('../.github/workflows/release.yml', import.meta.url),
-		'utf8'
-	);
+	const release = readFileSync(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8');
 	const shipped = release.match(/cp -a workers\/kofra-api\/\{([^}]+)\} release-bundle\/api\//);
-	assert.ok(shipped, 'release.yml copies the API bundle');
+	assert.ok(shipped, 'deploy.yml copies the API bundle');
 	const files = shipped[1].split(',');
 	for (const [, path] of entry.matchAll(/from '\.\/([^/']+)/g))
 		assert.ok(files.includes(path), `${path} is shipped`);

@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { parse } from 'yaml';
 
 const workflow = parse(
-	readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8')
+	readFileSync(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8')
 );
 const source = workflow.jobs.prepare.steps.find((step) => step.id === 'source').run;
 const download = workflow.jobs.deploy.steps.find((step) => step.env?.ARTIFACT_DIGEST).run;
@@ -62,7 +62,7 @@ echo '${consoleCommit}'
 		event: 'workflow_dispatch',
 		head_branch: 'main',
 		head_sha: staged,
-		path: '.github/workflows/release.yml',
+		path: '.github/workflows/deploy.yml',
 		repository: { id: 56 },
 		head_repository: { id: 56 },
 		conclusion: 'success',
