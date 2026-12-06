@@ -342,7 +342,11 @@ fn every_401_says_which_header_to_send_or_where_to_get_a_token() {
         }
         h.send(r)
     };
-    let shape = "kofra_tok_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    // A well-formed token whose last (checksum) character is changed.
+    let mut sum_off = good.clone();
+    let last = if sum_off.ends_with('a') { 'b' } else { 'a' };
+    sum_off.pop();
+    sum_off.push(last);
     // Whether the answer says "a token was sent but cannot be used".
     const PLAIN: &str = r#"Bearer realm="kofra""#;
     const INVALID: &str = r#"Bearer realm="kofra", error="invalid_token""#;
@@ -406,7 +410,7 @@ fn every_401_says_which_header_to_send_or_where_to_get_a_token() {
         ),
         (
             "a bad checksum",
-            h.call("GET", "/v1/buckets", shape, None),
+            h.call("GET", "/v1/buckets", &sum_off, None),
             "Tokens start with `kofra_tok_`",
             INVALID,
         ),
