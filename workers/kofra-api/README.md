@@ -81,7 +81,7 @@ binding.
 
 ```sh
 pnpm install                      # at the repository root: wrangler
-cargo install --locked worker-build@0.8.7 wasm-bindgen-cli@0.2.130   # the version in Cargo.lock
+cargo install --locked worker-build@0.9.0 wasm-bindgen-cli@0.2.130   # the version in Cargo.lock
 cd workers/kofra-api
 ./build.sh                        # build/, with pinned tools only (see the script)
 node --test e2e/run.mjs           # local runtime, fresh local D1, a stand-in console

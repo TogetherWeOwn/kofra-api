@@ -23,8 +23,8 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 sha1 = "0.10"
 sha2 = "0.10"
-# worker-build 0.8.7 (the [build] command in wrangler.toml) matches this.
-worker = { version = "=0.8.7", features = ["d1"] }
+# worker-build 0.9.0 (installed as the README says, never downloaded) matches this.
+worker = { version = "=0.9.0", features = ["d1"] }
 
 [dev-dependencies]
 pollster = "1.0"

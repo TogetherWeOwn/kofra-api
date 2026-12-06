@@ -302,7 +302,7 @@ jobs:
       # only; build.sh refuses a wasm-bindgen that does not match Cargo.lock
       # and runs no download step of worker-build (workers/kofra-api/build.sh).
       - if: env.RUN_WORKER_E2E == 'true'
-        run: cargo install --locked worker-build@0.8.7 wasm-bindgen-cli@0.2.130
+        run: cargo install --locked worker-build@0.9.0 wasm-bindgen-cli@0.2.130
       - name: Build the Worker
         if: env.RUN_WORKER_E2E == 'true'
         working-directory: workers/kofra-api
