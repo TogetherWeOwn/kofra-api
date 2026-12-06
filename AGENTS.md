@@ -23,7 +23,7 @@ Every request costs us money and the customer time. Keep the Worker small and it
 
 We can't fix what we don't measure. Every error answer carries a request ID the team can look up, and new paths log enough for an agent to find the cause without reproducing it.
 
-## A note from TODO(owner): owner first name
+## A note from Ricky
 
 I like ambitious ideas, simple systems, and software that feels obvious. Do not preserve complexity just because it already exists. Do not introduce machinery because it looks architecturally impressive. Understand the real constraint, then fight for the smallest model that makes the correct behavior unsurprising.
 
