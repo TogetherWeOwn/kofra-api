@@ -33,7 +33,8 @@ use crate::{
     recovery, totp,
 };
 
-const MINUTE: u64 = 60_000;
+const SECOND: u64 = 1_000;
+const MINUTE: u64 = 60 * SECOND;
 const HOUR: u64 = 60 * MINUTE;
 const DAY: u64 = 24 * HOUR;
 /// The longest sign-up challenge token passed on (Turnstile's are shorter).
@@ -55,8 +56,9 @@ pub const VERIFY_TTL_MS: u64 = DAY;
 pub const RESET_TTL_MS: u64 = 30 * MINUTE;
 /// Life of a new-address confirmation link.
 pub const EMAIL_CHANGE_TTL_MS: u64 = DAY;
-/// Provisioning of one workspace is tried at most this often.
-pub const PROVISION_RETRY_MS: u64 = MINUTE;
+/// Provisioning of one workspace is tried at most this often: the wait before
+/// the first retry, and the floor of every later one.
+pub const PROVISION_RETRY_MS: u64 = 10 * SECOND;
 /// The longest wait of the retry job between two attempts for one workspace.
 pub const PROVISION_RETRY_MAX_MS: u64 = HOUR;
 
