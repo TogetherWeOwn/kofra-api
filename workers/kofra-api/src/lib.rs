@@ -407,8 +407,32 @@ async fn read_body(req: &mut Request) -> Result<Option<Vec<u8>>> {
     Ok(Some(body))
 }
 
-async fn plain(mut req: Request, method: String, url: &worker::Url) -> Result<Option<Plain>> {
-    let headers = req.headers().entries().collect();
+/// The request's headers for a service. With `wanted`, only those names (one
+/// lookup each): reading every header across the JS boundary costs time per
+/// header, and the edge adds many that no service reads.
+fn plain_headers(
+    headers: &worker::Headers,
+    wanted: Option<&[&str]>,
+) -> Result<Vec<(String, String)>> {
+    let Some(names) = wanted else {
+        return Ok(headers.entries().collect());
+    };
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        if let Some(value) = headers.get(name)? {
+            out.push(((*name).to_owned(), value));
+        }
+    }
+    Ok(out)
+}
+
+async fn plain(
+    mut req: Request,
+    method: String,
+    url: &worker::Url,
+    wanted: Option<&[&str]>,
+) -> Result<Option<Plain>> {
+    let headers = plain_headers(req.headers(), wanted)?;
     let Some(body) = read_body(&mut req).await? else {
         return Ok(None);
     };
@@ -557,7 +581,9 @@ async fn answer(
             .and_then(|v| v.trim().parse().ok()),
         Ingress::Console => None,
     };
-    let Some(p) = plain(req, method, &url).await? else {
+    // The API reads four request headers; the other services read their own.
+    let wanted = (target == Target::Api).then_some(&kofra_api_core::http::READ_HEADERS[..]);
+    let Some(p) = plain(req, method, &url, wanted).await? else {
         return problem("payload_too_large", None);
     };
     match target {
