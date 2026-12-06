@@ -75,7 +75,8 @@ const COMMENT_EXT = new Set([
 ]);
 const COMMENT = /(?:^|\s)(?:\/\/+|#|\/\*+|\*)\s?(.*)$/;
 const EMAIL = /[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g;
-const EMAIL_OK = /(^legal@two\.gg$)|@(example\.(com|org|net)|kofra\.(app|io)|fixtures\.kofra\.invalid)$/i;
+const EMAIL_OK =
+	/(^legal@two\.gg$)|@(example\.(com|org|net)|kofra\.(app|io)|fixtures\.kofra\.invalid)$/i;
 // Home directories: /home/<name>, /Users/<name>, the root home, ~/<path>, and
 // Windows user folders, with single or doubled (escaped) separators. The root
 // home may end a sentence (a period not followed by a filename character).
@@ -239,7 +240,10 @@ export function scanText(path, text) {
 function listFiles(args, root) {
 	if (args.length === 0) {
 		// The contributor trust lists (.github/*.td) hold GitHub handles by design.
-		return execFileSync('git', ['ls-files', '-z', '--', ':!:.github/*.td'], { cwd: root, encoding: 'utf8' })
+		return execFileSync('git', ['ls-files', '-z', '--', ':!:.github/*.td'], {
+			cwd: root,
+			encoding: 'utf8'
+		})
 			.split('\0')
 			.filter(Boolean);
 	}
