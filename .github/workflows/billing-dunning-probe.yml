@@ -19,8 +19,9 @@ on:
 permissions:
   contents: read
 
+# Shares the release group, so a staging release never runs while a probe holds billing on.
 concurrency:
-  group: billing-staging-journey
+  group: console-api-release
   cancel-in-progress: false
 
 jobs:

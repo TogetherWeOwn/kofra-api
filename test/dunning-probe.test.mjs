@@ -729,3 +729,29 @@ test('cleanup erases a recovered run and an empty current run', async () => {
 		lines.every((line) => !line.includes(ids.workspace) && !/\b(?:cus|sub|clock)_/.test(line))
 	);
 });
+
+test('cleanup at a later attempt erases what an earlier attempt left', async () => {
+	const fake = world({ start: Date.UTC(2026, 11, 5, 22, 5) });
+	const failing = async (input, init) => {
+		if (String(input).includes('/invoices/')) throw new Error('interrupted');
+		return fake.fetch(input, init);
+	};
+	await assert.rejects(
+		runDunningProbe(environment({ GITHUB_RUN_ID: '779', GITHUB_RUN_ATTEMPT: '1' }), {
+			fetch: failing,
+			now: fake.now,
+			sleep: fake.sleep,
+			log: () => {}
+		})
+	);
+	const ids = probeIds('779:1');
+	assert.ok(remaining(fake.db, ids) > 0);
+	// "Re-run failed jobs" starts the cleanup as attempt 2 with no recover input.
+	const summary = await cleanupDunningProbe(
+		environment({ GITHUB_RUN_ID: '779', GITHUB_RUN_ATTEMPT: '2' }),
+		{ fetch: fake.fetch, sleep: fake.sleep, log: () => {} }
+	);
+	assert.deepEqual(summary, { ok: true, runs: 2, stripe_clocks: 1, rows_left: 0 });
+	assert.equal(remaining(fake.db, ids), 0);
+	assert.equal(fake.clocks.size, 0);
+});

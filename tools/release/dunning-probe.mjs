@@ -597,6 +597,10 @@ export async function runDunningProbe(env, deps = {}) {
 	let state = await account();
 	let notices = await jobs();
 	assert(
+		state.status !== 'canceled',
+		'The retry window canceled the subscription; the account must stay past due or unpaid'
+	);
+	assert(
 		['past_due', 'unpaid'].includes(state.status) && state.payment_failed_at === firstFailure,
 		'Episode 1 did not record the earliest failure on the account'
 	);
@@ -816,12 +820,22 @@ export async function cleanupDunningProbe(env, deps = {}) {
 	const settings = baseSettings(env);
 	const stripe = stripeClient(settings.stripeKey, fetch, sleep);
 	const d1 = d1Client(settings.cloudflare, fetch);
-	const runs = [...new Set([settings.run, settings.recover].filter(Boolean))];
+	// This attempt and the requested run first, then every earlier attempt of this run: a re-run of
+	// failed jobs has a new attempt number and must still erase what an earlier attempt left.
+	const [runId, attempt] = settings.run.split(':');
+	const earlier = [];
+	for (let a = Number(attempt) - 1; a >= 1; a--) earlier.push(`${runId}:${a}`);
+	const runs = [...new Set([settings.run, settings.recover, ...earlier].filter(Boolean))];
 	let failures = 0;
 	const totals = { stripe_clocks: 0, rows_left: 0 };
 	for (const run of runs) {
 		const ids = probeIds(run);
-		const label = run === settings.run ? 'this run' : 'recovered run';
+		const label =
+			run === settings.run
+				? 'this run'
+				: run === settings.recover
+					? 'recovered run'
+					: 'earlier attempt';
 		let linked;
 		try {
 			linked = (

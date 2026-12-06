@@ -31,7 +31,7 @@ const wrangler = resolve(here, '../../node_modules/.bin/wrangler');
 export function newTokens(random = randomBytes) {
 	const standard = random(32).toString('hex');
 	const confirmed = random(32).toString('hex');
-	if (standard === confirmed) throw new Error('The fixture tokens must differ');
+	if (standard === confirmed) throw new FixtureError('The fixture tokens must differ');
 	return { standard, confirmed };
 }
 
@@ -91,9 +91,14 @@ export function deleteSteps() {
 	];
 }
 
-function cloudflareEnv(env) {
-	for (const name of ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID'])
-		if (!env[name]) throw new Error(`Set ${name}`);
+/** The script's own failures. Only these messages are printed; anything else gets a fixed one. */
+export class FixtureError extends Error {}
+
+export function cloudflareEnv(env) {
+	if (!/^[\x21-\x7e]{10,}$/.test(env.CLOUDFLARE_API_TOKEN ?? ''))
+		throw new FixtureError('Set a valid CLOUDFLARE_API_TOKEN');
+	if (!/^[a-f0-9]{32}$/.test(env.CLOUDFLARE_ACCOUNT_ID ?? ''))
+		throw new FixtureError('Set a valid CLOUDFLARE_ACCOUNT_ID');
 	return {
 		PATH: env.PATH,
 		HOME: env.HOME,
@@ -117,6 +122,25 @@ function spawn(step, env) {
 	return result.status === 0;
 }
 
+/** The names (never the values) of the staging environment's secrets. */
+export function stagingSecretNames(env) {
+	const result = spawnSync(
+		'gh',
+		['secret', 'list', '--env', 'staging', '-R', REPO, '--json', 'name'],
+		{
+			env,
+			encoding: 'utf8',
+			timeout: 60_000
+		}
+	);
+	if (result.status !== 0) throw new FixtureError('Could not list the staging secrets');
+	try {
+		return JSON.parse(result.stdout).map((entry) => String(entry.name));
+	} catch {
+		throw new FixtureError('Could not read the staging secret list');
+	}
+}
+
 /** Reads the fixture Worker from the Cloudflare API: true while it exists. */
 export async function workerExists(env, fetch = globalThis.fetch) {
 	const response = await fetch(
@@ -128,13 +152,18 @@ export async function workerExists(env, fetch = globalThis.fetch) {
 	);
 	if (response.status === 404) return false;
 	if (response.ok) return true;
-	throw new Error(`The fixture read-back failed (HTTP ${response.status})`);
+	throw new FixtureError(`The fixture read-back failed (HTTP ${response.status})`);
 }
 
 export async function main(
 	mode,
 	env,
-	{ run = spawn, fetch = globalThis.fetch, log = console.log } = {}
+	{
+		run = spawn,
+		fetch = globalThis.fetch,
+		log = console.log,
+		secretNames = stagingSecretNames
+	} = {}
 ) {
 	const steps =
 		mode === '--deploy'
@@ -144,8 +173,18 @@ export async function main(
 				: mode === '--delete'
 					? deleteSteps()
 					: null;
-	if (!steps) throw new Error('Usage: dunning-storage.mjs --deploy | --unset | --delete');
-	if (steps.some((step) => step.cloudflare)) cloudflareEnv(env);
+	if (!steps) throw new FixtureError('Usage: dunning-storage.mjs --deploy | --unset | --delete');
+	if (steps.some((step) => step.cloudflare) || mode === '--unset') cloudflareEnv(env);
+	if (mode === '--deploy') {
+		// GitHub never shows a secret again, so a real storage binding could not be restored.
+		const present = secretNames(env).filter((name) => SETTINGS.includes(name));
+		if (present.length)
+			throw new FixtureError(
+				`Staging already has storage settings (${present.join(', ')}); the fixture will not replace them`
+			);
+	}
+	if (mode === '--unset' && !(await workerExists(env, fetch)))
+		throw new FixtureError('The fixture Worker is absent: these settings are not its to remove');
 	let failed = 0;
 	for (const step of steps) {
 		const ok = run(step, env);
@@ -157,18 +196,19 @@ export async function main(
 		}
 	}
 	if (mode === '--delete') {
+		cloudflareEnv(env);
 		const exists = await workerExists(env, fetch);
 		log(`Read back the fixture Worker: ${exists ? 'still present' : 'absent (HTTP 404)'}`);
 		if (exists) failed++;
 	}
-	if (failed) throw new Error(`${failed} fixture step(s) failed`);
+	if (failed) throw new FixtureError(`${failed} fixture step(s) failed`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	try {
 		await main(process.argv[2], process.env);
 	} catch (error) {
-		console.error(error.message);
+		console.error(error instanceof FixtureError ? error.message : 'The fixture script failed');
 		process.exitCode = 1;
 	}
 }

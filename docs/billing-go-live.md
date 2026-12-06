@@ -161,11 +161,19 @@ gh run list -R TogetherWeOwn/kofra-api --workflow release.yml --limit 5
 gh run list -R TogetherWeOwn/kofra-api --workflow billing-dunning-probe.yml --limit 5
 ```
 
-1. Deploy the temporary storage fixture with `CLOUDFLARE_API_TOKEN` and
+1. Note the staging variables you will change, so step 5 can put them back, and check that
+   staging has no storage secrets of its own (the script refuses to replace them):
+
+   ```sh
+   gh variable list --env staging -R TogetherWeOwn/kofra-api
+   gh secret list --env staging -R TogetherWeOwn/kofra-api
+   ```
+
+   Deploy the temporary storage fixture with `CLOUDFLARE_API_TOKEN` and
    `CLOUDFLARE_ACCOUNT_ID` in the operator process. It is a `workers.dev` test site with
    no routes. The script generates new service tokens and sets the four staging storage
    secrets through stdin: `STORAGE_SERVICE`, `STORAGE_ENTRYPOINT`, `STORAGE_MGMT_TOKEN` and
-   `STORAGE_MGMT_TOKEN_CONFIRMED`.
+   `STORAGE_MGMT_TOKEN_CONFIRMED`. It stops if any of them already exists.
 
    ```sh
    node workers/kofra-api/test-site/dunning-storage/dunning-storage.mjs --deploy
@@ -188,7 +196,9 @@ gh run list -R TogetherWeOwn/kofra-api --workflow billing-dunning-probe.yml --li
 4. Dispatch the probe: `gh workflow run billing-dunning-probe.yml -R TogetherWeOwn/kofra-api
 --ref main -f target=staging`. Run it twice. Copy the step summary rows into the evidence
    table below.
-5. Restore staging to billing off, then delete the fixture once no release binds it:
+5. Restore staging to billing off with the values noted in step 1, then delete the fixture
+   once no release binds it. The sketch below assumes `BACKUP_PURGE_DAYS` was unset and
+   `COST_TELEMETRY_ENABLED` was `true`; use the noted values instead if they differed:
 
    ```sh
    printf false | gh variable set BILLING_ENABLED --env staging -R TogetherWeOwn/kofra-api
@@ -200,8 +210,10 @@ gh run list -R TogetherWeOwn/kofra-api --workflow billing-dunning-probe.yml --li
    ```
 
    The restored release must report HTTP 404 for an unsigned webhook. The delete step must
-   read back the fixture as absent. The hourly test site sweep removes a forgotten fixture
-   after 24 idle hours.
+   read back the fixture as absent. `--unset` runs only while the fixture Worker exists. The
+   hourly test site sweep removes a forgotten fixture Worker after 24 idle hours, but it does
+   not remove the staging settings that name it. Run the restore steps in any case, or the
+   next staging release fails on the missing Worker.
 
 The probe uses `STRIPE_SECRET_KEY` unless the staging environment also holds
 `STRIPE_PROBE_KEY`. A restricted runtime key usually lacks the probe's access. In that
