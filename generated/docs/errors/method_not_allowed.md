@@ -24,7 +24,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "title": "Method not allowed",
   "status": 405,
   "code": "method_not_allowed",
-  "detail": "PUT is not allowed on /v1/buckets.",
+  "detail": "PUT is not allowed on this path. Use GET or POST.",
   "hint": "Use one of the methods in the `Allow` header.",
   "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/method_not_allowed.md",
   "request_id": "req_01jd3examplerequestid0000",

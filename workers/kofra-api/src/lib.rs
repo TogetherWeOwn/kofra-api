@@ -465,11 +465,16 @@ fn set_body_bytes(response: &mut Response) {
 /// An answer the shell gives itself, with a request ID of its own, as the
 /// API gives every answer.
 fn problem(code: &'static str, retry_after: Option<u32>) -> Result<Response> {
-    use kofra_api_core::ports::Env as _;
     let mut p = Problem::new(code);
     if let Some(s) = retry_after {
         p = p.retry_after(s);
     }
+    refuse(p)
+}
+
+/// [`problem`] for a refusal built by the caller.
+fn refuse(p: Problem) -> Result<Response> {
+    use kofra_api_core::ports::Env as _;
     let mut random = [0_u8; 10];
     WorkerEnv.fill_random(&mut random);
     let id = kofra_api_core::ids::make("req", WorkerEnv.now_ms(), random);
@@ -552,7 +557,13 @@ async fn answer(
         || (target == Target::Operator
             && path == journey_teardown::PATH
             && !billing::enabled(&env));
-    if target == Target::NotFound || billing_closed || plans_closed {
+    if target == Target::NotFound {
+        // A path outside `/v1` that would reach an API operation with `/v1`
+        // in front says so. The Worker's other routes, closed or not, are not
+        // mentioned: they answer like any unknown path.
+        return refuse(kofra_api_core::router::not_found(&method, path));
+    }
+    if billing_closed || plans_closed {
         return problem("not_found", None);
     }
     if target == Target::Operator

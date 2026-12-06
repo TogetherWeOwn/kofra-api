@@ -116,6 +116,9 @@ function paramPointer(spec, p, fallback) {
 	return fallback;
 }
 
+// "GET", "GET or POST", "GET, POST or PUT".
+const joinOr = (list) =>
+	list.length < 2 ? list.join('') : `${list.slice(0, -1).join(', ')} or ${list.at(-1)}`;
 const esc = (s) => s.replace(/~/g, '~0').replace(/\//g, '~1');
 
 /**
@@ -257,7 +260,9 @@ export function createMock({ spec = loadSpec(), errors = loadErrors() } = {}) {
 		const entry = route.ops[req.method];
 		if (!entry)
 			return {
-				...fail('method_not_allowed', { detail: `${req.method} is not allowed on ${route.path}.` }),
+				...fail('method_not_allowed', {
+					detail: `${req.method} is not allowed on this path. Use ${joinOr(Object.keys(route.ops))}.`
+				}),
 				allow: Object.keys(route.ops).join(', ')
 			};
 		const { op } = entry;

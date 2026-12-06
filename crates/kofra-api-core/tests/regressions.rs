@@ -838,3 +838,49 @@ fn presigning_an_upload_says_only_downloads_are_offered_and_where_uploads_go() {
         );
     }
 }
+
+#[test]
+fn a_wrong_method_or_a_near_miss_path_says_what_to_use_instead() {
+    // Production's most common public refusals are an unknown path (404) and
+    // a path used with the wrong method (405). Both said only that the
+    // endpoint or method was wrong; the 405 left the allowed methods to the
+    // `Allow` header, which many HTTP clients do not show.
+    let h = setup();
+    let owner = h.owner();
+    for (method, path, status, allow, detail) in [
+        (
+            "GET",
+            "/v1/objects/presign",
+            405,
+            Some("POST"),
+            "GET is not allowed on this path. Use POST.",
+        ),
+        (
+            "PUT",
+            "/v1/buckets",
+            405,
+            Some("GET, POST"),
+            "PUT is not allowed on this path. Use GET or POST.",
+        ),
+        (
+            "GET",
+            "/v1/buckets/",
+            404,
+            None,
+            "No such endpoint. Remove the trailing slash.",
+        ),
+        (
+            "POST",
+            "/objects/presign",
+            404,
+            None,
+            "No such endpoint. Paths in this API start with `/v1`.",
+        ),
+        ("GET", "/v1/bucket", 404, None, "No such endpoint."),
+    ] {
+        let r = h.send(h.req(method, path, Some(&owner)));
+        assert_eq!(r.status, status, "{method} {path}");
+        assert_eq!(r.header("Allow"), allow, "{method} {path}");
+        assert_eq!(r.json_body()["detail"], detail, "{method} {path}");
+    }
+}

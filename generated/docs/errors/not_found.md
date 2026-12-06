@@ -24,7 +24,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "title": "No such endpoint",
   "status": 404,
   "code": "not_found",
-  "detail": "There is no operation at this path.",
+  "detail": "No such endpoint. Remove the trailing slash.",
   "hint": "Check the path against the [API reference](https://kofra.app/docs/api).",
   "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/not_found.md",
   "request_id": "req_01jd3examplerequestid0000",

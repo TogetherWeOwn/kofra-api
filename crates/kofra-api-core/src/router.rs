@@ -109,11 +109,72 @@ pub fn route(method: &str, path: &str) -> Result<Matched, Problem> {
         return Ok(Matched { op, params });
     }
     if allowed.is_empty() {
-        return Err(Problem::new("not_found"));
+        return Err(not_found(method, path));
     }
     Err(Problem::new("method_not_allowed")
-        .detail(format!("{method} is not allowed on this path."))
+        .detail(format!(
+            "{method} is not allowed on this path. Use {}.",
+            join_or(&allowed)
+        ))
         .header("Allow", allowed.join(", ")))
+}
+
+/// "GET", "GET or POST", "GET, POST or PUT".
+fn join_or(list: &[&str]) -> String {
+    match list {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [head @ .., last] => format!("{} or {last}", head.join(", ")),
+    }
+}
+
+/// The methods the contract gives `path`.
+fn methods(path: &str) -> Vec<&'static str> {
+    OPERATIONS
+        .iter()
+        .filter(|op| match_template(op.path, path).is_some())
+        .map(|op| op.method)
+        .collect()
+}
+
+/// The slip, and the methods of the operation the corrected path reaches.
+fn near_miss(path: &str) -> Option<(&'static str, Vec<&'static str>)> {
+    if let Some(trimmed) = path.strip_suffix('/') {
+        let takes = methods(trimmed);
+        if !takes.is_empty() {
+            return Some(("Remove the trailing slash.", takes));
+        }
+    }
+    if !path.starts_with("/v1") {
+        let takes = methods(&format!("/v1{path}"));
+        if !takes.is_empty() {
+            return Some(("Paths in this API start with `/v1`.", takes));
+        }
+    }
+    None
+}
+
+/// The refusal for a path that names no operation. Two slips are common
+/// enough to name: a trailing slash and a missing `/v1`. Each is named only
+/// when the corrected path is an operation of the contract, with the methods
+/// to use when `method` is not one of them. The answer never repeats the
+/// request's path.
+///
+/// The Worker answers paths outside `/v1` without calling [`route`], so it
+/// uses this for the paths it leaves unrouted.
+pub fn not_found(method: &str, path: &str) -> Problem {
+    let problem = Problem::new("not_found");
+    let Some((advice, takes)) = near_miss(path) else {
+        return problem;
+    };
+    if takes.contains(&method) {
+        problem.detail(format!("No such endpoint. {advice}"))
+    } else {
+        problem.detail(format!(
+            "No such endpoint. {advice} That path takes {}.",
+            join_or(&takes)
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -139,6 +200,10 @@ mod tests {
         );
         let p = route("PUT", "/v1/buckets").expect_err("405");
         assert_eq!(p.code, "method_not_allowed");
+        assert_eq!(
+            p.detail.as_deref(),
+            Some("PUT is not allowed on this path. Use GET or POST.")
+        );
         assert_eq!(
             p.headers,
             vec![("Allow".to_owned(), "GET, POST".to_owned())]
@@ -171,6 +236,57 @@ mod tests {
                 route("GET", path).expect_err("unmatched path").code,
                 "not_found"
             );
+        }
+    }
+
+    #[test]
+    fn a_missing_method_names_the_methods_the_path_takes() {
+        let detail = |method: &str, path: &str| route(method, path).expect_err("405").detail;
+        assert_eq!(
+            detail("GET", "/v1/objects/presign").as_deref(),
+            Some("GET is not allowed on this path. Use POST.")
+        );
+        assert_eq!(
+            detail("PATCH", "/v1/buckets/backups").as_deref(),
+            Some("PATCH is not allowed on this path. Use GET or DELETE.")
+        );
+    }
+
+    #[test]
+    fn a_missing_path_names_a_trailing_slash_or_a_missing_version_only_when_that_fixes_it() {
+        let detail = |path: &str| route("GET", path).expect_err("404").detail;
+        let other = |method: &str, path: &str| route(method, path).expect_err("404").detail;
+        let slash = Some("No such endpoint. Remove the trailing slash.".to_owned());
+        let version = Some("No such endpoint. Paths in this API start with `/v1`.".to_owned());
+        assert_eq!(detail("/v1/buckets/"), slash);
+        assert_eq!(detail("/v1/buckets/backups/objects/"), slash);
+        assert_eq!(detail("/buckets"), version);
+        assert_eq!(detail("/buckets/backups/objects"), version);
+        // A method the corrected path does not take is named too.
+        assert_eq!(
+            detail("/v1/objects/presign/").as_deref(),
+            Some("No such endpoint. Remove the trailing slash. That path takes POST.")
+        );
+        assert_eq!(
+            other("POST", "/objects/presign").as_deref(),
+            Some("No such endpoint. Paths in this API start with `/v1`.")
+        );
+        assert_eq!(
+            other("GET", "/objects/presign").as_deref(),
+            Some("No such endpoint. Paths in this API start with `/v1`. That path takes POST.")
+        );
+        // Nothing to suggest: neither slip would reach an operation.
+        for path in [
+            "/",
+            "/v1",
+            "/v1/",
+            "/v2/buckets",
+            "/v1/bucket",
+            "/bucket",
+            "//",
+            "/v1/buckets//objects",
+        ] {
+            assert_eq!(detail(path), None, "{path}");
         }
     }
 }
