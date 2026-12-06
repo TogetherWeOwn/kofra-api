@@ -19,9 +19,10 @@ on:
 permissions:
   contents: read
 
-# Shares the release group, so a staging release never runs while a probe holds billing on.
+# One probe at a time. It does not share the release group: a probe can run for two hours and
+# must never delay or cancel a release. The probe refuses to start while a release is running.
 concurrency:
-  group: console-api-release
+  group: billing-dunning-probe
   cancel-in-progress: false
 
 jobs:
@@ -32,6 +33,9 @@ jobs:
     # Up to 32 minutes waiting for a full hour, the episodes, the next hourly notice run and
     # 11 minutes reading its result.
     timeout-minutes: 105
+    permissions:
+      contents: read
+      actions: read # Read whether a release is running.
     environment:
       name: staging
       deployment: false
@@ -47,6 +51,15 @@ jobs:
         env:
           TARGET: ${{ inputs.target }}
         run: test "$TARGET" = staging
+      - name: Refuse to start while a release is running
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          for state in in_progress queued waiting; do
+            count=$(gh api "repos/$REPO/actions/workflows/release.yml/runs?status=$state&per_page=1" --jq .total_count)
+            test "$count" = 0 || { echo "A release is $state: retry after it finishes."; exit 1; }
+          done
       - name: Run two dunning episodes and wait for the hourly notice run
         env:
           KOFRA_ENV: ${{ inputs.target }}

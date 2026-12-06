@@ -146,7 +146,8 @@ The run starts right after an hourly notice run if fewer than 30 minutes remain,
 episodes finish before the next run. The cleanup job runs even after a failure. It cancels
 the subscription, then deletes the customer and test clock. It deletes the seeded rows and
 the rows staging derived from them, and reads back zero for each. To erase an interrupted
-run, dispatch the workflow with `recover` set to that `run-id:attempt`. Staging keeps its
+run, dispatch the workflow with `recover` set to that `run-id:attempt`; every earlier attempt of the
+dispatched run is erased too, but a recovered run erases only the attempt named. Staging keeps its
 processed-event records, which are not tied to a workspace. The log and step summary carry
 counts, step names and UTC times only.
 
@@ -194,8 +195,11 @@ gh run list -R TogetherWeOwn/kofra-api --workflow billing-dunning-probe.yml --li
 -f target=staging`. The webhook boundary check must report the enforced Stripe webhook
    gate. An unsigned POST returns HTTP 400.
 4. Dispatch the probe: `gh workflow run billing-dunning-probe.yml -R TogetherWeOwn/kofra-api
---ref main -f target=staging`. Run it twice. Copy the step summary rows into the evidence
-   table below.
+--ref main -f target=staging`. Run it twice, one after the other: GitHub keeps one pending
+   run per workflow and cancels an older pending one. The probe refuses to start while a
+   release is running or queued, and it holds no release lock, so a release can start while
+   it runs. Do not release staging during the window unless rolling back. Copy the step
+   summary rows into the evidence table below.
 5. Restore staging to billing off with the values noted in step 1, then delete the fixture
    once no release binds it. The sketch below assumes `BACKUP_PURGE_DAYS` was unset and
    `COST_TELEMETRY_ENABLED` was `true`; use the noted values instead if they differed:
@@ -206,14 +210,26 @@ gh run list -R TogetherWeOwn/kofra-api --workflow billing-dunning-probe.yml --li
    printf true | gh variable set COST_TELEMETRY_ENABLED --env staging -R TogetherWeOwn/kofra-api
    node workers/kofra-api/test-site/dunning-storage/dunning-storage.mjs --unset
    gh workflow run release.yml -R TogetherWeOwn/kofra-api --ref main -f target=staging
+   ```
+
+   Wait for the restoring release to succeed (`gh run list -R TogetherWeOwn/kofra-api
+--workflow release.yml --limit 1`, then `gh run watch <run-id> --exit-status -R
+TogetherWeOwn/kofra-api`). Only then delete the fixture, because until then the live
+   staging API still binds it:
+
+   ```sh
    node workers/kofra-api/test-site/dunning-storage/dunning-storage.mjs --delete
    ```
 
    The restored release must report HTTP 404 for an unsigned webhook. The delete step must
    read back the fixture as absent. `--unset` runs only while the fixture Worker exists. The
    hourly test site sweep removes a forgotten fixture Worker after 24 idle hours, but it does
-   not remove the staging settings that name it. Run the restore steps in any case, or the
-   next staging release fails on the missing Worker.
+   not remove the staging settings that name it. If the sweep got there first, `--unset`
+   refuses. Check the four secrets were the fixture's, then delete them by hand
+   (`gh secret delete <name> --env staging -R TogetherWeOwn/kofra-api` for each of
+   `STORAGE_SERVICE`, `STORAGE_ENTRYPOINT`, `STORAGE_MGMT_TOKEN` and
+   `STORAGE_MGMT_TOKEN_CONFIRMED`), restore the variables and release staging, or the next
+   staging release fails on the missing Worker.
 
 The probe uses `STRIPE_SECRET_KEY` unless the staging environment also holds
 `STRIPE_PROBE_KEY`. A restricted runtime key usually lacks the probe's access. In that
