@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 const T0: u64 = 1_763_546_400_000;
 const PW: &str = "correct horse battery staple";
 const MINUTE: u64 = 60_000;
+const DAY_MS: u64 = 24 * 60 * MINUTE;
 
 struct Harness {
     acc: Accounts<TestPorts>,
@@ -779,7 +780,7 @@ fn workspace_creation_provisions_the_tenant_idempotently() {
 }
 
 #[test]
-fn a_failed_provisioning_is_retried_on_resolve_after_a_minute() {
+fn a_failed_provisioning_is_retried_on_resolve_after_ten_seconds() {
     let h = Harness::new(SignupMode::Invite);
     let s = h.signed_up("ada");
     h.ports().tenancy.fail_next.set(1);
@@ -788,9 +789,12 @@ fn a_failed_provisioning_is_retried_on_resolve_after_a_minute() {
     let r = h.call("POST", "session/resolve", Some(&s), None);
     assert_eq!(
         r.body["workspaces"][0]["state"], "setting_up",
-        "not before a minute"
+        "not before ten seconds"
     );
-    h.advance(MINUTE + 1);
+    h.advance(10_000 - 1);
+    let r = h.call("POST", "session/resolve", Some(&s), None);
+    assert_eq!(r.body["workspaces"][0]["state"], "setting_up");
+    h.advance(1);
     let r = h.call("POST", "session/resolve", Some(&s), None);
     assert_eq!(r.body["workspaces"][0]["state"], "active");
     assert_eq!(
@@ -841,6 +845,116 @@ fn scheduled_provisioning_counts_workspace_outcomes() {
         }
     );
     assert_eq!(retry(), ProvisioningRetries::default());
+}
+
+/// 10 workspaces that fail every attempt, then 1 new workspace whose first
+/// attempt fails: the new one is retried on the next cron tick after the
+/// first-retry wait, and the stuck ones neither hold it back nor are retried
+/// again until their own backoff has run.
+#[test]
+fn a_new_failed_workspace_is_retried_next_tick_behind_ten_stuck_ones() {
+    const FIRST_RETRY_MS: u64 = 10_000;
+    let h = Harness::new(SignupMode::Open);
+    let tenancy = &h.ports().tenancy;
+    tenancy.fail_next.set(u32::MAX);
+    for i in 0..10 {
+        let s = h.signed_up(&format!("stuck{i}"));
+        let w = h.call("POST", "workspaces", Some(&s), Some(json!({"name": "W"})));
+        assert_eq!(w.body["state"], "setting_up");
+    }
+    // A day of cron ticks (every minute) that all fail.
+    let retry = || pollster::block_on(h.acc.retry_provisioning(10)).unwrap();
+    for _ in 0..(24 * 60) {
+        h.advance(MINUTE);
+        retry();
+    }
+    h.advance(MINUTE);
+    let stuck_tried = tenancy.fail_next.get();
+    assert_eq!(
+        retry(),
+        ProvisioningRetries::default(),
+        "after a day each stuck one waits an hour"
+    );
+    assert_eq!(tenancy.fail_next.get(), stuck_tried);
+
+    let s = h.signed_up("fresh");
+    tenancy.fail_next.set(1);
+    let w = h.call("POST", "workspaces", Some(&s), Some(json!({"name": "W"})));
+    assert_eq!(w.body["state"], "setting_up");
+    let new_id = h
+        .ports()
+        .store
+        .all_workspaces()
+        .into_iter()
+        .max_by_key(|w| w.created_at)
+        .map(|w| w.id)
+        .expect("new workspace");
+
+    h.advance(FIRST_RETRY_MS - 1);
+    assert_eq!(retry(), ProvisioningRetries::default(), "not before it is due");
+    h.advance(1);
+    assert_eq!(
+        retry(),
+        ProvisioningRetries {
+            active: 1,
+            pending: 0,
+            closed: 0
+        },
+        "first retry within {FIRST_RETRY_MS} ms"
+    );
+    let state = h
+        .ports()
+        .store
+        .all_workspaces()
+        .into_iter()
+        .find(|w| w.id == new_id)
+        .map(|w| w.state);
+    assert_eq!(state, Some(WorkspaceState::Active));
+}
+
+/// 10 failing workspaces are all due at the same tick as 1 new failed one:
+/// 11 are due for 10 slots. The batch is 10 and the new one is in it, so a
+/// backlog of stuck workspaces cannot starve it.
+#[test]
+fn a_new_failed_workspace_gets_a_slot_when_more_than_a_batch_is_due() {
+    let h = Harness::new(SignupMode::Open);
+    let tenancy = &h.ports().tenancy;
+    tenancy.fail_next.set(u32::MAX);
+    for i in 0..10 {
+        let s = h.signed_up(&format!("stuck{i}"));
+        let w = h.call("POST", "workspaces", Some(&s), Some(json!({"name": "W"})));
+        assert_eq!(w.body["state"], "setting_up");
+    }
+    // A day later all of them are due again.
+    h.advance(DAY_MS);
+    let s = h.signed_up("fresh");
+    let w = h.call("POST", "workspaces", Some(&s), Some(json!({"name": "W"})));
+    assert_eq!(w.body["state"], "setting_up");
+    let all = h.ports().store.all_workspaces();
+    let new_id = all
+        .iter()
+        .max_by_key(|w| w.created_at)
+        .map(|w| w.id.clone())
+        .expect("new workspace");
+    // Storage recovers; the next tick falls 10 s after the new one's failure.
+    tenancy.fail_next.set(0);
+    h.advance(10_000);
+    assert_eq!(
+        pollster::block_on(h.acc.retry_provisioning(10)).unwrap(),
+        ProvisioningRetries {
+            active: 10,
+            pending: 0,
+            closed: 0
+        }
+    );
+    let all = h.ports().store.all_workspaces();
+    let new = all.iter().find(|w| w.id == new_id).expect("new workspace");
+    assert_eq!(new.state, WorkspaceState::Active, "the new one got a slot");
+    let waiting = all
+        .iter()
+        .filter(|w| w.state == WorkspaceState::SettingUp)
+        .count();
+    assert_eq!(waiting, 1, "one of the stuck ones waits for the next tick");
 }
 
 #[test]
