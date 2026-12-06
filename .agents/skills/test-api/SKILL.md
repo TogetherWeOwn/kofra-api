@@ -7,4 +7,4 @@ For a contract change, run `pnpm run build` and `pnpm run mock`, then call the c
 
 For a Worker change, build it with `workers/kofra-api/build.sh` and run `node --test e2e/run.mjs` in `workers/kofra-api` (local Workers runtime, fresh local D1).
 
-TODO(owner): how to inspect the result and what to report.
+Check the status code, the body and the error `code` against the contract, and that an error answer carries a request ID. Report the commands you ran, the operation you called and its answer (status and the relevant part of the body), and any step that failed with its last lines.

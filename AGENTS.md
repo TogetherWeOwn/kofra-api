@@ -5,7 +5,23 @@ Kofra API is the Kofra management API: its OpenAPI 3.1 contract (`openapi/`), er
 
 ## What makes Kofra API special?
 
-- TODO(owner): the project's ranked priorities, for example reliability first.
+Customers trust Kofra with their data and build on this API. Here's what we can never compromise on, in order.
+
+### 1. Customer data is safe
+
+A request never loses, corrupts or leaks a customer's data, and never lets one workspace see another's. When safety and anything else disagree, safety wins.
+
+### 2. The contract is the promise
+
+SDKs, the CLI, the console and the MCP server all depend on `/v1`. Changes are additive, error codes are stable, and the contract changes first.
+
+### 3. Cheap to run, fast to answer
+
+Every request costs us money and the customer time. Keep the Worker small and its D1 queries few. A cost or speed improvement that is worth doing is done now, even when today's saving is small.
+
+### 4. Measured
+
+We can't fix what we don't measure. Every error answer carries a request ID the team can look up, and new paths log enough for an agent to find the cause without reproducing it.
 
 ## A note from TODO(owner): owner first name
 
@@ -15,11 +31,11 @@ Channel both "measure twice, cut once" and "yagni". Fight scope creep. Try to ho
 
 The rest of this document is meant to help you navigate the codebase and make changes effectively. Think of these instructions less as "hard rules", more as "good defaults". The developer's preferences should be able to override anything here.
 
-TODO(owner): how the owner wants agents to work in this repo.
+Of note: Most Kofra API changes come from AI agents running in T3 Code on a shared machine that also runs other projects' dev servers and agents. Be careful with processes, ports and data that are not yours. When you find a problem, fix its cause instead of working around it, and write code the next agent can read and change safely.
 
 ## Terminology
 
-- **you** = the agent reading this file. **we / us / maintainers** = TODO(owner): the people building Kofra. **member** = a person in a Kofra workspace. **caller** = whatever sends an API request (SDK, CLI, MCP server, console).
+- **you** = the agent reading this file. **we / us / maintainers** = Ricky and the agents building Kofra. **member** = a person in a Kofra workspace. **caller** = whatever sends an API request (SDK, CLI, MCP server, console).
 - Domain terms (workspace, member, role, scope, API token, problem, contract): [00_glossary.md](docs/internals/00_glossary.md).
 
 ## The ways to hurt yourself
@@ -46,7 +62,7 @@ The most common defect in this repo is a change that works on the path you teste
 
 See [00_development.md](docs/operations/00_development.md) for setup, the mock server, the local Worker and the SDKs. Agent-specific rules:
 
-- **Ports:** the mock server listens on 127.0.0.1:4010. TODO(owner): ports to avoid.
+- **Ports:** the mock server listens on 127.0.0.1:4010. Other projects' dev servers share this machine: check a port is free with `ss -H -ltnp` before you bind it, and never take one another process holds.
 - **Process lifecycle:** Start dev servers, and builds from your own shell so they exit with your session—never detach with `systemd-run`, `nohup`, `setsid`, or `tmux` unless asked. Stop background tasks with your harness's own stop.
 - **Production:** never deploy or call staging or production from a dev session; deploys go through `deploy.yml`.
 - **Extra checkouts:** Put `git worktree add` next to this worktree, not in `/tmp`, and remove it when done.

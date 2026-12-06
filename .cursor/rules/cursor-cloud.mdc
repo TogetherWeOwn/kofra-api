@@ -3,4 +3,4 @@ description: Cloud agent setup
 alwaysApply: true
 ---
 
-Install Rust with rustup (the toolchain comes from `rust-toolchain.toml`), Node 24 and pnpm, then run `make setup`. `pnpm run mock` serves the mock API on 127.0.0.1:4010. TODO(owner): anything else a cloud agent needs.
+Install Rust with rustup (the toolchain comes from `rust-toolchain.toml`), Node 24 and pnpm, then run `make setup`. `pnpm run mock` serves the mock API on 127.0.0.1:4010. Never deploy to or call staging or production from a cloud agent; deploys go through `deploy.yml`.
