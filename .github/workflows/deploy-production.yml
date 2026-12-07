@@ -34,8 +34,6 @@ jobs:
     # A manual run from another branch would deploy that branch to production.
     if: github.repository == 'TogetherWeOwn/kofra-api' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/build-bundle.yml
-    with:
-      ref: ${{ github.sha }}
 
   deploy_production:
     name: Deploy production

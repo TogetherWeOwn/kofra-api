@@ -36,7 +36,7 @@ an interrupted smoke fixture, as `run-id:attempt`).
 
 ## Previews
 
-Label a same-repository pull request `preview` to deploy its head to the `staging` environment with
+Label a same-repository pull request `preview` to deploy it, merged with `main`, to the `staging` environment with
 `deploy-preview.yml`; each push to the PR redeploys. There is one staging slot, so the newest preview
 replaces the last. It runs the staging checks against the deployed result, including the check that the
 staging console redirects to Access. Closing the PR clears the label (`deploy-preview-cleanup.yml`);
