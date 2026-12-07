@@ -7,7 +7,7 @@ The [MIT License](./LICENSE) in this repository applies **only to the source cod
 TWO Gaming LLC owns the following marks and brand assets, whether registered or unregistered:
 
 - The names **Kofra** and **Kofra API**
-- TODO(owner): the Kofra wordmark, logos and other brand assets this policy covers
+- Any logos and wordmarks used for Kofra or the Kofra API
 - Official domains (`kofra.app`) and official package listings
 
 
@@ -31,7 +31,8 @@ The only official Kofra API websites and distributions are:
 
 - Website and API reference: [kofra.app](https://kofra.app) and [kofra.app/docs/api](https://kofra.app/docs/api)
 - Source repository and releases: [github.com/TogetherWeOwn/kofra-api](https://github.com/TogetherWeOwn/kofra-api)
-- TODO(owner): the official SDK and CLI package listings
+- GitHub organization: [github.com/TogetherWeOwn](https://github.com/TogetherWeOwn)
+- The SDKs (`@kofra/sdk`, the `kofra` Python package and the Go module `github.com/TogetherWeOwn/kofra-api/sdk/go`) and the `kofra` CLI are not yet published to npm, PyPI or any other registry. Until they are, a published package claiming to be one of them is unofficial.
 
 
 ## Contact
