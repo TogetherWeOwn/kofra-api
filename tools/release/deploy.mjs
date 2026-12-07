@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseScope } from '../../workers/kofra-api/cost-telemetry/analytics.mjs';
 import {
@@ -31,7 +31,7 @@ function setting(name, pattern) {
 	return value;
 }
 
-function tokenCanary(value, apiHost, schemaOnly) {
+function tokenCanary(value, apiHost) {
 	if (!value) return null;
 	let config;
 	try {
@@ -42,7 +42,6 @@ function tokenCanary(value, apiHost, schemaOnly) {
 	const now = Date.now();
 	if (
 		!apiHost ||
-		schemaOnly ||
 		!config ||
 		Object.keys(config).length !== 4 ||
 		typeof config.workspace !== 'string' ||
@@ -76,22 +75,6 @@ const smokeWorkspaceId = /^ws_[0-9abcdefghjkmnpqrstvwxyz]{26}$/;
 
 async function main() {
 	if (!production && target !== 'staging') throw new ReleaseError('Invalid deployment environment');
-	const telemetrySchemaOnly = setting('TELEMETRY_SCHEMA', /^(?:true|false)?$/) === 'true';
-	const signupLegalSchemaOnly = setting('SIGNUP_LEGAL_SCHEMA', /^(?:true|false)?$/) === 'true';
-	const auditRetentionSchemaOnly =
-		setting('AUDIT_RETENTION_SCHEMA', /^(?:true|false)?$/) === 'true';
-	const billingSchemaOnly = setting('BILLING_SCHEMA', /^(?:true|false)?$/) === 'true';
-	const schemaOnly =
-		telemetrySchemaOnly || signupLegalSchemaOnly || auditRetentionSchemaOnly || billingSchemaOnly;
-	if (signupLegalSchemaOnly && (!production || telemetrySchemaOnly))
-		throw new ReleaseError('The sign-up legal schema option requires its own production release');
-	if (auditRetentionSchemaOnly && (!production || telemetrySchemaOnly || signupLegalSchemaOnly))
-		throw new ReleaseError('The audit retention schema option requires its own production release');
-	if (
-		billingSchemaOnly &&
-		(!production || telemetrySchemaOnly || signupLegalSchemaOnly || auditRetentionSchemaOnly)
-	)
-		throw new ReleaseError('The billing schema option requires its own production release');
 	const telemetryFlag = setting('COST_TELEMETRY_ENABLED', /^(?:true|false)?$/);
 	const telemetryEnabled = telemetryFlag === 'true';
 	const observabilityEnabled =
@@ -100,8 +83,6 @@ async function main() {
 	if (apiTracesEnabled && !observabilityEnabled)
 		throw new ReleaseError('API Traces require WORKERS_OBSERVABILITY_ENABLED');
 	const observabilityOff = { enabled: false, redact_query_string: true };
-	if (telemetrySchemaOnly && (!production || telemetryEnabled))
-		throw new ReleaseError('The telemetry schema release requires production with telemetry off');
 
 	const apiName = setting('API_WORKER', workerName);
 	const consoleName = setting('CONSOLE_WORKER', workerName);
@@ -124,7 +105,7 @@ async function main() {
 	) {
 		throw new ReleaseError('PUBLIC_API_HOST must be a dedicated hostname');
 	}
-	const canary = tokenCanary(process.env.TOKEN_CANARY_CONFIG, apiHost, schemaOnly);
+	const canary = tokenCanary(process.env.TOKEN_CANARY_CONFIG, apiHost);
 	const smokeWorkspace = process.env.CONSOLE_SMOKE_WORKSPACE;
 	// The operator interface (`/operator/v1/*`) exists only with this hash of
 	// the operator's bearer token. The token itself never reaches the release.
@@ -135,7 +116,7 @@ async function main() {
 	if (smokeWorkspace && !smokeWorkspaceId.test(smokeWorkspace)) {
 		throw new ReleaseError('Invalid setting CONSOLE_SMOKE_WORKSPACE');
 	}
-	if (!schemaOnly && process.env.CONSOLE_SMOKE_REQUIRED === 'true' && !smokeWorkspace) {
+	if (process.env.CONSOLE_SMOKE_REQUIRED === 'true' && !smokeWorkspace) {
 		throw new ReleaseError('The required console smoke workspace is not configured');
 	}
 	if (canary && canary.workspace !== smokeWorkspace) {
@@ -149,15 +130,13 @@ async function main() {
 	let billing;
 	let seller;
 	try {
-		seller = schemaOnly ? {} : releaseSeller(process.env);
+		seller = releaseSeller(process.env);
 		billing = billingConfig(target, process.env);
 	} catch (error) {
 		throw new ReleaseError(error.message);
 	}
 	if (production && billing.enabled && !apiHost)
 		throw new ReleaseError('Billing requires the public API hostname for Stripe webhooks');
-	if (billing.enabled && billingSchemaOnly)
-		throw new ReleaseError('The billing schema release requires billing off');
 	// The self-serve purchase path: the public price list, the console's
 	// onboarding page and the first-upload check. Sign-up stays as configured.
 	let selfServe;
@@ -194,7 +173,7 @@ async function main() {
 	const spendAlertRecipient = process.env.SPEND_ALERT_OWNER_EMAIL;
 	const spendAlertRevenue = process.env.SPEND_COLLECTED_REVENUE_MTD;
 	let spendAlertLimit;
-	if (telemetryEnabled && !schemaOnly && (spendAlertRecipient || spendAlertRevenue)) {
+	if (telemetryEnabled && (spendAlertRecipient || spendAlertRevenue)) {
 		if (!isSpendAlertMailbox(spendAlertRecipient))
 			throw new ReleaseError('Invalid setting SPEND_ALERT_OWNER_EMAIL');
 		if (!parseSpendAlertRevenue(spendAlertRevenue))
@@ -239,7 +218,7 @@ async function main() {
 			STORAGE_MGMT_TOKEN_CONFIRMED: confirmed
 		});
 	}
-	if (!schemaOnly && consoleDownloads && services.length === 0) {
+	if (consoleDownloads && services.length === 0) {
 		throw new ReleaseError('Console download links require a storage management binding');
 	}
 
@@ -388,13 +367,39 @@ async function main() {
 		return body.result[0].results;
 	}
 
+	const migrationSets = [
+		{
+			label: 'cost telemetry',
+			dir: telemetryMigrations,
+			file: telemetryMigration,
+			key: 'telemetry'
+		},
+		{
+			label: 'sign-up legal',
+			dir: signupLegalMigrations,
+			file: signupLegalMigration,
+			key: 'signup-legal'
+		},
+		{
+			label: 'audit retention',
+			dir: auditRetentionMigrations,
+			file: auditRetentionMigration,
+			key: 'audit-retention'
+		}
+	];
 	const migrationFiles = readdirSync(migrations).filter((file) => migrationName.test(file));
 	if (migrationFiles.length === 0) throw new ReleaseError('No migration files found');
+	for (const { label, dir, file } of migrationSets) {
+		const files = readdirSync(dir).filter((name) => migrationName.test(name));
+		if (files.length !== 1 || files[0] !== file)
+			throw new ReleaseError(`Unexpected ${label} migration files`);
+		migrationFiles.push(file);
+	}
 	const appliedMigrations = async () =>
 		new Set((await query('SELECT name FROM d1_migrations')).map((row) => row.name));
 	const verifyTelemetrySchema = async () => {
 		if (!(await appliedMigrations()).has(telemetryMigration))
-			throw new ReleaseError('The cost telemetry migration must be released before enablement');
+			throw new ReleaseError('The cost telemetry migration must be applied before enablement');
 		// Prepare bounded reads against every migrated table and the sampler index.
 		await query(`SELECT
 			EXISTS(SELECT 1 FROM cost_analytics_days LIMIT 1),
@@ -403,70 +408,34 @@ async function main() {
 			EXISTS(SELECT 1 FROM api_workspaces INDEXED BY api_workspaces_cost_sampling
 			       WHERE state = 'active' AND tenant_id IS NOT NULL LIMIT 1)`);
 	};
-	const schema = production
-		? await query(
-				"SELECT name FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' LIMIT 1"
-			)
-		: [];
-	if (production && schema.length > 0) {
-		const applied = await appliedMigrations();
-		const pending = migrationFiles.filter((file) => !applied.has(file));
-		// An off release can ship before the reviewed billing schema run.
-		// Enabled releases and every unrelated migration still require an applied schema.
-		if (pending.some((file) => billing.enabled || !billingMigrationNames.includes(file)))
-			throw new ReleaseError(
-				'Existing production D1 requires a separate reviewed migration release'
-			);
-		if (billingSchemaOnly && pending.length > 0) {
-			const schemaDir = resolve('release-bundle/billing-migrations');
-			mkdirSync(schemaDir);
-			// Give Wrangler only the reviewed files, with the original staging names.
-			for (const file of billingMigrationNames)
-				copyFileSync(resolve(migrations, file), resolve(schemaDir, file));
-			const schemaConfig = resolve('release-bundle/api/wrangler.billing-schema.json');
-			writeConfig(schemaConfig, {
-				name: apiName,
-				d1_databases: [{ ...database, migrations_dir: schemaDir }]
-			});
-			const snapshot = run('Request billing schema Time Travel snapshot', apiConfig, [
-				'd1',
-				'time-travel',
-				'info',
-				'DB',
-				'--json'
-			]);
-			if (!JSON.parse(snapshot).bookmark)
-				throw new ReleaseError('D1 Time Travel bookmark is missing');
-			run('Apply billing migrations', schemaConfig, [
-				'd1',
-				'migrations',
-				'apply',
-				'DB',
-				'--remote'
-			]);
-		}
-	} else if (production && (telemetryEnabled || schemaOnly)) {
-		throw new ReleaseError('The schema release requires the existing API schema');
-	} else {
-		if (production) {
-			const snapshot = run('Request D1 Time Travel snapshot', apiConfig, [
-				'd1',
-				'time-travel',
-				'info',
-				'DB',
-				'--json'
-			]);
-			if (!JSON.parse(snapshot).bookmark)
-				throw new ReleaseError('D1 Time Travel bookmark is missing');
-		}
-		run('Apply D1 migrations', apiConfig, ['d1', 'migrations', 'apply', 'DB', '--remote']);
-		const applied = await appliedMigrations();
-		if (migrationFiles.some((file) => !applied.has(file)))
-			throw new ReleaseError('D1 migrations are incomplete');
-		consoleLog('Verify D1 migrations');
+	// Every deploy applies all pending migrations before it ships the Workers. A migration
+	// is only expansive (checked on the pull request), so the previous version keeps
+	// working on the new schema if this deploy has to be redone from the previous commit.
+	if (production) {
+		const snapshot = run('Request D1 Time Travel snapshot', apiConfig, [
+			'd1',
+			'time-travel',
+			'info',
+			'DB',
+			'--json'
+		]);
+		if (!JSON.parse(snapshot).bookmark)
+			throw new ReleaseError('D1 Time Travel bookmark is missing');
 	}
-	if (billingSchemaOnly || billing.enabled) {
-		const applied = await appliedMigrations();
+	run('Apply D1 migrations', apiConfig, ['d1', 'migrations', 'apply', 'DB', '--remote']);
+	for (const { label, dir, key } of migrationSets) {
+		const schemaConfig = resolve(`release-bundle/api/wrangler.${key}-schema.json`);
+		writeConfig(schemaConfig, {
+			name: apiName,
+			d1_databases: [{ ...database, migrations_dir: dir }]
+		});
+		run(`Apply ${label} migration`, schemaConfig, ['d1', 'migrations', 'apply', 'DB', '--remote']);
+	}
+	const applied = await appliedMigrations();
+	if (migrationFiles.some((file) => !applied.has(file)))
+		throw new ReleaseError('D1 migrations are incomplete');
+	consoleLog('Verify D1 migrations');
+	if (billing.enabled) {
 		if (billingMigrationNames.some((file) => !applied.has(file)))
 			throw new ReleaseError('The billing migrations are incomplete');
 		await query(`SELECT
@@ -474,55 +443,9 @@ async function main() {
 			EXISTS(SELECT 1 FROM billing_webhook_events LIMIT 1)`);
 		consoleLog('Verify billing schema');
 	}
-
-	if (telemetrySchemaOnly || (telemetryEnabled && !production)) {
-		const files = readdirSync(telemetryMigrations).filter((file) => migrationName.test(file));
-		if (files.length !== 1 || files[0] !== telemetryMigration)
-			throw new ReleaseError('Unexpected cost telemetry migration files');
-		const schemaConfig = resolve('release-bundle/api/wrangler.telemetry-schema.json');
-		writeConfig(schemaConfig, {
-			name: apiName,
-			d1_databases: [{ ...database, migrations_dir: telemetryMigrations }]
-		});
-		run('Apply cost telemetry migration', schemaConfig, [
-			'd1',
-			'migrations',
-			'apply',
-			'DB',
-			'--remote'
-		]);
-	}
-	if (telemetryEnabled || telemetrySchemaOnly) {
+	if (telemetryEnabled) {
 		await verifyTelemetrySchema();
 		consoleLog('Verify cost telemetry schema');
-	}
-	if (!production || signupLegalSchemaOnly) {
-		const files = readdirSync(signupLegalMigrations).filter((file) => migrationName.test(file));
-		if (files.length !== 1 || files[0] !== signupLegalMigration)
-			throw new ReleaseError('Unexpected sign-up legal migration files');
-		const schemaConfig = resolve('release-bundle/api/wrangler.signup-legal-schema.json');
-		writeConfig(schemaConfig, {
-			name: apiName,
-			d1_databases: [{ ...database, migrations_dir: signupLegalMigrations }]
-		});
-		if (signupLegalSchemaOnly) {
-			const snapshot = run('Request sign-up schema Time Travel snapshot', apiConfig, [
-				'd1',
-				'time-travel',
-				'info',
-				'DB',
-				'--json'
-			]);
-			if (!JSON.parse(snapshot).bookmark)
-				throw new ReleaseError('D1 Time Travel bookmark is missing');
-		}
-		run('Apply sign-up legal migration', schemaConfig, [
-			'd1',
-			'migrations',
-			'apply',
-			'DB',
-			'--remote'
-		]);
 	}
 	const signupLegalReady =
 		(
@@ -530,48 +453,16 @@ async function main() {
 				"SELECT name FROM pragma_table_info('account_users') WHERE name = 'legal_version'"
 			)
 		).length === 1;
-	if ((!production || signupLegalSchemaOnly) && !signupLegalReady)
-		throw new ReleaseError('The sign-up legal migration is incomplete');
-	if (signupLegalReady) consoleLog('Verify sign-up legal schema');
-	if (!production || auditRetentionSchemaOnly) {
-		const files = readdirSync(auditRetentionMigrations).filter((file) => migrationName.test(file));
-		if (files.length !== 1 || files[0] !== auditRetentionMigration)
-			throw new ReleaseError('Unexpected audit retention migration files');
-		const schemaConfig = resolve('release-bundle/api/wrangler.audit-retention-schema.json');
-		writeConfig(schemaConfig, {
-			name: apiName,
-			d1_databases: [{ ...database, migrations_dir: auditRetentionMigrations }]
-		});
-		if (auditRetentionSchemaOnly) {
-			const snapshot = run('Request audit retention schema Time Travel snapshot', apiConfig, [
-				'd1',
-				'time-travel',
-				'info',
-				'DB',
-				'--json'
-			]);
-			if (!JSON.parse(snapshot).bookmark)
-				throw new ReleaseError('D1 Time Travel bookmark is missing');
-		}
-		run('Apply audit retention migration', schemaConfig, [
-			'd1',
-			'migrations',
-			'apply',
-			'DB',
-			'--remote'
-		]);
-	}
+	if (!signupLegalReady) throw new ReleaseError('The sign-up legal migration is incomplete');
+	consoleLog('Verify sign-up legal schema');
 	const auditRetentionReady =
-		(await appliedMigrations()).has(auditRetentionMigration) &&
 		(
 			await query(`SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN (
 				'api_audit_client_data_by_time', 'account_security_events_client_data_by_time'
 			)`)
 		).length === 2;
-	if ((!production || auditRetentionSchemaOnly) && !auditRetentionReady)
-		throw new ReleaseError('The audit retention migration is incomplete');
-	if (auditRetentionReady) consoleLog('Verify audit retention schema');
-	if (schemaOnly) return;
+	if (!auditRetentionReady) throw new ReleaseError('The audit retention migration is incomplete');
+	consoleLog('Verify audit retention schema');
 	const apiWithRetention = JSON.parse(readFileSync(apiConfig, 'utf8'));
 	apiWithRetention.vars.AUDIT_CLIENT_DATA_RETENTION_ENABLED = auditRetentionReady
 		? 'true'

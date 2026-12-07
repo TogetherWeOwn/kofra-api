@@ -1,0 +1,58 @@
+name: Build console and API
+
+# Called by deploy-production.yml and deploy-preview.yml. Builds the API Worker from the
+# commit that triggered the caller (a push to main, or a pull request's merge commit
+# for a preview) and the console Worker from kofra-web main into one archive. It holds
+# no deploy credentials: the deploy job downloads the archive, and the artifact digest
+# is checked by the download.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the two Workers
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-24.04' }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: TogetherWeOwn/kofra-web
+          ref: refs/heads/main
+          path: console-source
+          persist-credentials: false
+      - name: Setup Rust
+        uses: ./.github/actions/setup-ci-deps
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Build the two Workers
+        run: |
+          set -euo pipefail
+          printf 'Building API %s with console %s.\n' "$(git rev-parse HEAD)" "$(git -C console-source rev-parse HEAD)"
+          cargo install --locked worker-build@0.9.0 wasm-bindgen-cli@0.2.130
+          pnpm install --frozen-lockfile
+          workers/kofra-api/build.sh
+          pnpm --dir console-source install --frozen-lockfile
+          pnpm --dir console-source --filter @kofra/console run build
+          mkdir -p release-bundle/api release-bundle/console
+          cp -a workers/kofra-api/{entry.mjs,private-fetch.mjs,request-log.mjs,build,cost-telemetry} release-bundle/api/
+          cp -a console-source/apps/console/.svelte-kit/cloudflare/. release-bundle/console/
+          cp console-source/apps/console/release-smoke-pages.json release-bundle/console-smoke-pages.json
+          if test -d console-source/packages/billing-policy; then
+            cp -a console-source/packages/billing-policy release-bundle/billing-policy
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: console-api-bundle
+          path: release-bundle/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3

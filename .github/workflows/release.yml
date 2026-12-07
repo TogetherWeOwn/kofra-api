@@ -255,96 +255,13 @@ jobs:
           cargo test --locked --workspace
 
 
-  # A nightly is the staging deploy of the triggering commit. The tag and the GitHub
-  # prerelease below exist only after this job succeeds, so a failed deploy leaves
-  # no orphaned tag. $RELEASE_SHA is the commit to deploy; build the image from it
-  # once here and let production reuse that image.
-  deploy_staging:
-    name: Deploy to staging
-    needs: [preflight, quality, test]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.quality.result == 'success' && needs.test.result == 'success' && needs.preflight.outputs.release_channel == 'nightly' }}
-    runs-on: ubuntu-24.04
-    # deploy.yml builds for up to 35 minutes and deploys for up to 15; this job waits for it.
-    timeout-minutes: 75
-    environment: staging
-    permissions:
-      contents: read
-      # Dispatch deploy.yml and follow its run; the deploy's own secrets stay on deploy.yml.
-      actions: write
-    env:
-      RELEASE_SHA: ${{ needs.preflight.outputs.ref }}
-      RELEASE_VERSION: ${{ needs.preflight.outputs.package_version }}
-      RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
-      RELEASE_CHANNEL: ${{ needs.preflight.outputs.release_channel }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ needs.preflight.outputs.ref }}
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-
-      - name: Deploy to staging
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/release-deploy.sh staging
-
-  # A stable release deploys the exact commit of the latest published nightly (see
-  # resolve_commit), so production never runs a commit that did not run on staging.
-  # The `production` environment admits only main and v* tags. Promote the
-  # staging image by $RELEASE_SHA rather than building it again.
-  deploy_production:
-    name: Deploy to production
-    needs: [preflight, quality, test]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.quality.result == 'success' && needs.test.result == 'success' && needs.preflight.outputs.release_channel == 'stable' }}
-    runs-on: ubuntu-24.04
-    # deploy.yml builds for up to 35 minutes and deploys for up to 15; this job waits for it.
-    timeout-minutes: 75
-    environment: production
-    permissions:
-      contents: read
-      # Dispatch deploy.yml and follow its run; the deploy's own secrets stay on deploy.yml.
-      actions: write
-    env:
-      RELEASE_SHA: ${{ needs.preflight.outputs.ref }}
-      RELEASE_VERSION: ${{ needs.preflight.outputs.package_version }}
-      RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
-      RELEASE_CHANNEL: ${{ needs.preflight.outputs.release_channel }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ needs.preflight.outputs.ref }}
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-
-      - name: Deploy to production
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/release-deploy.sh production
-
-  # Tags and publishes the release record last, after the deploy it describes.
-  # A service has no assets; the release is the tag and its notes.
+  # Tags and publishes the release record: a version label for what deploy-production.yml
+  # already put live from main. Nothing is deployed here. A service has no assets; the
+  # release is the tag and its notes.
   release:
     name: Publish GitHub Release
-    needs: [preflight, quality, test, deploy_staging, deploy_production]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.quality.result == 'success' && needs.test.result == 'success' && (needs.deploy_staging.result == 'success' || needs.deploy_staging.result == 'skipped') && (needs.deploy_production.result == 'success' || needs.deploy_production.result == 'skipped') }}
+    needs: [preflight, quality, test]
+    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.quality.result == 'success' && needs.test.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

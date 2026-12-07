@@ -20,15 +20,13 @@ Set `STRIPE_ACCOUNT_ID` and a restricted `STRIPE_PREPAID_CATALOG_READ_KEY` with
 Accounts, Products and Prices read access. For the provisioning and rollback runs,
 also supply `STRIPE_PREPAID_CATALOG_WRITE_KEY` with Accounts read and Products and
 Prices write access.
-Keep `SELF_SERVE_ENABLED` off. With `PREPAID_PLANS_ENABLED=true`, dispatch the
-protected release with `prepaid_catalog=provision` on staging. Use the same action
-when promoting that run to production through the release gate. The release reads back both products
-and all four prices before publishing and checks the public response afterwards.
-Ordinary releases with publication enabled repeat the read-only verification.
+Keep `SELF_SERVE_ENABLED` off. With `PREPAID_PLANS_ENABLED=true`, dispatch
+`deploy-production.yml` from `main` with `prepaid_catalog=provision`. The deploy reads back
+both products and all four prices before publishing and checks the public response afterwards.
+Every other deploy with publication enabled repeats the read-only verification.
 
-For rollback, turn `PREPAID_PLANS_ENABLED` off and rehearse the protected release
-with `prepaid_catalog=archive` on staging. Use the same action when promoting the
-rehearsed run to production. It withdraws the list, verifies HTTP 404, and then
+For rollback, turn `PREPAID_PLANS_ENABLED` off and dispatch `deploy-production.yml`
+with `prepaid_catalog=archive`. It withdraws the list, verifies HTTP 404, and then
 archives the matching Stripe prices and products. Reprovisioning identical terms
 restores the same objects. Keep the write key scoped to these operations and
 remove it from the release environment after the watch closes.
@@ -153,12 +151,12 @@ counts, step names and UTC times only.
 
 ### Run the probe
 
-Workflows with the `staging` environment run only from `main`. Before changing staging,
-check that no release or probe is in flight. Keep the billing-on window short, because
-the settings and the release are shared:
+Workflows with the `staging` environment run only from `main`, except a labeled PR's
+preview. Before changing staging, check that no preview or probe is in flight. Keep the
+billing-on window short, because the settings and the staging slot are shared:
 
 ```sh
-gh run list -R TogetherWeOwn/kofra-api --workflow deploy.yml --limit 5
+gh run list -R TogetherWeOwn/kofra-api --workflow deploy-preview.yml --limit 5
 gh run list -R TogetherWeOwn/kofra-api --workflow billing-dunning-probe.yml --limit 5
 ```
 
@@ -191,14 +189,14 @@ gh run list -R TogetherWeOwn/kofra-api --workflow billing-dunning-probe.yml --li
    printf false | gh variable set COST_TELEMETRY_ENABLED --env staging -R TogetherWeOwn/kofra-api
    ```
 
-3. Release staging: `gh workflow run deploy.yml -R TogetherWeOwn/kofra-api --ref main
--f target=staging`. The webhook boundary check must report the enforced Stripe webhook
-   gate. An unsigned POST returns HTTP 400.
+3. Deploy a staging build: label a same-repository PR `preview` (the PR head is deployed
+   to staging by `deploy-preview.yml`). The webhook boundary check must report the
+   enforced Stripe webhook gate. An unsigned POST returns HTTP 400.
 4. Dispatch the probe: `gh workflow run billing-dunning-probe.yml -R TogetherWeOwn/kofra-api
 --ref main -f target=staging`. Run it twice, one after the other: GitHub keeps one pending
    run per workflow and cancels an older pending one. The probe refuses to start while a
-   release is running or queued, and it holds no release lock, so a release can start while
-   it runs. Do not release staging during the window unless rolling back. Copy the step
+   preview deploy is running or queued, and it holds no preview lock, so a preview can start while
+   it runs. Do not label a PR `preview` during the window. Copy the step
    summary rows into the evidence table below.
 5. Restore staging to billing off with the values noted in step 1, then delete the fixture
    once no release binds it. The sketch below assumes `BACKUP_PURGE_DAYS` was unset and
@@ -209,15 +207,12 @@ gh run list -R TogetherWeOwn/kofra-api --workflow billing-dunning-probe.yml --li
    gh variable delete BACKUP_PURGE_DAYS --env staging -R TogetherWeOwn/kofra-api
    printf true | gh variable set COST_TELEMETRY_ENABLED --env staging -R TogetherWeOwn/kofra-api
    node workers/kofra-api/test-site/dunning-storage/dunning-storage.mjs --unset
-   gh workflow run deploy.yml -R TogetherWeOwn/kofra-api --ref main -f target=staging
    ```
 
-   Wait for the restoring release to succeed. The dispatch returns before the run exists, so
-   list the runs (`gh run list -R TogetherWeOwn/kofra-api --workflow deploy.yml --event
-workflow_dispatch --limit 3 --json databaseId,createdAt,status`) until one created after
-   the dispatch shows. Do not take the step 3 run. Then `gh run watch <run-id>
---exit-status -R TogetherWeOwn/kofra-api`. Only then delete the fixture, because until then
-   the live staging API still binds it:
+   Redeploy staging with the restored settings: remove and re-add the `preview` label on a
+   same-repository PR (or push to it), then `gh run watch <run-id>
+--exit-status -R TogetherWeOwn/kofra-api` on its `deploy-preview.yml` run. Only then delete the
+   fixture, because until then the live staging API still binds it:
 
    ```sh
    node workers/kofra-api/test-site/dunning-storage/dunning-storage.mjs --delete
@@ -342,14 +337,11 @@ records and Stripe summaries.
 
 ## Production release with billing off
 
-Release the exact staging artifact with `BILLING_ENABLED=false`. Apply the billing
-schema in a separate protected `deploy.yml` run with `target=production`, the
-reviewed `staging_run`, `staging_sha`, and `staging_digest`, and `billing_schema=true`. Follow the production backup
-and restore rehearsal before the schema run. It snapshots D1, applies
-`0006_billing.sql` and `0010_funnel_first_put.sql`, and verifies both migrations
-without deploying either Worker. The staging migration names carry forward, so
-an already migrated database skips those files. For a code rollback, restore
-the previous Worker versions with billing off and retain the additive schema.
+Merging to `main` deploys with `BILLING_ENABLED=false`. The deploy snapshots D1 (Time
+Travel), applies every pending migration, including `0006_billing.sql` and
+`0010_funnel_first_put.sql`, verifies them, and then deploys both Workers. An already
+migrated database skips those files. For a code rollback, revert the change on `main`
+(the revert deploys itself) and retain the additive schema.
 
 ## Future live activation
 
@@ -432,10 +424,9 @@ provisioning key stays outside the release environment.
    day 74. Verify that recovery restores writes and cancels pending deletion. The
    existing timeline test verifies job dates. The storage and email effects require
    an end-to-end staging run.
-4. Verify refunds, withdrawal, and renewal disclosures. Apply the billing schema
-   through the reviewed migration release. Stage the exact production artifact
-   with billing off, pass its smoke checks, and use the protected production
-   promotion. Keep the previous artifact available for rollback.
+4. Verify refunds, withdrawal, and renewal disclosures. The billing schema ships with
+   the ordinary deploy. Merge with billing off, pass the deploy's smoke checks, then turn
+   billing on by variable. A revert on `main` is the rollback.
 
 ## Human inputs
 

@@ -104,6 +104,15 @@ days with no activity, it is closed.
 Vouched contributors in [.github/VOUCHED.td](.github/VOUCHED.td) are exempt from this rule and from
 the open PR limit. The [feature PR limit](#vouched-features) still applies to them.
 
+<a id="merging-deploys"></a>
+
+### A merge deploys production
+
+Every merge to `main` deploys production automatically. There is no staging step to wait for: label a
+same-repository PR `preview` to try its head on staging before merge. A migration must be
+rollback-safe (expand first, drop or rename in a later release); the `Migrations` check in `Check`
+fails a PR that is not. See [the deploy runbook](docs/operations/04_console_api_deploy.md).
+
 ## Bans
 
 - If we decide that you spam us with automation, you will be banned.
