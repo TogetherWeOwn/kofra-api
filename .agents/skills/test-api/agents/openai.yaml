@@ -1,0 +1,4 @@
+interface:
+  display_name: "Kofra API Testing"
+  short_description: "Run the API locally and verify a change"
+  default_prompt: "Use $test-api to verify the affected operation in a local run of Kofra API."

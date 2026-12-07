@@ -12,7 +12,7 @@ const script = fileURLToPath(new URL('../tools/release/deploy.mjs', import.meta.
 
 test('private deployment settings use masked GitHub secret values', () => {
 	const workflow = readFileSync(
-		new URL('../.github/workflows/release.yml', import.meta.url),
+		new URL('../.github/workflows/deploy.yml', import.meta.url),
 		'utf8'
 	);
 	for (const setting of [
@@ -280,7 +280,7 @@ if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '{"bookmark":"tes
 
 test('the protected release keeps console download links off unless explicitly enabled', (t) => {
 	const workflow = readFileSync(
-		new URL('../.github/workflows/release.yml', import.meta.url),
+		new URL('../.github/workflows/deploy.yml', import.meta.url),
 		'utf8'
 	);
 	assert.ok(workflow.includes('CONSOLE_DOWNLOAD_LINKS: ${{ vars.CONSOLE_DOWNLOAD_LINKS }}'));

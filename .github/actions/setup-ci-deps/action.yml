@@ -1,0 +1,22 @@
+name: Setup CI dependencies
+description: Install the Rust toolchain from rust-toolchain.toml and fetch the workspace dependencies from cache.
+runs:
+  using: composite
+  steps:
+    # rust-toolchain.toml pins the version, rustfmt, clippy and the wasm32 target the
+    # Worker is built for, so CI installs exactly that instead of a moving channel.
+    - name: Install Rust
+      shell: bash
+      run: rustup show active-toolchain || rustup toolchain install
+
+    # Keyed by Cargo.lock and the compiler version; only the default branch saves,
+    # so a pull request reads the cache without writing a copy only its reruns could use.
+    - name: Cache Cargo
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+    # --locked fails when Cargo.lock is out of date instead of rewriting it.
+    - name: Fetch dependencies
+      shell: bash
+      run: cargo fetch --locked

@@ -5,7 +5,7 @@
 // an answer made here gets one of the same shape. The line has that ID,
 // the edge's ray ID and the operation, so a member who quotes either one
 // can be found with a Workers Logs query on `requestId` or `cfRay`
-// (docs/request-lookup.md).
+// (docs/operations/request-lookup.md).
 //
 // The application line uses allowlisted fields and is emitted over loopback
 // RPC so Cloudflare does not attach the incoming request URL.

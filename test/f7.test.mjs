@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { scanText, scanFiles } from '../tools/f7/check.mjs';
@@ -147,6 +147,19 @@ test('file paths are scanned, and unreadable or binary-looking files fail closed
 			'missing.md:unreadable',
 			'zq' + 'xj.png:short'
 		]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('a tracked symlink is checked by its target path, not followed', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'f7-test-'));
+	try {
+		mkdirSync(join(dir, 'skills'));
+		symlinkSync('skills', join(dir, 'to-dir'));
+		symlinkSync(`${S}/x`, join(dir, 'to-term'));
+		const found = scanFiles(dir, ['to-dir', 'to-term']).map((h) => `${h.path}:${h.cls}`);
+		assert.deepEqual(found, ['to-term:strict']);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

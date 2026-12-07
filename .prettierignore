@@ -13,3 +13,34 @@ sdk/typescript/src/schema.ts
 sdk/typescript/src/operations.ts
 sdk/python/
 sdk/go/
+# Rendered from the repository blueprint (the t3code standard) in its own format.
+# Reformatting them here would make every blueprint update a full-file diff.
+.agents/
+.cursor/
+.macroscope/
+.coderabbit.config.ts
+.github/actions/
+.github/ISSUE_TEMPLATE/
+.github/scripts/*.cjs
+.github/ruleset.default-branch.json
+.github/pull_request_template.md
+.github/SECURITY.md
+.github/workflows/ci.yml
+.github/workflows/issue-labels.yml
+.github/workflows/issue-vouch.yml
+.github/workflows/pr-limits.yml
+.github/workflows/pr-size.yml
+.github/workflows/pr-vouch.yml
+.github/workflows/release.yml
+.github/workflows/stale-needs-more-info.yml
+AGENTS.md
+CLAUDE.md
+CONTRIBUTING.md
+SECURITY.md
+TRADEMARK.md
+docs/README.md
+docs/internals/
+docs/operations/00_development.md
+docs/operations/03_release.md
+docs/user/
+t3.json

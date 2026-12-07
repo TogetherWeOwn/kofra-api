@@ -20,7 +20,8 @@
 //            plural).
 //
 // Plus two plain-text rules: no e-mail address outside the example, Kofra
-// role and release smoke fixture domains, and no home-directory path. File
+// role and release smoke fixture domains (and the company legal contact,
+// legal@two.gg), and no home-directory path. File
 // paths themselves are checked with the strict, short, e-mail and path
 // rules. It fails closed: a file that cannot be read, or that holds a NUL
 // byte without a binary extension, is a finding.
@@ -28,7 +29,7 @@
 // Usage: node tools/f7/check.mjs [paths...]   (default: every tracked file)
 // Exit 1 and one line per hit (file:line, class, the matched text) on failure.
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync, readdirSync } from 'node:fs';
+import { readFileSync, statSync, readdirSync, lstatSync, readlinkSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, join, relative, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -74,7 +75,8 @@ const COMMENT_EXT = new Set([
 ]);
 const COMMENT = /(?:^|\s)(?:\/\/+|#|\/\*+|\*)\s?(.*)$/;
 const EMAIL = /[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g;
-const EMAIL_OK = /@(example\.(com|org|net)|kofra\.(app|io)|fixtures\.kofra\.invalid)$/i;
+const EMAIL_OK =
+	/(^legal@two\.gg$)|@(example\.(com|org|net)|kofra\.(app|io)|fixtures\.kofra\.invalid)$/i;
 // Home directories: /home/<name>, /Users/<name>, the root home, ~/<path>, and
 // Windows user folders, with single or doubled (escaped) separators. The root
 // home may end a sentence (a period not followed by a filename character).
@@ -237,7 +239,11 @@ export function scanText(path, text) {
 
 function listFiles(args, root) {
 	if (args.length === 0) {
-		return execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' })
+		// The contributor trust lists (.github/*.td) hold GitHub handles by design.
+		return execFileSync('git', ['ls-files', '-z', '--', ':!:.github/*.td'], {
+			cwd: root,
+			encoding: 'utf8'
+		})
 			.split('\0')
 			.filter(Boolean);
 	}
@@ -261,7 +267,11 @@ export function scanFiles(root, files) {
 		if (SELF.has(f) || BINARY_EXT.has(extname(f))) continue;
 		let text;
 		try {
-			text = readFileSync(join(root, f), 'utf8');
+			// A tracked symlink is stored as its target path, so that path is what is checked.
+			const full = join(root, f);
+			text = lstatSync(full).isSymbolicLink()
+				? readlinkSync(full, 'utf8')
+				: readFileSync(full, 'utf8');
 		} catch (err) {
 			findings.push({ path: f, line: 1, cls: 'unreadable', text: err.code ?? 'read error' });
 			continue;
