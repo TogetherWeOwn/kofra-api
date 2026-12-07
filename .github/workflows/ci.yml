@@ -148,20 +148,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      # The release-promotion tests run deploy.yml steps that call zip, unzip
-      # and jq. GitHub's image has them; a clean Boat runner may not.
-      - name: Install zip, unzip and jq when missing
-        run: |
-          set -euo pipefail
-          missing=()
-          for tool in zip unzip jq; do
-            command -v "$tool" > /dev/null || missing+=("$tool")
-          done
-          if [ "${#missing[@]}" -gt 0 ]; then
-            sudo apt-get update -q
-            sudo apt-get install -y -q --no-install-recommends "${missing[@]}"
-          fi
-
       - name: Setup Rust
         uses: ./.github/actions/setup-ci-deps
 
@@ -342,6 +328,28 @@ jobs:
         working-directory: workers/kofra-api
         run: node --test e2e/run.mjs
 
+  # A merge to main deploys production and a database change cannot be taken back by
+  # redeploying the previous commit, so a migration may only expand the schema. This
+  # fails a pull request that drops or renames a table or column the live release still
+  # uses (or this change still uses), or adds a NOT NULL column without a default.
+  # .github/scripts/check-migration-safety.cjs documents the rules and the reviewed exception.
+  migrations:
+    name: Migrations
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the migrations are rollback-safe
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node .github/scripts/check-migration-safety.cjs "$BASE_SHA" migrations/
+
   # Branch protection requires this job by its name, `Check`. It fails when any
   # other job fails, is cancelled, or is skipped without a reason, so splitting
   # or resharding jobs needs no ruleset change. Add every new job to `needs`.
@@ -357,6 +365,7 @@ jobs:
         build,
         test,
         sdk,
+        migrations,
       ]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

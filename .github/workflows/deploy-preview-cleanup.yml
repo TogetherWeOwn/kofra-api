@@ -1,0 +1,59 @@
+name: Clean up preview
+
+# Ends a preview when the PR closes, and retries for closed
+# labeled PRs on a schedule. A label stays on a PR only while its teardown is
+# outstanding, so the scheduled retry lists exactly the failures.
+#
+# The preview is the single staging slot (see deploy-preview.yml): the next preview or
+# the next production deploy of main replaces what it holds, so there is no site to
+# destroy and nothing here needs credentials. This only clears the label marker.
+#
+# This runs under pull_request_target, so the workflow comes from the default branch.
+# No PR code runs here.
+on:
+  pull_request_target:
+    types: [closed]
+  schedule:
+    - cron: '17 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: write
+
+jobs:
+  cleanup_pr:
+    name: Clear the preview marker
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'pull_request_target' &&
+      github.event.action == 'closed' &&
+      contains(github.event.pull_request.labels.*.name, 'preview')
+    runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    steps:
+      - name: Clear the preview marker
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh pr edit "${{ github.event.pull_request.number }}" --repo "$GITHUB_REPOSITORY" --remove-label preview
+
+  sweep_closed:
+    name: Clear markers on closed PRs
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request_target'
+    runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    steps:
+      # The issues endpoint is paginated by gh, so there is no listing cap. Pull
+      # requests appear there with a `pull_request` key.
+      - name: Clear preview on closed PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          numbers=$(gh api --paginate --method GET "repos/$GITHUB_REPOSITORY/issues" \
+            -f labels=preview -f state=closed -f per_page=100 \
+            --jq '.[] | select(.pull_request) | .number') \
+            || { echo "Could not list closed preview PRs" >&2; exit 1; }
+          for number in $numbers; do
+            gh pr edit "$number" --repo "$GITHUB_REPOSITORY" --remove-label preview
+          done

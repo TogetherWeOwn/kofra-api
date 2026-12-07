@@ -54,7 +54,7 @@ The most common defect in this repo is a change that works on the path you teste
 - **Clients.** The TypeScript, Python and Go SDKs, the `kofra` CLI, and the mock server all follow the contract. The console (kofra-web) and the MCP server consume the same names.
 - **Entry points.** The public default entry point (API tokens) and the console's `Console` entry point (session assertions) behave differently; check both.
 - **Runtimes.** Code in `kofra-api-core`, `kofra-account` and `kofra-store` builds natively for tests and for `wasm32-unknown-unknown` in the Worker.
-- **Schema.** A table change is a new file in `migrations/`; existing production takes reviewed schema runs (see [04_console_api_deploy.md](docs/operations/04_console_api_deploy.md)).
+- **Schema.** A table change is a new file in `migrations/`; it deploys with the merge, so it may only expand the schema: never drop or rename a table or column in the release that stops using it, and give every new NOT NULL column a default (`Migrations` in CI checks this; see [04_console_api_deploy.md](docs/operations/04_console_api_deploy.md)).
 
 - **Docs.** Check whether the change makes existing guidance inaccurate. Follow [Documentation](#documentation).
 
@@ -64,7 +64,7 @@ See [00_development.md](docs/operations/00_development.md) for setup, the mock s
 
 - **Ports:** the mock server listens on 127.0.0.1:4010. Other projects' dev servers share this machine: check a port is free with `ss -H -ltnp` before you bind it, and never take one another process holds.
 - **Process lifecycle:** Start dev servers, and builds from your own shell so they exit with your session—never detach with `systemd-run`, `nohup`, `setsid`, or `tmux` unless asked. Stop background tasks with your harness's own stop.
-- **Production:** never deploy or call staging or production from a dev session; deploys go through `deploy.yml`.
+- **Production:** never deploy or call staging or production from a dev session; a merge to `main` deploys production through `deploy-production.yml`, and a PR labeled `preview` deploys to staging through `deploy-preview.yml`.
 - **Extra checkouts:** Put `git worktree add` next to this worktree, not in `/tmp`, and remove it when done.
 
 ## Verifying

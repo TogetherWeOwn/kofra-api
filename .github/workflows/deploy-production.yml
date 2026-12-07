@@ -1,42 +1,19 @@
-name: Deploy console and API
+name: Deploy production
 
+# Every merge to main deploys production: the console and the API, built from this
+# commit and the console's main, then the pending D1 migrations, then both Workers.
+# Migrations only expand the schema (the `migrations` job in ci.yml enforces it), so
+# redeploying an earlier commit stays safe. Run it by hand to redeploy main after a
+# variable or secret change, or to roll forward after a revert.
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
-      target:
-        description: Deployment environment
-        type: choice
-        options: [staging, production]
-        required: true
-      staging_run:
-        description: Successful staging run to promote to production
-        type: string
-      staging_sha:
-        description: Reviewed API commit SHA from the staging run
-        type: string
-      staging_digest:
-        description: Reviewed staging archive digest (sha256 followed by a colon and 64 hex digits)
-        type: string
       smoke_recover:
         description: Earlier run ID and attempt for fixture cleanup (run-id:attempt)
         type: string
-      telemetry_schema:
-        description: Apply only the reviewed production cost telemetry migration
-        type: boolean
-        default: false
-      signup_legal_schema:
-        description: Apply only the reviewed production sign-up acceptance migration
-        type: boolean
-        default: false
-      audit_retention_schema:
-        description: Apply only the reviewed production audit retention migration
-        type: boolean
-        default: false
-
-      billing_schema:
-        description: Apply only the reviewed production billing migrations
-        type: boolean
-        default: false
       prepaid_catalog:
         description: Optional Stripe product and price operation for the prepaid catalog
         type: choice
@@ -44,172 +21,43 @@ on:
         default: none
 
 permissions:
-  contents: read # Check out the two source trees.
-  actions: read # Verify required runs and download the staging artifact.
+  contents: read
+  id-token: none
 
 concurrency:
-  group: console-api-release
+  group: kofra-api-production
   cancel-in-progress: false
 
 jobs:
-  prepare:
-    name: Prepare release artifact
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    outputs:
-      api_commit: ${{ steps.source.outputs.api_commit }}
-      artifact_id: ${{ steps.source.outputs.artifact_id || steps.upload.outputs.artifact-id }}
-      artifact_digest: ${{ steps.source.outputs.artifact_digest || steps.upload.outputs.artifact-digest }}
+  build:
+    name: Build console and API
+    # A manual run from another branch would deploy that branch to production.
+    if: github.repository == 'TogetherWeOwn/kofra-api' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/build-bundle.yml
+    with:
+      ref: ${{ github.sha }}
+
+  deploy_production:
+    name: Deploy production
+    needs: build
+    if: github.repository == 'TogetherWeOwn/kofra-api' && github.ref == 'refs/heads/main'
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      statuses: write
+    environment:
+      name: production
+      url: ${{ format('{0}/{1}/commit/{2}', github.server_url, github.repository, github.sha) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: inputs.target == 'staging'
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: inputs.target == 'staging'
-        with:
-          repository: TogetherWeOwn/kofra-web
-          ref: refs/heads/main
-          path: console-source
-          persist-credentials: false
-      - name: Verify the release source
-        id: source
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TARGET: ${{ inputs.target }}
-          STAGING_RUN: ${{ inputs.staging_run }}
-          STAGING_SHA: ${{ inputs.staging_sha }}
-          STAGING_DIGEST: ${{ inputs.staging_digest }}
-          TELEMETRY_SCHEMA: ${{ inputs.telemetry_schema }}
-          SIGNUP_LEGAL_SCHEMA: ${{ inputs.signup_legal_schema }}
-          AUDIT_RETENTION_SCHEMA: ${{ inputs.audit_retention_schema }}
-          BILLING_SCHEMA: ${{ inputs.billing_schema }}
-          PREPAID_CATALOG_ACTION: ${{ inputs.prepaid_catalog }}
-        run: |
-          set -euo pipefail
-          if [[ "$PREPAID_CATALOG_ACTION" != none ]]; then
-            [[ "$TELEMETRY_SCHEMA" == false && "$SIGNUP_LEGAL_SCHEMA" == false && "$AUDIT_RETENTION_SCHEMA" == false && "$BILLING_SCHEMA" == false ]]
-          fi
-          if [[ "$TARGET" == production ]]; then
-            if ! [[ "$STAGING_RUN" =~ ^[1-9][0-9]{0,19}$ && "$STAGING_SHA" =~ ^[a-f0-9]{40}$ && "$STAGING_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
-              echo 'Production requires the reviewed staging run, API commit SHA, and sha256 archive digest.' >&2
-              exit 1
-            fi
-            prepaid_step=''
-            case "$PREPAID_CATALOG_ACTION" in
-              provision) prepaid_step='Provision and verify the prepaid Stripe catalog' ;;
-              archive) prepaid_step='Archive prepaid Stripe products and prices' ;;
-            esac
-            staging_attempt="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGING_RUN" |
-              jq -er --arg sha "$STAGING_SHA" --arg repo "$GITHUB_REPOSITORY_ID" '
-                select(.event == "workflow_dispatch" and .head_branch == "main" and
-                  .head_sha == $sha and .path == ".github/workflows/deploy.yml" and
-                  (.repository.id | tostring) == $repo and (.head_repository.id | tostring) == $repo and
-                  .conclusion == "success") |
-                .run_attempt | select(type == "number" and . >= 1)
-              ')"
-            deploy_started="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGING_RUN/attempts/$staging_attempt/jobs" |
-              jq -er --arg prepaid_step "$prepaid_step" '
-                .jobs[] | select(.name == "Deploy staging" and .conclusion == "success" and
-                  ($prepaid_step == "" or any(.steps[]?; .name == $prepaid_step and .conclusion == "success"))) |
-                .started_at | strings
-              ')"
-            artifact_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGING_RUN/artifacts?name=console-api-bundle" |
-              jq -er --arg digest "$STAGING_DIGEST" --arg sha "$STAGING_SHA" --arg run "$STAGING_RUN" --arg started "$deploy_started" '
-                .artifacts | map(select(.name == "console-api-bundle")) | select(length == 1) |
-                .[0] | select(.expired == false and
-                  .digest == $digest and .workflow_run.head_sha == $sha and
-                  (.workflow_run.id | tostring) == $run and
-                  (.created_at | type == "string" and . <= $started)) | .id
-              ')"
-            [[ "$artifact_id" =~ ^[1-9][0-9]*$ ]]
-            printf 'api_commit=%s\nartifact_id=%s\nartifact_digest=%s\n' \
-              "$STAGING_SHA" "$artifact_id" "${STAGING_DIGEST#sha256:}" >> "$GITHUB_OUTPUT"
-            printf 'Promoting API %s from staging run %s attempt %s, artifact %s (%s).\n' \
-              "$STAGING_SHA" "$STAGING_RUN" "$staging_attempt" "$artifact_id" "$STAGING_DIGEST"
-          else
-            [[ -z "$STAGING_RUN" && -z "$STAGING_SHA" && -z "$STAGING_DIGEST" ]]
-            [[ "$TELEMETRY_SCHEMA" == false && "$SIGNUP_LEGAL_SCHEMA" == false && "$AUDIT_RETENTION_SCHEMA" == false && "$BILLING_SCHEMA" == false ]]
-            console_commit="$(git -C console-source rev-parse HEAD)"
-            [[ "$console_commit" =~ ^[a-f0-9]{40}$ ]]
-            for source in "$GITHUB_REPOSITORY:$GITHUB_SHA" "TogetherWeOwn/kofra-web:$console_commit"; do
-              repo=${source%:*}
-              sha=${source#*:}
-              for workflow in ci; do
-                gh api "repos/$repo/actions/workflows/$workflow.yml/runs?branch=main&event=push&head_sha=$sha&status=success" |
-                  jq -e --arg sha "$sha" 'any(.workflow_runs[]; .head_sha == $sha and .conclusion == "success")' >/dev/null
-              done
-              gh api "repos/$repo/actions/runs?branch=main&event=dynamic&head_sha=$sha&status=success" |
-                jq -e --arg sha "$sha" '
-                  any(.workflow_runs[]; .path == "dynamic/github-code-scanning/codeql" and
-                      .head_sha == $sha and .conclusion == "success")
-                ' >/dev/null
-            done
-            printf 'api_commit=%s\n' "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-            printf 'Staging API %s with console %s.\n' "$GITHUB_SHA" "$console_commit"
-          fi
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        if: inputs.target == 'staging'
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: inputs.target == 'staging'
-        with:
-          node-version-file: .node-version
-          package-manager-cache: false
-      - name: Build the two Workers
-        if: inputs.target == 'staging'
-        run: |
-          set -euo pipefail
-          rustup show active-toolchain || rustup toolchain install
-          cargo install --locked worker-build@0.9.0 wasm-bindgen-cli@0.2.130
-          pnpm install --frozen-lockfile
-          workers/kofra-api/build.sh
-          pnpm --dir console-source install --frozen-lockfile
-          pnpm --dir console-source --filter @kofra/console run build
-          mkdir -p release-bundle/api release-bundle/console
-          cp -a workers/kofra-api/{entry.mjs,private-fetch.mjs,request-log.mjs,build,cost-telemetry} release-bundle/api/
-          cp -a console-source/apps/console/.svelte-kit/cloudflare/. release-bundle/console/
-          cp console-source/apps/console/release-smoke-pages.json release-bundle/console-smoke-pages.json
-          if test -d console-source/packages/billing-policy; then
-            cp -a console-source/packages/billing-policy release-bundle/billing-policy
-          fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        id: upload
-        if: inputs.target == 'staging'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: console-api-bundle
-          path: release-bundle/
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 7
-
-  deploy:
-    name: Deploy ${{ inputs.target }}
-    needs: prepare
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    environment:
-      name: ${{ inputs.target }}
-      url: ${{ (inputs.telemetry_schema || inputs.signup_legal_schema || inputs.audit_retention_schema || inputs.billing_schema) && format('{0}/{1}/actions/runs/{2}#schema-only', github.server_url, github.repository, github.run_id) || format('{0}/{1}/commit/{2}', github.server_url, github.repository, needs.prepare.outputs.api_commit) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.prepare.outputs.api_commit }}
-          persist-credentials: false
-      - name: Verify and unpack the release archive
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ needs.prepare.outputs.artifact_id }}
-          ARTIFACT_DIGEST: ${{ needs.prepare.outputs.artifact_digest }}
-        run: |
-          set -euo pipefail
-          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$ARTIFACT_DIGEST" =~ ^[a-f0-9]{64}$ ]]
-          archive="$(mktemp "$RUNNER_TEMP/release-archive.XXXXXX")"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$archive"
-          printf '%s  %s\n' "$ARTIFACT_DIGEST" "$archive" | sha256sum --check --status
-          unzip -q "$archive" -d release-bundle
-          rm -- "$archive"
-          printf 'Verified artifact %s (sha256:%s).\n' "$ARTIFACT_ID" "$ARTIFACT_DIGEST"
+          path: release-bundle
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -217,7 +65,7 @@ jobs:
           package-manager-cache: false
       - run: pnpm install --frozen-lockfile
       - name: Check signed-in smoke configuration
-        if: vars.CONSOLE_SMOKE_EPHEMERAL != 'true' && inputs.billing_schema == false
+        if: vars.CONSOLE_SMOKE_EPHEMERAL != 'true'
         env:
           CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
           CONSOLE_SMOKE_REQUIRED: ${{ vars.CONSOLE_SMOKE_REQUIRED }}
@@ -228,7 +76,7 @@ jobs:
           CONSOLE_SMOKE_ACCESS_SECRET: ${{ secrets.CONSOLE_SMOKE_ACCESS_SECRET }}
         run: node tools/release/usage-smoke.mjs --check-config
       - name: Check ephemeral smoke configuration
-        if: vars.CONSOLE_SMOKE_EPHEMERAL == 'true' && inputs.telemetry_schema == false && inputs.signup_legal_schema == false && inputs.audit_retention_schema == false && inputs.billing_schema == false
+        if: vars.CONSOLE_SMOKE_EPHEMERAL == 'true'
         env:
           PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
           CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
@@ -241,9 +89,9 @@ jobs:
           STORAGE_SERVICE: ${{ secrets.STORAGE_SERVICE }}
         run: node tools/release/fixture-smoke.mjs --check-config
       - name: Check prepaid catalog publication settings
-        if: inputs.prepaid_catalog != 'none' || vars.PREPAID_PLANS_ENABLED == 'true'
+        if: inputs.prepaid_catalog == 'provision' || inputs.prepaid_catalog == 'archive' || vars.PREPAID_PLANS_ENABLED == 'true'
         env:
-          ACTION: ${{ inputs.prepaid_catalog }}
+          ACTION: ${{ inputs.prepaid_catalog || 'none' }}
           PUBLISH: ${{ vars.PREPAID_PLANS_ENABLED }}
           SELF_SERVE: ${{ vars.SELF_SERVE_ENABLED }}
           PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
@@ -257,9 +105,9 @@ jobs:
           esac
       - name: ${{ inputs.prepaid_catalog == 'provision' && 'Provision and verify the prepaid Stripe catalog' || 'Verify the prepaid Stripe catalog for publication' }}
         id: prepaid
-        if: inputs.telemetry_schema == false && inputs.signup_legal_schema == false && inputs.audit_retention_schema == false && inputs.billing_schema == false && vars.PREPAID_PLANS_ENABLED == 'true'
+        if: vars.PREPAID_PLANS_ENABLED == 'true'
         env:
-          TARGET: ${{ inputs.target }}
+          TARGET: production
           ACTION: ${{ inputs.prepaid_catalog == 'provision' && 'provision' || 'verify' }}
           KOFRA_PREPAID_CATALOG: ${{ secrets.KOFRA_PREPAID_CATALOG }}
           STRIPE_ACCOUNT_ID: ${{ secrets.STRIPE_ACCOUNT_ID }}
@@ -268,13 +116,9 @@ jobs:
           set -euo pipefail
           catalog="$(node tools/release/prepaid-catalog.mjs "$ACTION" "$TARGET")"
           printf 'plans=%s\n' "$catalog" >> "$GITHUB_OUTPUT"
-      - name: Apply the database schema and deploy
+      - name: Apply the database migrations and deploy
         env:
-          TARGET: ${{ inputs.target }}
-          TELEMETRY_SCHEMA: ${{ inputs.telemetry_schema }}
-          SIGNUP_LEGAL_SCHEMA: ${{ inputs.signup_legal_schema }}
-          AUDIT_RETENTION_SCHEMA: ${{ inputs.audit_retention_schema }}
-          BILLING_SCHEMA: ${{ inputs.billing_schema }}
+          TARGET: production
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           # GitHub logs step env values unless they come from secrets.
@@ -348,7 +192,7 @@ jobs:
           fi
           node tools/release/deploy.mjs
       - name: Check the public API bearer and Stripe webhook boundaries
-        if: inputs.telemetry_schema == false && inputs.signup_legal_schema == false && inputs.audit_retention_schema == false && inputs.billing_schema == false && vars.PUBLIC_API_HOST != ''
+        if: vars.PUBLIC_API_HOST != ''
         env:
           PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
           BILLING_ENABLED: ${{ vars.BILLING_ENABLED }}
@@ -394,24 +238,8 @@ jobs:
           }
           console.log(`Public plans readback returned HTTP ${response.status} with the expected catalog state.`);
           JS
-      - name: Check the staging console is behind Access
-        if: inputs.target == 'staging'
-        env:
-          CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
-        run: |
-          node --input-type=module - <<'JS'
-          const response = await fetch(process.env.CONSOLE_ORIGIN, {
-            redirect: 'manual',
-            signal: AbortSignal.timeout(15000)
-          });
-          const location = response.headers.get('location');
-          if (response.status !== 302 || !location) process.exit(1);
-          const login = new URL(location);
-          if (login.protocol !== 'https:' || !login.hostname.endsWith('.cloudflareaccess.com')) process.exit(1);
-          console.log('The staging console redirects unsigned requests to Access.');
-          JS
       - name: Check signed-in console pages
-        if: vars.CONSOLE_SMOKE_EPHEMERAL != 'true' && inputs.billing_schema == false
+        if: vars.CONSOLE_SMOKE_EPHEMERAL != 'true'
         env:
           CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
           CONSOLE_SMOKE_REQUIRED: ${{ vars.CONSOLE_SMOKE_REQUIRED }}
@@ -423,7 +251,7 @@ jobs:
         run: node tools/release/usage-smoke.mjs
       - name: Check signed-in console and public API
         id: fixture_smoke
-        if: vars.CONSOLE_SMOKE_EPHEMERAL == 'true' && inputs.telemetry_schema == false && inputs.signup_legal_schema == false && inputs.audit_retention_schema == false && inputs.billing_schema == false
+        if: vars.CONSOLE_SMOKE_EPHEMERAL == 'true'
         env:
           PUBLIC_API_HOST: ${{ vars.PUBLIC_API_HOST }}
           CONSOLE_ORIGIN: ${{ vars.CONSOLE_ORIGIN }}
@@ -443,8 +271,22 @@ jobs:
       - name: Archive prepaid Stripe products and prices
         if: inputs.prepaid_catalog == 'archive'
         env:
-          TARGET: ${{ inputs.target }}
+          TARGET: production
           KOFRA_PREPAID_CATALOG: ${{ secrets.KOFRA_PREPAID_CATALOG }}
           STRIPE_ACCOUNT_ID: ${{ secrets.STRIPE_ACCOUNT_ID }}
           STRIPE_PREPAID_CATALOG_KEY: ${{ secrets.STRIPE_PREPAID_CATALOG_WRITE_KEY }}
         run: node tools/release/prepaid-catalog.mjs archive "$TARGET"
+
+      - name: Publish production deploy commit status
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: context.sha,
+              state: "success",
+              context: "deploy / production",
+              description: "Production deploy completed.",
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+            });

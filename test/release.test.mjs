@@ -12,7 +12,7 @@ const script = fileURLToPath(new URL('../tools/release/deploy.mjs', import.meta.
 
 test('private deployment settings use masked GitHub secret values', () => {
 	const workflow = readFileSync(
-		new URL('../.github/workflows/deploy.yml', import.meta.url),
+		new URL('../.github/workflows/deploy-production.yml', import.meta.url),
 		'utf8'
 	);
 	for (const setting of [
@@ -189,6 +189,8 @@ function release(
         : [{ name: '0001_fixture.sql' }];
       if (sql.includes('d1_migrations') && (${telemetryApplied} || existsSync('telemetry-applied')))
         results.push({ name: '0007_cost_telemetry.sql' });
+      if (sql.includes('d1_migrations') && existsSync('signup-legal-applied'))
+        results.push({ name: '0008_signup_legal_version.sql' });
       if (sql.includes('d1_migrations') && auditRetentionApplied)
         results.push({ name: '0009_audit_client_data_retention.sql' });
       if (sql.includes('d1_migrations') && (${billingApplied} || existsSync('billing-applied')))
@@ -280,7 +282,7 @@ if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '{"bookmark":"tes
 
 test('the protected release keeps console download links off unless explicitly enabled', (t) => {
 	const workflow = readFileSync(
-		new URL('../.github/workflows/deploy.yml', import.meta.url),
+		new URL('../.github/workflows/deploy-production.yml', import.meta.url),
 		'utf8'
 	);
 	assert.ok(workflow.includes('CONSOLE_DOWNLOAD_LINKS: ${{ vars.CONSOLE_DOWNLOAD_LINKS }}'));
@@ -389,13 +391,6 @@ test('production deploys the current Stripe credentials and owner list with the 
 	});
 	assert.equal(paused.result.status, 0, paused.result.stderr);
 	assert.equal(paused.readEachUpload()[0].BILLING_ALLOWED_ACCOUNTS, 'off');
-
-	const pending = release(t, 'production', existingSchema, settings, false, {
-		billingApplied: false
-	});
-	assert.notEqual(pending.result.status, 0);
-	assert.match(pending.result.stderr, /separate reviewed migration release/);
-	assert.doesNotMatch(pending.result.stdout, /Deploy API/);
 });
 
 test('protected seller and legal contact fields reject placeholders or malformed input', (t) => {
@@ -440,10 +435,7 @@ test('protected seller and legal contact fields reject placeholders or malformed
 test('production snapshots an empty database before migrating and deploys private bindings', (t) => {
 	const { result, commands, api, console } = release(t, 'production', []);
 	assert.equal(result.status, 0, result.stderr);
-	assert.match(
-		commands(),
-		/^d1 time-travel info[^\n]*\nd1 migrations apply[^\n]*(?:\nd1 migrations apply[^\n]*)?\ndeploy/m
-	);
+	assert.match(commands(), /^d1 time-travel info[^\n]*\n(?:d1 migrations apply[^\n]*\n){4}deploy/m);
 	assert.equal(api.workers_dev, false);
 	assert.equal(api.preview_urls, false);
 	assert.deepEqual(api.routes, []);
@@ -727,11 +719,14 @@ test('a public API hostname cannot replace the console or S3', (t) => {
 	}
 });
 
-test('production with an applied schema ignores pending migrations and does not snapshot again', (t) => {
+test('production snapshots, applies every pending migration and deploys, on an existing schema too', (t) => {
 	const { result, commands, api } = release(t, 'production', [{ name: 'account_users' }]);
 	assert.equal(result.status, 0, result.stderr);
-	assert.match(commands(), /^deploy /);
-	assert.doesNotMatch(commands(), /d1 (time-travel|migrations apply)/);
+	assert.match(
+		commands(),
+		/^d1 time-travel info[^\n]*\n(?:d1 migrations apply[^\n]*\n){4}deploy /m
+	);
+	assert.match(result.stdout, /Verify D1 migrations: success/);
 	assert.equal(api.vars.COST_TELEMETRY_ENABLED, undefined);
 });
 
@@ -746,55 +741,32 @@ test('staging without a storage binding uses the stub and routes test mail to it
 
 const existingSchema = [{ name: 'account_users' }];
 
-test('production telemetry enablement refuses an unapplied migration', (t) => {
+test('production applies the telemetry migration before it enables collection', (t) => {
 	const { result } = release(t, 'production', existingSchema, enableTelemetry);
-	assert.equal(result.status, 1);
-	assert.match(result.stderr, /cost telemetry migration must be released/);
-	assert.doesNotMatch(result.stdout, /Deploy API/);
-});
-
-test('the production telemetry schema action applies only its migration and exits before deployment', (t) => {
-	const { result, commands, api, schemaConfig } = release(t, 'production', existingSchema, {
-		TELEMETRY_SCHEMA: 'true'
-	});
 	assert.equal(result.status, 0, result.stderr);
-	assert.match(schemaConfig.d1_databases[0].migrations_dir, /\/pending\/cost-telemetry$/);
-	assert.equal(api.vars.COST_TELEMETRY_ENABLED, undefined);
-	assert.match(commands(), /^d1 migrations apply /);
-	assert.doesNotMatch(commands(), /^(deploy|secret) /m);
+	assert.match(
+		result.stdout,
+		/Apply cost telemetry migration: success[\s\S]*Verify cost telemetry schema: success[\s\S]*Deploy API/
+	);
 });
 
-test('production billing schema release snapshots and applies only billing without deploying', (t) => {
-	const options = [false, { billingApplied: false }];
-	const ordinary = release(t, 'production', existingSchema, {}, ...options);
-	assert.equal(ordinary.result.status, 0, ordinary.result.stderr);
-	assert.equal(ordinary.api.vars.BILLING_ENABLED, 'false');
-	assert.doesNotMatch(ordinary.commands(), /d1 migrations apply|d1 time-travel info/);
-
-	const settings = { BILLING_SCHEMA: 'true' };
-	const reviewed = release(t, 'production', existingSchema, settings, ...options);
-	assert.equal(reviewed.result.status, 0, reviewed.result.stderr);
-	assert.deepEqual(reviewed.billingSchemaFiles(), [
-		'0006_billing.sql',
-		'0010_funnel_first_put.sql'
-	]);
+test('production applies pending billing migrations with the deploy', (t) => {
+	const pending = release(t, 'production', existingSchema, {}, false, { billingApplied: false });
+	assert.equal(pending.result.status, 0, pending.result.stderr);
+	assert.equal(pending.api.vars.BILLING_ENABLED, 'false');
 	assert.match(
-		reviewed.commands(),
-		/^d1 time-travel info[^\n]*\nd1 migrations apply[^\n]+wrangler\.billing-schema\.json\n$/
+		pending.commands(),
+		/^d1 time-travel info[^\n]*\nd1 migrations apply[^\n]*api\/wrangler\.release\.json\n/m
 	);
-	assert.match(reviewed.result.stdout, /Verify billing schema/);
+	assert.match(pending.result.stdout, /Verify D1 migrations: success[\s\S]*Deploy API/);
 
-	const retry = release(t, 'production', existingSchema, settings);
-	assert.equal(retry.result.status, 0, retry.result.stderr);
-	assert.doesNotMatch(retry.result.stdout, /Apply billing migrations|Deploy API/);
-
-	const unrelated = release(t, 'production', existingSchema, settings, false, {
+	const unrelated = release(t, 'production', existingSchema, {}, false, {
 		billingApplied: false,
 		unrelatedMigration: true
 	});
-	assert.notEqual(unrelated.result.status, 0);
-	assert.match(unrelated.result.stderr, /separate reviewed migration release/);
-	assert.doesNotMatch(unrelated.result.stdout, /Time Travel|Apply billing migrations/);
+	assert.equal(unrelated.result.status, 1);
+	assert.match(unrelated.result.stderr, /D1 migrations are incomplete/);
+	assert.doesNotMatch(unrelated.result.stdout, /Deploy API/);
 });
 
 for (const target of ['staging', 'production']) {
@@ -818,9 +790,7 @@ for (const target of ['staging', 'production']) {
 		});
 		for (const output of [result.stdout, result.stderr, commands(), JSON.stringify(api)])
 			assert.equal(output.includes(telemetryToken), false);
-		if (target === 'staging')
-			assert.match(commands(), /migrations apply .*wrangler\.telemetry-schema\.json/);
-		else assert.doesNotMatch(commands(), /migrations apply/);
+		assert.match(commands(), /migrations apply .*wrangler\.telemetry-schema\.json/);
 	});
 }
 
@@ -1092,7 +1062,7 @@ test('staging refuses open sign-up with an invite-only console before deployment
 	);
 });
 
-test('sign-up release binds the site and reports whether the acceptance schema exists', (t) => {
+test('sign-up release binds the site and applies the acceptance schema', (t) => {
 	const stage = release(t, 'staging', []);
 	assert.equal(stage.result.status, 0, stage.result.stderr);
 	assert.equal(stage.console.vars.SIGNUP_LEGAL_READY, 'true');
@@ -1104,54 +1074,22 @@ test('sign-up release binds the site and reports whether the acceptance schema e
 
 	const prod = release(t, 'production', [{ name: 'account_users' }]);
 	assert.equal(prod.result.status, 0, prod.result.stderr);
-	assert.equal(prod.console.vars.SIGNUP_LEGAL_READY, 'false');
-	assert.doesNotMatch(prod.commands(), /wrangler.signup-legal-schema/);
-});
-
-test('schema-only production release applies sign-up acceptance without deploying a Worker', (t) => {
-	const prod = release(t, 'production', [{ name: 'account_users' }], {
-		SIGNUP_LEGAL_SCHEMA: 'true'
-	});
-	assert.equal(prod.result.status, 0, prod.result.stderr);
+	assert.equal(prod.console.vars.SIGNUP_LEGAL_READY, 'true');
 	assert.match(prod.commands(), /wrangler.signup-legal-schema/);
-	assert.doesNotMatch(prod.commands(), /^deploy /m);
 });
 
-test('audit retention is enabled only with the migration and both indexes', (t) => {
-	const stage = release(t, 'staging', []);
-	assert.equal(stage.result.status, 0, stage.result.stderr);
-	assert.equal(stage.api.vars.AUDIT_CLIENT_DATA_RETENTION_ENABLED, 'true');
-	assert.match(stage.commands(), /d1 migrations apply .*wrangler.audit-retention-schema/);
-
-	const schema = [{ name: 'account_users' }];
-	const prod = release(t, 'production', schema);
-	assert.equal(prod.result.status, 0, prod.result.stderr);
-	assert.equal(prod.api.vars.AUDIT_CLIENT_DATA_RETENTION_ENABLED, 'false');
-	assert.doesNotMatch(prod.commands(), /wrangler.audit-retention-schema/);
-
-	const ready = release(t, 'production', schema, {}, false, { auditRetentionApplied: true });
-	assert.equal(ready.result.status, 0, ready.result.stderr);
-	assert.equal(ready.api.vars.AUDIT_CLIENT_DATA_RETENTION_ENABLED, 'true');
-	assert.doesNotMatch(ready.commands(), /wrangler.audit-retention-schema/);
-
-	const partial = release(t, 'production', schema, {}, false, {
-		auditRetentionApplied: true,
-		auditIndexNames: ['api_audit_client_data_by_time']
-	});
-	assert.equal(partial.result.status, 0, partial.result.stderr);
-	assert.equal(partial.api.vars.AUDIT_CLIENT_DATA_RETENTION_ENABLED, 'false');
+test('audit retention is enabled only once the migration and both indexes are in place', (t) => {
+	for (const target of ['staging', 'production']) {
+		const ready = release(t, target, [{ name: 'account_users' }]);
+		assert.equal(ready.result.status, 0, ready.result.stderr);
+		assert.equal(ready.api.vars.AUDIT_CLIENT_DATA_RETENTION_ENABLED, 'true');
+		assert.match(ready.commands(), /d1 migrations apply .*wrangler.audit-retention-schema/);
+		assert.match(ready.result.stdout, /Verify audit retention schema: success/);
+	}
 });
 
-test('schema-only production release snapshots and verifies the audit indexes without deploying', (t) => {
-	const schema = [{ name: 'account_users' }];
-	const settings = { AUDIT_RETENTION_SCHEMA: 'true' };
-	const prod = release(t, 'production', schema, settings);
-	assert.equal(prod.result.status, 0, prod.result.stderr);
-	assert.match(prod.commands(), /d1 time-travel info[^\n]*\n[^\n]*wrangler.audit-retention-schema/);
-	assert.match(prod.result.stdout, /Verify audit retention schema: success/);
-	assert.doesNotMatch(prod.commands(), /^deploy /m);
-
-	const partial = release(t, 'production', schema, settings, false, {
+test('a deploy stops before the Workers when an audit index is missing', (t) => {
+	const partial = release(t, 'production', [{ name: 'account_users' }], {}, false, {
 		auditIndexNames: ['api_audit_client_data_by_time']
 	});
 	assert.equal(partial.result.status, 1);

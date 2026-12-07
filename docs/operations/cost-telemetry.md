@@ -249,7 +249,7 @@ the Worker. A revenue snapshot only applies to its stated UTC cutoff. A daily
 alert requires refreshing that snapshot through a protected release for each
 new cutoff.
 
-## Enable through a reviewed release
+## Enable
 
 1. Supply a dedicated account-scoped Analytics Read token as the target
    environment secret `COST_TELEMETRY_ANALYTICS_TOKEN`. Populate the matching
@@ -269,23 +269,20 @@ new cutoff.
    | `downloadReadSample`                          | Optional GET evidence with `source` (`production` or `staging`), UTC `observedOn` and up to 64 `getSamples` as `[bodyBytes, cpuMs, billedRequests]` |
    | `managedStorageCoversScope`                   | Optional Boolean, set only with evidence that the measured buckets cover this workspace population                                                  |
 
-2. Set the staging environment variable and run the protected staging release.
-   Staging applies the telemetry migration from its own directory. Confirm
+2. Set the staging environment variable and label a same-repository PR `preview`.
+   Every deploy applies the telemetry migration. Confirm
    collection for all 11 GraphQL datasets and both Analytics Engine download
    aggregates when the storage fixture emits object body points. Check report
    coverage and the plan price. Authorize any report caller
    before granting it the private binding.
-3. Keep the production flag off during the reviewed schema release. Take a
-   backup and verify the isolated restore and rollback rehearsal. Run the
-   protected workflow with `target=production`, the reviewed `staging_run`,
-   `staging_sha`, and `staging_digest`, and `telemetry_schema=true`. This action applies and verifies only the telemetry
-   migration on an existing API database. Check that the action succeeds before
-   enabling collection.
-4. Set `COST_TELEMETRY_ENABLED=true` in the production environment and promote
-   the verified staging run with `telemetry_schema=false`. The deploy verifies
+3. Keep the production flag off until the telemetry migration has shipped. The
+   migration is additive and applies with the next deploy to `main`, after a D1
+   Time Travel snapshot. Check that the deploy succeeded before enabling collection.
+4. Set `COST_TELEMETRY_ENABLED=true` in the production environment and dispatch
+   `deploy-production.yml` from `main`. The deploy verifies
    the migration and uploads the private scope and token with the enabled Worker
    version. Reconcile the first collection against provider totals.
-5. For rollback, set the environment variable to `false` and rerun the protected
-   production deployment using the same staged artifact. Keep the telemetry
+5. For rollback, set the environment variable to `false` and dispatch
+   `deploy-production.yml` again. Keep the telemetry
    tables. Verify that a private report caller receives 404 and that collection
    stops.

@@ -1,18 +1,18 @@
 # Release runbook
 
-How Kofra API ships. The whole flow lives in `.github/workflows/release.yml`; this page explains the parts a person has to know or set up once.
+How Kofra API is versioned. Production is deployed by every merge to `main` (see [04_console_api_deploy.md](04_console_api_deploy.md)); `.github/workflows/release.yml` only tags and publishes a version of what is live. Nothing in it deploys. This page explains the parts a person has to know or set up once.
 
 ## Channels
 
 | Channel | Trigger | What it produces |
 | --- | --- | --- |
 | nightly | Scheduled (`17 9 * * *`) or manual `nightly` | A prerelease tagged `vX.Y.Z-nightly.YYYYMMDD.N`, only when `main` is at least 20 hours and one commit past the last nightly |
-| stable | Push a `vX.Y.Z` tag, or manual `stable` | The latest nightly's exact commit, promoted. Stable never ships a commit nightly has not run |
+| stable | Push a `vX.Y.Z` tag, or manual `stable` | The latest nightly's exact commit, labeled stable |
 | preview | Manual only | An untagged draft release for any branch, never published |
 
 Set the repository variable `PAUSE_NIGHTLY=true` to stop scheduled nightlies. Manual runs still work.
 
-Agents may start a release themselves (a manual `nightly`, `stable` or `preview` run of `release.yml`) whenever they are working toward a specific release; it needs no separate approval. The scheduled nightly keeps its `17 9 * * *` (UTC) schedule.
+Anyone with write access may start a manual `nightly`, `stable` or `preview` run of `release.yml`; it needs no separate approval and deploys nothing. The scheduled nightly keeps its `17 9 * * *` (UTC) schedule.
 
 ## How a version is decided
 
@@ -23,7 +23,7 @@ This project lists no version files, so there is no finalize job: the tag is the
 ## One-time setup
 
 1. Create a GitHub App with contents write on this repository. Store `RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY` as secrets.
-2. Create an environment named `production` that admits only `main` and `v*` tags. Publishing and production deploys use it.
+2. Create an environment named `production` that admits only `main`, with no reviewers or wait timer. The production deploy uses it.
 3. Register the trusted publisher (OIDC, no stored token) for the registry this project uses, naming workflow `release.yml` and environment `production`.
 4. Optional: add `DISCORD_RELEASE_WEBHOOK_URL` for announcements.
 
@@ -31,7 +31,7 @@ This project lists no version files, so there is no finalize job: the tag is the
 
 1. Confirm the latest nightly is healthy.
 2. Run the workflow with channel `stable` (or push the tag).
-3. Watch `release`, the publish or deploy job, and `finalize`.
+3. Watch `release` and `finalize`.
 
 ## Recovering
 
