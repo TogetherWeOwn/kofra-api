@@ -154,7 +154,8 @@ fn the_confirmed_tokens_secret_is_read_only_by_the_settings() {
     assert_eq!(
         found,
         [
-            ".github/workflows/deploy.yml",
+            ".github/workflows/deploy-preview.yml",
+            ".github/workflows/deploy-production.yml",
             // The temporary storage test site's operator script sets the staging secret.
             "test/dunning-storage.test.mjs",
             "test/release.test.mjs",
