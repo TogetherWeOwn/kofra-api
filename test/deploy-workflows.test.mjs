@@ -43,5 +43,5 @@ test('a preview needs the label, a same-repository PR and the staging environmen
 	assert.match(preview.jobs.confirm.if, /head\.repo\.full_name == github\.repository/);
 	assert.match(preview.jobs.confirm.if, /'preview'/);
 	assert.equal(preview.jobs.deploy_preview.environment.name, 'staging');
-	assert.equal(preview.concurrency['cancel-in-progress'], false);
+	assert.equal(preview.jobs.deploy_preview.concurrency['cancel-in-progress'], false);
 });
