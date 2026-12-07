@@ -264,13 +264,13 @@ jobs:
     needs: [preflight, quality, test]
     if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.quality.result == 'success' && needs.test.result == 'success' && needs.preflight.outputs.release_channel == 'nightly' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # deploy.yml builds for up to 35 minutes and deploys for up to 15; this job waits for it.
+    timeout-minutes: 75
     environment: staging
     permissions:
       contents: read
-      # Cloud deploys authenticate with OIDC federation instead of a stored key.
-      # Remove this if the deploy command uses a static token.
-      id-token: write
+      # Dispatch deploy.yml and follow its run; the deploy's own secrets stay on deploy.yml.
+      actions: write
     env:
       RELEASE_SHA: ${{ needs.preflight.outputs.ref }}
       RELEASE_VERSION: ${{ needs.preflight.outputs.package_version }}
@@ -293,7 +293,9 @@ jobs:
 
 
       - name: Deploy to staging
-        run: echo "TODO(owner) REL_DEPLOY_STAGING_CMD, the paired console and API deploy is deploy.yml (target=staging) and needs its environment secrets" && exit 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/release-deploy.sh staging
 
   # A stable release deploys the exact commit of the latest published nightly (see
   # resolve_commit), so production never runs a commit that did not run on staging.
@@ -304,13 +306,13 @@ jobs:
     needs: [preflight, quality, test]
     if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.quality.result == 'success' && needs.test.result == 'success' && needs.preflight.outputs.release_channel == 'stable' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # deploy.yml builds for up to 35 minutes and deploys for up to 15; this job waits for it.
+    timeout-minutes: 75
     environment: production
     permissions:
       contents: read
-      # Cloud deploys authenticate with OIDC federation instead of a stored key.
-      # Remove this if the deploy command uses a static token.
-      id-token: write
+      # Dispatch deploy.yml and follow its run; the deploy's own secrets stay on deploy.yml.
+      actions: write
     env:
       RELEASE_SHA: ${{ needs.preflight.outputs.ref }}
       RELEASE_VERSION: ${{ needs.preflight.outputs.package_version }}
@@ -333,7 +335,9 @@ jobs:
 
 
       - name: Deploy to production
-        run: echo "TODO(owner) REL_DEPLOY_PRODUCTION_CMD, the paired console and API deploy is deploy.yml (target=production) and needs its environment secrets" && exit 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/release-deploy.sh production
 
   # Tags and publishes the release record last, after the deploy it describes.
   # A service has no assets; the release is the tag and its notes.
