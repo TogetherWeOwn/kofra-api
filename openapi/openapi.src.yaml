@@ -1012,6 +1012,57 @@ paths:
                     url: https://s3.kofra.io/backups/2026/11/19/db.tar.zst?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=600&X-Amz-Signature=EXAMPLE
                     expires_at: '2026-11-19T10:10:00Z'
 
+  /v1/objects/presign-write:
+    post:
+      operationId: objects.presign_write
+      tags: [Objects]
+      summary: Create a presigned URL to change objects
+      description: |
+        Returns a URL on the S3 endpoint that makes one change without further
+        credentials, valid for at most 15 minutes: uploads an object or one
+        part of a multipart upload, starts, completes or aborts a multipart
+        upload, or deletes objects. Send the request the `method` names to the
+        `url`; deleting objects takes an S3 `DeleteObjects` request body with a
+        `Content-MD5` header. Anyone who has the URL can use it until it
+        expires.
+
+        Available from the console only for now: a request with an API token
+        answers `confirmation_required`. To change objects from a script, use an
+        S3 access key with `read_write` access.
+
+        `key` is required for every `op` except `delete_objects`, where it must
+        be absent. `upload_id` is required for `multipart_part`,
+        `multipart_complete` and `multipart_abort`, and `part_number` for
+        `multipart_part`; no other `op` accepts either.
+
+        A workspace that cannot add data (`account_read_only`) gets no link to
+        upload; links to delete objects and to abort an upload still work.
+      x-kofra-scopes: [objects:write]
+      x-kofra-errors: [bucket_not_found, account_read_only, confirmation_required, role_forbidden, bucket_not_allowed]
+      x-kofra-success: 200
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PresignWriteRequest' }
+            examples:
+              upload:
+                summary: Upload one object
+                value: { bucket: backups, op: put, key: 2026/11/19/db.tar.zst, expires_in_seconds: 600 }
+      responses:
+        '200':
+          description: The presigned URL.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PresignedWriteUrl' }
+              examples:
+                url:
+                  summary: An upload URL
+                  value:
+                    method: PUT
+                    url: https://s3.kofra.io/backups/2026/11/19/db.tar.zst?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=600&X-Amz-Signature=EXAMPLE
+                    expires_at: '2026-11-19T10:10:00Z'
+
 components:
   securitySchemes:
     bearerAuth:
@@ -1024,7 +1075,7 @@ components:
         Scopes: `account:read`, `account:delete`, `buckets:read`,
         `buckets:write`, `buckets:delete`, `keys:read`, `keys:write`,
         `tokens:read`, `tokens:write`, `usage:read`, `events:read`,
-        `audit:read`, `objects:read`. A token's effective permission is its
+        `audit:read`, `objects:read`, `objects:write`. A token's effective permission is its
         scopes limited by its member's workspace role. A token can also be
         limited to some buckets (other buckets answer `bucket_not_allowed`)
         and to some client addresses (other addresses answer
@@ -1569,6 +1620,51 @@ components:
           format: uri
         expires_at: { $ref: '#/components/schemas/Timestamp' }
 
+    PresignWriteRequest:
+      type: object
+      additionalProperties: false
+      required: [bucket, op]
+      properties:
+        bucket: { $ref: '#/components/schemas/BucketName' }
+        op:
+          type: string
+          enum: [put, multipart_create, multipart_part, multipart_complete, multipart_abort, delete_objects]
+          description: |
+            The change the URL makes. The `method` of the answer follows from it:
+            `put` and `multipart_part` use `PUT`, `multipart_create`,
+            `multipart_complete` and `delete_objects` use `POST`, and
+            `multipart_abort` uses `DELETE`.
+        key:
+          type: string
+          minLength: 1
+          maxLength: 1024
+          description: The object key. A key that ends in `/` makes a folder. Absent for `delete_objects`.
+        upload_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: The ID S3 gave the multipart upload. Printable ASCII without `&`, `=` or `?`.
+        part_number: { $ref: '#/components/schemas/PartNumber' }
+        expires_in_seconds: { $ref: '#/components/schemas/PresignLifetime', default: 900 }
+
+    PartNumber:
+      type: integer
+      minimum: 1
+      maximum: 10000
+      description: The number of the part to upload, 1 to 10000.
+
+    PresignedWriteUrl:
+      type: object
+      required: [method, url, expires_at]
+      properties:
+        method:
+          type: string
+          enum: [PUT, POST, DELETE]
+        url:
+          type: string
+          format: uri
+        expires_at: { $ref: '#/components/schemas/Timestamp' }
+
     TokenId:
       type: string
       description: The API token ID. The token itself is `kofra_tok_`, this ID without `tok_`, `_` and the secret.
@@ -1598,12 +1694,13 @@ components:
         - events:read
         - audit:read
         - objects:read
+        - objects:write
 
     TokenScopes:
       type: array
       description: The scopes of a token. Each scope at most once.
       minItems: 1
-      maxItems: 13
+      maxItems: 14
       uniqueItems: true
       items: { $ref: '#/components/schemas/Scope' }
 

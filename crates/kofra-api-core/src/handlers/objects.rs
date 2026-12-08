@@ -4,12 +4,19 @@
 //!
 //! `objects.presign`: a presigned download URL, minted by storage for the
 //! member's principal and checked there against that principal's grant.
+//!
+//! `objects.presign_write`: a presigned URL that uploads or deletes, for the
+//! console only: it holds no key, so a signed-in member's request is the
+//! only credential for a change.
+
+use kofra_api_types::PresignWriteRequestOp as Op;
 
 use super::{Input, buckets::bucket_param, open_cursor, page_with, to_json};
 use crate::{
+    confirm,
     pipeline::{Ctx, ObjectListBody, Reply, ReplyBody},
     ports::{Ports, Storage},
-    problem::Problem,
+    problem::{FieldError, Problem},
     validate::{Query, push_encoded},
 };
 
@@ -116,6 +123,98 @@ pub(super) async fn presign<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Pro
     let url = ctx.api.ports.storage().presign(ctx.acting()?, body).await?;
     // A presigned URL is a bearer credential: it is never kept in an
     // idempotency record. Minting another is harmless.
+    let mut reply = Reply::json(200, to_json(&url)?);
+    reply.no_store = true;
+    Ok(reply)
+}
+
+/// The fields of `body` that its `op` does not take or needs and lacks, and
+/// the values that are too long or use characters S3 would not echo back.
+fn write_fields(body: &kofra_api_types::PresignWriteRequest) -> Result<(), Problem> {
+    let op = body.op;
+    let (key, upload_id, part_number) = match op {
+        Op::Put | Op::MultipartCreate => (true, false, false),
+        Op::MultipartPart => (true, true, true),
+        Op::MultipartComplete | Op::MultipartAbort => (true, true, false),
+        Op::DeleteObjects => (false, false, false),
+    };
+    let mut errors = Vec::new();
+    for (pointer, present, wanted) in [
+        ("/key", body.key.is_some(), key),
+        ("/upload_id", body.upload_id.is_some(), upload_id),
+        ("/part_number", body.part_number.is_some(), part_number),
+    ] {
+        match (present, wanted) {
+            (false, true) => errors.push(FieldError::new(
+                pointer,
+                "missing",
+                format!("The operation \"{op}\" needs this field."),
+            )),
+            (true, false) => errors.push(FieldError::new(
+                pointer,
+                "invalid_value",
+                format!("The operation \"{op}\" does not take this field."),
+            )),
+            _ => {}
+        }
+    }
+    // The contract counts the 1024 in bytes; the generated type counts
+    // characters.
+    if body.key.as_ref().is_some_and(|k| k.len() > PREFIX_MAX) {
+        errors.push(FieldError::new(
+            "/key",
+            "invalid_value",
+            "Use an object key of 1 to 1024 bytes.",
+        ));
+    }
+    if body.upload_id.as_ref().is_some_and(|id| {
+        !id.bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'&' | b'=' | b'?'))
+    }) {
+        errors.push(FieldError::new(
+            "/upload_id",
+            "invalid_value",
+            "Use the upload ID S3 returned: printable ASCII without & = or ?.",
+        ));
+    }
+    if errors.is_empty() {
+        return Ok(());
+    }
+    Err(Problem::new("validation_failed")
+        .detail("The fields do not fit the operation.")
+        .errors(errors))
+}
+
+pub(super) async fn presign_write<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {
+    let Input::PresignWrite(body) = &ctx.input else {
+        return Err(Problem::new("internal_error"));
+    };
+    ctx.require(confirm::WRITE_OBJECTS)?;
+    ctx.principal.check_bucket(body.bucket.as_str())?;
+    write_fields(body)?;
+    // Deleting objects and abandoning an upload free storage, so they stay
+    // open to a workspace that cannot add data.
+    if !matches!(body.op, Op::MultipartAbort | Op::DeleteObjects) {
+        if ctx
+            .tenant
+            .as_ref()
+            .is_some_and(|(_, tenant)| tenant.access == kofra_api_types::AccountAccess::ReadOnly)
+        {
+            return Err(Problem::new("account_read_only").detail(
+                "The account is suspended in read-only mode, so this request cannot add data.",
+            ));
+        }
+        ctx.api
+            .ports
+            .check_storage_write(&ctx.principal.workspace.id)
+            .await?;
+    }
+    let url = ctx
+        .api
+        .ports
+        .storage()
+        .presign_write(ctx.acting()?, body)
+        .await?;
     let mut reply = Reply::json(200, to_json(&url)?);
     reply.no_store = true;
     Ok(reply)

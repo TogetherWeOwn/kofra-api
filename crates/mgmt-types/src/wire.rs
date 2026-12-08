@@ -647,30 +647,81 @@ pub struct ObjectPage {
     pub next: Option<String>,
 }
 
-/// The operation of a presigned URL: a read only, in this contract.
+/// The operation of a presigned URL. `GetObject` reads; every other
+/// operation changes objects and needs the confirmed token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PresignOp {
     GetObject,
+    PutObject,
+    CreateMultipart,
+    UploadPart,
+    CompleteMultipart,
+    AbortMultipart,
+    DeleteObjects,
 }
+
+impl PresignOp {
+    /// Whether the URL changes objects.
+    pub fn writes(self) -> bool {
+        self != Self::GetObject
+    }
+}
+
+/// The most parts of a multipart upload.
+pub const MAX_PART_NUMBER: u32 = 10_000;
+
+/// The most bytes of a multipart upload ID.
+pub const MAX_UPLOAD_ID_BYTES: usize = 256;
 
 /// `POST …/objects/presign`. Each call mints a new URL, and no URL is
 /// ever stored, so it takes no `Idempotency-Key`. The bucket must belong
 /// to the tenant. The URL is signed with the tenant's internal key and
 /// redeems against that key's current access to the object.
+///
+/// `key` is required for every `op` but `DeleteObjects`, which takes none.
+/// `upload_id` is for `UploadPart`, `CompleteMultipart` and
+/// `AbortMultipart`; `part_number` for `UploadPart`. A field that does not
+/// belong to the `op` is refused.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Presign {
     pub bucket_id: String,
-    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     pub op: PresignOp,
     pub expires_s: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_number: Option<u32>,
+}
+
+/// A multipart upload ID: 1 to [`MAX_UPLOAD_ID_BYTES`] printable ASCII
+/// characters, none of `&`, `=` or `?`.
+pub fn valid_upload_id(s: &str) -> bool {
+    (1..=MAX_UPLOAD_ID_BYTES).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'&' | b'=' | b'?'))
 }
 
 impl Validate for Presign {
     fn validate(&self) -> Result<(), Code> {
+        use PresignOp::*;
         check(valid_bucket_id(&self.bucket_id))?;
-        check(valid_object_key(&self.key))?;
-        check((1..=MAX_PRESIGN_EXPIRES_S).contains(&self.expires_s))
+        check((1..=MAX_PRESIGN_EXPIRES_S).contains(&self.expires_s))?;
+        check(match &self.key {
+            Some(key) => self.op != DeleteObjects && valid_object_key(key),
+            None => self.op == DeleteObjects,
+        })?;
+        let has_upload = matches!(self.op, UploadPart | CompleteMultipart | AbortMultipart);
+        check(match &self.upload_id {
+            Some(id) => has_upload && valid_upload_id(id),
+            None => !has_upload,
+        })?;
+        check(match self.part_number {
+            Some(n) => self.op == UploadPart && (1..=MAX_PART_NUMBER).contains(&n),
+            None => self.op != UploadPart,
+        })
     }
 }
 

@@ -31,6 +31,12 @@ fn confirmed_calls(key_id: &str) -> Vec<(&'static str, String, Option<Value>, u1
             Some(json!({ "grants": [{ "bucket": "photos", "access": "read" }] })),
             200,
         ),
+        (
+            "POST",
+            "/v1/objects/presign-write".into(),
+            Some(json!({ "bucket": "photos", "op": "put", "key": "a.txt" })),
+            200,
+        ),
     ]
 }
 

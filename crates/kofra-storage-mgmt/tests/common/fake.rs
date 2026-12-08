@@ -871,7 +871,7 @@ impl Fake {
         )
     }
 
-    fn presign(&self, s: &State, req: &Request, _class: TokenClass, body: &[u8]) -> Response {
+    fn presign(&self, s: &State, req: &Request, class: TokenClass, body: &[u8]) -> Response {
         if req.header("Idempotency-Key").is_some() {
             // The adapter never sends one: a presign keeps no record.
             return err(Code::BadRequest);
@@ -880,13 +880,23 @@ impl Fake {
             Ok(p) => p,
             Err(c) => return err(c),
         };
+        if p.op.writes() && class != TokenClass::Confirmed {
+            return err(Code::InsufficientScope);
+        }
         if let Err(r) = Self::object_bucket(s, req, &p.bucket_id) {
             return r;
         }
         answer(
             200,
             &w::Presigned {
-                url: format!("https://s3.example.com/{}/{}?sig=fake", p.bucket_id, p.key),
+                url: format!(
+                    "https://s3.example.com/{}/{}?sig=fake&op={:?}&upload_id={}&part={}",
+                    p.bucket_id,
+                    p.key.as_deref().unwrap_or_default(),
+                    p.op,
+                    p.upload_id.as_deref().unwrap_or_default(),
+                    p.part_number.unwrap_or_default(),
+                ),
                 expires_at_ms: NOW + u64::from(p.expires_s) * 1000,
             },
         )

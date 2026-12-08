@@ -606,6 +606,12 @@ fn every_operation_is_served_and_answers_in_its_contract_shape() {
             ),
             200,
         ),
+        (
+            "POST",
+            "/v1/objects/presign-write".into(),
+            Some(json!({ "bucket": "backups", "op": "put", "key": "a/b.txt" })),
+            200,
+        ),
         ("GET", "/v1/tokens".into(), None, 200),
         ("GET", "/v1/tokens/verify".into(), None, 200),
         (
@@ -629,10 +635,12 @@ fn every_operation_is_served_and_answers_in_its_contract_shape() {
     let mut seen = std::collections::BTreeSet::from(["keys.create"]);
     for (method, target, body, want) in calls {
         h.api.ports.env.advance(1000);
-        // A bucket delete and a grant change need a person's confirmation:
-        // they run as console requests (the API token's refusal is tested
-        // in `confirmation.rs`).
-        let confirmed = (method == "DELETE" && target == "/v1/buckets/fresh") || method == "PATCH";
+        // A bucket delete, a grant change and a link that changes objects
+        // need a person's confirmation: they run as console requests (the
+        // API token's refusal is tested in `confirmation.rs`).
+        let confirmed = (method == "DELETE" && target == "/v1/buckets/fresh")
+            || method == "PATCH"
+            || target == "/v1/objects/presign-write";
         let r = if confirmed {
             h.console_call(method, &target, "usr_owner", body)
         } else {
@@ -651,6 +659,127 @@ fn every_operation_is_served_and_answers_in_its_contract_shape() {
     let events = h.call("GET", "/v1/events", &owner, None).json_body();
     assert!(events["next_cursor"].is_string());
     assert!(!events["data"].as_array().expect("data").is_empty());
+}
+
+/// A console request for a write link, one second after the last (writes
+/// are limited to 2 per second).
+fn write_link(h: &H, user: &str, body: Value) -> kofra_api_core::http::Response {
+    h.api.ports.env.advance(1000);
+    h.console_call("POST", "/v1/objects/presign-write", user, Some(body))
+}
+
+#[test]
+fn a_write_link_is_for_console_members_who_may_write_objects() {
+    let h = setup();
+    let put = || json!({ "bucket": "photos", "op": "put", "key": "docs/" });
+    let call = |user: &str, body: Value| write_link(&h, user, body);
+    for user in ["usr_owner", "usr_admin", "usr_member"] {
+        let r = call(user, put());
+        assert_eq!(r.status, 200, "{user}: {}", r.json_body());
+        assert_eq!(r.json_body()["method"], "PUT");
+        assert_eq!(r.header("Cache-Control"), Some("no-store"));
+    }
+    for user in ["usr_viewer", "usr_billing"] {
+        assert_eq!(code(&call(user, put())), "role_forbidden", "{user}");
+    }
+    let bad_bucket = call(
+        "usr_owner",
+        json!({ "bucket": "nope", "op": "delete_objects" }),
+    );
+    assert_eq!(code(&bad_bucket), "bucket_not_found");
+}
+
+#[test]
+fn a_read_only_account_gets_links_that_free_storage_but_none_that_add_data() {
+    let h = setup();
+    h.api.ports.storage.set_access(
+        "t_a",
+        t::AccountState::Suspended,
+        t::AccountAccess::ReadOnly,
+    );
+    let call = |body: Value| write_link(&h, "usr_owner", body);
+    for op in ["put", "multipart_create"] {
+        let r = call(json!({ "bucket": "photos", "op": op, "key": "a" }));
+        assert_eq!(code(&r), "account_read_only", "{op}");
+    }
+    assert_eq!(
+        call(json!({ "bucket": "photos", "op": "delete_objects" })).status,
+        200
+    );
+}
+
+#[test]
+fn a_write_link_has_the_method_of_its_op_and_only_the_fields_of_its_op() {
+    let h = setup();
+    let call = |body: Value| write_link(&h, "usr_owner", body);
+    for (body, method) in [
+        (json!({ "op": "put", "key": "a" }), "PUT"),
+        (json!({ "op": "multipart_create", "key": "a" }), "POST"),
+        (
+            json!({ "op": "multipart_part", "key": "a", "upload_id": "u-1", "part_number": 10000 }),
+            "PUT",
+        ),
+        (
+            json!({ "op": "multipart_complete", "key": "a", "upload_id": "u-1" }),
+            "POST",
+        ),
+        (
+            json!({ "op": "multipart_abort", "key": "a", "upload_id": "u-1" }),
+            "DELETE",
+        ),
+        (json!({ "op": "delete_objects" }), "POST"),
+    ] {
+        let mut body = body;
+        body["bucket"] = json!("photos");
+        let r = call(body.clone());
+        assert_eq!(r.status, 200, "{body}: {}", r.json_body());
+        assert_eq!(r.json_body()["method"], method, "{body}");
+    }
+    for (body, pointer) in [
+        (json!({ "op": "put" }), "/key"),
+        (json!({ "op": "put", "key": "" }), "/key"),
+        (json!({ "op": "put", "key": "é".repeat(513) }), "/key"),
+        (json!({ "op": "delete_objects", "key": "a" }), "/key"),
+        (
+            json!({ "op": "put", "key": "a", "upload_id": "u" }),
+            "/upload_id",
+        ),
+        (
+            json!({ "op": "multipart_part", "key": "a", "part_number": 1 }),
+            "/upload_id",
+        ),
+        (
+            json!({ "op": "multipart_complete", "key": "a", "upload_id": "a&b" }),
+            "/upload_id",
+        ),
+        (
+            json!({ "op": "multipart_part", "key": "a", "upload_id": "u" }),
+            "/part_number",
+        ),
+        (
+            json!({ "op": "multipart_part", "key": "a", "upload_id": "u", "part_number": 10001 }),
+            "/part_number",
+        ),
+        (
+            json!({ "op": "multipart_abort", "key": "a", "upload_id": "u", "part_number": 1 }),
+            "/part_number",
+        ),
+        (json!({ "op": "copy", "key": "a" }), "/op"),
+    ] {
+        let mut body = body;
+        body["bucket"] = json!("photos");
+        let r = call(body.clone());
+        assert_eq!(code(&r), "validation_failed", "{body}");
+        let errors = r.json_body()["errors"].clone();
+        assert!(
+            errors
+                .as_array()
+                .expect("errors")
+                .iter()
+                .any(|e| e["pointer"] == pointer),
+            "{body}: {errors}"
+        );
+    }
 }
 
 fn contract() -> Value {
@@ -703,7 +832,13 @@ fn read_only_refusals_and_tenant_needs_match_the_contract() {
         let declares = op["x-kofra-errors"]
             .as_array()
             .is_some_and(|e| e.iter().any(|c| c == "account_read_only"));
-        assert_eq!(handlers::refused_when_read_only(id), declares, "{id}");
+        // Its handler refuses only the links that add data.
+        let by_handler = id == "objects.presign_write";
+        assert_eq!(
+            handlers::refused_when_read_only(id),
+            declares && !by_handler,
+            "{id}"
+        );
         let unavailable = op["responses"]["403"]["content"]["application/problem+json"]["examples"]
             .get("account_unavailable")
             .is_some();

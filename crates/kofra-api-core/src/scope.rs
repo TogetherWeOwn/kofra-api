@@ -8,7 +8,7 @@ pub use kofra_api_types::Scope;
 
 /// Every scope of the contract, in contract order. A test checks this list
 /// against the contract's `Scope` enum.
-pub const ALL: [Scope; 13] = [
+pub const ALL: [Scope; 14] = [
     Scope::AccountRead,
     Scope::AccountDelete,
     Scope::BucketsRead,
@@ -22,6 +22,7 @@ pub const ALL: [Scope; 13] = [
     Scope::EventsRead,
     Scope::AuditRead,
     Scope::ObjectsRead,
+    Scope::ObjectsWrite,
 ];
 
 fn bit(scope: Scope) -> u32 {
@@ -166,6 +167,7 @@ impl Role {
                 EventsRead,
                 AuditRead,
                 ObjectsRead,
+                ObjectsWrite,
             ],
             Self::Billing => &[AccountRead, TokensRead, TokensWrite, UsageRead],
             Self::Member => &[
@@ -179,6 +181,7 @@ impl Role {
                 UsageRead,
                 EventsRead,
                 ObjectsRead,
+                ObjectsWrite,
             ],
             Self::Viewer => &[
                 AccountRead,

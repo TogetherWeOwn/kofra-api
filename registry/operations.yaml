@@ -165,3 +165,9 @@ operations:
     cli: kofra objects presign
     mcp: { tool: objects_get, note: The object tool returns a presigned URL for files too large or not text. }
     console: Copy download link
+
+  - operation_id: objects.presign_write
+    sdk: { typescript: client.objects.presignWrite(), python: client.objects.presign_write(), go: 'client.Objects.PresignWrite(ctx)' }
+    cli: kofra objects presign-write
+    mcp: { tool: null, reason: Changing objects stays with S3 access keys and the console; an agent gets no upload or delete links. }
+    console: Upload and delete files

@@ -255,6 +255,36 @@ func (e PresignRequestMethod) Valid() bool {
 	}
 }
 
+// Defines values for PresignWriteRequestOp.
+const (
+	DeleteObjects     PresignWriteRequestOp = "delete_objects"
+	MultipartAbort    PresignWriteRequestOp = "multipart_abort"
+	MultipartComplete PresignWriteRequestOp = "multipart_complete"
+	MultipartCreate   PresignWriteRequestOp = "multipart_create"
+	MultipartPart     PresignWriteRequestOp = "multipart_part"
+	Put               PresignWriteRequestOp = "put"
+)
+
+// Valid indicates whether the value is a known member of the PresignWriteRequestOp enum.
+func (e PresignWriteRequestOp) Valid() bool {
+	switch e {
+	case DeleteObjects:
+		return true
+	case MultipartAbort:
+		return true
+	case MultipartComplete:
+		return true
+	case MultipartCreate:
+		return true
+	case MultipartPart:
+		return true
+	case Put:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PresignedUrlMethod.
 const (
 	PresignedUrlMethodGET PresignedUrlMethod = "GET"
@@ -264,6 +294,27 @@ const (
 func (e PresignedUrlMethod) Valid() bool {
 	switch e {
 	case PresignedUrlMethodGET:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PresignedWriteUrlMethod.
+const (
+	DELETE PresignedWriteUrlMethod = "DELETE"
+	POST   PresignedWriteUrlMethod = "POST"
+	PUT    PresignedWriteUrlMethod = "PUT"
+)
+
+// Valid indicates whether the value is a known member of the PresignedWriteUrlMethod enum.
+func (e PresignedWriteUrlMethod) Valid() bool {
+	switch e {
+	case DELETE:
+		return true
+	case POST:
+		return true
+	case PUT:
 		return true
 	default:
 		return false
@@ -282,6 +333,7 @@ const (
 	KeysRead      Scope = "keys:read"
 	KeysWrite     Scope = "keys:write"
 	ObjectsRead   Scope = "objects:read"
+	ObjectsWrite  Scope = "objects:write"
 	TokensRead    Scope = "tokens:read"
 	TokensWrite   Scope = "tokens:write"
 	UsageRead     Scope = "usage:read"
@@ -309,6 +361,8 @@ func (e Scope) Valid() bool {
 	case KeysWrite:
 		return true
 	case ObjectsRead:
+		return true
+	case ObjectsWrite:
 		return true
 	case TokensRead:
 		return true
@@ -883,6 +937,9 @@ type OverLimit struct {
 	Since Timestamp `json:"since"`
 }
 
+// PartNumber The number of the part to upload, 1 to 10000.
+type PartNumber = int
+
 // Plan The answer to `dry_run=true`. Nothing was changed.
 type Plan struct {
 	DryRun  PlanDryRun   `json:"dry_run"`
@@ -948,6 +1005,38 @@ type PresignRequest struct {
 // PresignRequestMethod Only downloads are offered for now.
 type PresignRequestMethod string
 
+// PresignWriteRequest defines model for PresignWriteRequest.
+type PresignWriteRequest struct {
+	// Bucket 3 to 63 lowercase letters, digits or hyphens; starts and ends with a letter or digit.
+	//
+	// Examples: backups
+	Bucket BucketName `json:"bucket"`
+
+	// ExpiresInSeconds How long the URL stays valid, in seconds, 1 to 900 (15 minutes). Default 900.
+	ExpiresInSeconds *PresignLifetime `json:"expires_in_seconds,omitempty"`
+
+	// Key The object key. A key that ends in `/` makes a folder. Absent for `delete_objects`.
+	Key *string `json:"key,omitempty"`
+
+	// Op The change the URL makes. The `method` of the answer follows from it:
+	// `put` and `multipart_part` use `PUT`, `multipart_create`,
+	// `multipart_complete` and `delete_objects` use `POST`, and
+	// `multipart_abort` uses `DELETE`.
+	Op PresignWriteRequestOp `json:"op"`
+
+	// PartNumber The number of the part to upload, 1 to 10000.
+	PartNumber *PartNumber `json:"part_number,omitempty"`
+
+	// UploadId The ID S3 gave the multipart upload. Printable ASCII without `&`, `=` or `?`.
+	UploadId *string `json:"upload_id,omitempty"`
+}
+
+// PresignWriteRequestOp The change the URL makes. The `method` of the answer follows from it:
+// `put` and `multipart_part` use `PUT`, `multipart_create`,
+// `multipart_complete` and `delete_objects` use `POST`, and
+// `multipart_abort` uses `DELETE`.
+type PresignWriteRequestOp string
+
 // PresignedUrl defines model for PresignedUrl.
 type PresignedUrl struct {
 	// ExpiresAt RFC 3339 timestamp in UTC.
@@ -958,6 +1047,17 @@ type PresignedUrl struct {
 
 // PresignedUrlMethod defines model for PresignedUrl.Method.
 type PresignedUrlMethod string
+
+// PresignedWriteUrl defines model for PresignedWriteUrl.
+type PresignedWriteUrl struct {
+	// ExpiresAt RFC 3339 timestamp in UTC.
+	ExpiresAt Timestamp               `json:"expires_at"`
+	Method    PresignedWriteUrlMethod `json:"method"`
+	Url       string                  `json:"url"`
+}
+
+// PresignedWriteUrlMethod defines model for PresignedWriteUrl.Method.
+type PresignedWriteUrlMethod string
 
 // Problem RFC 9457 problem details with Kofra's fields. Only `code` is stable.
 type Problem struct {
@@ -1238,6 +1338,12 @@ type ObjectsPresignParams struct {
 	IdempotencyKey *IdempotencyKey `json:"Idempotency-Key,omitempty"`
 }
 
+// ObjectsPresignWriteParams defines parameters for ObjectsPresignWrite.
+type ObjectsPresignWriteParams struct {
+	// IdempotencyKey Makes a retry safe: the same key and the same request within 24 hours return the first answer. The key is bound to the method, the path, the query and the body of its first request: `dry_run=true` and a request without it (or with `dry_run=false`, which is the same request) are different requests and need different keys. 1 to 255 printable ASCII characters; a UUID is a good choice.
+	IdempotencyKey *IdempotencyKey `json:"Idempotency-Key,omitempty"`
+}
+
 // TokensListParams defines parameters for TokensList.
 type TokensListParams struct {
 	// Limit Items per page, 1 to 200.
@@ -1300,6 +1406,9 @@ type KeysUpdateJSONRequestBody = AccessKeyUpdate
 
 // ObjectsPresignJSONRequestBody defines body for ObjectsPresign for application/json ContentType.
 type ObjectsPresignJSONRequestBody = PresignRequest
+
+// ObjectsPresignWriteJSONRequestBody defines body for ObjectsPresignWrite for application/json ContentType.
+type ObjectsPresignWriteJSONRequestBody = PresignWriteRequest
 
 // TokensCreateJSONRequestBody defines body for TokensCreate for application/json ContentType.
 type TokensCreateJSONRequestBody = ApiTokenCreate
@@ -1670,6 +1779,64 @@ type ClientInterface interface {
 	//
 	// Corresponds with POST /v1/objects/presign (the `ObjectsPresign` operationId).
 	ObjectsPresign(ctx context.Context, params *ObjectsPresignParams, body ObjectsPresignJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ObjectsPresignWriteWithBody Create a presigned URL to change objects
+	//
+	// Returns a URL on the S3 endpoint that makes one change without further
+	// credentials, valid for at most 15 minutes: uploads an object or one
+	// part of a multipart upload, starts, completes or aborts a multipart
+	// upload, or deletes objects. Send the request the `method` names to the
+	// `url`; deleting objects takes an S3 `DeleteObjects` request body with a
+	// `Content-MD5` header. Anyone who has the URL can use it until it
+	// expires.
+	//
+	// Available from the console only for now: a request with an API token
+	// answers `confirmation_required`. To change objects from a script, use an
+	// S3 access key with `read_write` access.
+	//
+	// `key` is required for every `op` except `delete_objects`, where it must
+	// be absent. `upload_id` is required for `multipart_part`,
+	// `multipart_complete` and `multipart_abort`, and `part_number` for
+	// `multipart_part`; no other `op` accepts either.
+	//
+	// A workspace that cannot add data (`account_read_only`) gets no link to
+	// upload; links to delete objects and to abort an upload still work.
+	//
+	// Scopes: `objects:write`.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /v1/objects/presign-write (the `ObjectsPresignWrite` operationId).
+	ObjectsPresignWriteWithBody(ctx context.Context, params *ObjectsPresignWriteParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ObjectsPresignWrite Create a presigned URL to change objects
+	//
+	// Returns a URL on the S3 endpoint that makes one change without further
+	// credentials, valid for at most 15 minutes: uploads an object or one
+	// part of a multipart upload, starts, completes or aborts a multipart
+	// upload, or deletes objects. Send the request the `method` names to the
+	// `url`; deleting objects takes an S3 `DeleteObjects` request body with a
+	// `Content-MD5` header. Anyone who has the URL can use it until it
+	// expires.
+	//
+	// Available from the console only for now: a request with an API token
+	// answers `confirmation_required`. To change objects from a script, use an
+	// S3 access key with `read_write` access.
+	//
+	// `key` is required for every `op` except `delete_objects`, where it must
+	// be absent. `upload_id` is required for `multipart_part`,
+	// `multipart_complete` and `multipart_abort`, and `part_number` for
+	// `multipart_part`; no other `op` accepts either.
+	//
+	// A workspace that cannot add data (`account_read_only`) gets no link to
+	// upload; links to delete objects and to abort an upload still work.
+	//
+	// Scopes: `objects:write`.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /v1/objects/presign-write (the `ObjectsPresignWrite` operationId).
+	ObjectsPresignWrite(ctx context.Context, params *ObjectsPresignWriteParams, body ObjectsPresignWriteJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// TokensList List API tokens
 	//
@@ -2285,6 +2452,84 @@ func (c *Client) ObjectsPresignWithBody(ctx context.Context, params *ObjectsPres
 // Corresponds with POST /v1/objects/presign (the `ObjectsPresign` operationId).
 func (c *Client) ObjectsPresign(ctx context.Context, params *ObjectsPresignParams, body ObjectsPresignJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewObjectsPresignRequest(c.Server, params, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ObjectsPresignWriteWithBody Create a presigned URL to change objects
+//
+// Returns a URL on the S3 endpoint that makes one change without further
+// credentials, valid for at most 15 minutes: uploads an object or one
+// part of a multipart upload, starts, completes or aborts a multipart
+// upload, or deletes objects. Send the request the `method` names to the
+// `url`; deleting objects takes an S3 `DeleteObjects` request body with a
+// `Content-MD5` header. Anyone who has the URL can use it until it
+// expires.
+//
+// Available from the console only for now: a request with an API token
+// answers `confirmation_required`. To change objects from a script, use an
+// S3 access key with `read_write` access.
+//
+// `key` is required for every `op` except `delete_objects`, where it must
+// be absent. `upload_id` is required for `multipart_part`,
+// `multipart_complete` and `multipart_abort`, and `part_number` for
+// `multipart_part`; no other `op` accepts either.
+//
+// A workspace that cannot add data (`account_read_only`) gets no link to
+// upload; links to delete objects and to abort an upload still work.
+//
+// Scopes: `objects:write`.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /v1/objects/presign-write (the `ObjectsPresignWrite` operationId).
+func (c *Client) ObjectsPresignWriteWithBody(ctx context.Context, params *ObjectsPresignWriteParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewObjectsPresignWriteRequestWithBody(c.Server, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ObjectsPresignWrite Create a presigned URL to change objects
+//
+// Returns a URL on the S3 endpoint that makes one change without further
+// credentials, valid for at most 15 minutes: uploads an object or one
+// part of a multipart upload, starts, completes or aborts a multipart
+// upload, or deletes objects. Send the request the `method` names to the
+// `url`; deleting objects takes an S3 `DeleteObjects` request body with a
+// `Content-MD5` header. Anyone who has the URL can use it until it
+// expires.
+//
+// Available from the console only for now: a request with an API token
+// answers `confirmation_required`. To change objects from a script, use an
+// S3 access key with `read_write` access.
+//
+// `key` is required for every `op` except `delete_objects`, where it must
+// be absent. `upload_id` is required for `multipart_part`,
+// `multipart_complete` and `multipart_abort`, and `part_number` for
+// `multipart_part`; no other `op` accepts either.
+//
+// A workspace that cannot add data (`account_read_only`) gets no link to
+// upload; links to delete objects and to abort an upload still work.
+//
+// Scopes: `objects:write`.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /v1/objects/presign-write (the `ObjectsPresignWrite` operationId).
+func (c *Client) ObjectsPresignWrite(ctx context.Context, params *ObjectsPresignWriteParams, body ObjectsPresignWriteJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewObjectsPresignWriteRequest(c.Server, params, body)
 	if err != nil {
 		return nil, err
 	}
@@ -3524,6 +3769,61 @@ func NewObjectsPresignRequestWithBody(server string, params *ObjectsPresignParam
 	return req, nil
 }
 
+// NewObjectsPresignWriteRequest calls the generic ObjectsPresignWrite builder with application/json body
+func NewObjectsPresignWriteRequest(server string, params *ObjectsPresignWriteParams, body ObjectsPresignWriteJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewObjectsPresignWriteRequestWithBody(server, params, "application/json", bodyReader)
+}
+
+// NewObjectsPresignWriteRequestWithBody constructs an http.Request for the ObjectsPresignWrite method, with any body, and a specified content type
+func NewObjectsPresignWriteRequestWithBody(server string, params *ObjectsPresignWriteParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v1/objects/presign-write")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		if params.IdempotencyKey != nil {
+			var headerParam0 string
+
+			headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", *params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+			if err != nil {
+				return nil, err
+			}
+
+			req.Header.Set("Idempotency-Key", headerParam0)
+		}
+
+	}
+
+	return req, nil
+}
+
 // NewTokensListRequest constructs an http.Request for the TokensList method
 func NewTokensListRequest(server string, params *TokensListParams) (*http.Request, error) {
 	var err error
@@ -4328,6 +4628,64 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with POST /v1/objects/presign (the `ObjectsPresign` operationId).
 	ObjectsPresignWithResponse(ctx context.Context, params *ObjectsPresignParams, body ObjectsPresignJSONRequestBody, reqEditors ...RequestEditorFn) (*ObjectsPresignResponse, error)
+
+	// ObjectsPresignWriteWithBodyWithResponse Create a presigned URL to change objects
+	//
+	// Returns a URL on the S3 endpoint that makes one change without further
+	// credentials, valid for at most 15 minutes: uploads an object or one
+	// part of a multipart upload, starts, completes or aborts a multipart
+	// upload, or deletes objects. Send the request the `method` names to the
+	// `url`; deleting objects takes an S3 `DeleteObjects` request body with a
+	// `Content-MD5` header. Anyone who has the URL can use it until it
+	// expires.
+	//
+	// Available from the console only for now: a request with an API token
+	// answers `confirmation_required`. To change objects from a script, use an
+	// S3 access key with `read_write` access.
+	//
+	// `key` is required for every `op` except `delete_objects`, where it must
+	// be absent. `upload_id` is required for `multipart_part`,
+	// `multipart_complete` and `multipart_abort`, and `part_number` for
+	// `multipart_part`; no other `op` accepts either.
+	//
+	// A workspace that cannot add data (`account_read_only`) gets no link to
+	// upload; links to delete objects and to abort an upload still work.
+	//
+	// Scopes: `objects:write`.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/objects/presign-write (the `ObjectsPresignWrite` operationId).
+	ObjectsPresignWriteWithBodyWithResponse(ctx context.Context, params *ObjectsPresignWriteParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ObjectsPresignWriteResponse, error)
+
+	// ObjectsPresignWriteWithResponse Create a presigned URL to change objects
+	//
+	// Returns a URL on the S3 endpoint that makes one change without further
+	// credentials, valid for at most 15 minutes: uploads an object or one
+	// part of a multipart upload, starts, completes or aborts a multipart
+	// upload, or deletes objects. Send the request the `method` names to the
+	// `url`; deleting objects takes an S3 `DeleteObjects` request body with a
+	// `Content-MD5` header. Anyone who has the URL can use it until it
+	// expires.
+	//
+	// Available from the console only for now: a request with an API token
+	// answers `confirmation_required`. To change objects from a script, use an
+	// S3 access key with `read_write` access.
+	//
+	// `key` is required for every `op` except `delete_objects`, where it must
+	// be absent. `upload_id` is required for `multipart_part`,
+	// `multipart_complete` and `multipart_abort`, and `part_number` for
+	// `multipart_part`; no other `op` accepts either.
+	//
+	// A workspace that cannot add data (`account_read_only`) gets no link to
+	// upload; links to delete objects and to abort an upload still work.
+	//
+	// Scopes: `objects:write`.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/objects/presign-write (the `ObjectsPresignWrite` operationId).
+	ObjectsPresignWriteWithResponse(ctx context.Context, params *ObjectsPresignWriteParams, body ObjectsPresignWriteJSONRequestBody, reqEditors ...RequestEditorFn) (*ObjectsPresignWriteResponse, error)
 
 	// TokensListWithResponse List API tokens
 	//
@@ -7466,6 +7824,236 @@ func (r ObjectsPresignResponse) ContentType() string {
 	return ""
 }
 
+// ObjectsPresignWriteResponse200Headers the declared response headers of an HTTP 200 response for ObjectsPresignWrite
+type ObjectsPresignWriteResponse200Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// ObjectsPresignWriteResponse400Headers the declared response headers of an HTTP 400 response for ObjectsPresignWrite
+type ObjectsPresignWriteResponse400Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// ObjectsPresignWriteResponse401Headers the declared response headers of an HTTP 401 response for ObjectsPresignWrite
+type ObjectsPresignWriteResponse401Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+	WWWAuthenticate *string
+}
+
+// ObjectsPresignWriteResponse403Headers the declared response headers of an HTTP 403 response for ObjectsPresignWrite
+type ObjectsPresignWriteResponse403Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// ObjectsPresignWriteResponse404Headers the declared response headers of an HTTP 404 response for ObjectsPresignWrite
+type ObjectsPresignWriteResponse404Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// ObjectsPresignWriteResponse409Headers the declared response headers of an HTTP 409 response for ObjectsPresignWrite
+type ObjectsPresignWriteResponse409Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+	RetryAfter      *int
+}
+
+// ObjectsPresignWriteResponse413Headers the declared response headers of an HTTP 413 response for ObjectsPresignWrite
+type ObjectsPresignWriteResponse413Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// ObjectsPresignWriteResponse415Headers the declared response headers of an HTTP 415 response for ObjectsPresignWrite
+type ObjectsPresignWriteResponse415Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// ObjectsPresignWriteResponse422Headers the declared response headers of an HTTP 422 response for ObjectsPresignWrite
+type ObjectsPresignWriteResponse422Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// ObjectsPresignWriteResponse429Headers the declared response headers of an HTTP 429 response for ObjectsPresignWrite
+type ObjectsPresignWriteResponse429Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+	RetryAfter      *int
+}
+
+// ObjectsPresignWriteResponse500Headers the declared response headers of an HTTP 500 response for ObjectsPresignWrite
+type ObjectsPresignWriteResponse500Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+}
+
+// ObjectsPresignWriteResponse503Headers the declared response headers of an HTTP 503 response for ObjectsPresignWrite
+type ObjectsPresignWriteResponse503Headers struct {
+	KofraRequestId  *string
+	RateLimit       *string
+	RateLimitPolicy *string
+	RetryAfter      *int
+}
+
+type ObjectsPresignWriteResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *PresignedWriteUrl
+	// ApplicationproblemJSON400 the response for an HTTP 400 `application/problem+json` response
+	ApplicationproblemJSON400 *Problem
+	// ApplicationproblemJSON401 the response for an HTTP 401 `application/problem+json` response
+	ApplicationproblemJSON401 *Problem
+	// ApplicationproblemJSON403 the response for an HTTP 403 `application/problem+json` response
+	ApplicationproblemJSON403 *Problem
+	// ApplicationproblemJSON404 the response for an HTTP 404 `application/problem+json` response
+	ApplicationproblemJSON404 *Problem
+	// ApplicationproblemJSON409 the response for an HTTP 409 `application/problem+json` response
+	ApplicationproblemJSON409 *Problem
+	// ApplicationproblemJSON413 the response for an HTTP 413 `application/problem+json` response
+	ApplicationproblemJSON413 *Problem
+	// ApplicationproblemJSON415 the response for an HTTP 415 `application/problem+json` response
+	ApplicationproblemJSON415 *Problem
+	// ApplicationproblemJSON422 the response for an HTTP 422 `application/problem+json` response
+	ApplicationproblemJSON422 *Problem
+	// ApplicationproblemJSON429 the response for an HTTP 429 `application/problem+json` response
+	ApplicationproblemJSON429 *Problem
+	// ApplicationproblemJSON500 the response for an HTTP 500 `application/problem+json` response
+	ApplicationproblemJSON500 *Problem
+	// ApplicationproblemJSON503 the response for an HTTP 503 `application/problem+json` response
+	ApplicationproblemJSON503 *Problem
+	// Headers200 the parsed response headers for an HTTP 200 response
+	Headers200 *ObjectsPresignWriteResponse200Headers
+	// Headers400 the parsed response headers for an HTTP 400 response
+	Headers400 *ObjectsPresignWriteResponse400Headers
+	// Headers401 the parsed response headers for an HTTP 401 response
+	Headers401 *ObjectsPresignWriteResponse401Headers
+	// Headers403 the parsed response headers for an HTTP 403 response
+	Headers403 *ObjectsPresignWriteResponse403Headers
+	// Headers404 the parsed response headers for an HTTP 404 response
+	Headers404 *ObjectsPresignWriteResponse404Headers
+	// Headers409 the parsed response headers for an HTTP 409 response
+	Headers409 *ObjectsPresignWriteResponse409Headers
+	// Headers413 the parsed response headers for an HTTP 413 response
+	Headers413 *ObjectsPresignWriteResponse413Headers
+	// Headers415 the parsed response headers for an HTTP 415 response
+	Headers415 *ObjectsPresignWriteResponse415Headers
+	// Headers422 the parsed response headers for an HTTP 422 response
+	Headers422 *ObjectsPresignWriteResponse422Headers
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *ObjectsPresignWriteResponse429Headers
+	// Headers500 the parsed response headers for an HTTP 500 response
+	Headers500 *ObjectsPresignWriteResponse500Headers
+	// Headers503 the parsed response headers for an HTTP 503 response
+	Headers503 *ObjectsPresignWriteResponse503Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r ObjectsPresignWriteResponse) GetJSON200() *PresignedWriteUrl {
+	return r.JSON200
+}
+
+// GetApplicationproblemJSON400 returns the response for an HTTP 400 `application/problem+json` response
+func (r ObjectsPresignWriteResponse) GetApplicationproblemJSON400() *Problem {
+	return r.ApplicationproblemJSON400
+}
+
+// GetApplicationproblemJSON401 returns the response for an HTTP 401 `application/problem+json` response
+func (r ObjectsPresignWriteResponse) GetApplicationproblemJSON401() *Problem {
+	return r.ApplicationproblemJSON401
+}
+
+// GetApplicationproblemJSON403 returns the response for an HTTP 403 `application/problem+json` response
+func (r ObjectsPresignWriteResponse) GetApplicationproblemJSON403() *Problem {
+	return r.ApplicationproblemJSON403
+}
+
+// GetApplicationproblemJSON404 returns the response for an HTTP 404 `application/problem+json` response
+func (r ObjectsPresignWriteResponse) GetApplicationproblemJSON404() *Problem {
+	return r.ApplicationproblemJSON404
+}
+
+// GetApplicationproblemJSON409 returns the response for an HTTP 409 `application/problem+json` response
+func (r ObjectsPresignWriteResponse) GetApplicationproblemJSON409() *Problem {
+	return r.ApplicationproblemJSON409
+}
+
+// GetApplicationproblemJSON413 returns the response for an HTTP 413 `application/problem+json` response
+func (r ObjectsPresignWriteResponse) GetApplicationproblemJSON413() *Problem {
+	return r.ApplicationproblemJSON413
+}
+
+// GetApplicationproblemJSON415 returns the response for an HTTP 415 `application/problem+json` response
+func (r ObjectsPresignWriteResponse) GetApplicationproblemJSON415() *Problem {
+	return r.ApplicationproblemJSON415
+}
+
+// GetApplicationproblemJSON422 returns the response for an HTTP 422 `application/problem+json` response
+func (r ObjectsPresignWriteResponse) GetApplicationproblemJSON422() *Problem {
+	return r.ApplicationproblemJSON422
+}
+
+// GetApplicationproblemJSON429 returns the response for an HTTP 429 `application/problem+json` response
+func (r ObjectsPresignWriteResponse) GetApplicationproblemJSON429() *Problem {
+	return r.ApplicationproblemJSON429
+}
+
+// GetApplicationproblemJSON500 returns the response for an HTTP 500 `application/problem+json` response
+func (r ObjectsPresignWriteResponse) GetApplicationproblemJSON500() *Problem {
+	return r.ApplicationproblemJSON500
+}
+
+// GetApplicationproblemJSON503 returns the response for an HTTP 503 `application/problem+json` response
+func (r ObjectsPresignWriteResponse) GetApplicationproblemJSON503() *Problem {
+	return r.ApplicationproblemJSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r ObjectsPresignWriteResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ObjectsPresignWriteResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ObjectsPresignWriteResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ObjectsPresignWriteResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 // TokensListResponse200Headers the declared response headers of an HTTP 200 response for TokensList
 type TokensListResponse200Headers struct {
 	KofraRequestId  *string
@@ -9268,6 +9856,76 @@ func (c *ClientWithResponses) ObjectsPresignWithResponse(ctx context.Context, pa
 		return nil, err
 	}
 	return ParseObjectsPresignResponse(rsp)
+}
+
+// ObjectsPresignWriteWithBodyWithResponse Create a presigned URL to change objects
+//
+// Returns a URL on the S3 endpoint that makes one change without further
+// credentials, valid for at most 15 minutes: uploads an object or one
+// part of a multipart upload, starts, completes or aborts a multipart
+// upload, or deletes objects. Send the request the `method` names to the
+// `url`; deleting objects takes an S3 `DeleteObjects` request body with a
+// `Content-MD5` header. Anyone who has the URL can use it until it
+// expires.
+//
+// Available from the console only for now: a request with an API token
+// answers `confirmation_required`. To change objects from a script, use an
+// S3 access key with `read_write` access.
+//
+// `key` is required for every `op` except `delete_objects`, where it must
+// be absent. `upload_id` is required for `multipart_part`,
+// `multipart_complete` and `multipart_abort`, and `part_number` for
+// `multipart_part`; no other `op` accepts either.
+//
+// A workspace that cannot add data (`account_read_only`) gets no link to
+// upload; links to delete objects and to abort an upload still work.
+//
+// Scopes: `objects:write`.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/objects/presign-write (the `ObjectsPresignWrite` operationId).
+func (c *ClientWithResponses) ObjectsPresignWriteWithBodyWithResponse(ctx context.Context, params *ObjectsPresignWriteParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ObjectsPresignWriteResponse, error) {
+	rsp, err := c.ObjectsPresignWriteWithBody(ctx, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseObjectsPresignWriteResponse(rsp)
+}
+
+// ObjectsPresignWriteWithResponse Create a presigned URL to change objects
+//
+// Returns a URL on the S3 endpoint that makes one change without further
+// credentials, valid for at most 15 minutes: uploads an object or one
+// part of a multipart upload, starts, completes or aborts a multipart
+// upload, or deletes objects. Send the request the `method` names to the
+// `url`; deleting objects takes an S3 `DeleteObjects` request body with a
+// `Content-MD5` header. Anyone who has the URL can use it until it
+// expires.
+//
+// Available from the console only for now: a request with an API token
+// answers `confirmation_required`. To change objects from a script, use an
+// S3 access key with `read_write` access.
+//
+// `key` is required for every `op` except `delete_objects`, where it must
+// be absent. `upload_id` is required for `multipart_part`,
+// `multipart_complete` and `multipart_abort`, and `part_number` for
+// `multipart_part`; no other `op` accepts either.
+//
+// A workspace that cannot add data (`account_read_only`) gets no link to
+// upload; links to delete objects and to abort an upload still work.
+//
+// Scopes: `objects:write`.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/objects/presign-write (the `ObjectsPresignWrite` operationId).
+func (c *ClientWithResponses) ObjectsPresignWriteWithResponse(ctx context.Context, params *ObjectsPresignWriteParams, body ObjectsPresignWriteJSONRequestBody, reqEditors ...RequestEditorFn) (*ObjectsPresignWriteResponse, error) {
+	rsp, err := c.ObjectsPresignWrite(ctx, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseObjectsPresignWriteResponse(rsp)
 }
 
 // TokensListWithResponse List API tokens
@@ -14862,6 +15520,428 @@ func ParseObjectsPresignResponse(rsp *http.Response) (*ObjectsPresignResponse, e
 		response.Headers500 = &headers
 	case rsp.StatusCode == 503:
 		var headers ObjectsPresignResponse503Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		response.Headers503 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseObjectsPresignWriteResponse parses an HTTP response from a ObjectsPresignWriteWithResponse call
+func ParseObjectsPresignWriteResponse(rsp *http.Response) (*ObjectsPresignWriteResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ObjectsPresignWriteResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest PresignedWriteUrl
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 413:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON413 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 415:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON415 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON422 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest Problem
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON503 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 200:
+		var headers ObjectsPresignWriteResponse200Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers200 = &headers
+	case rsp.StatusCode == 400:
+		var headers ObjectsPresignWriteResponse400Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers400 = &headers
+	case rsp.StatusCode == 401:
+		var headers ObjectsPresignWriteResponse401Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		if values := rsp.Header.Values("WWW-Authenticate"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "WWW-Authenticate", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.WWWAuthenticate = &value
+		}
+		response.Headers401 = &headers
+	case rsp.StatusCode == 403:
+		var headers ObjectsPresignWriteResponse403Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers403 = &headers
+	case rsp.StatusCode == 404:
+		var headers ObjectsPresignWriteResponse404Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers404 = &headers
+	case rsp.StatusCode == 409:
+		var headers ObjectsPresignWriteResponse409Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		response.Headers409 = &headers
+	case rsp.StatusCode == 413:
+		var headers ObjectsPresignWriteResponse413Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers413 = &headers
+	case rsp.StatusCode == 415:
+		var headers ObjectsPresignWriteResponse415Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers415 = &headers
+	case rsp.StatusCode == 422:
+		var headers ObjectsPresignWriteResponse422Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers422 = &headers
+	case rsp.StatusCode == 429:
+		var headers ObjectsPresignWriteResponse429Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		response.Headers429 = &headers
+	case rsp.StatusCode == 500:
+		var headers ObjectsPresignWriteResponse500Headers
+		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.KofraRequestId = &value
+		}
+		if values := rsp.Header.Values("RateLimit"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimit = &value
+		}
+		if values := rsp.Header.Values("RateLimit-Policy"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "RateLimit-Policy", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RateLimitPolicy = &value
+		}
+		response.Headers500 = &headers
+	case rsp.StatusCode == 503:
+		var headers ObjectsPresignWriteResponse503Headers
 		if values := rsp.Header.Values("Kofra-Request-Id"); len(values) > 0 {
 			var value string
 			if err := runtime.BindStyledParameterWithOptions("simple", "Kofra-Request-Id", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {

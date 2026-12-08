@@ -12158,6 +12158,652 @@
           }
         ]
       }
+    },
+    "/v1/objects/presign-write": {
+      "post": {
+        "operationId": "objects.presign_write",
+        "tags": [
+          "Objects"
+        ],
+        "summary": "Create a presigned URL to change objects",
+        "description": "Returns a URL on the S3 endpoint that makes one change without further\ncredentials, valid for at most 15 minutes: uploads an object or one\npart of a multipart upload, starts, completes or aborts a multipart\nupload, or deletes objects. Send the request the `method` names to the\n`url`; deleting objects takes an S3 `DeleteObjects` request body with a\n`Content-MD5` header. Anyone who has the URL can use it until it\nexpires.\n\nAvailable from the console only for now: a request with an API token\nanswers `confirmation_required`. To change objects from a script, use an\nS3 access key with `read_write` access.\n\n`key` is required for every `op` except `delete_objects`, where it must\nbe absent. `upload_id` is required for `multipart_part`,\n`multipart_complete` and `multipart_abort`, and `part_number` for\n`multipart_part`; no other `op` accepts either.\n\nA workspace that cannot add data (`account_read_only`) gets no link to\nupload; links to delete objects and to abort an upload still work.\n\nScopes: `objects:write`.",
+        "x-kofra-scopes": [
+          "objects:write"
+        ],
+        "x-kofra-errors": [
+          "account_read_only",
+          "account_unavailable",
+          "bucket_not_allowed",
+          "bucket_not_found",
+          "confirmation_required",
+          "idempotency_key_in_use",
+          "idempotency_key_reused",
+          "insufficient_scope",
+          "internal_error",
+          "ip_not_allowed",
+          "payload_too_large",
+          "rate_limited",
+          "role_forbidden",
+          "service_unavailable",
+          "token_expired",
+          "unauthenticated",
+          "unknown_field",
+          "unsupported_media_type",
+          "validation_failed"
+        ],
+        "x-kofra-success": 200,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PresignWriteRequest"
+              },
+              "examples": {
+                "upload": {
+                  "summary": "Upload one object",
+                  "value": {
+                    "bucket": "backups",
+                    "op": "put",
+                    "key": "2026/11/19/db.tar.zst",
+                    "expires_in_seconds": 600
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The presigned URL.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PresignedWriteUrl"
+                },
+                "examples": {
+                  "url": {
+                    "summary": "An upload URL",
+                    "value": {
+                      "method": "PUT",
+                      "url": "https://s3.kofra.io/backups/2026/11/19/db.tar.zst?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=600&X-Amz-Signature=EXAMPLE",
+                      "expires_at": "2026-11-19T10:10:00Z"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Kofra-Request-Id": {
+                "$ref": "#/components/headers/KofraRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "400": {
+            "description": "`unknown_field`, `validation_failed`",
+            "headers": {
+              "Kofra-Request-Id": {
+                "$ref": "#/components/headers/KofraRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "unknown_field": {
+                    "summary": "Request has a field the API does not know",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/unknown_field",
+                      "title": "Request has a field the API does not know",
+                      "status": 400,
+                      "code": "unknown_field",
+                      "detail": "The field \"/nmae\" is not accepted by this operation.",
+                      "hint": "Remove or correct the field or parameter named by `errors[].pointer`; the API reference lists what each operation accepts.",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/unknown_field.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": false,
+                      "errors": [
+                        {
+                          "pointer": "/nmae",
+                          "code": "unknown_field",
+                          "detail": "This field is not accepted."
+                        }
+                      ]
+                    }
+                  },
+                  "validation_failed": {
+                    "summary": "Request is not valid",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/validation_failed",
+                      "title": "Request is not valid",
+                      "status": 400,
+                      "code": "validation_failed",
+                      "detail": "The request has 1 invalid field.",
+                      "hint": "Fix each field listed in `errors` (the `pointer` names it), then send the request again.",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/validation_failed.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": false,
+                      "errors": [
+                        {
+                          "pointer": "/bucket",
+                          "code": "invalid_value",
+                          "detail": "Not a valid value."
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`token_expired`, `unauthenticated`",
+            "headers": {
+              "Kofra-Request-Id": {
+                "$ref": "#/components/headers/KofraRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWWAuthenticate"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "token_expired": {
+                    "summary": "API token has expired",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/token_expired",
+                      "title": "API token has expired",
+                      "status": 401,
+                      "code": "token_expired",
+                      "detail": "The API token expired at 2026-11-01T00:00:00Z. Create a new one in the console (Account, API tokens).",
+                      "hint": "Create a new API token in the console and use it in place of the expired one.",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/token_expired.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": false
+                    }
+                  },
+                  "unauthenticated": {
+                    "summary": "Authentication required",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/unauthenticated",
+                      "title": "Authentication required",
+                      "status": 401,
+                      "code": "unauthenticated",
+                      "detail": "The request has no `Authorization` header. Send `Authorization: Bearer <token>`.",
+                      "hint": "Send `Authorization: Bearer <token>` with an API token from the console (Account, API tokens).",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/unauthenticated.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": false
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`account_read_only`, `account_unavailable`, `bucket_not_allowed`, `confirmation_required`, `insufficient_scope`, `ip_not_allowed`, `role_forbidden`",
+            "headers": {
+              "Kofra-Request-Id": {
+                "$ref": "#/components/headers/KofraRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "account_read_only": {
+                    "summary": "Account cannot add data",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/account_read_only",
+                      "title": "Account cannot add data",
+                      "status": 403,
+                      "code": "account_read_only",
+                      "detail": "The account is read-only, so this request cannot add data or credentials.",
+                      "hint": "For a payment, open Billing in the console to complete checkout or update the payment and retry once it is verified (which can take a minute after checkout); for a suspension, Account in the console shows the reason.",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/account_read_only.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": false
+                    }
+                  },
+                  "account_unavailable": {
+                    "summary": "Account is not available",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/account_unavailable",
+                      "title": "Account is not available",
+                      "status": 403,
+                      "code": "account_unavailable",
+                      "detail": "The account is being deleted.",
+                      "hint": "Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/account_unavailable.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": false
+                    }
+                  },
+                  "bucket_not_allowed": {
+                    "summary": "Token is limited to other buckets",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/bucket_not_allowed",
+                      "title": "Token is limited to other buckets",
+                      "status": 403,
+                      "code": "bucket_not_allowed",
+                      "detail": "The token is limited to other buckets than \"photos\".",
+                      "hint": "Use a token whose `buckets` list includes this bucket, or a token without a bucket limit; if the token has no bucket limit, ask an Owner for access to the bucket.",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/bucket_not_allowed.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": false
+                    }
+                  },
+                  "confirmation_required": {
+                    "summary": "A person must confirm this in the console",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/confirmation_required",
+                      "title": "A person must confirm this in the console",
+                      "status": 403,
+                      "code": "confirmation_required",
+                      "detail": "Deleting a bucket needs a confirmation in the console.",
+                      "hint": "Do this in the console; a script that must write or delete objects without a person uses an S3 access key instead.",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/confirmation_required.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": false
+                    }
+                  },
+                  "insufficient_scope": {
+                    "summary": "Token lacks a required scope",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/insufficient_scope",
+                      "title": "Token lacks a required scope",
+                      "status": 403,
+                      "code": "insufficient_scope",
+                      "detail": "This operation needs the scope \"buckets:write\".",
+                      "hint": "Use a token that has the scope named in `detail`, or create one with that scope in the console.",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/insufficient_scope.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": false
+                    }
+                  },
+                  "ip_not_allowed": {
+                    "summary": "Request address is not allowed for this token",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/ip_not_allowed",
+                      "title": "Request address is not allowed for this token",
+                      "status": 403,
+                      "code": "ip_not_allowed",
+                      "detail": "The token is not accepted from 198.51.100.7.",
+                      "hint": "Send the request from an address in the token's `allowed_ips`, or use a token whose list includes this address.",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/ip_not_allowed.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": false
+                    }
+                  },
+                  "role_forbidden": {
+                    "summary": "Your role does not allow this",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/role_forbidden",
+                      "title": "Your role does not allow this",
+                      "status": 403,
+                      "code": "role_forbidden",
+                      "detail": "The Viewer role cannot create buckets.",
+                      "hint": "Ask a workspace Owner or Admin to change your role, or to perform the operation.",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/role_forbidden.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": false
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`bucket_not_found`",
+            "headers": {
+              "Kofra-Request-Id": {
+                "$ref": "#/components/headers/KofraRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "bucket_not_found": {
+                    "summary": "Bucket not found",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/bucket_not_found",
+                      "title": "Bucket not found",
+                      "status": 404,
+                      "code": "bucket_not_found",
+                      "detail": "There is no bucket named \"photos\" in this workspace.",
+                      "hint": "List your buckets with GET /v1/buckets and use one of the returned names.",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/bucket_not_found.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": false
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`idempotency_key_in_use`",
+            "headers": {
+              "Kofra-Request-Id": {
+                "$ref": "#/components/headers/KofraRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "idempotency_key_in_use": {
+                    "summary": "Same request is still running",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/idempotency_key_in_use",
+                      "title": "Same request is still running",
+                      "status": 409,
+                      "code": "idempotency_key_in_use",
+                      "detail": "A request with this Idempotency-Key is still in progress.",
+                      "hint": "Wait for the number of seconds in `Retry-After`, then send the identical request again with the same key.",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/idempotency_key_in_use.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "`payload_too_large`",
+            "headers": {
+              "Kofra-Request-Id": {
+                "$ref": "#/components/headers/KofraRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "payload_too_large": {
+                    "summary": "Request body is too large",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/payload_too_large",
+                      "title": "Request body is too large",
+                      "status": 413,
+                      "code": "payload_too_large",
+                      "detail": "The request body is larger than 64 KiB.",
+                      "hint": "Use a smaller JSON body for management requests or the S3 endpoint with a write-capable S3 key for uploads.",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/payload_too_large.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": false
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "`unsupported_media_type`",
+            "headers": {
+              "Kofra-Request-Id": {
+                "$ref": "#/components/headers/KofraRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "unsupported_media_type": {
+                    "summary": "Body must be JSON",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/unsupported_media_type",
+                      "title": "Body must be JSON",
+                      "status": 415,
+                      "code": "unsupported_media_type",
+                      "detail": "The body was sent as text/plain.",
+                      "hint": "Send the body as JSON with the header `Content-Type: application/json`.",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/unsupported_media_type.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": false
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`idempotency_key_reused`",
+            "headers": {
+              "Kofra-Request-Id": {
+                "$ref": "#/components/headers/KofraRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "idempotency_key_reused": {
+                    "summary": "Idempotency key used with another request",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/idempotency_key_reused",
+                      "title": "Idempotency key used with another request",
+                      "status": 422,
+                      "code": "idempotency_key_reused",
+                      "detail": "This Idempotency-Key was first used with a different body.",
+                      "hint": "Use a new Idempotency-Key for a different request; reuse a key only to repeat the identical request.",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/idempotency_key_reused.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": false
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`rate_limited`",
+            "headers": {
+              "Kofra-Request-Id": {
+                "$ref": "#/components/headers/KofraRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "rate_limited": {
+                    "summary": "Too many requests",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/rate_limited",
+                      "title": "Too many requests",
+                      "status": 429,
+                      "code": "rate_limited",
+                      "detail": "Write requests are limited to 2 per second.",
+                      "hint": "Wait for the number of seconds in `Retry-After`, then retry; spread requests out to stay under the limit.",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/rate_limited.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`internal_error`",
+            "headers": {
+              "Kofra-Request-Id": {
+                "$ref": "#/components/headers/KofraRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "internal_error": {
+                    "summary": "Internal error",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/internal_error",
+                      "title": "Internal error",
+                      "status": 500,
+                      "code": "internal_error",
+                      "detail": "The request could not be completed.",
+                      "hint": "Contact support and quote the `request_id`; repeating the same request is not expected to help.",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/internal_error.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": false
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`service_unavailable`",
+            "headers": {
+              "Kofra-Request-Id": {
+                "$ref": "#/components/headers/KofraRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "service_unavailable": {
+                    "summary": "Service is busy",
+                    "value": {
+                      "type": "https://kofra.app/docs/errors/service_unavailable",
+                      "title": "Service is busy",
+                      "status": 503,
+                      "code": "service_unavailable",
+                      "detail": "The service is busy; try again shortly.",
+                      "hint": "Wait for the number of seconds in `Retry-After`, then send the same request again.",
+                      "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/service_unavailable.md",
+                      "request_id": "req_01jd3examplerequestid0000",
+                      "retryable": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": [
+              "objects:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -12166,7 +12812,7 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "Kofra API token",
-        "description": "An API token from the console, sent as `Authorization: Bearer <token>`.\nTokens carry scopes; each operation names the scopes it needs.\nScopes: `account:read`, `account:delete`, `buckets:read`,\n`buckets:write`, `buckets:delete`, `keys:read`, `keys:write`,\n`tokens:read`, `tokens:write`, `usage:read`, `events:read`,\n`audit:read`, `objects:read`. A token's effective permission is its\nscopes limited by its member's workspace role. A token can also be\nlimited to some buckets (other buckets answer `bucket_not_allowed`)\nand to some client addresses (other addresses answer\n`ip_not_allowed`).\n"
+        "description": "An API token from the console, sent as `Authorization: Bearer <token>`.\nTokens carry scopes; each operation names the scopes it needs.\nScopes: `account:read`, `account:delete`, `buckets:read`,\n`buckets:write`, `buckets:delete`, `keys:read`, `keys:write`,\n`tokens:read`, `tokens:write`, `usage:read`, `events:read`,\n`audit:read`, `objects:read`, `objects:write`. A token's effective permission is its\nscopes limited by its member's workspace role. A token can also be\nlimited to some buckets (other buckets answer `bucket_not_allowed`)\nand to some client addresses (other addresses answer\n`ip_not_allowed`).\n"
       }
     },
     "parameters": {
@@ -13305,6 +13951,81 @@
           }
         }
       },
+      "PresignWriteRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bucket",
+          "op"
+        ],
+        "properties": {
+          "bucket": {
+            "$ref": "#/components/schemas/BucketName"
+          },
+          "op": {
+            "type": "string",
+            "enum": [
+              "put",
+              "multipart_create",
+              "multipart_part",
+              "multipart_complete",
+              "multipart_abort",
+              "delete_objects"
+            ],
+            "description": "The change the URL makes. The `method` of the answer follows from it:\n`put` and `multipart_part` use `PUT`, `multipart_create`,\n`multipart_complete` and `delete_objects` use `POST`, and\n`multipart_abort` uses `DELETE`.\n"
+          },
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "The object key. A key that ends in `/` makes a folder. Absent for `delete_objects`."
+          },
+          "upload_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "The ID S3 gave the multipart upload. Printable ASCII without `&`, `=` or `?`."
+          },
+          "part_number": {
+            "$ref": "#/components/schemas/PartNumber"
+          },
+          "expires_in_seconds": {
+            "$ref": "#/components/schemas/PresignLifetime",
+            "default": 900
+          }
+        }
+      },
+      "PartNumber": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 10000,
+        "description": "The number of the part to upload, 1 to 10000."
+      },
+      "PresignedWriteUrl": {
+        "type": "object",
+        "required": [
+          "method",
+          "url",
+          "expires_at"
+        ],
+        "properties": {
+          "method": {
+            "type": "string",
+            "enum": [
+              "PUT",
+              "POST",
+              "DELETE"
+            ]
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "expires_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          }
+        }
+      },
       "TokenId": {
         "type": "string",
         "description": "The API token ID. The token itself is `kofra_tok_`, this ID without `tok_`, `_` and the secret.",
@@ -13337,14 +14058,15 @@
           "usage:read",
           "events:read",
           "audit:read",
-          "objects:read"
+          "objects:read",
+          "objects:write"
         ]
       },
       "TokenScopes": {
         "type": "array",
         "description": "The scopes of a token. Each scope at most once.",
         "minItems": 1,
-        "maxItems": 13,
+        "maxItems": 14,
         "uniqueItems": true,
         "items": {
           "$ref": "#/components/schemas/Scope"

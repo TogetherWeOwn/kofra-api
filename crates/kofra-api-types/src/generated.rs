@@ -2030,6 +2030,219 @@ impl ::std::convert::TryFrom<::std::string::String> for PresignRequestMethod {
         value.parse()
     }
 }
+///`PresignWriteRequest`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct PresignWriteRequest {
+    pub bucket: BucketName,
+    #[serde(default = "defaults::presign_write_request_expires_in_seconds")]
+    pub expires_in_seconds: crate::bounded::PresignLifetime,
+    ///The object key. A key that ends in `/` makes a folder. Absent for `delete_objects`.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub key: ::std::option::Option<PresignWriteRequestKey>,
+    /**The change the URL makes. The `method` of the answer follows from it:
+`put` and `multipart_part` use `PUT`, `multipart_create`,
+`multipart_complete` and `delete_objects` use `POST`, and
+`multipart_abort` uses `DELETE`.
+*/
+    pub op: PresignWriteRequestOp,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub part_number: ::std::option::Option<crate::bounded::PartNumber>,
+    ///The ID S3 gave the multipart upload. Printable ASCII without `&`, `=` or `?`.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub upload_id: ::std::option::Option<PresignWriteRequestUploadId>,
+}
+///The object key. A key that ends in `/` makes a folder. Absent for `delete_objects`.
+#[derive(::serde::Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[serde(transparent)]
+pub struct PresignWriteRequestKey(::std::string::String);
+impl ::std::ops::Deref for PresignWriteRequestKey {
+    type Target = ::std::string::String;
+    fn deref(&self) -> &::std::string::String {
+        &self.0
+    }
+}
+impl ::std::convert::From<PresignWriteRequestKey> for ::std::string::String {
+    fn from(value: PresignWriteRequestKey) -> Self {
+        value.0
+    }
+}
+impl ::std::str::FromStr for PresignWriteRequestKey {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        ::std::convert::TryFrom::try_from(value)
+    }
+}
+impl ::std::convert::TryFrom<&str> for PresignWriteRequestKey {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        if value.chars().count() > 1024usize {
+            return Err("longer than 1024 characters".into());
+        }
+        if value.chars().count() < 1usize {
+            return Err("shorter than 1 characters".into());
+        }
+        Ok(Self(value.to_string()))
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for PresignWriteRequestKey {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        ::std::convert::TryFrom::try_from(value.as_str())
+    }
+}
+impl<'de> ::serde::Deserialize<'de> for PresignWriteRequestKey {
+    fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
+    where
+        D: ::serde::Deserializer<'de>,
+    {
+        ::std::convert::TryFrom::try_from(
+                ::std::string::String::deserialize(deserializer)?,
+            )
+            .map_err(|e: self::error::ConversionError| {
+                <D::Error as ::serde::de::Error>::custom(e.to_string())
+            })
+    }
+}
+/**The change the URL makes. The `method` of the answer follows from it:
+`put` and `multipart_part` use `PUT`, `multipart_create`,
+`multipart_complete` and `delete_objects` use `POST`, and
+`multipart_abort` uses `DELETE`.
+*/
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum PresignWriteRequestOp {
+    #[serde(rename = "put")]
+    Put,
+    #[serde(rename = "multipart_create")]
+    MultipartCreate,
+    #[serde(rename = "multipart_part")]
+    MultipartPart,
+    #[serde(rename = "multipart_complete")]
+    MultipartComplete,
+    #[serde(rename = "multipart_abort")]
+    MultipartAbort,
+    #[serde(rename = "delete_objects")]
+    DeleteObjects,
+}
+impl ::std::fmt::Display for PresignWriteRequestOp {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Put => f.write_str("put"),
+            Self::MultipartCreate => f.write_str("multipart_create"),
+            Self::MultipartPart => f.write_str("multipart_part"),
+            Self::MultipartComplete => f.write_str("multipart_complete"),
+            Self::MultipartAbort => f.write_str("multipart_abort"),
+            Self::DeleteObjects => f.write_str("delete_objects"),
+        }
+    }
+}
+impl ::std::str::FromStr for PresignWriteRequestOp {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "put" => Ok(Self::Put),
+            "multipart_create" => Ok(Self::MultipartCreate),
+            "multipart_part" => Ok(Self::MultipartPart),
+            "multipart_complete" => Ok(Self::MultipartComplete),
+            "multipart_abort" => Ok(Self::MultipartAbort),
+            "delete_objects" => Ok(Self::DeleteObjects),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for PresignWriteRequestOp {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for PresignWriteRequestOp {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///The ID S3 gave the multipart upload. Printable ASCII without `&`, `=` or `?`.
+#[derive(::serde::Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[serde(transparent)]
+pub struct PresignWriteRequestUploadId(::std::string::String);
+impl ::std::ops::Deref for PresignWriteRequestUploadId {
+    type Target = ::std::string::String;
+    fn deref(&self) -> &::std::string::String {
+        &self.0
+    }
+}
+impl ::std::convert::From<PresignWriteRequestUploadId> for ::std::string::String {
+    fn from(value: PresignWriteRequestUploadId) -> Self {
+        value.0
+    }
+}
+impl ::std::str::FromStr for PresignWriteRequestUploadId {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        ::std::convert::TryFrom::try_from(value)
+    }
+}
+impl ::std::convert::TryFrom<&str> for PresignWriteRequestUploadId {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        if value.chars().count() > 256usize {
+            return Err("longer than 256 characters".into());
+        }
+        if value.chars().count() < 1usize {
+            return Err("shorter than 1 characters".into());
+        }
+        Ok(Self(value.to_string()))
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for PresignWriteRequestUploadId {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        ::std::convert::TryFrom::try_from(value.as_str())
+    }
+}
+impl<'de> ::serde::Deserialize<'de> for PresignWriteRequestUploadId {
+    fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
+    where
+        D: ::serde::Deserializer<'de>,
+    {
+        ::std::convert::TryFrom::try_from(
+                ::std::string::String::deserialize(deserializer)?,
+            )
+            .map_err(|e: self::error::ConversionError| {
+                <D::Error as ::serde::de::Error>::custom(e.to_string())
+            })
+    }
+}
 ///`PresignedUrl`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct PresignedUrl {
@@ -2081,6 +2294,72 @@ impl ::std::convert::TryFrom<&str> for PresignedUrlMethod {
     }
 }
 impl ::std::convert::TryFrom<::std::string::String> for PresignedUrlMethod {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`PresignedWriteUrl`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct PresignedWriteUrl {
+    pub expires_at: Timestamp,
+    pub method: PresignedWriteUrlMethod,
+    pub url: ::std::string::String,
+}
+///`PresignedWriteUrlMethod`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum PresignedWriteUrlMethod {
+    #[serde(rename = "PUT")]
+    Put,
+    #[serde(rename = "POST")]
+    Post,
+    #[serde(rename = "DELETE")]
+    Delete,
+}
+impl ::std::fmt::Display for PresignedWriteUrlMethod {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Put => f.write_str("PUT"),
+            Self::Post => f.write_str("POST"),
+            Self::Delete => f.write_str("DELETE"),
+        }
+    }
+}
+impl ::std::str::FromStr for PresignedWriteUrlMethod {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "PUT" => Ok(Self::Put),
+            "POST" => Ok(Self::Post),
+            "DELETE" => Ok(Self::Delete),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for PresignedWriteUrlMethod {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for PresignedWriteUrlMethod {
     type Error = self::error::ConversionError;
     fn try_from(
         value: ::std::string::String,
@@ -2208,6 +2487,8 @@ pub enum Scope {
     AuditRead,
     #[serde(rename = "objects:read")]
     ObjectsRead,
+    #[serde(rename = "objects:write")]
+    ObjectsWrite,
 }
 impl ::std::fmt::Display for Scope {
     fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
@@ -2225,6 +2506,7 @@ impl ::std::fmt::Display for Scope {
             Self::EventsRead => f.write_str("events:read"),
             Self::AuditRead => f.write_str("audit:read"),
             Self::ObjectsRead => f.write_str("objects:read"),
+            Self::ObjectsWrite => f.write_str("objects:write"),
         }
     }
 }
@@ -2247,6 +2529,7 @@ impl ::std::str::FromStr for Scope {
             "events:read" => Ok(Self::EventsRead),
             "audit:read" => Ok(Self::AuditRead),
             "objects:read" => Ok(Self::ObjectsRead),
+            "objects:write" => Ok(Self::ObjectsWrite),
             _ => Err("invalid value".into()),
         }
     }
@@ -2712,6 +2995,10 @@ impl<'de> ::serde::Deserialize<'de> for UserId {
 /// Generation of default values for serde.
 pub mod defaults {
     pub(super) fn presign_request_expires_in_seconds() -> crate::bounded::PresignLifetime {
+        ::serde_json::from_str::<crate::bounded::PresignLifetime>("900")
+            .expect("invalid default provided")
+    }
+    pub(super) fn presign_write_request_expires_in_seconds() -> crate::bounded::PresignLifetime {
         ::serde_json::from_str::<crate::bounded::PresignLifetime>("900")
             .expect("invalid default provided")
     }
