@@ -287,6 +287,30 @@ fn merge(current: &[w::Grant], wanted: &Wanted) -> Result<Option<Vec<w::GrantIn>
     Ok(changed.then_some(merged))
 }
 
+impl<T: Transport, E: Env> MgmtStorage<T, E> {
+    /// One `objects/presign` call for the bucket named `bucket`. Each call
+    /// mints a new URL and the plane keeps no record of it, so it takes no
+    /// `Idempotency-Key`.
+    async fn presigned(
+        &self,
+        acting: Acting<'_>,
+        pass: Pass,
+        bucket: &str,
+        body: impl FnOnce(String) -> w::Presign,
+    ) -> Result<w::Presigned, StorageError> {
+        let b = self.resolve(acting.tenant, &[bucket]).await?;
+        let call = Call {
+            method: Method::Post,
+            path: path(paths::objects_presign(acting.tenant))?,
+            pass,
+            acting: Some(acting.principal.to_owned()),
+            key: None,
+            body: Some(json(&body(b[0].id.clone()))?),
+        };
+        self.answer(call).await
+    }
+}
+
 impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
     async fn tenant(&self, tenant: &str) -> Result<Tenant, StorageError> {
         let tn: w::Tenant = self
@@ -698,25 +722,53 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
         acting: Acting<'_>,
         request: &t::PresignRequest,
     ) -> Result<t::PresignedUrl, StorageError> {
-        let b = self
-            .resolve(acting.tenant, &[request.bucket.as_str()])
+        let p = self
+            .presigned(
+                acting,
+                Pass::STANDARD,
+                request.bucket.as_str(),
+                |bucket_id| w::Presign {
+                    bucket_id,
+                    key: Some(request.key.as_str().to_owned()),
+                    op: w::PresignOp::GetObject,
+                    expires_s: u32::from(request.expires_in_seconds.get()),
+                    upload_id: None,
+                    part_number: None,
+                },
+            )
             .await?;
-        // Each call mints a new URL and the plane keeps no record of it, so
-        // it takes no `Idempotency-Key`.
-        let call = Call {
-            method: Method::Post,
-            path: path(paths::objects_presign(acting.tenant))?,
-            pass: Pass::STANDARD,
-            acting: Some(acting.principal.to_owned()),
-            key: None,
-            body: Some(json(&w::Presign {
-                bucket_id: b[0].id.clone(),
-                key: request.key.as_str().to_owned(),
-                op: w::PresignOp::GetObject,
-                expires_s: u32::from(request.expires_in_seconds.get()),
-            })?),
-        };
-        let p: w::Presigned = self.answer(call).await?;
         Ok(shape::presigned(&p))
+    }
+
+    async fn presign_write(
+        &self,
+        acting: Acting<'_>,
+        request: &t::PresignWriteRequest,
+    ) -> Result<t::PresignedWriteUrl, StorageError> {
+        // Before the name is resolved: no storage call without it.
+        let pass = self
+            .tokens
+            .pass(acting.confirmation, confirm::WRITE_OBJECTS)?;
+        use t::PresignWriteRequestOp as Op;
+        let p = self
+            .presigned(acting, pass, request.bucket.as_str(), |bucket_id| {
+                w::Presign {
+                    bucket_id,
+                    key: request.key.as_ref().map(|k| k.as_str().to_owned()),
+                    op: match request.op {
+                        Op::Put => w::PresignOp::PutObject,
+                        Op::MultipartCreate => w::PresignOp::CreateMultipart,
+                        Op::MultipartPart => w::PresignOp::UploadPart,
+                        Op::MultipartComplete => w::PresignOp::CompleteMultipart,
+                        Op::MultipartAbort => w::PresignOp::AbortMultipart,
+                        Op::DeleteObjects => w::PresignOp::DeleteObjects,
+                    },
+                    expires_s: u32::from(request.expires_in_seconds.get()),
+                    upload_id: request.upload_id.as_ref().map(|id| id.as_str().to_owned()),
+                    part_number: request.part_number.map(|n| u32::from(n.get())),
+                }
+            })
+            .await?;
+        Ok(shape::presigned_write(request.op, &p))
     }
 }

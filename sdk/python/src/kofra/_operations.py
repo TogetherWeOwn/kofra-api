@@ -29,6 +29,7 @@ from ._generated.api.api_tokens import tokens_revoke as _tokens_revoke
 from ._generated.api.api_tokens import tokens_roll as _tokens_roll
 from ._generated.api.audit_log import audit_list as _audit_list
 from ._generated.api.objects import objects_presign as _objects_presign
+from ._generated.api.objects import objects_presign_write as _objects_presign_write
 from ._core import Core
 
 
@@ -87,6 +88,10 @@ class ObjectsApi:
     def presign(self, body: Any, **kwargs: Any) -> Any:
         """Create a presigned URL. `objects.presign`."""
         return self._core.call(_objects_presign, body=body, **kwargs)
+
+    def presign_write(self, body: Any, **kwargs: Any) -> Any:
+        """Create a presigned URL to change objects. `objects.presign_write`."""
+        return self._core.call(_objects_presign_write, body=body, **kwargs)
 
 
 class KeysApi:

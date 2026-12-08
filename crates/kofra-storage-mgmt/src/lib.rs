@@ -28,7 +28,8 @@
 //! - **Token class** ([`tokens`], the only module that hands out the
 //!   confirmed token). The standard token, except where the plane asks for
 //!   the confirmed one (a bucket delete, a key that can write, adding or
-//!   widening a grant, a tenant deletion and its undo, and sign-up). The
+//!   widening a grant, a presigned URL that changes objects, a tenant
+//!   deletion and its undo, and sign-up). The
 //!   confirmed token is used only for a confirmed request, and for a
 //!   tenant deletion or its undo only with a used confirmation record;
 //!   otherwise the call is refused with `confirmation_required` before the

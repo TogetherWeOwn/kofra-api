@@ -255,7 +255,12 @@ def test_every_generated_enum_but_the_request_only_ones_tolerates_new_values():
 
     import kofra._generated.models as models
 
-    request_only = {"GrantInputAccess", "ObjectsListDelimiter", "PresignRequestMethod"}
+    request_only = {
+        "GrantInputAccess",
+        "ObjectsListDelimiter",
+        "PresignRequestMethod",
+        "PresignWriteRequestOp",
+    }
     seen = set()
     for info in pkgutil.iter_modules(models.__path__):
         module = importlib.import_module(f"{models.__name__}.{info.name}")

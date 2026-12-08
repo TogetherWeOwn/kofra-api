@@ -485,6 +485,16 @@ impl<'a> Confirmation<'a> {
     }
 }
 
+/// The HTTP method of the request a [`Storage::presign_write`] URL takes.
+pub fn write_method(op: t::PresignWriteRequestOp) -> t::PresignedWriteUrlMethod {
+    use t::{PresignWriteRequestOp as Op, PresignedWriteUrlMethod as M};
+    match op {
+        Op::Put | Op::MultipartPart => M::Put,
+        Op::MultipartCreate | Op::MultipartComplete | Op::DeleteObjects => M::Post,
+        Op::MultipartAbort => M::Delete,
+    }
+}
+
 /// Who acts on storage: the member's principal (tenancy design §6.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Acting<'a> {
@@ -495,8 +505,9 @@ pub struct Acting<'a> {
     /// The idempotency key passed through to storage (writes only).
     pub idempotency_key: Option<&'a str>,
     /// Whether a person confirmed this request, and how; `None` for an API
-    /// token or agent request. A bucket delete, a key that can write and a
-    /// grant change need a confirmation, and a tenant deletion or its undo
+    /// token or agent request. A bucket delete, a key that can write, a
+    /// presigned URL that changes objects and a grant change need a
+    /// confirmation, and a tenant deletion or its undo
     /// needs a [`Confirmation::Record`] ([`crate::confirm`]). The pipeline
     /// sets it ([`crate::confirm::of`]); every storage checks it with
     /// [`Acting::require`] before it changes anything.
@@ -722,6 +733,12 @@ pub trait Storage {
         acting: Acting<'_>,
         request: &t::PresignRequest,
     ) -> Result<t::PresignedUrl, StorageError>;
+    /// A presigned URL that changes objects. Needs a confirmed request.
+    async fn presign_write(
+        &self,
+        acting: Acting<'_>,
+        request: &t::PresignWriteRequest,
+    ) -> Result<t::PresignedWriteUrl, StorageError>;
 }
 
 /// The clock and the random source. In the Workers shell the random source

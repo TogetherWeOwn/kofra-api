@@ -791,6 +791,63 @@ fn a_presign_carries_who_acts_and_no_key() {
 }
 
 #[test]
+fn a_write_link_needs_a_confirmed_request_and_names_its_op_to_the_plane() {
+    let (fake, _) = plane();
+    let s = with(&fake);
+    let mut want = Vec::new();
+    for (body, op, method) in [
+        (json!({ "op": "put", "key": "a/" }), "PutObject", "PUT"),
+        (
+            json!({ "op": "multipart_create", "key": "a" }),
+            "CreateMultipart",
+            "POST",
+        ),
+        (
+            json!({ "op": "multipart_part", "key": "a", "upload_id": "u-1", "part_number": 7 }),
+            "UploadPart",
+            "PUT",
+        ),
+        (
+            json!({ "op": "multipart_complete", "key": "a", "upload_id": "u-1" }),
+            "CompleteMultipart",
+            "POST",
+        ),
+        (
+            json!({ "op": "multipart_abort", "key": "a", "upload_id": "u-1" }),
+            "AbortMultipart",
+            "DELETE",
+        ),
+        (json!({ "op": "delete_objects" }), "DeleteObjects", "POST"),
+    ] {
+        let mut body = body;
+        body["bucket"] = json!("photos");
+        let req: t::PresignWriteRequest = serde_json::from_value(body).expect("request");
+        // Not confirmed: refused before the plane hears of it.
+        let plain = acting(TENANT, OWNER, None, None);
+        assert_eq!(
+            block_on(s.presign_write(plain, &req)).unwrap_err(),
+            StorageError::ConfirmationRequired
+        );
+        assert!(fake.requests().is_empty());
+        let url = block_on(s.presign_write(acting(TENANT, OWNER, None, CONSOLE), &req)).unwrap();
+        assert_eq!(serde_json::to_value(url.method).unwrap(), method);
+        assert!(url.url.contains(&format!("op={op}")), "{}", url.url);
+        let sent = fake.requests().pop().expect("sent");
+        assert_eq!(
+            class(&sent),
+            Some(kofra_storage_mgmt::TokenClass::Confirmed)
+        );
+        assert_eq!(sent.header("Idempotency-Key"), None);
+        want.push(url.expires_at.0);
+        fake.sent.borrow_mut().clear();
+    }
+    assert!(
+        want.iter()
+            .all(|t| *t == kofra_api_core::timefmt::format(NOW + 900_000))
+    );
+}
+
+#[test]
 fn events_pass_positions_through() {
     let (fake, _) = plane();
     let s = with(&fake);

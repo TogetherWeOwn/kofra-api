@@ -338,7 +338,7 @@ macro_rules! distinct_list {
 }
 
 distinct_list!(
-    /// The scopes of a new API token: 1 to 13, each at most once
+    /// The scopes of a new API token: 1 to 14, each at most once
     /// (contract schema `TokenScopes`).
     TokenScopes,
     crate::Scope
@@ -348,7 +348,7 @@ impl TokenScopes {
     /// The fewest scopes.
     pub const MIN: usize = 1;
     /// The most scopes (every scope once).
-    pub const MAX: usize = 13;
+    pub const MAX: usize = 14;
 }
 
 distinct_list!(
@@ -379,6 +379,50 @@ impl AllowedIps {
     pub const MIN: usize = 1;
     /// The most entries.
     pub const MAX: usize = 32;
+}
+
+/// The number of a multipart upload part: 1 to 10,000
+/// (contract schema `PartNumber`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct PartNumber(u16);
+
+impl PartNumber {
+    /// The first part.
+    pub const MIN: u16 = 1;
+    /// The last part.
+    pub const MAX: u16 = 10_000;
+
+    /// The part `number`, if it is within the bounds.
+    pub fn new(number: u64) -> Result<Self, OutOfBounds> {
+        match u16::try_from(number) {
+            Ok(n) if (Self::MIN..=Self::MAX).contains(&n) => Ok(Self(n)),
+            _ => Err(OutOfBounds {
+                value: number,
+                min: Self::MIN.into(),
+                max: Self::MAX.into(),
+            }),
+        }
+    }
+
+    /// The part number.
+    pub fn get(self) -> u16 {
+        self.0
+    }
+}
+
+impl TryFrom<u64> for PartNumber {
+    type Error = OutOfBounds;
+
+    fn try_from(number: u64) -> Result<Self, Self::Error> {
+        Self::new(number)
+    }
+}
+
+impl<'de> Deserialize<'de> for PartNumber {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(u64::deserialize(deserializer)?).map_err(de::Error::custom)
+    }
 }
 
 /// Days until a new API token expires: 1 to 1,000, default 90

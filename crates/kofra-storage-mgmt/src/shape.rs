@@ -283,3 +283,12 @@ pub fn presigned(p: &w::Presigned) -> t::PresignedUrl {
         expires_at: ts(p.expires_at_ms),
     }
 }
+
+/// A presigned URL that changes objects; the method follows from the `op`.
+pub fn presigned_write(op: t::PresignWriteRequestOp, p: &w::Presigned) -> t::PresignedWriteUrl {
+    t::PresignedWriteUrl {
+        method: kofra_api_core::ports::write_method(op),
+        url: p.url.clone(),
+        expires_at: ts(p.expires_at_ms),
+    }
+}

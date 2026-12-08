@@ -1561,6 +1561,39 @@ impl Storage for MemoryStorage {
             expires_at: t::Timestamp(timefmt::format(expires_at)),
         })
     }
+
+    async fn presign_write(
+        &self,
+        acting: Acting<'_>,
+        request: &t::PresignWriteRequest,
+    ) -> Result<t::PresignedWriteUrl, StorageError> {
+        acting.require(confirm::WRITE_OBJECTS)?;
+        let data = self.read(acting.tenant)?;
+        let bucket = request.bucket.as_str();
+        if !data.buckets.contains_key(bucket) {
+            return Err(StorageError::BucketNotFound);
+        }
+        let key = request.key.as_ref().map_or_else(String::new, |key| {
+            format!(
+                "/{}",
+                key.as_str()
+                    .split('/')
+                    .map(crate::validate::encode)
+                    .collect::<Vec<_>>()
+                    .join("/")
+            )
+        });
+        let secs = u64::from(request.expires_in_seconds.get());
+        let expires_at = self.env.now_ms().saturating_add(secs * 1000);
+        Ok(t::PresignedWriteUrl {
+            method: crate::ports::write_method(request.op),
+            url: format!(
+                "{S3_ENDPOINT}/{bucket}{key}?op={}&X-Amz-Expires={secs}&X-Amz-Signature=memory",
+                request.op
+            ),
+            expires_at: t::Timestamp(timefmt::format(expires_at)),
+        })
+    }
 }
 
 /// The most buckets a workspace may have, as storage counts them (a bucket

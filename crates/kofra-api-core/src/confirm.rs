@@ -12,9 +12,9 @@
 //!   by a console request, bound to the workspace, the member, the
 //!   operation and its arguments) is the other case; it comes with the
 //!   console's confirmation page, and until then no request carries one.
-//! - **Which calls need it.** A bucket delete, a key that can write, and a
-//!   grant change (which only ever adds or widens: a narrowing is refused)
-//!   need a confirmed request. A tenant deletion and its undo need a used
+//! - **Which calls need it.** A bucket delete, a key that can write, a
+//!   presigned URL that changes objects, and a grant change (which only
+//!   ever adds or widens: a narrowing is refused) need a confirmed request. A tenant deletion and its undo need a used
 //!   confirmation record, also from the console.
 //! - **Where it is checked.** Every handler checks before its first
 //!   storage call ([`crate::pipeline::Ctx::require`]), and every storage
@@ -48,6 +48,9 @@ pub enum Need {
 
 /// A bucket delete: it cannot be undone.
 pub const DELETE_BUCKET: Need = Need::Confirmation;
+/// A link that uploads or deletes objects: the console holds no key, so only
+/// a console request may mint one.
+pub const WRITE_OBJECTS: Need = Need::Confirmation;
 /// A tenant deletion: always with a confirmation record.
 pub const DELETE_TENANT: Need = Need::Record;
 /// The undo of a tenant deletion: always with a confirmation record.

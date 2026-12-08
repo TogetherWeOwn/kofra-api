@@ -571,6 +571,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/objects/presign-write": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create a presigned URL to change objects
+         * @description Returns a URL on the S3 endpoint that makes one change without further
+         *     credentials, valid for at most 15 minutes: uploads an object or one
+         *     part of a multipart upload, starts, completes or aborts a multipart
+         *     upload, or deletes objects. Send the request the `method` names to the
+         *     `url`; deleting objects takes an S3 `DeleteObjects` request body with a
+         *     `Content-MD5` header. Anyone who has the URL can use it until it
+         *     expires.
+         *
+         *     Available from the console only for now: a request with an API token
+         *     answers `confirmation_required`. To change objects from a script, use an
+         *     S3 access key with `read_write` access.
+         *
+         *     `key` is required for every `op` except `delete_objects`, where it must
+         *     be absent. `upload_id` is required for `multipart_part`,
+         *     `multipart_complete` and `multipart_abort`, and `part_number` for
+         *     `multipart_part`; no other `op` accepts either.
+         *
+         *     A workspace that cannot add data (`account_read_only`) gets no link to
+         *     upload; links to delete objects and to abort an upload still work.
+         *
+         *     Scopes: `objects:write`.
+         */
+        post: operations["objects.presign_write"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -912,6 +952,33 @@ export interface components {
             url: string;
             expires_at: components["schemas"]["Timestamp"];
         };
+        PresignWriteRequest: {
+            bucket: components["schemas"]["BucketName"];
+            /**
+             * @description The change the URL makes. The `method` of the answer follows from it:
+             *     `put` and `multipart_part` use `PUT`, `multipart_create`,
+             *     `multipart_complete` and `delete_objects` use `POST`, and
+             *     `multipart_abort` uses `DELETE`.
+             * @enum {string}
+             */
+            op: "put" | "multipart_create" | "multipart_part" | "multipart_complete" | "multipart_abort" | "delete_objects";
+            /** @description The object key. A key that ends in `/` makes a folder. Absent for `delete_objects`. */
+            key?: string;
+            /** @description The ID S3 gave the multipart upload. Printable ASCII without `&`, `=` or `?`. */
+            upload_id?: string;
+            part_number?: components["schemas"]["PartNumber"];
+            /** @default 900 */
+            expires_in_seconds: components["schemas"]["PresignLifetime"];
+        };
+        /** @description The number of the part to upload, 1 to 10000. */
+        PartNumber: number;
+        PresignedWriteUrl: {
+            /** @enum {string} */
+            method: "PUT" | "POST" | "DELETE";
+            /** Format: uri */
+            url: string;
+            expires_at: components["schemas"]["Timestamp"];
+        };
         /**
          * @description The API token ID. The token itself is `kofra_tok_`, this ID without `tok_`, `_` and the secret.
          * @example tok_01jd3p5d9v1n6z8r0t2v4x6y8a
@@ -926,7 +993,7 @@ export interface components {
          * @description A permission an API token can carry, as `resource:verb`.
          * @enum {string}
          */
-        Scope: "account:read" | "account:delete" | "buckets:read" | "buckets:write" | "buckets:delete" | "keys:read" | "keys:write" | "tokens:read" | "tokens:write" | "usage:read" | "events:read" | "audit:read" | "objects:read";
+        Scope: "account:read" | "account:delete" | "buckets:read" | "buckets:write" | "buckets:delete" | "keys:read" | "keys:write" | "tokens:read" | "tokens:write" | "usage:read" | "events:read" | "audit:read" | "objects:read" | "objects:write";
         /** @description The scopes of a token. Each scope at most once. */
         TokenScopes: components["schemas"]["Scope"][];
         /** @description The only buckets the token can reach. Each bucket at most once. */
@@ -4183,6 +4250,175 @@ export interface operations {
                 };
             };
             /** @description `account_unavailable`, `bucket_not_allowed`, `insufficient_scope`, `ip_not_allowed`, `role_forbidden` */
+            403: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `bucket_not_found` */
+            404: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `idempotency_key_in_use` */
+            409: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    "Retry-After": components["headers"]["RetryAfter"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `payload_too_large` */
+            413: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `unsupported_media_type` */
+            415: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `idempotency_key_reused` */
+            422: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `rate_limited` */
+            429: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    "Retry-After": components["headers"]["RetryAfter"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `internal_error` */
+            500: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `service_unavailable` */
+            503: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    "Retry-After": components["headers"]["RetryAfter"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    "objects.presign_write": {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description Makes a retry safe: the same key and the same request within 24 hours return the first answer. The key is bound to the method, the path, the query and the body of its first request: `dry_run=true` and a request without it (or with `dry_run=false`, which is the same request) are different requests and need different keys. 1 to 255 printable ASCII characters; a UUID is a good choice.
+                 * @example 6f1c2d3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PresignWriteRequest"];
+            };
+        };
+        responses: {
+            /** @description The presigned URL. */
+            200: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PresignedWriteUrl"];
+                };
+            };
+            /** @description `unknown_field`, `validation_failed` */
+            400: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `token_expired`, `unauthenticated` */
+            401: {
+                headers: {
+                    "Kofra-Request-Id": components["headers"]["KofraRequestId"];
+                    RateLimit: components["headers"]["RateLimit"];
+                    "RateLimit-Policy": components["headers"]["RateLimitPolicy"];
+                    "WWW-Authenticate": components["headers"]["WWWAuthenticate"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `account_read_only`, `account_unavailable`, `bucket_not_allowed`, `confirmation_required`, `insufficient_scope`, `ip_not_allowed`, `role_forbidden` */
             403: {
                 headers: {
                     "Kofra-Request-Id": components["headers"]["KofraRequestId"];
