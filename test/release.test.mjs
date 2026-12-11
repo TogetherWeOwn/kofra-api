@@ -479,6 +479,19 @@ test('production snapshots an empty database before migrating and deploys privat
 	}
 });
 
+test('the checked-in Worker config is local only and the local secrets file is git-ignored', () => {
+	const toml = readFileSync(new URL('../workers/kofra-api/wrangler.toml', import.meta.url), 'utf8');
+	assert.match(toml, /^workers_dev = false$/m);
+	assert.match(toml, /^preview_urls = false$/m);
+	assert.match(toml, /^KOFRA_ENV = "local"$/m);
+	assert.doesNotMatch(toml, /^\s*(?:routes?\s*=|\[\[routes\]\]|\[build\])/m);
+	assert.doesNotMatch(toml, /custom_domain|zone_name|zone_id/);
+	const ignored = spawnSync('git', ['check-ignore', '-q', 'workers/kofra-api/.dev.vars'], {
+		cwd: fileURLToPath(new URL('..', import.meta.url))
+	});
+	assert.equal(ignored.status, 0, '.dev.vars holds the local secrets and is never committed');
+});
+
 test('release binds isolated outbound requests and keeps API traces off by default', (t) => {
 	const consoleObservability = {
 		enabled: true,
