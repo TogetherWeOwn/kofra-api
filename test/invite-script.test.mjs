@@ -9,6 +9,7 @@ import {
 	readFileSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync
 } from 'node:fs';
 import { createServer } from 'node:http';
@@ -108,13 +109,18 @@ test('a named fixture is minted, and malformed answers write no file', async () 
 			url: LINK,
 			expires_at_ms: Date.now() + 3_600_000
 		};
+		const asked = ['--email', named];
+		const withUrl = (url) => ({ ...good, url });
 		for (const [label, answer, extra, code] of [
-			['named fixture', good, ['--email', named], 0],
+			['named fixture', good, asked, 0],
 			['another address than asked', good, ['--email', `other${'@'}fixtures.kofra.invalid`], 1],
-			['no host', { ...good, url: `https://:/signup?invite=${'a'.repeat(43)}` }, [], 1],
-			['far expiry', { ...good, expires_at_ms: Number.MAX_SAFE_INTEGER }, [], 1],
-			['past expiry', { ...good, expires_at_ms: 1 }, [], 1],
-			['id not a string', { ...good, id: 7 }, [], 1],
+			['no host', withUrl(`https://:/signup?invite=${'a'.repeat(43)}`), asked, 1],
+			['far expiry', { ...good, expires_at_ms: Date.now() + 40 * 86_400_000 }, asked, 1],
+			['past expiry', { ...good, expires_at_ms: 1 }, asked, 1],
+			['id not a string', { ...good, id: 7 }, asked, 1],
+			['id of another kind', { ...good, id: `inv_${'0'.repeat(26)}` }, asked, 1],
+			['id with trailing text', { ...good, id: `${good.id}x` }, asked, 1],
+			['not a smoke invite', { ...good, smoke: false }, asked, 1],
 			[
 				'link in the address',
 				{ ...good, email: `${'a'.repeat(43)}${'@'}fixtures.kofra.invalid` },
@@ -123,11 +129,19 @@ test('a named fixture is minted, and malformed answers write no file', async () 
 			],
 			[
 				'remote plain HTTP link',
-				{ ...good, url: `http://console.example.com/signup?invite=${'a'.repeat(43)}` },
-				[],
+				withUrl(`http://console.example.com/signup?invite=${'a'.repeat(43)}`),
+				asked,
 				1
 			],
-			['extra query', { ...good, url: `${LINK}&next=x` }, [], 1]
+			['extra query', withUrl(`${LINK}&next=x`), asked, 1],
+			['fragment', withUrl(`${LINK}#x`), asked, 1],
+			[
+				'userinfo',
+				withUrl(`https://u:p${'@'}console.example.com/signup?invite=${'a'.repeat(43)}`),
+				asked,
+				1
+			],
+			['another path', withUrl(`https://console.example.com/x?invite=${'a'.repeat(43)}`), asked, 1]
 		]) {
 			const out = path.join(dir, label.replaceAll(' ', '-'));
 			await withApi(
@@ -251,13 +265,13 @@ test('a malformed success answer is not used or echoed', async () => {
 	}
 });
 
-test('a refused mint leaves no file, and the token never comes from argv', async () => {
+test('a refused mint leaves no file, nothing replaces a file, and the token never comes from argv', async () => {
 	const dir = mkdtempSync(path.join(tmpdir(), 'kofra-invite-'));
 	try {
 		const out = path.join(dir, 'link');
 		await withApi(
 			() => [401, { code: 'unauthenticated' }],
-			async (api) => {
+			async (api, seen) => {
 				const r = await run(['--api', api, '--email', `ada${'@'}example.com`, '--out', out], {
 					KOFRA_OPERATOR_TOKEN: 'wrong'
 				});
@@ -267,6 +281,39 @@ test('a refused mint leaves no file, and the token never comes from argv', async
 				const none = await run(['--api', api, '--smoke', '--out', out]);
 				assert.equal(none.code, 2);
 				assert.equal(existsSync(out), false);
+				const argv = await run(['--api', api, '--smoke', '--out', out, '--token', TOKEN]);
+				assert.equal(argv.code, 2);
+				assert.equal(seen.length, 1, 'a token on the command line is not used');
+				assert.equal(existsSync(out), false);
+			}
+		);
+		await withApi(
+			() => [401, { code: 'unexpected text from the network' }],
+			async (api) => {
+				const r = await run(['--api', api, '--smoke', '--out', out], {
+					KOFRA_OPERATOR_TOKEN: TOKEN
+				});
+				assert.equal(r.code, 1);
+				assert.match(r.stderr, /HTTP 401/);
+				assert.ok(!r.stderr.includes('unexpected'), 'an unknown problem code is not repeated');
+			}
+		);
+		const kept = path.join(dir, 'kept');
+		const target = path.join(dir, 'target');
+		writeFileSync(kept, 'keep', { mode: 0o600 });
+		symlinkSync(target, path.join(dir, 'alias'));
+		await withApi(
+			() => [500, {}],
+			async (api, seen) => {
+				for (const existing of [kept, path.join(dir, 'alias')]) {
+					const r = await run(['--api', api, '--smoke', '--out', existing], {
+						KOFRA_OPERATOR_TOKEN: TOKEN
+					});
+					assert.notEqual(r.code, 0);
+				}
+				assert.equal(seen.length, 0, 'nothing is minted when the file cannot be created');
+				assert.equal(readFileSync(kept, 'utf8'), 'keep');
+				assert.equal(existsSync(target), false);
 			}
 		);
 		const secretish = `${TOKEN}\nInjected: header`;
