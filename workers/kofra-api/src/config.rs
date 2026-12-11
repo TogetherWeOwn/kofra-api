@@ -770,5 +770,17 @@ mod tests {
         assert_eq!(s.mail.mode_for("someone@example.com"), &MailMode::Outbox);
         let s = parse(&base()).unwrap();
         assert_eq!(s.mail.mode_for("anyone@example.net"), &MailMode::Send);
+        assert!(s.mail.sends());
+        for (mode, others, sends) in [
+            ("log", "send", true),
+            ("send", "log", true),
+            ("log", "outbox", false),
+        ] {
+            let mut m = base();
+            m.insert("MAIL_MODE", mode.into());
+            m.insert("MAIL_ALLOW", "@example.org".into());
+            m.insert("MAIL_OTHERS", others.into());
+            assert_eq!(parse(&m).unwrap().mail.sends(), sends, "{mode} {others}");
+        }
     }
 }
