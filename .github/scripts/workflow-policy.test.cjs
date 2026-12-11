@@ -103,3 +103,77 @@ test("every job that checks out code does not keep the token unless it pushes", 
     }
   }
 });
+
+const actions = readdirSync(join(__dirname, "..", "actions")).map((d) => ({
+  file: `actions/${d}/action.yml`,
+  text: readFileSync(join(__dirname, "..", "actions", d, "action.yml"), "utf8").replace(/^\s*#.*\n/gm, ""),
+}));
+const items = (text) => text.split(/^\s*- (?=(?:name|uses|id|if|run|shell|with|env|continue-on-error):)/m).slice(1);
+const onMain = /refs\/heads\/main|default_branch/;
+const jobIf = (block) => {
+  const m = /^ {4}if: (?:[>|]-?\n((?: {6}.*\n)+)|(.*))/m.exec(header(block));
+  return m ? (m[1] ?? m[2]) : "";
+};
+
+test("a pull request never saves a cache that main later restores", () => {
+  const reachable = [
+    ...workflows.filter(({ text }) => /\b(?:pull_request|pull_request_target|workflow_call)\b/.test(triggers(text))),
+    ...actions,
+  ];
+  for (const { file, text } of reachable) {
+    for (const step of items(text)) {
+      const where = `${file}: ${/name: (.*)/.exec(step)?.[1] ?? step.split("\n")[0]}`;
+      assert.doesNotMatch(step, /uses: actions\/cache@/, `${where} saves on every branch: use cache/restore and a main-only cache/save`);
+      if (/uses: actions\/cache\/save@/.test(step)) assert.match(/^\s*if: (.*)/m.exec(step)?.[1] ?? "", onMain, `${where} must save only on main`);
+      if (/uses: Swatinem\/rust-cache@/.test(step)) assert.match(/save-if: (.*)/.exec(step)?.[1] ?? "", onMain, `${where} needs a main-only save-if`);
+      if (/uses: astral-sh\/setup-uv@/.test(step)) assert.match(/save-cache: (.*)/.exec(step)?.[1] ?? "", onMain, `${where} needs a main-only save-cache`);
+      if (/uses: actions\/setup-node@/.test(step)) assert.match(step, /package-manager-cache: false/, `${where} caches on every branch`);
+      if (/uses: actions\/setup-go@/.test(step)) assert.match(step, /cache: false/, `${where} caches on every branch`);
+    }
+  }
+});
+
+test("deploy-preview.yml deploys only a same-repository pull request", () => {
+  const { text } = workflows.find(({ file }) => file === "deploy-preview.yml");
+  const all = jobs(text);
+  const needs = (block) => /^ {4}needs: \[?([\w-]+)/m.exec(block)?.[1];
+  assert.match(jobIf(all.confirm), /head\.repo\.full_name == github\.repository/, "confirm must refuse a fork's pull request");
+  for (const [name, block] of Object.entries(all)) {
+    assert.doesNotMatch(jobIf(block), /always\(\)|!cancelled\(\)/, `${name} must not run when confirm refused`);
+    let at = name;
+    for (let hops = 0; at !== "confirm" && hops < 10; hops++) at = needs(all[at]);
+    assert.equal(at, "confirm", `${name} must need confirm, directly or through another job`);
+  }
+});
+
+test("build-bundle.yml builds without any deploy credential", () => {
+  const { text } = workflows.find(({ file }) => file === "build-bundle.yml");
+  assert.doesNotMatch(text, /secrets\./, "the build holds no secret: the deploy job downloads the archive");
+  assert.doesNotMatch(text, /: write\b|write-all/, "the build needs no write permission");
+});
+
+test("release.yml never cancels or drops a queued release, and announcing never fails one", () => {
+  const { text } = workflows.find(({ file }) => file === "release.yml");
+  const top = /^concurrency:\n((?: {2}.*\n)+)/m.exec(text)?.[1] ?? "";
+  assert.match(top, /cancel-in-progress: false/, "a running publisher must never be cancelled");
+  assert.match(top, /queue: max/, "every pending release must stay queued");
+  const announce = items(text).find((step) => /DISCORD_RELEASE_WEBHOOK_URL/.test(step) && /run: /.test(step));
+  assert.match(announce ?? "", /continue-on-error: true/, "announcing must never fail a public release");
+});
+
+test("a probe's cleanup job runs whatever happened to the probe", () => {
+  for (const { file, text } of workflows) {
+    for (const [name, block] of Object.entries(jobs(text))) {
+      if (!/^ {4}needs: probe$/m.test(block)) continue;
+      assert.match(/^ {4}if: (.*)/m.exec(header(block))?.[1] ?? "", /^always\(\)/, `${file} ${name} must start its if with always()`);
+    }
+  }
+});
+
+test("osv-scanner.toml accepts an advisory only with a reason and a review date", () => {
+  const text = readFileSync(join(__dirname, "..", "..", "osv-scanner.toml"), "utf8");
+  for (const entry of text.split(/^\[\[IgnoredVulns\]\]$/m).slice(1)) {
+    assert.match(entry, /^reason = "\S/m, `${entry.trim()}: no reason`);
+    assert.match(entry, /^ignoreUntil = \d{4}-\d{2}-\d{2}/m, `${entry.trim()}: no ignoreUntil`);
+  }
+});
