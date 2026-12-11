@@ -1568,6 +1568,26 @@ fn confirming_the_address_signs_nobody_in_and_ends_earlier_sessions() {
         m.text[i..].split_whitespace().next().unwrap().to_owned()
     };
     assert_ne!(first_link, second_link);
+    let user = pollster::block_on(h.ports().store.user_by_email(&email))
+        .unwrap()
+        .unwrap();
+    let (early, early_hash) = crypto::new_token([4; 32]);
+    pollster::block_on(h.ports().store.insert_session(&SessionRecord {
+        id: "ses_early".into(),
+        user_id: user.id,
+        epoch: user.epoch,
+        token_hash: early_hash,
+        stage: kofra_account::model::Stage::Full,
+        level: 1,
+        step_at: T0,
+        created_at: T0,
+        last_seen_at: T0,
+        expires_at: T0 + 86_400_000,
+        ip: None,
+        country: None,
+        user_agent: String::new(),
+    }))
+    .unwrap();
     let v = h.call(
         "POST",
         "email/verify",
@@ -1576,6 +1596,11 @@ fn confirming_the_address_signs_nobody_in_and_ends_earlier_sessions() {
     );
     assert_eq!(v.body, json!({"state": "verified", "what": "address"}));
     assert!(v.body.get("session").is_none(), "a link is never a sign-in");
+    assert_eq!(
+        h.call("POST", "session/resolve", Some(&early), None).code(),
+        "session_invalid",
+        "a session from before the confirmation ends with it"
+    );
     h.login(&email);
     let other = h.call(
         "POST",
