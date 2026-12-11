@@ -633,7 +633,7 @@ fn an_address_refused_key_creation_is_in_the_audit_log() {
 }
 
 #[test]
-fn a_retried_key_revoke_after_a_lost_record_answers_its_first_result() {
+fn a_retried_key_change_after_a_lost_record_answers_its_first_result() {
     let h = setup();
     let owner = h.owner();
     let k = h.call(
@@ -643,6 +643,15 @@ fn a_retried_key_revoke_after_a_lost_record_answers_its_first_result() {
         Some(json!({ "grants": [{ "bucket": "photos", "access": "read" }] })),
     );
     let id = k.json_body()["id"].as_str().expect("id").to_owned();
+    let widen = || {
+        let mut r = H::with_body(
+            h.console_req("PATCH", &format!("/v1/keys/{id}"), "usr_owner"),
+            &json!({ "grants": [{ "bucket": "backups", "access": "read" }] }),
+        );
+        r.headers.push(("Idempotency-Key".into(), "uk".into()));
+        h.send(r)
+    };
+    assert_eq!(widen().status, 200);
     let revoke = || {
         let mut r = h.req("DELETE", &format!("/v1/keys/{id}"), Some(&owner));
         r.headers.push(("Idempotency-Key".into(), "rk".into()));
@@ -651,6 +660,8 @@ fn a_retried_key_revoke_after_a_lost_record_answers_its_first_result() {
     assert_eq!(revoke().status, 204);
     h.api.ports.idempotency.forget("ws_a", "rk");
     assert_eq!(revoke().status, 204);
+    h.api.ports.idempotency.forget("ws_a", "uk");
+    assert_eq!(widen().status, 200);
 }
 
 #[test]
