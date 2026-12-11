@@ -661,6 +661,13 @@ async fn answer(
     }
 }
 
+async fn with_outbox_purged<T>(db: &impl kofra_store::Db, now: u64, next: impl FnOnce() -> T) -> T {
+    if kofra_store::purge::outbox(db, now).await.is_err() {
+        worker::console_error!("cron: outbox purge failed");
+    }
+    next()
+}
+
 #[event(scheduled)]
 async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
     let Some(db) = database(&env) else {
@@ -671,10 +678,7 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
         use kofra_api_core::ports::Env as _;
         WorkerEnv.now_ms()
     };
-    if kofra_store::purge::outbox(&*db, now).await.is_err() {
-        worker::console_error!("cron: outbox purge failed");
-    }
-    let s = match settings(&env) {
+    let s = match with_outbox_purged(&*db, now, || settings(&env)).await {
         Ok(s) => s,
         Err(BadSetting(name)) => {
             worker::console_error!("cron: refused setting {name}");
@@ -749,6 +753,37 @@ mod tests {
     use kofra_store::operator::Fixture;
 
     use super::*;
+
+    struct Trace(std::cell::RefCell<Vec<&'static str>>);
+
+    impl kofra_store::Db for Trace {
+        async fn run(
+            &self,
+            _stmt: &kofra_store::Stmt,
+        ) -> Result<kofra_store::Done, kofra_store::DbError> {
+            self.0.borrow_mut().push("purge");
+            Ok(kofra_store::Done {
+                rows: Vec::new(),
+                changes: 0,
+            })
+        }
+
+        async fn batch(
+            &self,
+            _stmts: &[kofra_store::Stmt],
+        ) -> Result<Vec<kofra_store::Done>, kofra_store::DbError> {
+            Err(kofra_store::DbError::Other)
+        }
+    }
+
+    #[test]
+    fn expired_mail_is_deleted_before_the_settings_are_read() {
+        let db = Trace(Default::default());
+        pollster::block_on(with_outbox_purged(&db, 1, || {
+            db.0.borrow_mut().push("settings");
+        }));
+        assert_eq!(*db.0.borrow(), ["purge", "settings"]);
+    }
 
     #[test]
     fn a_smoke_fixture_never_writes_and_a_journey_fixture_only_while_billed() {
