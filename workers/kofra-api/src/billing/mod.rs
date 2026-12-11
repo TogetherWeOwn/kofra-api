@@ -311,22 +311,13 @@ pub(super) async fn handle(
         req.path.as_str(),
         CHECKOUT | PORTAL | CANCEL | WITHDRAW | FIRST_PUT
     ) {
-        let limit = if req.path == FIRST_PUT {
-            kofra_api_core::ratelimit::Policy {
-                name: "first_put",
-                quota: 30,
-                window_secs: 60,
-            }
-        } else {
-            kofra_api_core::ratelimit::Policy {
-                name: "billing",
-                quota: 10,
-                window_secs: 60,
-            }
-        };
         match ports
             .rate
-            .take(&format!("ws:{workspace}"), &limit, WorkerEnv.now_ms())
+            .take(
+                &format!("ws:{workspace}"),
+                &rate_limit(&req.path),
+                WorkerEnv.now_ms(),
+            )
             .await
         {
             Ok(decision) if decision.allowed => {}
@@ -335,12 +326,12 @@ pub(super) async fn handle(
         }
     }
     if req.path == CHECKOUT {
-        use kofra_store::operator::Fixture;
         match kofra_store::operator::fixture_kind(&**db, &workspace).await {
-            Ok(Fixture::None) => {}
-            Ok(Fixture::Journey)
-                if self_serve(env) && stripe_config(env).is_ok_and(|stripe| !stripe.live) => {}
-            Ok(Fixture::Smoke | Fixture::Journey) => return problem("account_read_only", None),
+            Ok(fixture)
+                if fixture_may_check_out(fixture, self_serve(env), || {
+                    stripe_config(env).is_ok_and(|stripe| !stripe.live)
+                }) => {}
+            Ok(_) => return problem("account_read_only", None),
             Err(_) => return problem("service_unavailable", Some(5)),
         }
     }
@@ -382,6 +373,32 @@ pub(super) async fn handle(
         _ => Err(Fault::NotFound),
     };
     render(result.map(Some))
+}
+
+fn rate_limit(path: &str) -> kofra_api_core::ratelimit::Policy {
+    let (name, quota) = if path == FIRST_PUT {
+        ("first_put", 30)
+    } else {
+        ("billing", 10)
+    };
+    kofra_api_core::ratelimit::Policy {
+        name,
+        quota,
+        window_secs: 60,
+    }
+}
+
+fn fixture_may_check_out(
+    fixture: kofra_store::operator::Fixture,
+    self_serve: bool,
+    test_mode: impl FnOnce() -> bool,
+) -> bool {
+    use kofra_store::operator::Fixture;
+    match fixture {
+        Fixture::None => true,
+        Fixture::Journey => self_serve && test_mode(),
+        Fixture::Smoke => false,
+    }
 }
 
 async fn state(
@@ -622,6 +639,27 @@ mod tests {
         ));
         assert!(!production_checkout_allowed(Some("ws_first"), "ws_second"));
         assert!(!production_checkout_allowed(Some("off"), "ws_second"));
+    }
+
+    #[test]
+    fn the_first_upload_poll_has_its_own_allowance() {
+        let poll = super::rate_limit(super::FIRST_PUT);
+        assert_ne!(poll.name, super::rate_limit(super::CHECKOUT).name);
+        assert_eq!(poll.name, "first_put");
+        assert!(u64::from(poll.quota) * 5 >= u64::from(poll.window_secs));
+    }
+
+    #[test]
+    fn only_a_journey_fixture_in_test_mode_may_check_out() {
+        use kofra_store::operator::Fixture;
+        let may = |fixture, self_serve, test_mode| {
+            super::fixture_may_check_out(fixture, self_serve, || test_mode)
+        };
+        assert!(may(Fixture::None, false, false));
+        assert!(may(Fixture::Journey, true, true));
+        assert!(!may(Fixture::Journey, true, false));
+        assert!(!may(Fixture::Journey, false, true));
+        assert!(!may(Fixture::Smoke, true, true));
     }
 
     #[test]
