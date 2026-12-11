@@ -17,6 +17,7 @@ use crate::{
     validate::Query,
 };
 
+/// Settings of one deployment. Keys come from Worker secrets.
 #[derive(Clone)]
 pub struct Config {
     pub s3_endpoint: String,
