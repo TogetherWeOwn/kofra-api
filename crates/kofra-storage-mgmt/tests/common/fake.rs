@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use kofra_storage_mgmt::{Method, Request, Response, TokenClass, Transport, TransportError};
 use mgmt_types::{
     codes::Code,
-    fingerprint, idem, key_hash, parse_request,
+    fingerprint, key_hash, parse_request,
     position::{EventPosition, KeyPosition, NamePosition, ObjectPosition},
     query::{BucketQuery, KeyQuery, List, UsageDaysQuery, parse_hold_days},
     wire as w,
@@ -1034,5 +1034,3 @@ impl Transport for Fake {
         Ok(self.handle(req))
     }
 }
-
-const _: fn(idem::TokenClass) -> &'static str = idem::TokenClass::as_str;

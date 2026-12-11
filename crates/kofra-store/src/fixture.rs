@@ -26,7 +26,6 @@ pub struct Fixture {
     pub email_key: String,
     pub workspaces: Vec<Workspace>,
     pub tokens: Vec<String>,
-    pub billing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,7 +115,7 @@ impl Fixture {
 
     fn guard(&self) -> Stmt {
         let ws = each(4);
-        let mut changed = vec![
+        let changed = [
             "NOT EXISTS (SELECT 1 FROM account_users WHERE id = ?1 AND email_key = ?2)".to_owned(),
             format!(
                 "EXISTS (SELECT 1 FROM api_members WHERE workspace_id IN {ws} AND user_id <> ?1)"
@@ -128,12 +127,8 @@ impl Fixture {
                LEFT JOIN api_workspaces w ON w.id = json_extract(j.value, '$[0]') \
                WHERE w.id IS NULL OR w.tenant_id IS NOT json_extract(j.value, '$[1]'))"
                 .to_owned(),
+            format!("EXISTS (SELECT 1 FROM billing_accounts WHERE workspace_id IN {ws})"),
         ];
-        if self.billing {
-            changed.push(format!(
-                "EXISTS (SELECT 1 FROM billing_accounts WHERE workspace_id IN {ws})"
-            ));
-        }
         Stmt::new(
             format!(
                 "INSERT INTO api_audit (id, workspace_id, created_at, actor_type, operation, \
@@ -184,22 +179,12 @@ pub async fn find<D: Db>(db: &D, email_key: &str) -> Result<Found, DbError> {
                  ORDER BY t.id LIMIT ?2",
                 params![&user_id, i64::try_from(MAX_TOKENS + 1).unwrap_or(i64::MAX)],
             ),
-            Stmt::new(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master \
-                   WHERE type = 'table' AND name = 'billing_accounts') AS billing",
-                vec![],
-            ),
         ])
         .await?
         .into_iter();
-    let (Some(ws), Some(toks), Some(billing)) = (found.next(), found.next(), found.next()) else {
+    let (Some(ws), Some(toks)) = (found.next(), found.next()) else {
         return Err(DbError::Other);
     };
-    let billing = billing
-        .rows
-        .first()
-        .ok_or(DbError::Other)?
-        .bool("billing")?;
     if ws.rows.len() > MAX_WORKSPACES || toks.rows.len() > MAX_TOKENS {
         return Ok(Found::TooLarge);
     }
@@ -225,7 +210,6 @@ pub async fn find<D: Db>(db: &D, email_key: &str) -> Result<Found, DbError> {
         email_key: stored_key,
         workspaces,
         tokens,
-        billing,
     }))
 }
 

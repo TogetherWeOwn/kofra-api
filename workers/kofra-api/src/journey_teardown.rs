@@ -71,13 +71,6 @@ pub async fn handle(env: &Env, db: &Rc<D1Db>, method: &str, body: &[u8]) -> Resu
         }
         Err(_) => return code(503, "service_unavailable", &request_id),
     };
-    if !fixture.billing {
-        return reply(
-            200,
-            &json!({ "subscriptions_ended": 0, "billing_rows_deleted": 0 }),
-            &request_id,
-        );
-    }
     let mut workspaces = Vec::with_capacity(fixture.workspaces.len());
     for w in &fixture.workspaces {
         match kofra_store::operator::fixture_kind(&**db, &w.id).await {
