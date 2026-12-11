@@ -1340,6 +1340,18 @@ fn changing_the_password_rotates_this_session_and_ends_others() {
         h.call("POST", "session/resolve", Some(&fresh), None).status,
         200
     );
+    h.ports().store.raise_epoch_before_next_write.set(true);
+    let raced = h.call(
+        "POST",
+        "password/change",
+        Some(&fresh),
+        Some(json!({"current": "the next long password", "password": "a third long password"})),
+    );
+    assert_eq!(
+        raced.code(),
+        "session_invalid",
+        "a change that loses to another credential change writes nothing"
+    );
 }
 
 #[test]
