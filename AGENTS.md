@@ -110,7 +110,7 @@ Read the matching doc before changing code in that area; code review enforces th
 ## Taste
 
 - `kofra-api-core` stays independent of the runtime: everything outside the process goes through the traits in `ports.rs`.
-- Inferred types over annotations. `unwrap()` is the enemy.
+- Inferred types over annotations.
 - Default to no comment. Write one only for a constraint, external quirk, or invariant the code can't show (1–4 lines max; reviewers enforce this).
 - Security matters, but do not over-index on dev-mode or maintainer-only features. Read [SECURITY.md](SECURITY.md) before auditing or triaging reports.
 - If a rule here fights the task in front of you, say so loudly and get a human sign-off before breaking it.

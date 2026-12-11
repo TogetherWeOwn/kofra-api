@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 #[path = "common/sqlite.rs"]
 mod sqlite;
 

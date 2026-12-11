@@ -31,5 +31,4 @@ showToolCalls: true
 - Examples and tests use synthetic data; no credentials, production values, personal data or internal identifiers in public files.
 - `kofra-api-core` reaches nothing outside the process except through the traits in `ports.rs`.
 - Every error answer is a catalogued problem with a request ID; no ad hoc error bodies.
-- No `unwrap()` in non-test Rust.
 - A query or loop that grows with a customer's data has a limit or pagination.
