@@ -774,6 +774,13 @@ fn workspace_creation_provisions_the_tenant_idempotently() {
     let r = h.call("POST", "session/resolve", Some(&s), None);
     assert_eq!(r.body["needs"], Value::Null);
     assert_eq!(r.body["workspaces"][0]["id"], id);
+    let second = h.call("POST", "workspaces", Some(&s), Some(json!({"name": "Two"})));
+    let second = second.body["id"].as_str().unwrap();
+    assert_ne!(
+        id[..13],
+        second[..13],
+        "workspace IDs made in the same millisecond share no time prefix"
+    );
 }
 
 #[test]
