@@ -115,16 +115,17 @@ impl<'a, D: Db> Lease<'a, D> {
         .await?;
         match done.rows.first() {
             Some(row) => Ok(Some(row.opt_text("plan")?)),
-            None => self
-                .update("lease_until = lease_until", vec![])
-                .await
-                .map(|()| None),
+            None => self.ensure_held().await.map(|()| None),
         }
     }
 
     pub async fn reserve_checkout(&self, args: Vec<Value>) -> BillingResult<bool> {
         self.fenced(include_str!("reserve-checkout.sql"), args)
             .await
+    }
+
+    async fn ensure_held(&self) -> BillingResult<()> {
+        self.update("lease_until = lease_until", vec![]).await
     }
 
     async fn fenced(&self, sql: &str, args: Vec<Value>) -> BillingResult<bool> {
@@ -242,7 +243,7 @@ impl<'a, D: Db> Lease<'a, D> {
             )
             .await?;
         if !queued {
-            self.update("lease_until = lease_until", vec![]).await?;
+            self.ensure_held().await?;
         }
         Ok(())
     }
