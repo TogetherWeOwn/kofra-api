@@ -15,7 +15,6 @@ cargo run -p xtask -- gen    # regenerate the Rust types after a contract change
 cargo test --workspace
 ```
 
-`make check` runs what CI's Lint, Build and Test jobs run, except the SDK suites.
 
 ## The Worker locally
 
