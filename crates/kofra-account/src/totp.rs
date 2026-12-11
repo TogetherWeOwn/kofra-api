@@ -13,14 +13,9 @@ pub const DIGITS: u32 = 6;
 /// Secret length in bytes (160 bits, as RFC 4226 recommends).
 pub const SECRET_LEN: usize = 20;
 
-#[cfg(test)]
-thread_local! {
-    static HOTP_RUNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
 pub fn hotp(secret: &[u8], counter: u64, digits: u32) -> u32 {
     #[cfg(test)]
-    HOTP_RUNS.with(|n| n.set(n.get() + 1));
+    tests::HOTP_RUNS.with(|n| n.set(n.get() + 1));
     let Ok(mut mac) = Hmac::<Sha1>::new_from_slice(secret) else {
         return u32::MAX;
     };
@@ -70,6 +65,10 @@ pub fn uri(issuer: &str, account: &str, secret: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static HOTP_RUNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
 
     const RFC_SECRET: &[u8] = b"12345678901234567890";
 
