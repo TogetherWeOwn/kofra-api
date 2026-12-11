@@ -5,6 +5,7 @@ use kofra_api_core::{
     http::{Ingress, Response},
     ports::{Directory, MemberStatus, WorkspaceState},
     scope::Role,
+    token,
 };
 use serde_json::json;
 
@@ -64,13 +65,18 @@ fn revoked_expired_and_orphaned_tokens_are_refused() {
         "unauthenticated"
     );
 
-    let (tok, _) = h.token(Tok {
+    let (tok, id) = h.token(Tok {
         expires_in: 1000,
         ..Tok::default()
     });
     h.api.ports.env.advance(1000);
     let r = h.call("GET", "/v1/buckets", &tok, None);
     assert_eq!((r.status, code(&r).as_str()), (401, "token_expired"));
+    let guess = token::mint(id.trim_start_matches("tok_"), |buf| buf.fill(7));
+    assert_eq!(
+        code(&h.call("GET", "/v1/buckets", &guess, None)),
+        "unauthenticated"
+    );
 
     let tok = h.with_role("usr_member");
     h.api
