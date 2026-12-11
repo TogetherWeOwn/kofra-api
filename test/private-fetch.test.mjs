@@ -57,8 +57,9 @@ test('private fetch preserves the body, authorization and response without follo
 	assert.equal(await response.text(), 'fixture response');
 });
 
-test('private fetch refuses unknown destinations and strips failure details', async () => {
+test('private fetch refuses unknown destinations and strips failure details', async (t) => {
 	let calls = 0;
+	const direct = t.mock.method(globalThis, 'fetch', async () => new Response('direct'));
 	const env = {
 		API_VERSION: { id: 'fixture-version' },
 		PRIVATE_FETCH: loader(() => {
@@ -87,6 +88,11 @@ test('private fetch refuses unknown destinations and strips failure details', as
 	await assert.rejects(
 		privateFetch({ KOFRA_ENV: 'production' }, new Request('https://api.stripe.com/v1/fixture')),
 		{ message: 'Private outbound binding unavailable' }
+	);
+	assert.equal(
+		direct.mock.callCount(),
+		0,
+		'a failed isolation never falls back to a direct request'
 	);
 });
 
