@@ -400,6 +400,27 @@ fn the_tenant_create_body_is_the_workspace_id_only() {
         assert_eq!(sent[0].body.as_deref(), Some(GOLDEN), "{region}");
         assert!(pages.0.borrow().is_empty(), "{region}");
     }
+    for (external_ref, key) in [("ws_a", "ws_b"), ("ws a", "ws a")] {
+        let fake = Fake::new();
+        let pages = Pages::default();
+        let t = MgmtTenancy::new(&fake, tokens(), &pages);
+        assert_eq!(
+            block_on(t.create_tenant(&CreateTenant {
+                external_ref: external_ref.into(),
+                idempotency_key: key.into(),
+                smoke_fixture: false,
+                plan: "free".into(),
+                jurisdiction: "us".into(),
+            })),
+            Err(TenancyError::Retry),
+            "{external_ref} {key}"
+        );
+        assert!(fake.requests().is_empty(), "{external_ref} {key}");
+        assert_eq!(
+            pages.0.borrow().as_slice(),
+            [("create_tenant", "bad_external_ref".to_owned())]
+        );
+    }
 }
 
 #[test]
@@ -506,6 +527,31 @@ fn smoke_tenant_create_requires_the_exact_isolated_tenant_and_limits() {
     answer["id"] = json!(smoke_id);
     answer["access"] = json!("read_only");
     answer["limits"] = json!(SMOKE_TENANT_LIMITS);
+    let ordinary = mgmt_types::wire::LimitsIn {
+        storage_bytes: None,
+        upload_24h_bytes: None,
+        download_allowance_bytes: None,
+        active_keys: 20,
+    };
+    for (field, value) in [
+        ("id", json!("t_1a2b3c4d5e6f7a8b")),
+        ("state", json!("suspended")),
+        ("access", json!("full")),
+        ("limits", json!(ordinary)),
+    ] {
+        let mut adopted = answer.clone();
+        adopted[field] = value;
+        fake.answer_next(Response {
+            status: 201,
+            retry_after: None,
+            body: serde_json::to_vec(&adopted).unwrap(),
+        });
+        assert_eq!(
+            block_on(t.create_tenant(&request)),
+            Err(TenancyError::Retry),
+            "{field}"
+        );
+    }
     fake.answer_next(Response {
         status: 201,
         retry_after: None,
