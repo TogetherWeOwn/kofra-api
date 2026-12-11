@@ -1,6 +1,3 @@
-//! Test harness: an API on in-memory ports, a few workspaces, members and
-//! tokens, and a `call` that checks every answer against the contract.
-
 #![allow(dead_code)]
 
 use std::net::IpAddr;
@@ -19,7 +16,6 @@ use kofra_api_types as t;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-/// 2026-11-19T10:00:00Z
 pub const T0: u64 = 1_795_082_400_000;
 pub const DAY: u64 = 86_400_000;
 pub const CONSOLE_KEY: [u8; 32] = [5; 32];
@@ -66,7 +62,6 @@ pub fn setup() -> H {
     }
 }
 
-/// Options of a token made directly in the directory.
 #[derive(Clone)]
 pub struct Tok<'a> {
     pub ws: &'a str,
@@ -112,7 +107,6 @@ impl H {
         self.api.ports.env.now_ms()
     }
 
-    /// A token stored in the directory; returns (token, id).
     pub fn token(&self, o: Tok<'_>) -> (String, String) {
         let n = self.seq.get();
         self.seq.set(n + 1);
@@ -178,7 +172,6 @@ impl H {
         r
     }
 
-    /// Sends a request and checks the answer against the contract.
     pub fn send(&self, r: Request) -> Response {
         let method = r.method.clone();
         let path = r.path.clone();
@@ -205,7 +198,6 @@ impl H {
         r
     }
 
-    /// A console request of `user` in `ws_a`: a confirmed request.
     pub fn console_call(
         &self,
         method: &str,
@@ -265,7 +257,6 @@ fn check_schema(name: &str, v: &Value) {
     }
 }
 
-/// The contract operation for `method` and `path`, if the path matches one.
 fn operation(method: &str, path: &str) -> Option<&'static Value> {
     for (template, item) in spec()["paths"].as_object().expect("paths") {
         let t: Vec<&str> = template.split('/').collect();
@@ -282,9 +273,6 @@ fn operation(method: &str, path: &str) -> Option<&'static Value> {
     None
 }
 
-/// Every answer: request ID, rate-limit headers where a credential was
-/// accepted, and a status, body and error code the contract declares for the
-/// operation.
 pub fn check_contract(method: &str, path: &str, resp: &Response) {
     let rid = resp.header("Kofra-Request-Id").expect("request id");
     assert!(ids::is_id(rid, "req"), "request id {rid}");

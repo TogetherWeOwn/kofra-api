@@ -1,16 +1,3 @@
-//! Sealed list cursors.
-//!
-//! A cursor carries a position (the storage's own position, or the last row
-//! of a newest-first page) and is bound to the workspace, the operation and
-//! the list's filters. It is sealed SIV-style with two keys derived from the
-//! API's cursor key: the position, length-prefixed and padded to whole
-//! blocks, is covered by a 128-bit HMAC-SHA256 tag (with the binding) and encrypted
-//! with an HMAC-SHA256 keystream seeded by that tag. So a cursor cannot be forged or moved to another workspace,
-//! list or filter set (`invalid_cursor`), and it does not show its position:
-//! a storage position can name a bucket that a bucket-limited token must not
-//! see. Cursors are URL-safe base64 (`[A-Za-z0-9_-]`) of at most 2048
-//! characters, enough for a position that holds a whole 1024-byte object key.
-
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -20,32 +7,17 @@ use crate::problem::Problem;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Bytes of the tag kept in a cursor.
 const TAG_LEN: usize = 16;
-/// Longest cursor, in characters (contract schema `Cursor`).
 pub const MAX_LEN: usize = 2048;
-/// Version byte of the cursor format.
 const VERSION: u8 = 1;
-/// The encrypted position is padded to a multiple of this many bytes, so a
-/// cursor's length does not give away the length of a hidden name. One
-/// block holds every position but an object key or prefix (the longest is
-/// an access key ID, 128 characters, plus the 2-byte length).
 const BLOCK: usize = 192;
 
-/// The longest position a cursor holds, in bytes: seven blocks less the
-/// length prefix (eight would pass the 2048-character limit). A position up
-/// to `BLOCK - 2` bytes (every name but an object key) makes a cursor of one
-/// length; a longer one shows its length only to the nearest block.
 pub const MAX_POSITION: usize = 7 * BLOCK - 2;
 
-/// What a cursor is bound to.
 #[derive(Debug, Clone, Copy)]
 pub struct Binding<'a> {
-    /// `ws_...`
     pub workspace: &'a str,
-    /// The operationId.
     pub operation: &'a str,
-    /// The list's filters, canonical; empty for none.
     pub filters: &'a str,
 }
 
@@ -76,7 +48,6 @@ fn tag(key: &[u8; 32], binding: &Binding<'_>, position: &[u8]) -> [u8; TAG_LEN] 
     out
 }
 
-/// XORs `data` with the keystream of `tag`.
 fn crypt(key: &[u8; 32], tag: &[u8; TAG_LEN], data: &mut [u8]) {
     let enc_key = hmac(key, &[b"kofra-cursor-enc"]);
     for (i, chunk) in data.chunks_mut(32).enumerate() {
@@ -87,14 +58,11 @@ fn crypt(key: &[u8; 32], tag: &[u8; TAG_LEN], data: &mut [u8]) {
     }
 }
 
-/// A cursor for `position`, or `None` when the position is too long to fit.
 pub fn seal(key: &[u8; 32], binding: &Binding<'_>, position: &str) -> Option<String> {
     let len = u16::try_from(position.len()).ok()?;
     let mut body = len.to_be_bytes().to_vec();
     body.extend_from_slice(position.as_bytes());
     body.resize(body.len().div_ceil(BLOCK) * BLOCK, 0);
-    // The tag covers the whole padded body, and is checked before anything
-    // in it is read.
     let t = tag(key, binding, &body);
     crypt(key, &t, &mut body);
     let mut raw = Vec::with_capacity(1 + TAG_LEN + body.len());
@@ -105,7 +73,6 @@ pub fn seal(key: &[u8; 32], binding: &Binding<'_>, position: &str) -> Option<Str
     (s.len() <= MAX_LEN).then_some(s)
 }
 
-/// The position in `cursor`, if it was sealed for `binding` under `key`.
 pub fn open(key: &[u8; 32], binding: &Binding<'_>, cursor: &str) -> Result<String, Problem> {
     let invalid = || Problem::new("invalid_cursor");
     if cursor.is_empty() || cursor.len() > MAX_LEN {
@@ -133,12 +100,10 @@ pub fn open(key: &[u8; 32], binding: &Binding<'_>, cursor: &str) -> Result<Strin
     String::from_utf8(position).map_err(|_| invalid())
 }
 
-/// A newest-first position: `<time ms>.<id>`.
 pub fn time_position(ms: u64, id: &str) -> String {
     format!("{ms}.{id}")
 }
 
-/// The (time, id) of a newest-first position.
 pub fn parse_time_position(position: &str) -> Option<(u64, String)> {
     let (ms, id) = position.split_once('.')?;
     Some((ms.parse().ok()?, id.to_owned()))
@@ -180,7 +145,6 @@ mod tests {
             );
         }
         assert!(open(&[8; 32], &b("ws_a", "buckets.list", ""), &c).is_err());
-        // Positions of different lengths make cursors of one length.
         let short = seal(&KEY, &b("ws_a", "buckets.list", ""), "abc").expect("fits");
         let long = seal(&KEY, &b("ws_a", "buckets.list", ""), &"y".repeat(128)).expect("fits");
         assert_eq!(short.len(), long.len());
@@ -198,7 +162,6 @@ mod tests {
             )
             .is_none()
         );
-        // The position is not readable from the cursor.
         let raw = URL_SAFE_NO_PAD.decode(&c).expect("base64");
         assert!(!raw.windows(6).any(|w| w == b"photos"));
     }

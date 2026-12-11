@@ -1,6 +1,3 @@
-//! One handler per operation, and the per-operation facts the pipeline needs
-//! (declared query parameters, body type, whether storage is reached).
-
 mod account;
 mod audit;
 mod buckets;
@@ -25,20 +22,13 @@ use crate::{
     validate::{self, Query},
 };
 
-/// The decoded body of an operation that has one.
 #[derive(Debug, Clone)]
 pub enum Input {
-    /// No body.
     None,
-    /// `buckets.create`
     BucketCreate(t::BucketCreate),
-    /// `keys.create`
     KeyCreate(t::AccessKeyCreate),
-    /// `keys.update`
     KeyUpdate(t::AccessKeyUpdate),
-    /// `objects.presign`
     Presign(t::PresignRequest),
-    /// `tokens.create`
     TokenCreate(t::ApiTokenCreate),
 }
 
@@ -51,8 +41,6 @@ const PAGE: &[&str] = &["limit", "cursor"];
 /// from it.
 pub const SCAN_PAGES: usize = 5;
 
-/// The query parameters each operation accepts (as in the contract; a test
-/// compares the two).
 pub fn declared_query(op_id: &str) -> &'static [&'static str] {
     match op_id {
         "buckets.list" | "keys.list" | "usage.buckets" | "events.list" | "tokens.list" => PAGE,
@@ -64,7 +52,6 @@ pub fn declared_query(op_id: &str) -> &'static [&'static str] {
     }
 }
 
-/// Validates every declared query value before anything runs.
 pub fn check_query(op_id: &str, q: &Query) -> Result<(), Problem> {
     let names = declared_query(op_id);
     if names.contains(&"limit") {
@@ -86,7 +73,6 @@ pub fn check_query(op_id: &str, q: &Query) -> Result<(), Problem> {
     Ok(())
 }
 
-/// Decodes the body of operations that take one.
 pub fn decode_input(op_id: &str, req: &Request) -> Result<Input, Problem> {
     Ok(match op_id {
         "buckets.create" => {
@@ -102,7 +88,6 @@ pub fn decode_input(op_id: &str, req: &Request) -> Result<Input, Problem> {
     })
 }
 
-/// `buckets.create` declares `invalid_bucket_name`: a bad `/name` answers it.
 fn bucket_name_problem(p: Problem) -> Problem {
     if p.code == "validation_failed"
         && p.errors.len() == 1
@@ -118,7 +103,6 @@ fn bucket_name_problem(p: Problem) -> Problem {
     p
 }
 
-/// Whether the operation reaches storage (and so needs the tenant).
 pub fn needs_tenant(op_id: &str) -> bool {
     !matches!(
         op_id,
@@ -131,8 +115,6 @@ pub fn needs_tenant(op_id: &str) -> bool {
     )
 }
 
-/// Operations a blocked or deleting account can still use (contract:
-/// every other operation can answer `account_unavailable`).
 pub fn works_when_unavailable(op_id: &str) -> bool {
     matches!(
         op_id,
@@ -140,8 +122,6 @@ pub fn works_when_unavailable(op_id: &str) -> bool {
     )
 }
 
-/// Operations that a read-only account refuses (those that declare
-/// `account_read_only` in the contract; a test compares the two).
 pub fn refused_when_read_only(op_id: &str) -> bool {
     matches!(
         op_id,
@@ -149,7 +129,6 @@ pub fn refused_when_read_only(op_id: &str) -> bool {
     )
 }
 
-/// The path parameter that does not fit the contract, if any.
 fn bad_path(m: &Matched) -> Option<(&'static str, &'static str)> {
     for (name, value) in &m.params {
         let ok = match *name {
@@ -171,8 +150,6 @@ fn bad_path(m: &Matched) -> Option<(&'static str, &'static str)> {
     None
 }
 
-/// Refuses path parameters that do not fit the contract, before any audit
-/// row is written.
 pub fn check_path(m: &Matched) -> Result<(), Problem> {
     match bad_path(m) {
         None => Ok(()),
@@ -186,8 +163,6 @@ pub fn check_path(m: &Matched) -> Result<(), Problem> {
     }
 }
 
-/// The audit target named by the path; none when a parameter does not fit
-/// the contract (a crafted path never reaches the log).
 pub fn path_target(m: &Matched) -> Option<String> {
     if bad_path(m).is_some() {
         return None;
@@ -198,7 +173,6 @@ pub fn path_target(m: &Matched) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The audit target named by the body.
 pub fn input_target(input: &Input) -> Option<String> {
     match input {
         Input::BucketCreate(b) => Some(b.name.to_string()),
@@ -207,9 +181,6 @@ pub fn input_target(input: &Input) -> Option<String> {
     }
 }
 
-/// Refusals that need no storage or directory read and that would otherwise
-/// come from inside the handler, run before the creation allowance is taken
-/// (so a credential that can never create does not spend it).
 pub fn precheck(op_id: &str, p: &crate::auth::Principal) -> Result<(), Problem> {
     if matches!(op_id, "keys.create" | "keys.rotate") {
         keys::address_rule(p)?;
@@ -217,7 +188,6 @@ pub fn precheck(op_id: &str, p: &crate::auth::Principal) -> Result<(), Problem> 
     Ok(())
 }
 
-/// Runs the operation's handler.
 pub async fn dispatch<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {
     match ctx.matched.op.id {
         "account.get" => account::get(ctx).await,
@@ -248,7 +218,6 @@ pub async fn dispatch<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> 
     }
 }
 
-/// The path parameter `name` (the router guarantees it for this operation).
 fn param<P: Ports>(ctx: &Ctx<'_, P>, name: &str) -> Result<String, Problem> {
     ctx.matched
         .param(name)
@@ -256,14 +225,10 @@ fn param<P: Ports>(ctx: &Ctx<'_, P>, name: &str) -> Result<String, Problem> {
         .ok_or_else(|| Problem::new("internal_error"))
 }
 
-/// What a cursor of the current list is bound to besides the workspace and
-/// the operation: the request path, so a cursor of one bucket cannot be
-/// replayed on another, and the list's filters.
 fn bound_filters<P: Ports>(ctx: &Ctx<'_, P>, filters: &str) -> String {
     format!("{}?{filters}", ctx.req.path)
 }
 
-/// The cursor binding of the current list; `bound` is from [`bound_filters`].
 fn binding<'a, P: Ports>(ctx: &'a Ctx<'_, P>, bound: &'a str) -> Binding<'a> {
     Binding {
         workspace: &ctx.principal.workspace.id,
@@ -272,7 +237,6 @@ fn binding<'a, P: Ports>(ctx: &'a Ctx<'_, P>, bound: &'a str) -> Binding<'a> {
     }
 }
 
-/// The position inside the request's cursor, if any.
 fn open_cursor<P: Ports>(ctx: &Ctx<'_, P>, filters: &str) -> Result<Option<String>, Problem> {
     match ctx.query.cursor()? {
         None => Ok(None),
@@ -283,7 +247,6 @@ fn open_cursor<P: Ports>(ctx: &Ctx<'_, P>, filters: &str) -> Result<Option<Strin
     }
 }
 
-/// A list answer: `{data, next_cursor}` and the `Link` header.
 fn page<P: Ports>(
     ctx: &Ctx<'_, P>,
     filters: &str,
@@ -298,8 +261,6 @@ fn page<P: Ports>(
     })
 }
 
-/// Builds the page with a sealed cursor and adds the matching `Link` header.
-/// `filters` must be percent-encoded: it goes into the `Link` URL as it is.
 fn page_with<P: Ports>(
     ctx: &Ctx<'_, P>,
     filters: &str,
@@ -319,7 +280,6 @@ fn page_with<P: Ports>(
     };
     let mut reply = reply(next_cursor.as_deref());
     if let Some(c) = &next_cursor {
-        // The request path, not the template: it carries the path parameters.
         let mut link = format!("<{}?cursor={c}", ctx.req.path);
         if !filters.is_empty() {
             link.push('&');
@@ -334,12 +294,10 @@ fn page_with<P: Ports>(
     Ok(reply)
 }
 
-/// A contract value as JSON.
 fn to_json<T: serde::Serialize>(v: &T) -> Result<Value, Problem> {
     serde_json::to_value(v).map_err(|_| Problem::new("internal_error"))
 }
 
-/// A dry-run plan.
 fn plan(
     operation: &str,
     summary: String,

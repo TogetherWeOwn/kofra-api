@@ -1,9 +1,5 @@
-//! RFC 3339 UTC timestamps, as the contract writes them
-//! (`2026-11-19T10:00:00Z`), from and to Unix milliseconds.
-
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-/// Milliseconds in a day.
 pub const DAY_MS: u64 = 86_400_000;
 
 /// `ms` as an RFC 3339 UTC timestamp to the second.
@@ -18,9 +14,6 @@ pub fn format(ms: u64) -> String {
         return MAX_RFC3339.to_owned();
     }
     let (hour, minute, second) = timestamp.to_hms();
-
-    // Write the fixed-width UTC form directly so a listing does not run the
-    // general formatter for every row.
     let mut bytes = *b"0000-00-00T00:00:00Z";
     write_two_digits(&mut bytes[..2], (year / 100) as u8);
     write_two_digits(&mut bytes[2..4], (year % 100) as u8);
@@ -39,8 +32,6 @@ fn write_two_digits(bytes: &mut [u8], value: u8) {
     bytes[1] = b'0' + value % 10;
 }
 
-/// An RFC 3339 timestamp (any offset) as Unix milliseconds, if it is valid
-/// and not before 1970.
 pub fn parse(s: &str) -> Option<u64> {
     let t = OffsetDateTime::parse(s, &Rfc3339).ok()?;
     u64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok()

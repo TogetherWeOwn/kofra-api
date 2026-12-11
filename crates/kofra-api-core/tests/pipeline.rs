@@ -1,6 +1,3 @@
-//! The pipeline around the handlers: routing, problems, rate limits, audit,
-//! pagination, account state, and parity with the contract.
-
 mod common;
 
 use common::*;
@@ -84,9 +81,7 @@ fn rate_limits_answer_429_with_retry_after_and_headers_on_every_answer() {
     let r = h.call("GET", "/v1/buckets", &owner, None);
     assert_eq!((r.status, code(&r).as_str()), (429, "rate_limited"));
     assert_eq!(r.header("Retry-After"), Some("1"));
-    // Another credential of the same workspace is not affected.
     assert_eq!(h.call("GET", "/v1/buckets", &h.owner(), None).status, 200);
-    // The limiter failing closes the door.
     h.api
         .ports
         .rate
@@ -99,7 +94,6 @@ fn rate_limits_answer_429_with_retry_after_and_headers_on_every_answer() {
 fn creating_credentials_is_capped_per_workspace_per_hour() {
     let h = setup();
     for i in 0..30 {
-        // A fresh token each time, a second apart, so only the hourly cap binds.
         h.api.ports.env.advance(1000);
         let r = h.call(
             "POST",
@@ -159,7 +153,6 @@ fn every_write_has_an_audit_row_written_before_it_runs() {
     assert_eq!(created.user_agent.as_deref(), Some("kofra-cli/1.0[2J"));
     assert!(rows[1].dry_run);
 
-    // No row, no write.
     h.api
         .ports
         .audit
@@ -181,7 +174,6 @@ fn every_write_has_an_audit_row_written_before_it_runs() {
     );
     h.api.ports.audit.fail.set(None);
 
-    // The created key's ID becomes the row's target.
     let r = h.call(
         "POST",
         "/v1/keys",
@@ -305,7 +297,6 @@ fn the_audit_log_pages_newest_first_and_filters() {
         ["m-2", "o-2", "m-1"]
     );
 
-    // A cursor is bound to its filters and its workspace.
     let c = h.call("GET", "/v1/audit?limit=1", &owner, None).json_body()["next_cursor"]
         .as_str()
         .expect("cursor")
@@ -331,7 +322,6 @@ fn the_audit_log_pages_newest_first_and_filters() {
         None,
     );
     assert_eq!(code(&r), "invalid_cursor");
-    // Members without audit:read in their role cannot read it.
     assert_eq!(
         code(&h.call("GET", "/v1/audit", &member, None)),
         "role_forbidden"
@@ -362,7 +352,6 @@ fn lists_refuse_bad_queries_and_follow_cursors() {
     );
     assert_eq!(r.json_body()["data"][0]["name"], "photos");
     assert!(r.json_body()["next_cursor"].is_null());
-    // A cursor of another list is refused.
     let r = h.call("GET", &format!("/v1/keys?cursor={c}"), &owner, None);
     assert_eq!(code(&r), "invalid_cursor");
     for (q, want) in [
@@ -487,7 +476,6 @@ fn the_account_state_gates_operations() {
         "account_unavailable"
     );
     assert_eq!(h.call("GET", "/v1/account", &owner, None).status, 200);
-    // Tokens can be listed (and revoked) but no new ones made.
     assert_eq!(h.call("GET", "/v1/tokens", &owner, None).status, 200);
     let r = h.call(
         "POST",
@@ -533,7 +521,6 @@ fn deleting_the_workspace_waits_for_a_console_confirmation() {
         h.call("GET", "/v1/account", &owner, None).json_body()["deletion"],
         d
     );
-    // Nothing changed in storage.
     assert_eq!(h.call("GET", "/v1/buckets", &owner, None).status, 200);
     let r = h.call("POST", "/v1/account/deletion/cancel", &owner, None);
     assert_eq!(r.status, 200);
@@ -542,7 +529,6 @@ fn deleting_the_workspace_waits_for_a_console_confirmation() {
         code(&h.call("POST", "/v1/account/deletion/cancel", &owner, None)),
         "deletion_not_requested"
     );
-    // A request lapses after its confirmation window.
     h.call("DELETE", "/v1/account", &owner, None);
     h.api.ports.env.advance(15 * 60 * 1000);
     assert!(h.call("GET", "/v1/account", &owner, None).json_body()["deletion"].is_null());
@@ -629,9 +615,6 @@ fn every_operation_is_served_and_answers_in_its_contract_shape() {
     let mut seen = std::collections::BTreeSet::from(["keys.create"]);
     for (method, target, body, want) in calls {
         h.api.ports.env.advance(1000);
-        // A bucket delete and a grant change need a person's confirmation:
-        // they run as console requests (the API token's refusal is tested
-        // in `confirmation.rs`).
         let confirmed = (method == "DELETE" && target == "/v1/buckets/fresh") || method == "PATCH";
         let r = if confirmed {
             h.console_call(method, &target, "usr_owner", body)
@@ -647,7 +630,6 @@ fn every_operation_is_served_and_answers_in_its_contract_shape() {
     let all: std::collections::BTreeSet<&str> =
         t::routes::OPERATIONS.iter().map(|o| o.id).collect();
     assert_eq!(seen, all, "every operation of the contract is exercised");
-    // The event feed's cursor is never null.
     let events = h.call("GET", "/v1/events", &owner, None).json_body();
     assert!(events["next_cursor"].is_string());
     assert!(!events["data"].as_array().expect("data").is_empty());
@@ -725,7 +707,6 @@ fn a_refused_dry_run_is_recorded_as_one() {
 #[test]
 fn dry_run_false_is_the_same_request_as_no_dry_run() {
     let h = setup();
-    // A console request: a bucket delete needs a person's confirmation.
     let mut r = h.console_req("DELETE", "/v1/buckets/photos?dry_run=false", "usr_owner");
     r.headers.push(("Idempotency-Key".into(), "d1".into()));
     assert_eq!(h.send(r).status, 204);

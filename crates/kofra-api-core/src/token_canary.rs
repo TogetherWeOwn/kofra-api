@@ -1,5 +1,3 @@
-//! A release-only smoke exercise. No HTTP request dispatches this operation.
-
 use crate::{
     Api,
     audit::{ActorType, AuditRecord, Outcome},
@@ -13,7 +11,6 @@ use crate::{
     token,
 };
 
-/// A fixed subject and a one-shot release identifier supplied by the deployment.
 pub struct Canary<'a> {
     pub workspace: &'a str,
     pub owner: &'a str,
@@ -23,7 +20,6 @@ pub struct Canary<'a> {
     pub deployment: [u8; 32],
 }
 
-/// The two public HTTP checks, with revocation between them.
 #[derive(Clone, Copy)]
 pub enum Probe {
     ScopedRead,
@@ -60,8 +56,6 @@ impl<P: Ports> Api<P> {
         }
 
         let key = format!("release-token-canary:{}", canary.run);
-        // A claim cannot be taken over while this release window exists, even
-        // after a crash. A lost bearer expires without issuing a replacement.
         let claims = self.ports.idempotency();
         let Begin::Started { claimed_at_ms } = claims
             .begin(
@@ -110,8 +104,6 @@ impl<P: Ports> Api<P> {
         let audit = self.ports.audit();
         let create = self.canary_audit(canary, "tokens.create", &record.id);
         let revoke = self.canary_audit(canary, "tokens.revoke", &record.id);
-        // Both intents must be durable before a credential can exist. A failed
-        // or missing probe never prevents the exact-ID revocation.
         audit.begin(&create).await?;
         audit.begin(&revoke).await?;
         let inserted = directory

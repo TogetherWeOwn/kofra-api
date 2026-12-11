@@ -1,10 +1,3 @@
-//! `events.list`: the workspace's event feed, oldest first. The cursor is
-//! never `null`: at the end it is the position to poll from.
-//!
-//! A token limited to some buckets sees only events about its buckets
-//! (`data.bucket` in its list); events that name no bucket, such as a key
-//! being created, are not shown to it, since they can concern any bucket.
-
 use super::{open_cursor, page, to_json};
 use crate::{
     pipeline::{Ctx, Reply},
@@ -34,8 +27,6 @@ pub(super) async fn list<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Proble
         }
     }
     let mut reply = page(ctx, "", data, Some(position))?;
-    // The feed's cursor is never null; at its end (storage returned no
-    // event) it is the position to poll from, not a page to follow at once.
     if events.is_empty() {
         reply.headers.retain(|(n, _)| n != "Link");
     }

@@ -1,5 +1,3 @@
-//! Everything the API reaches outside the process.
-//!
 //! The traits use `async fn` without a `Send` bound: the Workers runtime runs
 //! one request on one thread, and its bindings are not `Send`.
 
@@ -15,144 +13,88 @@ use crate::{
     scope::{Role, ScopeSet},
 };
 
-/// A port could not answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortError {
     /// Temporarily unavailable: answered as `503` with `Retry-After`.
-    Unavailable {
-        /// Seconds to wait.
-        retry_after: u32,
-    },
+    Unavailable { retry_after: u32 },
     /// Anything else: answered as `500 internal_error`.
     Internal,
 }
 
-/// A workspace's state in the API's own database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceState {
     /// Created; its storage tenant is not created yet (sign-up step 4 of the
     /// tenancy design). Storage operations answer `service_unavailable`.
     SettingUp,
-    /// In service.
     Active,
     /// Closed for good: every credential of it is refused.
     Closed,
 }
 
-/// A workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRecord {
-    /// `ws_...`
     pub id: String,
-    /// The storage tenant, once created.
     pub tenant_id: Option<String>,
-    /// State.
     pub state: WorkspaceState,
 }
 
-/// A member's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberStatus {
-    /// Can act.
     Active,
     /// Removed or suspended: every credential of the member is refused.
     Disabled,
 }
 
-/// A member of a workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberRecord {
-    /// `ws_...`
     pub workspace_id: String,
-    /// `usr_...`
     pub user_id: String,
-    /// Role.
     pub role: Role,
-    /// State.
     pub status: MemberStatus,
 }
 
-/// A workspace and one of its members, as read together. Either is `None`
-/// when missing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Membership {
-    /// The workspace.
     pub workspace: Option<WorkspaceRecord>,
-    /// The member in it.
     pub member: Option<MemberRecord>,
 }
 
-/// An API token as stored. The token itself is never stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenRecord {
-    /// `tok_...`
     pub id: String,
-    /// `ws_...`
     pub workspace_id: String,
-    /// The member it acts as.
     pub user_id: String,
-    /// Label.
     pub name: String,
-    /// SHA-256 of the whole token.
     pub secret_hash: [u8; 32],
-    /// Scopes.
     pub scopes: ScopeSet,
-    /// Bucket limit.
     pub buckets: Option<Vec<String>>,
-    /// Address limit.
     pub allowed_ips: Option<Vec<IpRange>>,
-    /// Used by an AI agent.
     pub agent: bool,
-    /// Creation time, Unix ms.
     pub created_at_ms: u64,
-    /// Expiry, Unix ms.
     pub expires_at_ms: u64,
-    /// Last accepted request, Unix ms, kept to the hour.
     pub last_used_at_ms: Option<u64>,
-    /// Revocation time, Unix ms.
     pub revoked_at_ms: Option<u64>,
-    /// The `Idempotency-Key` of the request that made it, unique per
-    /// workspace, so a retry after a claim takeover finds this token instead
-    /// of making a second one.
     pub idempotency_key: Option<String>,
-    /// The idempotency fingerprint of that request (credential, method,
-    /// path, query, body).
     pub idempotency_fingerprint: Option<[u8; 32]>,
 }
 
-/// A request to delete a workspace that waits for an Owner's confirmation in
-/// the console. Storage hears of the deletion only once it is confirmed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletionRequest {
-    /// `del_...`, the console confirmation page's ID.
     pub id: String,
-    /// `ws_...`
     pub workspace_id: String,
-    /// Who asked.
     pub user_id: String,
-    /// When, Unix ms.
     pub requested_at_ms: u64,
-    /// The request lapses at this time, Unix ms.
     pub confirm_by_ms: u64,
 }
 
 /// Position after the last row of a newest-first page: (time, id).
 pub type After = (u64, String);
 
-/// The API's own database: workspaces, members, API tokens.
-///
-/// Token revocation and deletion requests take no idempotency key yet (see
-/// [`crate::idempotency`]): the Workers shell is to write each of them in
-/// one D1 batch with the claim's `done` record.
 pub trait Directory {
     /// A token by ID, revoked ones included.
     async fn token(&self, id: &str) -> Result<Option<TokenRecord>, PortError>;
-    /// A workspace by ID.
     async fn workspace(&self, id: &str) -> Result<Option<WorkspaceRecord>, PortError>;
-    /// A member of a workspace.
     async fn member(&self, workspace: &str, user: &str) -> Result<Option<MemberRecord>, PortError>;
-    /// A workspace and one of its members, read together (one database
-    /// round trip where the store can).
     async fn membership(&self, workspace: &str, user: &str) -> Result<Membership, PortError> {
         Ok(Membership {
             workspace: self.workspace(workspace).await?,
@@ -220,7 +162,6 @@ pub trait Directory {
     async fn drop_deletion_request(&self, workspace: &str, now_ms: u64) -> Result<bool, PortError>;
 }
 
-/// Idempotency records.
 pub trait IdempotencyStore {
     /// Claims `key` in `workspace` for a request with `fingerprint`.
     ///
@@ -239,7 +180,6 @@ pub trait IdempotencyStore {
         lease_ms: u64,
         ttl_ms: u64,
     ) -> Result<Begin, PortError>;
-    /// Stores the answer of a claimed record.
     async fn finish(
         &self,
         workspace: &str,
@@ -264,9 +204,7 @@ pub trait IdempotencyStore {
     ) -> Result<(), PortError>;
 }
 
-/// The audit log.
 pub trait AuditStore {
-    /// Writes a row before the change runs.
     async fn begin(&self, row: &AuditRecord) -> Result<(), PortError>;
     /// Records the outcome of a row, and its target when the row had none
     /// (the ID of a key or token the request created).
@@ -291,7 +229,6 @@ pub trait AuditStore {
 
 /// The rate limiter: one atomic take per key and policy.
 pub trait RateLimiter {
-    /// Takes one request from the allowance `key` under `policy`.
     async fn take(&self, key: &str, policy: &Policy, now_ms: u64) -> Result<Decision, PortError>;
 }
 
@@ -301,77 +238,45 @@ pub trait RateLimiter {
 /// upstream text never reaches a client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageError {
-    /// `bucket_not_found`
     BucketNotFound,
-    /// `bucket_already_exists`
     BucketAlreadyExists,
-    /// `bucket_not_empty`
     BucketNotEmpty,
-    /// `key_not_found`
     KeyNotFound,
-    /// `key_limit_reached`
     KeyLimitReached,
-    /// `bucket_limit_reached`: the workspace has the most buckets it may
-    /// have ([`crate::memory::MAX_BUCKETS`]).
     BucketLimitReached,
-    /// `upload_limit_reached`: the workspace has the most uploads in
-    /// progress it may have.
     UploadLimitReached,
-    /// `grant_narrowing_refused`
     GrantNarrowingRefused,
-    /// `grant_limit_reached`
     GrantLimitReached,
-    /// `feed_reset`
     FeedReset,
-    /// `idempotency_key_reused`: storage saw the key with another request.
     IdempotencyKeyReused,
-    /// `idempotency_key_in_use`, with `Retry-After`: storage is still
-    /// applying the first request with this key. A "not now": the pipeline
-    /// releases its own claim and never stores it as the request's answer.
     IdempotencyKeyInUse {
-        /// Seconds to wait.
         retry_after: u32,
     },
     /// `bucket_not_allowed`: the acting member's principal does not hold
     /// the grant the request needs (a grant wider than its own, or an object
     /// call on a bucket it has no grant on).
     GrantNotHeld,
-    /// `invalid_cursor`: storage could not parse the position it was given.
     InvalidCursor,
     /// `confirmation_required`: the call needs a person's confirmation that
     /// this request does not carry ([`crate::confirm`]). Refused before
     /// anything changes; never stored as the request's answer.
     ConfirmationRequired,
-    /// `deletion_not_cancellable`: the deletion was not started by the
-    /// customer (for example for non-payment), so the customer cannot undo
-    /// it.
     DeletionNotCancellable,
-    /// `deletion_already_requested`
     DeletionAlreadyRequested,
-    /// `deletion_not_requested`
     DeletionNotRequested,
-    /// `deletion_final`
     DeletionFinal,
-    /// `account_read_only`
     AccountReadOnly,
-    /// `account_unavailable`
     AccountUnavailable,
-    /// `rate_limited`, with `Retry-After`.
     Busy {
-        /// Seconds to wait.
         retry_after: u32,
     },
-    /// `service_unavailable`, with `Retry-After`.
     Unavailable {
-        /// Seconds to wait.
         retry_after: u32,
     },
-    /// Anything else: `internal_error`.
     Upstream,
 }
 
 impl StorageError {
-    /// The catalogue code.
     pub fn code(self) -> &'static str {
         match self {
             Self::BucketNotFound => "bucket_not_found",
@@ -415,11 +320,6 @@ impl From<StorageError> for crate::problem::Problem {
 }
 
 impl StorageError {
-    /// A "not now": the answer carries `Retry-After` and is never stored as
-    /// the final answer of an idempotent request. The pipeline releases its
-    /// claim on it, so the client's retry reaches storage again. Storage's
-    /// `idempotency_key_in_use`, `tenant_restoring` and `key_moved` are each
-    /// one of these (the last two arrive as [`StorageError::Unavailable`]).
     pub fn is_not_now(self) -> bool {
         matches!(
             self,
@@ -433,17 +333,12 @@ impl StorageError {
 /// a position is at most [`crate::cursor::MAX_POSITION`] bytes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Page<T> {
-    /// Items.
     pub items: Vec<T>,
-    /// Storage's next position.
     pub next: Option<String>,
 }
 
-/// One page of an object listing: objects and, with a delimiter, folder
-/// prefixes, at most `limit` entries together, and storage's next position.
 #[derive(Debug, Clone)]
 pub struct ObjectPage {
-    /// Objects in key order.
     pub objects: Vec<t::ObjectSummary>,
     /// Folder prefixes on this page, each ending in the delimiter.
     pub prefixes: Vec<String>,
@@ -455,28 +350,17 @@ pub struct ObjectPage {
     pub next: Option<String>,
 }
 
-/// How a request was confirmed by a person (tenancy design §6.4, "What
-/// 'confirmed' means"). Opaque: only [`crate::confirm`] makes one, from a
-/// console credential that [`crate::auth`] verified ([`crate::confirm::of`]),
-/// so no other code can forge a confirmation and the compiler holds that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Confirmation<'a>(pub(crate) ConfirmationKind<'a>);
 
-/// What a [`Confirmation`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfirmationKind<'a> {
-    /// A console request (a signed-in session in the console).
     Console,
-    /// A used confirmation record: the person confirmed this one request on
-    /// the console's confirmation page. The ID is the record's. Nothing
-    /// makes one outside tests until that page exists.
     #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
     Record(&'a str),
 }
 
 impl<'a> Confirmation<'a> {
-    /// The confirmation record's ID, if the request has one. It is the
-    /// storage call's `Idempotency-Key` (tenancy design §6.4).
     pub fn record_id(self) -> Option<&'a str> {
         match self.0 {
             ConfirmationKind::Console => None,
@@ -485,14 +369,11 @@ impl<'a> Confirmation<'a> {
     }
 }
 
-/// Who acts on storage: the member's principal (tenancy design §6.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Acting<'a> {
-    /// The storage tenant.
     pub tenant: &'a str,
     /// The member's user ID, the principal's `owner_ref`.
     pub principal: &'a str,
-    /// The idempotency key passed through to storage (writes only).
     pub idempotency_key: Option<&'a str>,
     /// Whether a person confirmed this request, and how; `None` for an API
     /// token or agent request. A bucket delete, a key that can write and a
@@ -504,8 +385,6 @@ pub struct Acting<'a> {
 }
 
 impl<'a> Acting<'a> {
-    /// The `Idempotency-Key` for the storage call: the confirmation
-    /// record's ID when there is one, else the client's key.
     pub fn storage_key(&self) -> Option<&'a str> {
         self.confirmation
             .and_then(Confirmation::record_id)
@@ -513,44 +392,28 @@ impl<'a> Acting<'a> {
     }
 }
 
-/// The tenant as the account answer needs it.
 #[derive(Debug, Clone)]
 pub struct Tenant {
-    /// `active`, `suspended` or `deleting`.
     pub state: t::AccountState,
-    /// What S3 requests can do now.
     pub access: t::AccountAccess,
-    /// Limits.
     pub limits: t::AccountLimits,
-    /// Suspension, if any.
     pub suspension: Option<t::Suspension>,
-    /// A confirmed deletion, if any.
     pub deletion: Option<t::Deletion>,
     /// Storage's sequence number of the record that set `deletion`; `Some`
     /// exactly when `deletion` is. An undo names it, so a late retry of an
     /// undo can never cancel a newer deletion.
     pub deletion_seq: Option<u64>,
-    /// Creation time.
     pub created_at: String,
 }
 
-/// What a dry run of a deletion would reach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Reach {
-    /// Buckets.
     pub buckets: i64,
-    /// Objects.
     pub objects: i64,
-    /// Bytes.
     pub stored_bytes: i64,
-    /// Access keys.
     pub keys: i64,
 }
 
-/// The storage management plane, as the tenancy design's §6.4 crosswalk
-/// gives it. Shapes are the public contract types: the storage adapter maps
-/// storage's own shapes to them, so a storage change does not reach clients.
-///
 /// **Idempotency.** Storage makes a retry after a lost idempotency record
 /// safe; how depends on the call:
 ///
@@ -578,15 +441,9 @@ pub struct Reach {
 ///   newer deletion.
 /// - A rename or grant change whose effect the key already has answers the
 ///   key and changes nothing.
-///
-/// Any error with `Retry-After` ([`StorageError::is_not_now`]) is a "not
-/// now" that the pipeline never stores as a request's final answer.
 pub trait Storage {
-    /// The tenant.
     async fn tenant(&self, tenant: &str) -> Result<Tenant, StorageError>;
-    /// What deleting the whole tenant would reach.
     async fn tenant_reach(&self, tenant: &str) -> Result<Reach, StorageError>;
-    /// Schedules the deletion of a tenant (after a console confirmation).
     async fn delete_tenant(&self, acting: Acting<'_>) -> Result<t::Deletion, StorageError>;
     /// Erases an isolated release fixture tenant for this workspace. The
     /// operator verified the account marker and drained its workspaces.
@@ -615,9 +472,7 @@ pub trait Storage {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Page<t::Bucket>, StorageError>;
-    /// One bucket.
     async fn bucket(&self, tenant: &str, name: &str) -> Result<t::Bucket, StorageError>;
-    /// Creates a bucket.
     async fn create_bucket(
         &self,
         acting: Acting<'_>,
@@ -648,9 +503,7 @@ pub trait Storage {
             next: p.next,
         })
     }
-    /// One access key.
     async fn key(&self, tenant: &str, id: &str) -> Result<t::AccessKey, StorageError>;
-    /// Creates an access key; the answer holds the secret.
     async fn create_key(
         &self,
         acting: Acting<'_>,
@@ -675,7 +528,6 @@ pub trait Storage {
     /// token's retry reads the key first, to hold it to its buckets, and a
     /// revoked key is not found: that retry answers `KeyNotFound`.)
     async fn revoke_key(&self, acting: Acting<'_>, id: &str) -> Result<(), StorageError>;
-    /// Usage totals.
     async fn usage(&self, tenant: &str) -> Result<t::Usage, StorageError>;
     /// Daily usage, oldest first; only days after `after_day`
     /// (`YYYY-MM-DD`) when given.
@@ -716,7 +568,6 @@ pub trait Storage {
         after: Option<&str>,
         limit: usize,
     ) -> Result<ObjectPage, StorageError>;
-    /// A presigned download URL.
     async fn presign(
         &self,
         acting: Acting<'_>,
@@ -730,40 +581,26 @@ pub trait Storage {
 pub trait Env {
     /// Now, Unix milliseconds.
     fn now_ms(&self) -> u64;
-    /// Fills `buf` with random bytes.
     fn fill_random(&self, buf: &mut [u8]);
 }
 
-/// Every port the API uses.
 pub trait Ports {
-    /// The API's own database.
     type Directory: Directory;
-    /// Idempotency records.
     type Idempotency: IdempotencyStore;
-    /// The audit log.
     type Audit: AuditStore;
-    /// The rate limiter.
     type Rate: RateLimiter;
-    /// The storage management plane.
     type Storage: Storage;
-    /// Clock and randomness.
     type Env: Env;
 
-    /// The API's own database.
     fn directory(&self) -> &Self::Directory;
-    /// Idempotency records.
     fn idempotency(&self) -> &Self::Idempotency;
-    /// The audit log.
     fn audit(&self) -> &Self::Audit;
-    /// The rate limiter.
     fn rate(&self) -> &Self::Rate;
-    /// The storage management plane.
     fn storage(&self) -> &Self::Storage;
     /// Gate issuing a new storage write capability. Existing storage credentials
     /// are checked at the storage data plane.
     async fn check_storage_write(&self, _workspace: &str) -> Result<(), crate::problem::Problem> {
         Ok(())
     }
-    /// Clock and randomness.
     fn env(&self) -> &Self::Env;
 }

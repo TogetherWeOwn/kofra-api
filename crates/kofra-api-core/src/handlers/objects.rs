@@ -1,10 +1,3 @@
-//! `objects.list`: one folder level of a bucket per page, listed by storage
-//! for the member's principal and checked there against that principal's
-//! grant.
-//!
-//! `objects.presign`: a presigned download URL, minted by storage for the
-//! member's principal and checked there against that principal's grant.
-
 use super::{Input, buckets::bucket_param, open_cursor, page_with, to_json};
 use crate::{
     pipeline::{Ctx, ObjectListBody, Reply, ReplyBody},
@@ -13,8 +6,6 @@ use crate::{
     validate::{Query, push_encoded},
 };
 
-/// Tells a caller who asks for anything but a download what presigned URLs
-/// offer and where uploads go, instead of the decoder's generic sentence.
 pub(super) fn presign_problem(mut problem: Problem) -> Problem {
     if problem.code != "validation_failed" {
         return problem;
@@ -28,10 +19,8 @@ pub(super) fn presign_problem(mut problem: Problem) -> Problem {
     problem
 }
 
-/// Longest `prefix`, in bytes (the contract's object key limit).
 const PREFIX_MAX: usize = 1024;
 
-/// The `prefix` and `delimiter` filters, validated.
 pub(super) fn filters(q: &Query) -> Result<(Option<String>, Option<String>), Problem> {
     let prefix = q.matching(
         "prefix",
@@ -42,8 +31,6 @@ pub(super) fn filters(q: &Query) -> Result<(Option<String>, Option<String>), Pro
     Ok((prefix, delimiter))
 }
 
-/// The filters as a query string, percent-encoded so that it is both an
-/// unambiguous cursor binding and safe to put in the `Link` URL.
 fn encoded_filters(prefix: Option<&str>, delimiter: Option<&str>) -> String {
     let capacity = prefix.map_or(0, |v| "prefix=".len() + v.len())
         + delimiter.map_or(0, |v| "&delimiter=".len() + v.len());
@@ -81,8 +68,6 @@ pub(super) async fn list<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Proble
             limit,
         )
         .await?;
-    // Storage promises at most `limit` entries; an answer with more is a
-    // storage fault, never passed on.
     if got.objects.len() + got.prefixes.len() > limit {
         return Err(Problem::new("internal_error"));
     }
@@ -102,8 +87,6 @@ pub(super) async fn presign<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Pro
         return Err(Problem::new("internal_error"));
     };
     ctx.principal.check_bucket(body.bucket.as_str())?;
-    // The contract counts the 1024 in bytes; the generated type counts
-    // characters.
     if body.key.as_str().len() > PREFIX_MAX {
         return Err(Problem::new("validation_failed")
             .detail("The object key is longer than 1024 bytes.")
@@ -114,8 +97,6 @@ pub(super) async fn presign<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Pro
             )]));
     }
     let url = ctx.api.ports.storage().presign(ctx.acting()?, body).await?;
-    // A presigned URL is a bearer credential: it is never kept in an
-    // idempotency record. Minting another is harmless.
     let mut reply = Reply::json(200, to_json(&url)?);
     reply.no_store = true;
     Ok(reply)

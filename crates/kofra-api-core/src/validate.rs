@@ -1,14 +1,3 @@
-//! Request validation: query parameters and JSON bodies, answered the way
-//! the contract and its mock answer them.
-//!
-//! - An undeclared query parameter is `unknown_field`; a repeated one, or a
-//!   value that does not fit, is `validation_failed`.
-//! - A body is JSON with `Content-Type: application/json`
-//!   (`unsupported_media_type`), at most [`MAX_BODY`] bytes
-//!   (`payload_too_large`), and is decoded into the contract's Rust type, so
-//!   an unknown field is `unknown_field` and any other mismatch
-//!   `validation_failed`, each with the field's JSON pointer.
-
 use std::collections::{BTreeMap, btree_map::Entry};
 
 use serde::de::DeserializeOwned;
@@ -19,13 +8,9 @@ use crate::{
     router::percent_decode,
 };
 
-/// Largest accepted body, in bytes (the mock's limit). Object data never
-/// comes to this API.
 pub const MAX_BODY: usize = 64 * 1024;
 
-/// Default page size.
 pub const DEFAULT_LIMIT: usize = 50;
-/// Largest page size.
 pub const MAX_LIMIT: usize = 200;
 
 fn bad_query(name: &str, detail: &str) -> Problem {
@@ -38,12 +23,10 @@ fn bad_query(name: &str, detail: &str) -> Problem {
         )])
 }
 
-/// Decoded query parameters, each at most once and each declared.
 #[derive(Debug, Clone, Default)]
 pub struct Query(BTreeMap<String, String>);
 
 impl Query {
-    /// Parses `raw` and refuses undeclared or repeated parameters.
     pub fn parse(raw: &str, declared: &[&str]) -> Result<Self, Problem> {
         let mut unknown: Vec<String> = Vec::new();
         let mut repeated: Vec<String> = Vec::new();
@@ -51,7 +34,6 @@ impl Query {
         for part in raw.split('&').filter(|p| !p.is_empty()) {
             let (name, value) = part.split_once('=').unwrap_or((part, ""));
             let Some(name) = percent_decode(name, true) else {
-                // A name that does not decode is no declared parameter.
                 if !unknown.contains(&String::new()) {
                     unknown.push(String::new());
                 }
@@ -121,12 +103,10 @@ impl Query {
         Ok(Self(map))
     }
 
-    /// The raw value of `name`.
     pub fn get(&self, name: &str) -> Option<&str> {
         self.0.get(name).map(String::as_str)
     }
 
-    /// `limit`: 1 to 200, default 50.
     pub fn limit(&self) -> Result<usize, Problem> {
         match self.get("limit") {
             None => Ok(DEFAULT_LIMIT),
@@ -137,7 +117,6 @@ impl Query {
         }
     }
 
-    /// `dry_run`: `true` or `false`, default `false`.
     pub fn dry_run(&self) -> Result<bool, Problem> {
         match self.get("dry_run") {
             None | Some("false") => Ok(false),
@@ -146,7 +125,6 @@ impl Query {
         }
     }
 
-    /// `cursor`: 1 to 2048 characters.
     pub fn cursor(&self) -> Result<Option<&str>, Problem> {
         match self.get("cursor") {
             None => Ok(None),
@@ -158,7 +136,6 @@ impl Query {
         }
     }
 
-    /// A timestamp parameter, as Unix ms.
     pub fn timestamp(&self, name: &str) -> Result<Option<u64>, Problem> {
         match self.get(name) {
             None => Ok(None),
@@ -171,7 +148,6 @@ impl Query {
         }
     }
 
-    /// A parameter that must match `ok`.
     pub fn matching(
         &self,
         name: &str,
@@ -185,9 +161,6 @@ impl Query {
         }
     }
 
-    /// Every parameter in one canonical form, for idempotency fingerprints:
-    /// decoded, sorted, re-encoded, with `dry_run=false` left out (the same
-    /// request as no `dry_run`, as the contract says).
     pub fn fingerprint_form(&self) -> String {
         self.0
             .iter()
@@ -197,7 +170,6 @@ impl Query {
             .join("&")
     }
 
-    /// The parameters in a canonical form, for binding cursors to filters.
     pub fn canonical(&self, names: &[&str]) -> String {
         names
             .iter()
@@ -207,15 +179,12 @@ impl Query {
     }
 }
 
-/// Percent-encodes a query value (everything but RFC 3986 unreserved
-/// characters), so it can go into a `Link` header as it is.
 pub fn encode(v: &str) -> String {
     let mut out = String::with_capacity(v.len());
     push_encoded(&mut out, v);
     out
 }
 
-/// Appends a percent-encoded query value to an existing buffer.
 pub(crate) fn push_encoded(out: &mut String, value: &str) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for b in value.bytes() {
@@ -254,7 +223,6 @@ fn between_backticks(msg: &str) -> Option<&str> {
     Some(&msg[start..start + len])
 }
 
-/// Checks the content type and size of a request body.
 pub fn check_body_envelope(req: &Request) -> Result<(), Problem> {
     let content_type = req.header("Content-Type").ok().flatten().unwrap_or("");
     let media = content_type
@@ -279,7 +247,6 @@ pub fn check_body_envelope(req: &Request) -> Result<(), Problem> {
     Ok(())
 }
 
-/// Decodes the JSON body into `T`, answering like the contract's mock.
 pub fn json_body<T: DeserializeOwned>(req: &Request) -> Result<T, Problem> {
     check_body_envelope(req)?;
     let value: serde_json::Value = serde_json::from_slice(&req.body).map_err(|_| {
@@ -332,8 +299,6 @@ pub fn json_body<T: DeserializeOwned>(req: &Request) -> Result<T, Problem> {
     })
 }
 
-/// What a field that failed to decode should hold, where a generic answer
-/// would leave the caller guessing the accepted values.
 fn invalid_value_hint(pointer: &str) -> String {
     use kofra_api_types::bounded::PresignLifetime;
     match pointer {

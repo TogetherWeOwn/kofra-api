@@ -1,8 +1,5 @@
-//! Client address allow-lists: single addresses and CIDR blocks.
-
 use std::{fmt, net::IpAddr};
 
-/// An address block. A single address is a block of its full length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IpRange {
     addr: IpAddr,
@@ -28,9 +25,6 @@ impl IpRange {
         if prefix > max {
             return None;
         }
-        // An IPv4-mapped IPv6 block is stored as the IPv4 block it is, so it
-        // matches the client addresses it names (clients are compared as
-        // IPv4 too). A block wider than the mapped range is refused.
         let (addr, prefix) = match addr {
             IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
                 Some(v4) if prefix >= 96 => (IpAddr::V4(v4), prefix - 96),
@@ -69,8 +63,6 @@ impl IpRange {
         bits(self.addr) & self.mask()
     }
 
-    /// Whether `ip` is inside the block. IPv4-mapped IPv6 addresses are
-    /// compared as IPv4.
     pub fn contains(self, ip: IpAddr) -> bool {
         let ip = canonical(ip);
         if ip.is_ipv4() != self.addr.is_ipv4() {
@@ -79,7 +71,6 @@ impl IpRange {
         bits(ip) & self.mask() == self.network()
     }
 
-    /// Whether the whole block lies inside `outer`.
     pub fn within(self, outer: Self) -> bool {
         self.addr.is_ipv4() == outer.addr.is_ipv4()
             && self.prefix >= outer.prefix
@@ -112,8 +103,6 @@ fn bits(ip: IpAddr) -> u128 {
     }
 }
 
-/// Whether `ip` is inside any block of `list`. An unknown client address is
-/// never inside.
 pub fn allowed(list: &[IpRange], ip: Option<IpAddr>) -> bool {
     ip.is_some_and(|ip| list.iter().any(|r| r.contains(ip)))
 }

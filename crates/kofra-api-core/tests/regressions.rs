@@ -1,5 +1,3 @@
-//! Cases found in review, each pinned by a test.
-
 mod common;
 
 use common::*;
@@ -72,7 +70,6 @@ fn one_busy_credential_does_not_lock_out_the_workspace() {
         h.call("GET", "/v1/buckets", &viewer, None);
     }
     assert_eq!(h.call("GET", "/v1/buckets", &h.owner(), None).status, 200);
-    // Refused writes are limited too, and write no rows past the limit.
     let read_only = h
         .token(Tok {
             scopes: &["buckets:read"],
@@ -153,7 +150,6 @@ fn a_busy_answer_from_storage_is_not_stored_for_replay() {
         .storage
         .fail_next
         .set(Some(StorageError::Busy { retry_after: 4 }));
-    // The tenant lookup passes; the bucket creation in the handler is busy.
     h.api.ports.storage.fail_skip.set(1);
     let send = || {
         let mut r = H::with_body(
@@ -178,12 +174,10 @@ fn a_takeover_finds_the_token_instead_of_making_a_second_one() {
         r.headers.push(("Idempotency-Key".into(), "t1".into()));
         h.send(r)
     };
-    // The first run's answer is not recorded (the store fails at finish).
     let bytes = serde_json::to_vec(&body).expect("json");
     let fp = idempotency::fingerprint(&id, "POST", "/v1/tokens", "", &bytes);
     let first = send();
     assert_eq!(first.status, 201);
-    // Lose the record, as if `finish` had failed, then leave a stale claim.
     h.api.ports.idempotency.forget("ws_a", "t1");
     pollster::block_on(h.api.ports.idempotency.begin(
         "ws_a",
@@ -211,7 +205,6 @@ fn a_crafted_path_never_reaches_the_audit_log() {
     let r = h.call("DELETE", &format!("/v1/buckets/{long}"), &owner, None);
     assert_eq!(code(&r), "validation_failed");
     assert!(h.api.ports.audit.rows().is_empty());
-    // A refused write with a crafted path is recorded without its target.
     let viewer = h.with_role("usr_viewer");
     h.call("DELETE", &format!("/v1/buckets/{long}"), &viewer, None);
     let rows = h.api.ports.audit.rows();
@@ -266,7 +259,6 @@ fn presigned_urls_are_never_kept_for_replay() {
         (200, None)
     );
     assert!(again.json_body()["url"].is_string());
-    // The key stays bound to its request.
     let mut other = H::with_body(
         h.req("POST", "/v1/objects/presign", Some(&owner)),
         &json!({ "bucket": "backups", "key": "b.txt", "method": "GET" }),
@@ -289,15 +281,11 @@ fn token_recovery_never_crosses_members_requests_or_the_key_lifetime() {
         h.send(r)
     };
     let a = make(&owner, "owner-token");
-    // After the key's lifetime, the same request makes a new token: the old
-    // token is not recovered.
     h.api.ports.env.advance(idempotency::TTL_MS);
     let c = make(&owner, "owner-token");
     assert_eq!(c.status, 201);
     assert_ne!(c.json_body()["id"], a.json_body()["id"]);
     assert!(c.json_body()["token"].is_string());
-    // The same key from another member answers 422 at the API; with the API's
-    // record lost, the token store still never hands over the owner's token.
     assert_eq!(
         code(&make(&member, "member-token")),
         "idempotency_key_reused"
@@ -414,11 +402,7 @@ fn bucket_limited_tokens_see_only_events_about_their_buckets() {
 
 #[test]
 fn a_retry_after_a_lost_record_never_deletes_data() {
-    // A bucket delete is a closing call: storage keeps no record of its key
-    // and judges each request on its own (it is idempotent by state). A
-    // retry after the API lost its own record finds no bucket.
     let h = setup();
-    // A console request: a bucket delete needs a person's confirmation.
     let delete = || {
         let mut r = h.console_req("DELETE", "/v1/buckets/photos", "usr_owner");
         r.headers.push(("Idempotency-Key".into(), "del".into()));
@@ -431,9 +415,6 @@ fn a_retry_after_a_lost_record_never_deletes_data() {
         (retry.status, code(&retry).as_str()),
         (404, "bucket_not_found")
     );
-    // The bucket is made again by someone else and holds data: the retry
-    // cannot delete it, because storage never deletes a bucket that is not
-    // empty.
     h.api.ports.idempotency.forget("ws_a", "del");
     h.api.ports.storage.add_bucket("t_a", "photos", 0, 0);
     h.api.ports.storage.add_object("t_a", "photos", "a.txt", 3);
@@ -459,8 +440,6 @@ fn bucket_delete_conflict_explains_how_to_recover_when_no_objects_are_visible() 
     assert_eq!(bucket.status, 200);
     assert_eq!(bucket.json_body()["object_count"], 0);
 
-    // Storage can refuse an apparently empty bucket with an unfinished
-    // multipart upload or retained history.
     h.api
         .ports
         .storage
@@ -487,14 +466,7 @@ fn bucket_delete_conflict_explains_how_to_recover_when_no_objects_are_visible() 
 
 #[test]
 fn known_limit_a_retry_after_a_lost_record_deletes_an_empty_bucket_made_again() {
-    // Known limit of the storage plane's rules, pinned so it stays visible:
-    // a bucket delete keeps no record of its key, so when the API has lost
-    // its own record and someone made an empty bucket of that name again in
-    // between, the retry deletes that new, empty bucket (and the grants on
-    // it). No object is lost: a bucket that holds data is never deleted
-    // (see `a_retry_after_a_lost_record_never_deletes_data`).
     let h = setup();
-    // A console request: a bucket delete needs a person's confirmation.
     let delete = || {
         let mut r = h.console_req("DELETE", "/v1/buckets/photos", "usr_owner");
         r.headers.push(("Idempotency-Key".into(), "del".into()));
@@ -574,9 +546,7 @@ fn a_leaked_address_limited_token_does_not_slow_its_owner_or_the_workspace() {
         r.client_ip = Some("198.51.100.9".parse().expect("ip"));
         h.send(H::with_body(r, &json!({ "name": "x-y" })));
     }
-    // At most 10 refusal rows a minute.
     assert_eq!(h.api.ports.audit.rows().len(), 10);
-    // The rightful user (from the allowed address) and the workspace are served.
     assert_eq!(h.call("GET", "/v1/buckets", &tok, None).status, 200);
     assert_eq!(h.call("GET", "/v1/buckets", &h.owner(), None).status, 200);
 }
@@ -663,7 +633,6 @@ fn hidden_token_pages_are_read_past() {
         buckets: Some(&["photos"]),
         ..Tok::default()
     });
-    // Twelve newer tokens it cannot see fill the first pages (newest first).
     for _ in 0..12 {
         h.token(Tok {
             user: "usr_member",
@@ -765,7 +734,6 @@ fn a_storage_key_conflict_is_not_stored_as_the_keys_answer() {
     assert_eq!(create("aaa").status, 201);
     h.api.ports.idempotency.forget("ws_a", "kc");
     assert_eq!(code(&create("bbb")), "idempotency_key_reused");
-    // The first request's retry still reaches storage's first answer.
     assert_eq!(create("aaa").status, 201);
 }
 
@@ -782,8 +750,6 @@ fn an_audit_link_keeps_a_time_offset_and_can_be_followed() {
             Some(json!({ "name": format!("off-{i}") })),
         );
     }
-    // `+01:00` sent percent-encoded: a literal `+` in the Link would read
-    // back as a space and break the next page.
     let first = "/v1/audit?limit=1&since=2000-01-01T01%3A00%3A00%2B01%3A00";
     let r = h.call("GET", first, &owner, None);
     assert_eq!(r.status, 200);
@@ -807,9 +773,6 @@ fn an_audit_link_keeps_a_time_offset_and_can_be_followed() {
 
 #[test]
 fn presigning_an_upload_says_only_downloads_are_offered_and_where_uploads_go() {
-    // A customer's first upload often starts with a presigned PUT. The answer
-    // must name the one accepted method and point to the S3 endpoint, not
-    // repeat that the value "does not fit the field".
     for (label, body) in [
         (
             "PUT",
@@ -841,10 +804,6 @@ fn presigning_an_upload_says_only_downloads_are_offered_and_where_uploads_go() {
 
 #[test]
 fn a_wrong_method_or_a_near_miss_path_says_what_to_use_instead() {
-    // Production's most common public refusals are an unknown path (404) and
-    // a path used with the wrong method (405). Both said only that the
-    // endpoint or method was wrong; the 405 left the allowed methods to the
-    // `Allow` header, which many HTTP clients do not show.
     let h = setup();
     let owner = h.owner();
     for (method, path, status, allow, detail) in [
