@@ -50,7 +50,6 @@ The most common defect in this repo is a change that works on the path you teste
 
 - **Clients.** The console (kofra-web) and the MCP server live in other repositories and consume the contract and the registry names.
 - **Entry points.** The public default entry point (API tokens) and the console's `Console` entry point (session assertions) behave differently; check both.
-- **Schema.** A table change is a new file in `migrations/`, never an edit to one that has shipped. It deploys with the merge ([04_console_api_deploy.md](docs/operations/04_console_api_deploy.md#migrations)).
 - **Docs.** Check whether the change makes existing guidance inaccurate. Follow [Documentation](#documentation).
 
 ## Dev servers and test data

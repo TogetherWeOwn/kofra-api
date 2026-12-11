@@ -3,6 +3,7 @@
 
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
+const path = require("node:path");
 
 function parseStatements(sql) {
   const statements = [];
@@ -156,13 +157,34 @@ function referencedAt(rev, name) {
   }
 }
 
+// D1 records each applied migration by file name, so a shipped file may only move between migration
+// directories unchanged.
+function shippedChanges(nameStatus) {
+  const changes = [];
+  for (const line of nameStatus.split("\n")) {
+    const [status, file, to] = line.split("\t");
+    if (!status || status === "A" || !file.endsWith(".sql")) continue;
+    const moved = to !== undefined && path.basename(file) === path.basename(to);
+    if (moved && status === "R100") continue;
+    const change = status === "D" ? "deletes it" : to !== undefined && !moved ? `renames it to ${to}` : "edits it";
+    changes.push({ file, change });
+  }
+  return changes;
+}
+
 function run(base, dirs) {
+  const shipped = shippedChanges(
+    execFileSync("git", ["diff", "--name-status", "-M", `${base}...HEAD`, "--", ...dirs], { encoding: "utf8" }),
+  );
+  for (const { file, change } of shipped) {
+    console.log(`::error file=${file}::${file} already shipped and D1 never re-runs it, but this change ${change}. Put the change in a new migration file.`);
+  }
   const changed = execFileSync("git", ["diff", "--name-only", "--diff-filter=AMR", `${base}...HEAD`, "--", ...dirs], {
     encoding: "utf8",
   })
     .split("\n")
     .filter((file) => file.endsWith(".sql"));
-  let failed = false;
+  let failed = shipped.length > 0;
   for (const file of changed) {
     for (const finding of inspect(fs.readFileSync(file, "utf8"))) {
       let reason = "";
@@ -179,11 +201,11 @@ function run(base, dirs) {
       }
     }
   }
-  console.log(failed ? "Not rollback-safe." : `Checked ${changed.length} migration file(s): rollback-safe.`);
+  console.log(failed ? "Migrations are not safe to deploy." : `Checked ${changed.length} migration file(s): rollback-safe.`);
   return failed ? 1 : 0;
 }
 
-module.exports = { parseStatements, inspect };
+module.exports = { parseStatements, inspect, shippedChanges };
 
 if (require.main === module) {
   const [base, ...dirs] = process.argv.slice(2);

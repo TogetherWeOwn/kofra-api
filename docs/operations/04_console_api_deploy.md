@@ -17,7 +17,8 @@ errors after a merge, and fix forward or revert.
 Every deploy snapshots D1 (Time Travel), applies all pending migrations, then deploys. The
 migrations in `migrations/` and its `pending/` directories all apply, in that order. Because the
 deploy cannot be taken back by redeploying the previous commit, a migration only expands the schema;
-the `Migrations` job in `ci.yml` refuses one that does not and names the fix.
+the `Compatibility` job in `ci.yml` refuses one that does not, or that edits a migration that already
+shipped, and names the fix.
 
 ## Rollback
 
