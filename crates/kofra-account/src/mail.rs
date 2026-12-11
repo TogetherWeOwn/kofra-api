@@ -15,7 +15,13 @@ fn escape(s: &str) -> String {
     out
 }
 
-fn build(to: &str, subject: &str, name: &str, paras: &[&str], link: Option<(&str, &str)>) -> Mail {
+fn build(
+    to: &str,
+    subject: &'static str,
+    name: &str,
+    paras: &[&str],
+    link: Option<(&str, &str)>,
+) -> Mail {
     let greeting = if name.trim().is_empty() {
         "Hello,".to_owned()
     } else {
@@ -50,7 +56,7 @@ fn build(to: &str, subject: &str, name: &str, paras: &[&str], link: Option<(&str
     ));
     Mail {
         to: to.to_owned(),
-        subject: subject.to_owned(),
+        subject,
         text,
         html,
     }

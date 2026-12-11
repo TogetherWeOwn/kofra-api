@@ -231,7 +231,7 @@ pub enum InsertUser {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mail {
     pub to: String,
-    pub subject: String,
+    pub subject: &'static str,
     pub text: String,
     pub html: String,
 }

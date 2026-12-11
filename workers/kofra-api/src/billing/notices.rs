@@ -113,7 +113,7 @@ async fn deliver_one(
     );
     let mail = Mail {
         to: owner.text("email")?,
-        subject: subject.into(),
+        subject,
         text,
         html,
     };

@@ -20,8 +20,8 @@ pub fn address_tag(key: &[u8; 32], to: &str) -> String {
         .collect()
 }
 
-pub fn kind(mail: &Mail) -> &str {
-    &mail.subject
+pub fn kind(mail: &Mail) -> &'static str {
+    mail.subject
 }
 
 pub fn capture_body(mail: &Mail) -> String {
@@ -135,7 +135,7 @@ async fn deliver(
             let binding: SendEmail = env.get_binding("EMAIL").map_err(|_| "no EMAIL binding")?;
             let from = EmailAddress::new(&settings.from_name, &settings.from);
             let msg =
-                SendEmailBuilder::new_with_email_address_and_str(&from, &mail.to, &mail.subject);
+                SendEmailBuilder::new_with_email_address_and_str(&from, &mail.to, mail.subject);
             msg.set_text(&mail.text);
             msg.set_html(&mail.html);
             if let Some(r) = &settings.reply_to {
@@ -153,7 +153,7 @@ async fn deliver(
                  VALUES (?1, ?2, ?3, ?4)",
                 params![
                     mail.to.trim().to_ascii_lowercase(),
-                    &mail.subject,
+                    mail.subject,
                     &mail.text,
                     worker::Date::now().as_millis()
                 ],
@@ -203,7 +203,7 @@ mod tests {
     fn the_capture_body_has_no_html() {
         let m = Mail {
             to: "a@example.com".into(),
-            subject: "Confirm your email address".into(),
+            subject: "Confirm your email address",
             text: "link".into(),
             html: "<p>link</p>".into(),
         };
@@ -216,7 +216,7 @@ mod tests {
     fn operator_footer_is_present_in_plain_text_and_escaped_in_html() {
         let mut mail = Mail {
             to: "a@example.com".into(),
-            subject: "Confirm your email address".into(),
+            subject: "Confirm your email address",
             text: "link".into(),
             html: "<p>link</p>".into(),
         };
