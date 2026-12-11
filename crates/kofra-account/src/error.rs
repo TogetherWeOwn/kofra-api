@@ -146,3 +146,80 @@ impl From<PortError> for AccountError {
 }
 
 pub type Result<T> = std::result::Result<T, AccountError>;
+
+#[cfg(test)]
+mod tests {
+    use super::Code;
+
+    // The match makes a new `Code` variant a compile error until it is listed here.
+    macro_rules! every_code {
+        ($($variant:ident),+ $(,)?) => {{
+            let _exhaustive = |code: Code| match code {
+                $(Code::$variant)|+ => (),
+            };
+            [$(Code::$variant),+]
+        }};
+    }
+
+    #[test]
+    fn wire_md_lists_every_code_with_its_status() {
+        let codes = every_code!(
+            InvalidRequest,
+            InvalidEmail,
+            WeakPassword,
+            BreachedPassword,
+            InvalidCredentials,
+            CodeInvalid,
+            SessionInvalid,
+            PasskeyInvalid,
+            StepRequired,
+            SignupClosed,
+            InviteInvalid,
+            CaptchaFailed,
+            TokenInvalid,
+            EmailUnverified,
+            AlreadyEnabled,
+            NotFound,
+            WorkspaceLimitReached,
+            RateLimited,
+            ServiceUnavailable,
+            Internal,
+        );
+        let rows: Vec<(&str, &str)> = include_str!("../WIRE.md")
+            .split("\n## ")
+            .find(|section| section.starts_with("Errors\n"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let mut cells = line.strip_prefix("| `")?.split('|');
+                Some((
+                    cells.next()?.trim().trim_end_matches('`'),
+                    cells.next()?.trim(),
+                ))
+            })
+            .collect();
+        let mut problems = Vec::new();
+        for code in codes {
+            if !rows.iter().any(|(name, _)| *name == code.as_str()) {
+                problems.push(format!(
+                    "WIRE.md has no row for `{}`, which Code answers with {} (crates/kofra-account/src/error.rs). Add the row.",
+                    code.as_str(),
+                    code.status()
+                ));
+            }
+        }
+        for (name, status) in &rows {
+            match codes.iter().find(|code| code.as_str() == *name) {
+                None => problems.push(format!(
+                    "WIRE.md lists `{name}`, which Code never answers (crates/kofra-account/src/error.rs). Delete the row."
+                )),
+                Some(code) if code.status().to_string() != *status => problems.push(format!(
+                    "WIRE.md lists `{name}` as {status}, but Code answers {} (crates/kofra-account/src/error.rs). Fix the row.",
+                    code.status()
+                )),
+                Some(_) => {}
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+}
