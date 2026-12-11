@@ -44,8 +44,31 @@ fn can_withdraw(row: &Row, policy: &Policy) -> BillingResult<bool> {
     let start = row
         .opt_u64("contract_started_at")?
         .and_then(|time| i64::try_from(time).ok());
-    Ok(start
-        .is_some_and(|start| now() >= start && now() - start <= policy.refund_window_days * DAY))
+    Ok(within_refund_window(
+        start,
+        policy.refund_window_days,
+        now(),
+    ))
+}
+
+fn within_refund_window(start: Option<i64>, window_days: i64, clock: i64) -> bool {
+    start.is_some_and(|start| clock >= start && clock - start <= window_days * DAY)
+}
+
+fn committed_end(
+    interval: &str,
+    contract_start: i64,
+    period_start: i64,
+    period_end: i64,
+    clock: i64,
+) -> BillingResult<Option<i64>> {
+    if interval == "year" && period_start != contract_start {
+        return Ok(None);
+    }
+    if period_end <= clock {
+        return Err(Fault::Unavailable);
+    }
+    Ok(Some(period_end))
 }
 
 pub(super) async fn request(
@@ -134,14 +157,16 @@ async fn schedule_end(
         .find(|item| item.price.id == base_id)
         .ok_or(Fault::Unavailable)?;
     let plan = Plan::from_row(row)?;
-    let contract = row.i64("contract_started_at")?;
-    if plan.interval() == "year" && base.current_period_start != contract {
+    let Some(end) = committed_end(
+        plan.interval(),
+        row.i64("contract_started_at")?,
+        base.current_period_start,
+        base.current_period_end,
+        now(),
+    )?
+    else {
         return Ok(());
-    }
-    let end = base.current_period_end;
-    if end <= now() {
-        return Err(Fault::Unavailable);
-    }
+    };
     if current.cancel_at != Some(end) {
         let end_value = end.to_string();
         let changed: RemoteSubscription = stripe
@@ -162,4 +187,31 @@ async fn schedule_end(
     lease
         .update("cancellation_scheduled_at = ?4", vec![end.into()])
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn withdrawal_is_open_for_the_refund_window_from_the_contract_start() {
+        assert!(within_refund_window(Some(100), 14, 100));
+        assert!(within_refund_window(Some(100), 14, 100 + 14 * DAY));
+        assert!(!within_refund_window(Some(100), 14, 100 + 14 * DAY + 1));
+        assert!(!within_refund_window(Some(100), 14, 99));
+        assert!(!within_refund_window(None, 14, 100));
+    }
+
+    #[test]
+    fn a_cancellation_outside_the_refund_window_runs_to_the_end_of_the_paid_period() {
+        let end = |interval, period_start, period_end| {
+            committed_end(interval, 100, period_start, period_end, 150).unwrap()
+        };
+        assert_eq!(end("month", 100, 200), Some(200));
+        assert_eq!(end("month", 160, 260), Some(260));
+        assert_eq!(end("year", 100, 400), Some(400));
+        assert_eq!(end("year", 400, 700), None);
+        assert!(committed_end("month", 100, 100, 150, 150).is_err());
+        assert!(committed_end("month", 100, 100, 120, 150).is_err());
+    }
 }

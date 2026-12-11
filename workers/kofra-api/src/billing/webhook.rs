@@ -467,18 +467,26 @@ async fn apply_status(
     } else {
         kofra_store::Value::Null
     };
-    let next =
-        if billed && (failed != kofra_store::Value::Null || ended != kofra_store::Value::Null) {
-            clock.into()
-        } else {
-            kofra_store::Value::Null
-        };
+    let next = lifecycle_due(billed, &failed, &ended, clock);
     lease.update(
         "status = ?4, ever_billed = ?5, payment_failed_at = ?6, billing_ended_at = ?7, next_lifecycle_at = ?8,
          contract_started_at = coalesce(contract_started_at, ?9),
          founding_state = CASE WHEN founding_state = 1 AND ?4 = 'active' AND ?5 = 1 THEN 2 ELSE founding_state END",
         vec![status.into(), i64::from(billed).into(), failed, ended, next, start],
     ).await
+}
+
+fn lifecycle_due(
+    billed: bool,
+    failed: &kofra_store::Value,
+    ended: &kofra_store::Value,
+    clock: i64,
+) -> kofra_store::Value {
+    if billed && (*failed != kofra_store::Value::Null || *ended != kofra_store::Value::Null) {
+        clock.into()
+    } else {
+        kofra_store::Value::Null
+    }
 }
 
 trait TimestampFallback {
@@ -754,6 +762,15 @@ mod tests {
                 "amount": paid, "period": {"start": 100, "end": end},
                 "pricing": {"price_details": {"price": price}}}]}
         })
+    }
+
+    #[test]
+    fn lifecycle_work_is_due_only_for_a_subscription_that_was_paid() {
+        use kofra_store::Value::{Int, Null};
+        assert_eq!(lifecycle_due(true, &Int(10), &Null, 50), Int(50));
+        assert_eq!(lifecycle_due(true, &Null, &Int(10), 50), Int(50));
+        assert_eq!(lifecycle_due(true, &Null, &Null, 50), Null);
+        assert_eq!(lifecycle_due(false, &Int(10), &Int(10), 50), Null);
     }
 
     #[test]

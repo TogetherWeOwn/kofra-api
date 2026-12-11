@@ -105,17 +105,11 @@ async fn deliver_one(
     .await?
     .ok_or(Fault::Unavailable)?;
     let text = job.text("message")?;
-    let html = format!(
-        "<pre>{}</pre>",
-        text.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-    );
     let mail = Mail {
         to: owner.text("email")?,
         subject,
+        html: html_body(&text),
         text,
-        html,
     };
     crate::mail::send_billing(&settings.mail, env, db, &mail)
         .await
@@ -129,4 +123,25 @@ async fn deliver_one(
     )
     .await?;
     Ok(())
+}
+
+fn html_body(text: &str) -> String {
+    format!(
+        "<pre>{}</pre>",
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_html_mail_escapes_the_templates_legal_details() {
+        assert_eq!(
+            super::html_body("Seller <Fixture> & Sons"),
+            "<pre>Seller &lt;Fixture&gt; &amp; Sons</pre>"
+        );
+        assert_eq!(super::html_body("&lt;"), "<pre>&amp;lt;</pre>");
+    }
 }

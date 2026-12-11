@@ -10,8 +10,11 @@ const GUARD: &str = include_str!("journey-teardown-guard.sql");
 const DELETES: &str = include_str!("journey-teardown.sql");
 
 fn deletes() -> impl Iterator<Item = String> {
-    DELETES
-        .split(";\n")
+    statements(DELETES)
+}
+
+fn statements(sql: &str) -> impl Iterator<Item = String> {
+    sql.split(";\n")
         .map(|part| {
             part.lines()
                 .filter(|line| !line.starts_with("--"))
@@ -211,6 +214,15 @@ pub(crate) async fn journey(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn statements_end_at_a_semicolon_line_end_and_lose_comment_lines() {
+        let sql = "-- note\nDELETE FROM a\nWHERE x = ?1;\n-- note\nDELETE FROM b\nWHERE x = ?1;\n";
+        assert_eq!(
+            super::statements(sql).collect::<Vec<_>>(),
+            ["DELETE FROM a\nWHERE x = ?1", "DELETE FROM b\nWHERE x = ?1"]
+        );
+    }
+
     #[test]
     fn eight_deletes_children_first() {
         let tables: Vec<String> = super::deletes()

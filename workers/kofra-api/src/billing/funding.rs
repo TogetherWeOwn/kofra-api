@@ -175,7 +175,17 @@ mod tests {
     use super::*;
 
     fn invoice(price: &str, paid: i64, line: i64, end: i64, source: &str) -> Invoice {
-        serde_json::from_value(serde_json::json!({
+        serde_json::from_value(invoice_json(price, paid, line, end, source)).unwrap()
+    }
+
+    fn invoice_json(
+        price: &str,
+        paid: i64,
+        line: i64,
+        end: i64,
+        source: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
             "id": "in_fixture", "status": "paid", "amount_paid": paid,
             "collection_method": "charge_automatically", "total_taxes": [],
             "payments": { "has_more": false, "data": [{
@@ -185,8 +195,29 @@ mod tests {
                 "amount": line, "period": {"start": 100, "end": end},
                 "pricing": {"price_details": {"price": price}}
             }]}
-        }))
-        .unwrap()
+        })
+    }
+
+    #[test]
+    fn an_invoice_counts_as_paid_only_with_cash_beyond_its_tax() {
+        let collected = |edit: fn(&mut serde_json::Value)| {
+            let mut value = invoice_json("price_base", 60_000, 60_000, 200, "payment_intent");
+            edit(&mut value);
+            serde_json::from_value::<Invoice>(value)
+                .unwrap()
+                .has_collected_payment()
+        };
+        assert!(collected(|_| {}));
+        assert!(!collected(|v| v["status"] = "open".into()));
+        assert!(!collected(|v| v["amount_paid"] = 0.into()));
+        assert!(!collected(|v| v["payments"]["has_more"] = true.into()));
+        assert!(!collected(
+            |v| v["payments"]["data"][0]["payment"]["type"] = "credit_balance".into()
+        ));
+        assert!(!collected(
+            |v| v["total_taxes"] = serde_json::json!([{"amount": 60_000}])
+        ));
+        assert!(!collected(|v| v["total_taxes"] = serde_json::Value::Null));
     }
 
     #[test]
