@@ -104,7 +104,8 @@ function release(
 			'api_audit_client_data_by_time',
 			'account_security_events_client_data_by_time'
 		],
-		seller = sellerFixture
+		seller = sellerFixture,
+		snapshot = '{"bookmark":"test-bookmark"}'
 	} = {}
 ) {
 	const dir = mkdtempSync(join(tmpdir(), 'kofra-release-'));
@@ -225,7 +226,7 @@ if [ "$1" = deploy ] && [ "$5" = --secrets-file ]; then
   echo >> uploaded-secrets-each
 fi
 if [ "$1" = secret ]; then cat; fi
-if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '{"bookmark":"test-bookmark"}'; fi
+if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '${snapshot}'; fi
 `,
 		{ mode: 0o700 }
 	);
@@ -750,6 +751,15 @@ test('staging without a storage binding uses the stub and routes test mail to it
 });
 
 const existingSchema = [{ name: 'account_users' }];
+
+test('a provider answer that is not ours never reaches the public log', (t) => {
+	const { result } = release(t, 'production', existingSchema, {}, false, {
+		snapshot: 'sk_live_synthetic'
+	});
+	assert.equal(result.status, 1);
+	assert.doesNotMatch(result.stderr, /sk_live_synthetic/);
+	assert.match(result.stderr, /Release failed during configuration or a provider request/);
+});
 
 test('production applies the telemetry migration before it enables collection', (t) => {
 	const { result } = release(t, 'production', existingSchema, enableTelemetry);

@@ -79,6 +79,18 @@ test('the seller bundle cannot override the reviewed Stripe tax code or catalog'
 	assert.deepEqual(JSON.parse(result.stdout), provisioningPlan(env));
 });
 
+test('a system error never prints its path or detail to the public log', (t) => {
+	const dir = mkdtempSync(join(tmpdir(), 'kofra-stripe-plan-'));
+	t.after(() => rmSync(dir, { recursive: true }));
+	const cli = fileURLToPath(new URL('../tools/release/stripe-provision.mjs', import.meta.url));
+	const result = spawnSync(process.execPath, [cli, '--plan'], {
+		encoding: 'utf8',
+		env: { ...env, KOFRA_SELLER_CONFIG_DIR: join(dir, 'missing') }
+	});
+	assert.equal(result.status, 1);
+	assert.equal(result.stderr, 'Stripe provisioning failed.\n');
+});
+
 test('converts configured rates into the quantities and intervals used by Checkout', () => {
 	const plan = provisioningPlan(env);
 	assert.equal(plan.statementDescriptor, 'FIXTURE SELLER LLC');
