@@ -185,6 +185,20 @@ fn every_write_has_an_audit_row_written_before_it_runs() {
         rows.last().and_then(|r| r.target.clone()),
         r.json_body()["id"].as_str().map(str::to_owned)
     );
+
+    h.api.ports.audit.fail_next.set(Some(PortError::Internal));
+    h.api.ports.audit.fail_skip.set(1);
+    let r = h.call(
+        "POST",
+        "/v1/buckets",
+        &owner,
+        Some(json!({ "name": "unrecorded" })),
+    );
+    assert_eq!(r.status, 201);
+    assert_eq!(
+        h.api.ports.audit.rows().last().map(|r| r.outcome.as_str()),
+        Some("pending")
+    );
 }
 
 #[test]
