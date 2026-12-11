@@ -92,6 +92,68 @@ fn one(conn: &Connection, s: &Stmt) -> Result<Done, DbError> {
     Ok(Done { rows, changes })
 }
 
+fn assert_epoch_guarded(stmts: &[Stmt]) {
+    let writes = |s: &Stmt, table: &str| {
+        ["INSERT INTO ", "UPDATE ", "DELETE FROM "]
+            .iter()
+            .any(|w| s.sql.contains(&format!("{w}{table}")))
+    };
+    let raises = |s: &Stmt| s.sql.contains("epoch = epoch + 1");
+    let factor = stmts.iter().any(|s| {
+        raises(s)
+            || [
+                "INSERT INTO account_passkeys",
+                "DELETE FROM account_passkeys",
+                "UPDATE account_totp_credentials SET enabled",
+                "DELETE FROM account_totp_credentials",
+            ]
+            .iter()
+            .any(|w| s.sql.contains(w))
+    });
+    let credential = stmts.iter().any(|s| {
+        [
+            "account_totp_credentials",
+            "account_passkeys",
+            "account_recovery_codes",
+        ]
+        .iter()
+        .any(|t| writes(s, t))
+    });
+    if !factor && !credential {
+        return;
+    }
+    let sql: Vec<&str> = stmts.iter().map(|s| s.sql.as_str()).collect();
+    let mark = sql
+        .iter()
+        .position(|s| s.starts_with("UPDATE account_sessions SET epoch = -(?2 + 1)"));
+    if factor {
+        assert!(
+            mark.is_some()
+                && stmts
+                    .iter()
+                    .any(|s| raises(s) && s.sql.contains("RETURNING epoch"))
+                && sql
+                    .last()
+                    .is_some_and(|s| s.starts_with("UPDATE account_sessions SET epoch = ?2 + 1")),
+            "a batch that changes a second factor or raises the epoch marks the keep session \
+             (SET epoch = -(?2 + 1)), raises the user's epoch with RETURNING epoch, and ends by \
+             stamping the keep session at ?2 + 1:\n{sql:#?}"
+        );
+    }
+    for (i, s) in sql.iter().enumerate() {
+        let guard = if mark.is_some_and(|m| i > m) {
+            "-(?2 + 1)"
+        } else {
+            "epoch = ?2"
+        };
+        assert!(
+            s.starts_with("SELECT") || s.contains(guard),
+            "every write of a credential batch is guarded by the expected epoch ?2, and every \
+             write after the keep-session mark by the mark -(?2 + 1); statement {i} is not:\n{sql:#?}"
+        );
+    }
+}
+
 impl Db for SqliteDb {
     async fn run(&self, stmt: &Stmt) -> Result<Done, DbError> {
         let conn = self.conn.borrow();
@@ -99,6 +161,7 @@ impl Db for SqliteDb {
     }
 
     async fn batch(&self, stmts: &[Stmt]) -> Result<Vec<Done>, DbError> {
+        assert_epoch_guarded(stmts);
         let mut conn = self.conn.borrow_mut();
         let tx = conn.transaction().map_err(error)?;
         let mut out = Vec::with_capacity(stmts.len());
