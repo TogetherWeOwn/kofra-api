@@ -11,7 +11,7 @@ pnpm run lint         # prettier, eslint, redocly lint
 pnpm test             # contract, catalogue, registry, mock, deny-list, release-script tests
 pnpm run f7           # deny-list over every tracked file
 pnpm run mock         # mock server on 127.0.0.1:4010
-cargo run -p xtask -- gen    # regenerate the Rust types after a contract change
+cargo run --locked -p xtask -- gen    # regenerate the Rust types after a contract change
 cargo test --workspace
 ```
 

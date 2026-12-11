@@ -482,7 +482,7 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             } else {
                 eprintln!(
-                    "out of date, run `cargo run -p xtask -- gen`: {}",
+                    "out of date with generated/openapi.json: {}. Run `cargo run --locked -p xtask -- gen` and commit the result.",
                     stale.join(", ")
                 );
                 ExitCode::FAILURE
