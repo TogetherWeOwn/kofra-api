@@ -29,6 +29,10 @@ const runsProjectCode = (block) =>
   /setup-ci-deps|setup-vp@|\b(?:vp|pnpm|npm|npx|yarn|bun|cargo|uv|pip|poetry|go|make) (?:install|i|ci|run|build|test|exec|sync|get|generate)\b/.test(
     block,
   );
+const triggers = (text) => text.split(/^on:/m)[1]?.split(/^\S/m)[0] ?? "";
+const runsOn = (block) => /^ {4}runs-on:(.*(?:\n {6,}\S.*)*)/m.exec(header(block))?.[1].trim() ?? "";
+const forkGuard =
+  "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&";
 
 for (const { file, text } of workflows) {
   test(`${file}: third-party actions are pinned to a full commit SHA`, () => {
@@ -62,6 +66,19 @@ for (const { file, text } of workflows) {
       assert.ok(!(canWrite(block) && runsProjectCode(block)), `${name} can write and runs code`);
     }
   });
+
+  if (/\b(?:pull_request|workflow_call)\b/.test(triggers(text))) {
+    test(`${file}: a fork's pull request never reaches the self-hosted boat pool`, () => {
+      for (const [name, block] of Object.entries(jobs(text))) {
+        const value = runsOn(block);
+        if (!/\bboat\b|self-hosted/.test(value)) continue;
+        assert.ok(
+          value.startsWith(`\${{ ${forkGuard}`),
+          `${name} can run a fork's code on boat, which also deploys production: start its runs-on with \${{ ${forkGuard}`,
+        );
+      }
+    });
+  }
 
   if (/^\s*pull_request_target:/m.test(text)) {
     test(`${file}: pull_request_target never checks out the pull request's code`, () => {
