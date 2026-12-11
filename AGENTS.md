@@ -43,6 +43,19 @@ Of note: Most Kofra API changes come from AI agents running in T3 Code on a shar
 1. **Killing by pattern.** Never `pkill -f`, `pgrep | kill`, or `kill` a PID you found by matching a name, path, or worktree string. Your own agent process has this worktree's path in its argv, and this machine runs several other dev servers at once. Kill only a PID you captured at spawn, or the owner of your port from `ss -H -ltnp` after confirming `/proc/<pid>/cwd` is your worktree.
 2. **Publishing private facts.** This repository is public. Use synthetic data in examples and tests. Keep credentials, production configuration values, personal data, private paths, internal identifiers and nonpublic storage details out of files, commits and PRs.
 
+## Rules and what enforces them
+
+Each check fails with the fix. CI runs all of them; run the ones your change touches before you push. A rule with no check is judgment: if it is broken twice, give it one.
+
+| Rule | Check |
+| --- | --- |
+| Generated files are regenerated, never hand-edited | `pnpm run build:check`, `cargo run --locked -p xtask -- check`, `node tools/sdk/generate.mjs` then `git status` |
+| `/v1` only grows | `node .github/scripts/check-contract-additive.cjs "$(git merge-base origin/main HEAD)"` |
+| A shipped migration never changes | `node .github/scripts/check-migration-safety.cjs "$(git merge-base origin/main HEAD)"` |
+| No private facts in the repository | `pnpm run f7` |
+| No `unsafe`, `unwrap()` or `dbg!` in Rust | `cargo clippy -p <crate> --all-targets -- -D warnings` |
+| `WIRE.md`'s error table matches `Code` | `cargo test -p kofra-account` |
+| Killing by pattern, ports, production, pull requests | None: judgment |
 
 ## Hit every surface
 
