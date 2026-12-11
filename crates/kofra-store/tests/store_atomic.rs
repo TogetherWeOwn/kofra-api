@@ -1,8 +1,3 @@
-//! The epoch-guarded batches of the SQL account store: a refused write
-//! leaves every table exactly as it was, and an accepted one changes exactly
-//! what the port contract says (`kofra_account::ports`, "D1 batches that
-//! keep a session").
-
 #[path = "common/sqlite.rs"]
 mod sqlite;
 
@@ -42,7 +37,6 @@ struct S {
     store: SqlStore<Rc<SqliteDb>>,
 }
 
-/// Every row of every account table, for before/after comparisons.
 fn snapshot(db: &SqliteDb) -> Vec<String> {
     TABLES
         .iter()
@@ -106,8 +100,6 @@ fn passkey(id: &str, user: &str, credential: u8) -> PasskeyRecord {
     }
 }
 
-/// Two users at epoch 3: `usr_a` with sessions `ses_a` (level 1) and
-/// `ses_a2`, `usr_b` with `ses_b`.
 fn setup() -> S {
     let db = Rc::new(SqliteDb::new());
     let store = SqlStore::new(Rc::clone(&db));
@@ -156,7 +148,6 @@ impl S {
             .unwrap()
         );
     }
-    /// Runs `f` and checks that no table changed.
     fn unchanged<T>(&self, f: impl FnOnce() -> T) -> T {
         let before = snapshot(&self.db);
         let out = f();
@@ -219,7 +210,6 @@ fn enabling_totp_moves_the_epoch_the_keep_session_and_nothing_else() {
     );
     assert_eq!(s.epoch("usr_a"), 4);
     assert_eq!(s.session("ses_a"), (4, 2));
-    // The other session is left at the old epoch: it is no longer valid.
     assert_eq!(s.session("ses_a2"), (3, 1));
     assert_eq!(s.session("ses_b"), (3, 1));
     let t = block_on(s.store.totp("usr_a")).unwrap().unwrap();
@@ -232,9 +222,9 @@ fn a_refused_totp_enable_writes_nothing() {
     let s = setup();
     s.pending_totp("usr_a", b"sealed-1");
     for (sealed, epoch, keep) in [
-        (&b"other"[..], 3, "ses_a"),    // replaced secret
-        (&b"sealed-1"[..], 2, "ses_a"), // stale epoch
-        (&b"sealed-1"[..], 3, "ses_b"), // another user's session
+        (&b"other"[..], 3, "ses_a"),
+        (&b"sealed-1"[..], 2, "ses_a"),
+        (&b"sealed-1"[..], 3, "ses_b"),
         (&b"sealed-1"[..], 3, "ses_none"),
     ] {
         assert_eq!(
@@ -244,7 +234,6 @@ fn a_refused_totp_enable_writes_nothing() {
             None
         );
     }
-    // A keep session already moved on (another write re-stamped it).
     s.db.exec(
         "UPDATE account_sessions SET epoch = 4 WHERE id = 'ses_a'",
         &[],
@@ -272,7 +261,6 @@ fn disabling_totp_voids_codes_only_without_a_passkey() {
         )
         .unwrap()
     );
-    // Refused: stale epoch, or the keep session is not at the epoch.
     for (epoch, keep) in [(3, "ses_a"), (4, "ses_a2"), (4, "ses_b")] {
         assert_eq!(
             s.unchanged(|| block_on(s.store.disable_totp("usr_a", epoch, keep, T0)).unwrap()),
@@ -286,13 +274,11 @@ fn disabling_totp_voids_codes_only_without_a_passkey() {
     assert_eq!(s.session("ses_a"), (5, 1));
     assert_eq!(block_on(s.store.recovery_codes_left("usr_a")).unwrap(), 0);
     assert!(block_on(s.store.totp("usr_a")).unwrap().is_none());
-    // Nothing left to remove: refused.
     assert_eq!(
         s.unchanged(|| block_on(s.store.disable_totp("usr_a", 5, "ses_a", T0)).unwrap()),
         None
     );
 
-    // With a passkey, the codes and the level stay.
     let s = setup();
     assert_eq!(
         block_on(
@@ -328,7 +314,6 @@ fn passkey_inserts_refuse_stale_and_duplicate_without_writing() {
         InsertPasskey::Created { epoch: 4 }
     );
     assert_eq!(s.session("ses_a"), (4, 2));
-    // The same credential ID for another user, with a valid keep session.
     assert_eq!(
         s.unchanged(|| block_on(s.store.insert_passkey(
             &passkey("pk_2", "usr_b", 1),
@@ -435,7 +420,6 @@ fn epoch_bumps_and_code_sets_refuse_stale_epochs() {
         )
         .unwrap()
     );
-    // A first set is refused while unused codes exist, and at a stale epoch.
     assert!(
         !s.unchanged(|| block_on(s.store.init_recovery_codes("usr_a", &[[5; 32]], 4, T0)).unwrap())
     );
@@ -444,11 +428,9 @@ fn epoch_bumps_and_code_sets_refuse_stale_epochs() {
     assert!(
         !s.unchanged(|| block_on(s.store.init_recovery_codes("usr_a", &[[5; 32]], 3, T0)).unwrap())
     );
-    // All ten rows of a first set land (the guard is evaluated once).
     let set: Vec<[u8; 32]> = (10..20).map(|i| [i; 32]).collect();
     assert!(block_on(s.store.init_recovery_codes("usr_a", &set, 4, T0)).unwrap());
     assert_eq!(block_on(s.store.recovery_codes_left("usr_a")).unwrap(), 10);
-    // Used codes of the old set are gone with it.
     assert_eq!(
         s.db.rows(
             "SELECT 1 FROM account_recovery_codes WHERE user_id = 'usr_a'",
@@ -492,7 +474,6 @@ fn sign_up_with_an_invite_is_all_or_nothing() {
             InsertUser::InviteUnusable
         );
     }
-    // A taken address leaves the invite unspent.
     assert_eq!(
         s.unchanged(|| block_on(s.store.insert_user(
             &user("usr_x", "a@example.com"),
@@ -561,11 +542,9 @@ fn workspace_creation_respects_the_owner_cap_in_one_statement() {
             || block_on(s.store.insert_workspace(&ws("ws_3"), &owner("ws_3"), 2)).unwrap()
         )
     );
-    // A closed workspace frees its slot.
     block_on(s.store.close_workspace("ws_1")).unwrap();
     assert!(block_on(s.store.insert_workspace(&ws("ws_3"), &owner("ws_3"), 2)).unwrap());
     assert_eq!(block_on(s.store.owned_workspaces("usr_a")).unwrap(), 2);
-    // Provisioning claims: one per window, only while setting up.
     assert!(block_on(s.store.claim_provisioning("ws_2", T0)).unwrap());
     assert!(
         !block_on(
@@ -593,8 +572,6 @@ fn workspace_creation_respects_the_owner_cap_in_one_statement() {
 
 #[test]
 fn a_keep_session_ahead_of_its_user_never_lets_a_batch_through() {
-    // Not reachable through the service (a session is stamped only with its
-    // user's epoch, in the same batch), but the batches must not rely on it.
     let s = setup();
     assert_eq!(
         block_on(
@@ -635,7 +612,6 @@ fn a_keep_session_ahead_of_its_user_never_lets_a_batch_through() {
         s.unchanged(|| block_on(s.store.disable_totp("usr_a", 4, "ses_a2", T0)).unwrap()),
         None
     );
-    // No mark is ever left behind by an accepted batch.
     assert_eq!(
         block_on(s.store.bump_epoch("usr_a", 4, Some("ses_a"), T0)).unwrap(),
         Some(5)
@@ -714,7 +690,6 @@ fn workspaces_still_setting_up_come_newest_first_once_due() {
     }
     assert!(block_on(s.store.claim_provisioning("ws_b", T0 + 10)).unwrap());
     block_on(s.store.set_tenant("ws_c", "t_c")).unwrap();
-    // ws_b was just tried: it waits PROVISION_RETRY_MS; ws_a never was.
     assert_eq!(due(&s, T0 + 10, 10), vec![("ws_a".to_owned(), None)]);
     let later = T0 + 10 + PROVISION_RETRY_MS;
     assert_eq!(
@@ -761,11 +736,9 @@ fn throttle_keys_are_stored_under_a_keyed_hash_only() {
     let stored = db.rows("SELECT key_hash FROM account_throttle", &[]);
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].hash("key_hash").unwrap(), a.key_hash(key));
-    // A plain SHA-256 of the key, the guessable form, is not what is stored.
     use sha2::{Digest, Sha256};
     let plain: [u8; 32] = Sha256::digest(key.as_bytes()).into();
     assert_ne!(stored[0].hash("key_hash").unwrap(), plain);
-    // The next window starts over.
     assert_eq!(block_on(a.hit(key, 1, 60_000, T0 + 60_000)).unwrap(), None);
 }
 
@@ -778,8 +751,6 @@ fn a_late_hit_from_an_older_window_counts_in_the_newer_one() {
     let m = MemoryThrottle::default();
     let w = 60_000;
     let next = (T0 / w + 1) * w;
-    // Sent before the boundary, written after: it neither resets nor moves
-    // the stored window back, in the store and in the reference alike.
     for (now, want) in [(next + 10, None), (next - 5, None), (next + 20, Some(60))] {
         assert_eq!(block_on(t.hit("k", 2, w, now)).unwrap(), want);
         assert_eq!(block_on(m.hit("k", 2, w, now)).unwrap(), want);
@@ -810,14 +781,11 @@ fn a_refused_workspace_insert_never_adds_to_an_existing_workspace() {
         created_at: T0,
     };
     assert!(block_on(s.store.insert_workspace(&ws, &owner("usr_a"), 1)).unwrap());
-    // The first insert stored the provisioning time it was given.
     let p = s.db.rows(
         "SELECT tried_at FROM account_provisioning WHERE workspace_id = 'ws_1'",
         &[],
     );
     assert_eq!(p[0].u64("tried_at").unwrap(), T0);
-    // usr_b retries the same ID with a cap of 0, with and without a
-    // provisioning time: nothing is added to the existing workspace.
     for tried in [None, Some(T0 + 5)] {
         let mut again = ws.clone();
         again.provision_tried_at = tried;
@@ -827,8 +795,6 @@ fn a_refused_workspace_insert_never_adds_to_an_existing_workspace() {
             )
         );
     }
-    // Under the cap, the same ID is a conflict: an error, and the whole batch
-    // rolls back (no provisioning row, no member).
     s.db.exec("DELETE FROM account_provisioning", &[]);
     let mut again = ws.clone();
     again.provision_tried_at = Some(T0 + 6);
@@ -841,14 +807,11 @@ fn a_refused_workspace_insert_never_adds_to_an_existing_workspace() {
 fn stuck_workspaces_back_off_and_never_hold_back_a_new_one() {
     const DAY: u64 = 24 * 60 * 60 * 1000;
     let s = setup();
-    // Twelve workspaces a day old that failed their last attempt just now:
-    // each waits the longest backoff before its next try.
     for i in 0..12 {
         let id = format!("ws_old{i:02}");
         add_setting_up(&s, &id, T0);
         assert!(block_on(s.store.claim_provisioning(&id, T0 + DAY)).unwrap());
     }
-    // A new workspace whose first attempt failed a moment later.
     let new_at = T0 + DAY + 5_000;
     add_setting_up(&s, "ws_new", new_at);
     assert!(block_on(s.store.claim_provisioning("ws_new", new_at)).unwrap());
@@ -863,19 +826,15 @@ fn stuck_workspaces_back_off_and_never_hold_back_a_new_one() {
             .iter()
             .all(|(id, _)| id == "ws_new")
     );
-    // Once all are due, the newest still comes first within the limit.
     let all = due(&s, T0 + DAY + PROVISION_RETRY_MAX_MS, 10);
     assert_eq!(all.len(), 10);
     assert_eq!(all[0].0, "ws_new");
-    // Both the cron and session paths must claim again against the current
-    // clock even if they had already read this workspace as due.
     let deadline = T0 + DAY + PROVISION_RETRY_MAX_MS;
     assert!(
         s.unchanged(|| !block_on(s.store.claim_provisioning("ws_old00", deadline - 1)).unwrap())
     );
     assert!(block_on(s.store.claim_provisioning("ws_old00", deadline)).unwrap());
     assert!(s.unchanged(|| !block_on(s.store.claim_provisioning("ws_old00", deadline)).unwrap()));
-    // Backoff is half the age at the attempt, within its bounds.
     assert_eq!(provision_backoff_ms(0), PROVISION_RETRY_MS);
     assert_eq!(
         provision_backoff_ms(10 * PROVISION_RETRY_MS),
@@ -886,20 +845,16 @@ fn stuck_workspaces_back_off_and_never_hold_back_a_new_one() {
 #[test]
 fn a_saturated_retry_queue_still_serves_the_longest_overdue() {
     let s = setup();
-    // One old workspace whose wait is long over.
     add_setting_up(&s, "ws_old", T0);
     assert!(block_on(s.store.claim_provisioning("ws_old", T0)).unwrap());
-    // Twelve newer ones, never tried, all due: more than one batch.
     let later = T0 + 10 * PROVISION_RETRY_MS;
     for i in 0..12 {
         add_setting_up(&s, &format!("ws_new{i:02}"), later + i);
     }
     let batch = due(&s, later + 100, 10);
     assert_eq!(batch.len(), 10);
-    // Half the batch goes to the newest; the longest overdue gets a slot.
     assert_eq!(batch[0].0, "ws_new11");
     assert!(batch.iter().any(|(id, _)| id == "ws_old"), "{batch:?}");
-    // A batch smaller than what is due is still shared.
     let two = due(&s, later + 100, 2);
     assert_eq!(two.len(), 2);
     assert_eq!(two[0].0, "ws_new11");

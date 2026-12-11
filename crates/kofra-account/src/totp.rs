@@ -1,23 +1,18 @@
 //! Authenticator-app codes: TOTP (RFC 6238) over HOTP (RFC 4226).
 //!
 //! SHA-1, 6 digits, 30-second steps: the defaults every authenticator app
-//! supports. A code is accepted for the current step and one step either
-//! side (clock drift), and only for a step later than the last one accepted
-//! (the replay guard is stored with the credential).
+//! supports.
 
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 
 use crate::codec;
 
-/// Step length in seconds.
 pub const STEP_SECS: u64 = 30;
-/// Digits of a code.
 pub const DIGITS: u32 = 6;
 /// Secret length in bytes (160 bits, as RFC 4226 recommends).
 pub const SECRET_LEN: usize = 20;
 
-/// The HOTP value for `counter`, as a number below 10^digits.
 pub fn hotp(secret: &[u8], counter: u64, digits: u32) -> u32 {
     let Ok(mut mac) = Hmac::<Sha1>::new_from_slice(secret) else {
         return u32::MAX;
@@ -32,12 +27,10 @@ pub fn hotp(secret: &[u8], counter: u64, digits: u32) -> u32 {
     bin % 10u32.pow(digits)
 }
 
-/// The step that contains `now_ms`.
 pub fn step(now_ms: u64) -> u64 {
     now_ms / 1000 / STEP_SECS
 }
 
-/// Parses what a person typed: 6 digits, spaces allowed.
 pub fn parse_code(input: &str) -> Option<u32> {
     let digits: String = input.chars().filter(|c| !c.is_whitespace()).collect();
     if digits.len() != DIGITS as usize || !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -46,14 +39,9 @@ pub fn parse_code(input: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-/// The step at which `code` is valid, within one step of `now_ms` and after
-/// `last_step`; `None` if there is none. The caller stores the returned step
-/// as the new `last_step` (atomically) before accepting the code.
 pub fn verify(secret: &[u8], code: u32, now_ms: u64, last_step: u64) -> Option<u64> {
     let now = step(now_ms);
     let mut found = None;
-    // Every candidate is computed, so the time taken does not say which
-    // step matched.
     for s in [now.saturating_sub(1), now, now + 1] {
         let ok = hotp(secret, s, DIGITS) == code;
         if ok && s > last_step && found.is_none() {
@@ -63,7 +51,6 @@ pub fn verify(secret: &[u8], code: u32, now_ms: u64, last_step: u64) -> Option<u
     found
 }
 
-/// The `otpauth://` URI an authenticator app reads from the QR code.
 pub fn uri(issuer: &str, account: &str, secret: &[u8]) -> String {
     let label = codec::percent_encode(&format!("{issuer}:{account}"));
     format!(
@@ -92,7 +79,6 @@ mod tests {
 
     #[test]
     fn totp_matches_rfc_6238_sha1_vectors() {
-        // RFC 6238 appendix B, SHA-1, 8 digits.
         for (secs, want) in [
             (59u64, 94_287_082u32),
             (1_111_111_109, 7_081_804),

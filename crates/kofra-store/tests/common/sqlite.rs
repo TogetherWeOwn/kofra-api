@@ -1,6 +1,3 @@
-//! `Db` on an in-process SQLite with the repository's migrations applied,
-//! foreign keys on, as D1 runs them. A batch is one transaction.
-
 use std::cell::RefCell;
 
 use kofra_store::{Db, DbError, Done, Row, Stmt, Value};
@@ -30,7 +27,6 @@ impl SqliteDb {
         }
     }
 
-    /// Runs raw SQL (test set-up and races).
     pub fn exec(&self, sql: &str, params: &[Value]) -> u64 {
         let conn = self.conn.borrow();
         one(&conn, &Stmt::new(sql, params.to_vec()))
@@ -38,7 +34,6 @@ impl SqliteDb {
             .changes
     }
 
-    /// Rows of a raw query.
     pub fn rows(&self, sql: &str, params: &[Value]) -> Vec<Row> {
         let conn = self.conn.borrow();
         one(&conn, &Stmt::new(sql, params.to_vec())).unwrap().rows
@@ -62,7 +57,6 @@ fn error(e: rusqlite::Error) -> DbError {
             DbError::Constraint(msg.clone().unwrap_or_default())
         }
         _ => {
-            // Shown in test output only; no test data is secret.
             eprintln!("sqlite: {e}");
             DbError::Other
         }

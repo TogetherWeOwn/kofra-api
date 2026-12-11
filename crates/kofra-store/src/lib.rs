@@ -1,26 +1,9 @@
-//! The API's and the account service's ports on a SQLite database: D1 in
-//! the Workers shell, an in-process SQLite in the tests.
+//! A D1 `batch` is one transaction: a statement that fails rolls the whole
+//! batch back, and a statement that matches no rows does not stop it.
 //!
-//! Every adapter talks to the database through one small trait, [`Db`]: run
-//! one statement, or run a batch of statements as one transaction (a D1
-//! `batch` is one transaction: a statement that fails rolls the whole batch
-//! back, and a statement that matches no rows does not stop it). The SQL
-//! lives here, next to the port contracts it implements, so the same
-//! statements run in the tests and in production.
-//!
-//! - [`account::SqlStore`] and [`account::SqlThrottle`] implement the account
-//!   service's `Store` and `Throttle` (`kofra-account`).
-//! - [`api::SqlDirectory`], [`api::SqlIdempotency`], [`api::SqlAudit`] and
-//!   [`api::SqlRate`] implement the API's `Directory`, `IdempotencyStore`,
-//!   `AuditStore` and `RateLimiter` (`kofra-api-core`).
-//! - [`purge`] holds the periodic clean-up of expired rows.
-//! - [`fixture`] erases one release smoke fixture (operator only).
-//!
-//! The schema is the repository's `migrations/`.
-//!
-//! Values: integers are bound and read as `i64`. D1 carries numbers as
-//! JavaScript numbers, so only integers within ±(2^53 − 1) round-trip; every
-//! stored integer (millisecond times, epochs, counters) is far inside that.
+//! D1 carries numbers as JavaScript numbers, so only integers within
+//! ±(2^53 − 1) round-trip; every stored integer (millisecond times, epochs,
+//! counters) is far inside that.
 
 #![allow(async_fn_in_trait)]
 
@@ -33,18 +16,12 @@ mod row;
 
 pub use row::Row;
 
-/// A bound value or a column value.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
-    /// `NULL`
     Null,
-    /// `INTEGER`
     Int(i64),
-    /// `REAL` (never written by these adapters; read only if present)
     Real(f64),
-    /// `TEXT`
     Text(String),
-    /// `BLOB`
     Blob(Vec<u8>),
 }
 
@@ -115,8 +92,6 @@ impl From<u8> for Value {
 }
 
 impl From<u64> for Value {
-    /// Times and counters. A value above `i64::MAX` saturates; none of the
-    /// stored values come near it.
     fn from(v: u64) -> Self {
         Self::Int(i64::try_from(v).unwrap_or(i64::MAX))
     }
@@ -128,12 +103,9 @@ impl<T: Into<Value>> From<Option<T>> for Value {
     }
 }
 
-/// One statement with its parameters (`?1`, `?2`, ... in the SQL).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stmt {
-    /// The SQL.
     pub sql: String,
-    /// Parameters, bound in order to `?1`, `?2`, ...
     pub params: Vec<Value>,
 }
 
@@ -149,8 +121,6 @@ impl Stmt {
     }
 }
 
-/// The highest `?N` in `sql` (0 when there is none). The SQL here never
-/// holds a `?` inside a string literal.
 pub fn highest_param(sql: &str) -> usize {
     let b = sql.as_bytes();
     let mut max = 0;
@@ -173,7 +143,6 @@ pub fn highest_param(sql: &str) -> usize {
     max
 }
 
-/// Shorthand for a parameter list.
 #[macro_export]
 macro_rules! params {
     ($($v:expr),* $(,)?) => {
@@ -181,34 +150,21 @@ macro_rules! params {
     };
 }
 
-/// What one statement answered.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Done {
-    /// Rows of a `SELECT` or of a `RETURNING` clause.
     pub rows: Vec<Row>,
-    /// Rows the statement changed (`meta.changes` in D1).
     pub changes: u64,
 }
 
-/// A database failure. Carries a class only: never SQL text, parameters or
-/// stored values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DbError {
-    /// The database is overloaded or unreachable for now.
     Unavailable,
-    /// A constraint failed; the text is SQLite's own description of which
-    /// one (for example `UNIQUE constraint failed: account_passkeys.credential_id`).
     Constraint(String),
-    /// Anything else (malformed answer, SQL error).
     Other,
 }
 
-/// The database: D1, or SQLite in the tests.
 pub trait Db {
-    /// Runs one statement.
     async fn run(&self, stmt: &Stmt) -> Result<Done, DbError>;
-    /// Runs the statements in order as one transaction: either every
-    /// statement applies or none does. One answer per statement.
     async fn batch(&self, stmts: &[Stmt]) -> Result<Vec<Done>, DbError>;
 }
 
@@ -221,10 +177,8 @@ impl<D: Db> Db for std::rc::Rc<D> {
     }
 }
 
-/// Retry hint for a temporarily unavailable database, in seconds.
 pub const RETRY_AFTER_SECS: u32 = 1;
 
-/// `?n, ?n+1, ...` placeholders for `count` values starting at `first`.
 pub(crate) fn placeholders(first: usize, count: usize) -> String {
     (first..first + count)
         .map(|i| format!("?{i}"))

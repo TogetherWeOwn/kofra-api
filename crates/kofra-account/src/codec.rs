@@ -1,19 +1,12 @@
-//! Small encodings: IDs, base32, base64url and RFC 3339 times.
-
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
-/// Crockford's base32 alphabet, lowercase (the API's ID alphabet).
 pub const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
 /// RFC 4648 base32 alphabet (authenticator apps expect it).
 const RFC4648: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
-/// Characters of an ID body.
 pub const ID_LEN: usize = 26;
 
-/// A time-ordered ID in the API's shape: `<prefix>_` and 26 characters of
-/// lowercase Crockford base32 (48 bits of milliseconds, then 80 random bits).
-/// The same layout as the API's own IDs, so both sort and validate alike.
 pub fn time_id(prefix: &str, now_ms: u64, random: [u8; 10]) -> String {
     let mut value: u128 = u128::from(now_ms & 0xFFFF_FFFF_FFFF) << 80;
     for (i, b) in random.iter().enumerate() {
@@ -26,9 +19,6 @@ pub fn time_id(prefix: &str, now_ms: u64, random: [u8; 10]) -> String {
     format!("{prefix}_{body}")
 }
 
-/// An ID whose 26 characters are all random (130 bits). Used where the ID
-/// itself must be unguessable and carry no time, such as a workspace ID,
-/// which becomes the storage tenant's `external_ref`.
 pub fn random_id(prefix: &str, random: [u8; ID_LEN]) -> String {
     let body: String = random
         .iter()
@@ -37,14 +27,12 @@ pub fn random_id(prefix: &str, random: [u8; ID_LEN]) -> String {
     format!("{prefix}_{body}")
 }
 
-/// Whether `s` is `prefix_` and a 26-character body.
 pub fn is_id(s: &str, prefix: &str) -> bool {
     s.strip_prefix(prefix)
         .and_then(|r| r.strip_prefix('_'))
         .is_some_and(|b| b.len() == ID_LEN && b.bytes().all(|c| CROCKFORD.contains(&c)))
 }
 
-/// RFC 4648 base32 without padding.
 pub fn base32(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(5) * 8);
     let mut buffer: u32 = 0;
@@ -63,17 +51,14 @@ pub fn base32(data: &[u8]) -> String {
     out
 }
 
-/// base64url without padding.
 pub fn b64url(data: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(data)
 }
 
-/// Decodes base64url without padding.
 pub fn b64url_decode(s: &str) -> Option<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(s).ok()
 }
 
-/// Lowercase hex.
 pub fn hex(data: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(data.len() * 2);
@@ -84,14 +69,11 @@ pub fn hex(data: &[u8]) -> String {
     s
 }
 
-/// Unix milliseconds as RFC 3339 UTC with whole seconds, e.g.
-/// `2026-11-21T10:00:00Z`.
 pub fn rfc3339(ms: u64) -> String {
     let secs = ms / 1000;
     let days = secs / 86_400;
     let rem = secs % 86_400;
     let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    // Civil from days (Howard Hinnant's algorithm), for days since 1970-01-01.
     let z = days + 719_468;
     let era = z / 146_097;
     let doe = z - era * 146_097;
@@ -104,7 +86,6 @@ pub fn rfc3339(ms: u64) -> String {
     format!("{year:04}-{month:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
-/// Percent-encodes everything but RFC 3986 unreserved characters.
 pub fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {

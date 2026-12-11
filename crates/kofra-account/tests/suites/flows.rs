@@ -1,7 +1,3 @@
-// The body of the `flows` suite. It runs on the ports named `TestPorts` by the file that
-// includes it: `tests/flows.rs` (in-memory ports) and the SQL store's copy in
-// `crates/kofra-store/tests/` (SQLite, the statements D1 runs).
-
 use kofra_account::{
     Accounts, Config, SignupMode, crypto,
     handler::{Request, handle},
@@ -20,7 +16,6 @@ const DAY_MS: u64 = 24 * 60 * MINUTE;
 
 struct Harness {
     acc: Accounts<TestPorts>,
-    /// Open sign-up: requests without an invite get a passing challenge.
     open: bool,
 }
 
@@ -45,9 +40,6 @@ impl Answer {
     }
 }
 
-/// In open mode, a sign-up without an invite gets a fresh passing challenge
-/// token unless the test sets `turnstile` itself (`null` sends none). Other
-/// modes send the body as written.
 fn with_challenge(open: bool, path: &str, mut body: Value) -> Value {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -172,8 +164,6 @@ impl Harness {
         self.send(method, path, session, body, true)
     }
 
-    /// Adds an invite for `email` and returns its token: a smoke invite
-    /// for a fixture's address, as the operator mints it.
     fn invite(&self, email: &str) -> String {
         let prefix = if kofra_account::email::is_fixture(email) {
             kofra_account::email::SMOKE_INVITE_PREFIX
@@ -183,7 +173,6 @@ impl Harness {
         self.invite_with_id(email, &format!("{prefix}{email}"))
     }
 
-    /// Adds an invite with a given ID for `email` and returns its token.
     fn invite_with_id(&self, email: &str, id: &str) -> String {
         let seed = id
             .bytes()
@@ -200,15 +189,12 @@ impl Harness {
         token
     }
 
-    /// The token in the last link mailed to `to`.
     fn mailed_token(&self, to: &str) -> String {
         let m = self.ports().mailer.last_to(to).expect("a message");
         let i = m.text.find("token=").expect("a link") + 6;
         m.text[i..].split_whitespace().next().unwrap().to_owned()
     }
 
-    /// Signs up through an invite, which confirms the address, and returns
-    /// the signed-in session token.
     fn signed_up(&self, local: &str) -> String {
         let email = addr(local);
         let inv = self.invite(&email);
@@ -222,8 +208,6 @@ impl Harness {
         self.login(&email)
     }
 
-    /// Signs up without an invite (open sign-up), confirms the address with
-    /// the mailed link, and returns the signed-in session token.
     fn signed_up_by_link(&self, local: &str) -> String {
         let email = addr(local);
         let a = self.call(
@@ -245,7 +229,6 @@ impl Harness {
         self.login(&email)
     }
 
-    /// Signs in with the password and a recovery code; returns the token.
     fn login_second(&self, code: &str) -> String {
         let p = self.call(
             "POST",
@@ -263,7 +246,6 @@ impl Harness {
         r.token()
     }
 
-    /// Signs in with the password; returns the session token.
     fn login(&self, email: &str) -> String {
         let l = self.call(
             "POST",
@@ -282,7 +264,6 @@ impl Harness {
         format!("{:06}", totp::hotp(&secret, s, 6))
     }
 
-    /// Turns the authenticator app on; returns the secret and the codes.
     fn enable_totp(&self, session: &str) -> (String, Vec<String>) {
         let b = self.call("POST", "totp/begin", Some(session), None);
         assert_eq!(b.status, 200, "{}", b.body);
@@ -372,8 +353,6 @@ fn invite_sign_up_needs_a_matching_unused_invite() {
         None,
         Some(json!({"invite": inv, "email": email, "name": "Ada", "password": PW})),
     );
-    // The answer is the same for every sign-up, but the invite for exactly
-    // this address confirms it: no confirmation mail, straight to sign-in.
     assert_eq!(ok.status, 202);
     assert_eq!(ok.body, json!({"state": "verify_email"}));
     assert!(h.ports().mailer.last_to(&email).is_none());
@@ -394,7 +373,6 @@ fn invite_sign_up_needs_a_matching_unused_invite() {
 fn an_invite_from_before_confirming_invites_still_needs_the_mailed_link() {
     let h = Harness::new(SignupMode::Invite);
     let email = addr("ada");
-    // Minted before invites carried their kind, or by direct SQL.
     let legacy = h.invite_with_id(&email, "inv_0123456789abcdef0123456789abcdef");
     let ok = h.call(
         "POST",
@@ -429,19 +407,15 @@ fn open_sign_up_without_an_invite_needs_a_fresh_passed_challenge() {
     assert!(h.ports().mailer.last_to(&addr("a")).is_none(), "no account, no mail");
     let ok = h.call("POST", "signup", None, body("a", json!("pass-open-1")));
     assert_eq!(ok.status, 202);
-    // The check is asked with the client's address.
     let seen = h.ports().captcha.seen.borrow().last().cloned().unwrap();
     assert_eq!(seen, ("pass-open-1".to_owned(), Some("203.0.113.9".to_owned())));
     let reused = h.call("POST", "signup", None, body("b", json!("pass-open-1")));
     assert_eq!(reused.code(), "captcha_failed", "a token passes once");
-    // Even when the verifier passes a used token again, it admits one sign-up.
     h.ports().captcha.replay.set(true);
     let first = h.call("POST", "signup", None, body("c", json!("pass-open-2")));
     assert_eq!(first.status, 202);
     let again = h.call("POST", "signup", None, body("d", json!("pass-open-2")));
     assert_eq!(again.code(), "captcha_failed", "a replayed token is claimed once");
-    // Also across a window boundary: one second before an hour starts and
-    // two seconds after.
     let now = h.ports().env.now.get();
     h.advance(60 * MINUTE - now % (60 * MINUTE) - 1_000);
     let before = h.call("POST", "signup", None, body("e", json!("pass-edge")));
@@ -449,7 +423,6 @@ fn open_sign_up_without_an_invite_needs_a_fresh_passed_challenge() {
     h.advance(3_000);
     let after = h.call("POST", "signup", None, body("f", json!("pass-edge")));
     assert_eq!(after.code(), "captcha_failed", "the claim holds across the boundary");
-    // And across a half-hour boundary, where only the unshifted window holds it.
     let now = h.ports().env.now.get();
     let into = now % (60 * MINUTE);
     h.advance((90 * MINUTE - 1_000 - into) % (60 * MINUTE));
@@ -467,7 +440,6 @@ fn open_sign_up_without_an_invite_needs_a_fresh_passed_challenge() {
 #[test]
 fn open_sign_up_checks_a_sent_invite_and_fixtures_still_need_one() {
     let h = Harness::new(SignupMode::Open);
-    // A made-up invite never skips the challenge.
     let bogus = h.call(
         "POST",
         "signup",
@@ -475,7 +447,6 @@ fn open_sign_up_checks_a_sent_invite_and_fixtures_still_need_one() {
         Some(json!({"invite": "x".repeat(43), "email": addr("eve"), "name": "Eve", "password": PW})),
     );
     assert_eq!(bogus.code(), "invite_invalid");
-    // A real invite stands in for the challenge.
     let email = addr("ada");
     let inv = h.invite(&email);
     let before = h.ports().captcha.seen.borrow().len();
@@ -579,7 +550,6 @@ fn password_policy_and_breach_list_apply() {
         Some(json!({"email": addr("a2"), "name": "A", "password": "password123456"})),
     );
     assert_eq!(breached.code(), "breached_password");
-    // An outage of the breach list does not block sign-up.
     h.ports().breach.fail.set(true);
     let ok = h.call(
         "POST",
@@ -633,7 +603,6 @@ fn verification_confirms_once_and_resolve_asks_for_a_workspace() {
 #[test]
 fn open_sign_up_holds_unconfirmed_accounts_at_sign_in() {
     let h = Harness::new(SignupMode::Open);
-    // A known address (confirmed, its own password) and a new one.
     let known = addr("known");
     h.call(
         "POST",
@@ -653,7 +622,6 @@ fn open_sign_up_holds_unconfirmed_accounts_at_sign_in() {
             Some(json!({"email": email, "name": "Eve", "password": other})),
         );
         assert_eq!(s.status, 202);
-        // Signing in with the sign-up's password answers the same for both.
         let l = h.call(
             "POST",
             "login/password",
@@ -674,8 +642,6 @@ fn unverified_users_are_held_at_verification() {
         None,
         Some(json!({"email": email, "name": "Ada", "password": PW})),
     );
-    // An unconfirmed account cannot sign in, in any mode, with the answer
-    // of a wrong password.
     let l = h.call(
         "POST",
         "login/password",
@@ -719,7 +685,6 @@ fn sign_in_errors_are_identical_for_unknown_and_wrong() {
 fn sign_in_is_throttled_per_address_with_a_wait() {
     let h = Harness::new(SignupMode::Invite);
     h.signed_up("ada");
-    // signed_up() signed in once: 9 more attempts reach the limit of 10.
     for _ in 0..9 {
         let a = h.call(
             "POST",
@@ -847,10 +812,6 @@ fn scheduled_provisioning_counts_workspace_outcomes() {
     assert_eq!(retry(), ProvisioningRetries::default());
 }
 
-/// 10 workspaces that fail every attempt, then 1 new workspace whose first
-/// attempt fails: the new one is retried on the next cron tick after the
-/// first-retry wait, and the stuck ones neither hold it back nor are retried
-/// again until their own backoff has run.
 #[test]
 fn a_new_failed_workspace_is_retried_next_tick_behind_ten_stuck_ones() {
     const FIRST_RETRY_MS: u64 = 10_000;
@@ -862,7 +823,6 @@ fn a_new_failed_workspace_is_retried_next_tick_behind_ten_stuck_ones() {
         let w = h.call("POST", "workspaces", Some(&s), Some(json!({"name": "W"})));
         assert_eq!(w.body["state"], "setting_up");
     }
-    // A day of cron ticks (every minute) that all fail.
     let retry = || pollster::block_on(h.acc.retry_provisioning(10)).unwrap();
     for _ in 0..(24 * 60) {
         h.advance(MINUTE);
@@ -912,9 +872,6 @@ fn a_new_failed_workspace_is_retried_next_tick_behind_ten_stuck_ones() {
     assert_eq!(state, Some(WorkspaceState::Active));
 }
 
-/// 10 failing workspaces are all due at the same tick as 1 new failed one:
-/// 11 are due for 10 slots. The batch is 10 and the new one is in it, so a
-/// backlog of stuck workspaces cannot starve it.
 #[test]
 fn a_new_failed_workspace_gets_a_slot_when_more_than_a_batch_is_due() {
     let h = Harness::new(SignupMode::Open);
@@ -925,7 +882,6 @@ fn a_new_failed_workspace_gets_a_slot_when_more_than_a_batch_is_due() {
         let w = h.call("POST", "workspaces", Some(&s), Some(json!({"name": "W"})));
         assert_eq!(w.body["state"], "setting_up");
     }
-    // A day later all of them are due again.
     h.advance(DAY_MS);
     let s = h.signed_up("fresh");
     let w = h.call("POST", "workspaces", Some(&s), Some(json!({"name": "W"})));
@@ -936,7 +892,6 @@ fn a_new_failed_workspace_gets_a_slot_when_more_than_a_batch_is_due() {
         .max_by_key(|w| w.created_at)
         .map(|w| w.id.clone())
         .expect("new workspace");
-    // Storage recovers; the next tick falls 10 s after the new one's failure.
     tenancy.fail_next.set(0);
     h.advance(10_000);
     assert_eq!(
@@ -1046,7 +1001,6 @@ fn totp_setup_second_step_and_replay_guard() {
     assert_eq!(codes.len(), 10);
     let again = h.call("POST", "totp/begin", Some(&s), None);
     assert_eq!(again.code(), "already_enabled");
-    // The stored secret is sealed, not plain.
     let me = h.call("POST", "session/resolve", Some(&s), None);
     let user_id = me.body["user"]["id"].as_str().unwrap();
     let row = h.ports().store.totp_row(user_id).unwrap();
@@ -1080,7 +1034,6 @@ fn totp_setup_second_step_and_replay_guard() {
         .code(),
         "session_invalid"
     );
-    // The code used at confirmation cannot be used again.
     let replay = h.call(
         "POST",
         "login/totp",
@@ -1492,8 +1445,6 @@ fn totp_off_voids_recovery_codes_and_other_sessions() {
 fn confirming_the_address_signs_nobody_in_and_ends_earlier_sessions() {
     let h = Harness::new(SignupMode::Open);
     let email = addr("ada");
-    // Someone signs up with this address; an unconfirmed account has no
-    // session (sign-in refuses it), so confirming ends nothing.
     h.call(
         "POST",
         "signup",
@@ -1517,7 +1468,6 @@ fn confirming_the_address_signs_nobody_in_and_ends_earlier_sessions() {
     );
     assert_eq!(v.body, json!({"state": "verified", "what": "address"}));
     assert!(v.body.get("session").is_none(), "a link is never a sign-in");
-    // Confirmed now: the password signs in.
     h.login(&email);
     let other = h.call(
         "POST",
@@ -1676,7 +1626,6 @@ fn turning_two_step_off_ends_other_sessions() {
         h.call("POST", "session/resolve", Some(&other), None).code(),
         "session_invalid"
     );
-    // A sign-in already in flight can write an old session after cleanup.
     pollster::block_on(h.ports().store.insert_session(&before)).unwrap();
     assert_eq!(
         h.call("POST", "session/resolve", Some(&other), None).code(),
@@ -1772,7 +1721,6 @@ fn a_password_only_session_cannot_remove_a_new_second_factor() {
     let s2 = h.login(&addr("ada"));
     h.enable_totp(&s1);
     let off = h.call("DELETE", "totp", Some(&s2), None);
-    // Adding the factor raised the epoch: the password-only session is gone.
     assert_eq!(off.code(), "session_invalid");
     assert_eq!(
         h.call("POST", "session/resolve", Some(&s1), None).body["user"]["totp"],
@@ -1794,8 +1742,6 @@ fn a_session_issued_under_an_old_epoch_is_refused() {
         Some(json!({"email": addr("ada")})),
     );
     let reset = h.mailed_token(&addr("ada"));
-    // A sign-in that passed its password check before the reset writes its
-    // session only after it, with the epoch it read.
     let (late_token, late_hash) = crypto::new_token([3; 32]);
     let epoch_before = pollster::block_on(h.ports().store.user(&user_id))
         .unwrap()
@@ -1962,7 +1908,6 @@ fn second_step_codes_are_throttled_per_user() {
     } else {
         "000000"
     };
-    // Setting the app up used one attempt of the 10.
     for _ in 0..9 {
         let a = h.call(
             "POST",
@@ -1980,7 +1925,6 @@ fn second_step_codes_are_throttled_per_user() {
         Some(json!({"code": h.totp_code(&secret, 0)})),
     );
     assert_eq!(blocked.code(), "rate_limited");
-    // Another account, from the same address, is not affected.
     let b = h.signed_up("bea");
     let (b_secret, _) = h.enable_totp(&b);
     let bp = h.call(
@@ -2133,8 +2077,6 @@ fn a_level_two_session_can_confirm_pending_totp_without_a_password() {
     let (secret, _) = h.enable_totp(&s);
     let session = h.stored_session(&s);
     assert_eq!(session.level, 2);
-    // There is no second enrolment route while TOTP is enabled. Give the
-    // existing level-2 session a pending record through the store.
     let store = &h.ports().store;
     let mut rec = store.totp_row(&session.user_id).unwrap();
     rec.enabled = false;
@@ -2175,7 +2117,6 @@ fn a_reset_link_made_before_a_factor_was_added_stops_working() {
         Some(json!({"token": link, "password": "a brand new pass phrase", "code": codes[0]})),
     );
     assert_eq!(r.code(), "token_invalid", "{}", r.body);
-    // The recovery code was not spent on the stale link.
     let me = h.call("POST", "session/resolve", Some(&s), None);
     assert_eq!(me.body["user"]["recovery_codes_left"], 10);
     let old = h.call(
@@ -2218,7 +2159,6 @@ fn a_second_first_set_of_recovery_codes_keeps_the_first() {
         .unwrap()
         .epoch;
     assert!(pollster::block_on(store.init_recovery_codes(&user_id, &first, epoch, T0)).unwrap());
-    // A concurrent enrolment that lost the race stores nothing.
     assert!(!pollster::block_on(store.init_recovery_codes(&user_id, &second, epoch, T0)).unwrap());
     assert_eq!(
         pollster::block_on(store.recovery_codes_left(&user_id)).unwrap(),
@@ -2226,7 +2166,6 @@ fn a_second_first_set_of_recovery_codes_keeps_the_first() {
     );
     assert!(!pollster::block_on(store.take_recovery_code(&user_id, &second[0], T0)).unwrap());
     assert!(pollster::block_on(store.take_recovery_code(&user_id, &first[0], T0)).unwrap());
-    // One unused code left: a first set is still refused.
     assert!(!pollster::block_on(store.init_recovery_codes(&user_id, &second, epoch, T0)).unwrap());
     assert!(pollster::block_on(store.take_recovery_code(&user_id, &first[1], T0)).unwrap());
     assert_eq!(
@@ -2378,7 +2317,6 @@ fn credential_writes_reject_stale_foreign_and_missing_keep_sessions() {
             .await
             .unwrap()
             .unwrap();
-        // A foreign session at the right epoch still cannot be kept.
         assert_eq!(
             store
                 .bump_epoch(&foreign.user_id, foreign.epoch, Some(&foreign.id), T0)
@@ -2457,7 +2395,6 @@ fn a_session_touch_cannot_undo_an_epoch_restamp() {
             Some(old.epoch + 1)
         );
         old.last_seen_at = T0 + 2;
-        // The stale copy writes nothing at all.
         assert!(!store.update_session(&old).await.unwrap());
     });
     let keep = h.stored_session(&token);
@@ -2590,8 +2527,6 @@ fn a_first_code_set_is_refused_once_a_credential_changed() {
     let session = h.stored_session(&s);
     let store = &h.ports().store;
     pollster::block_on(async {
-        // Two-step was turned off (the epoch moved) after the factor write
-        // that returned `session.epoch`: its first set must not be stored.
         store
             .bump_epoch(&session.user_id, session.epoch, None, T0)
             .await
@@ -2619,8 +2554,6 @@ fn only_the_checked_pending_secret_is_enabled() {
     assert_eq!(begin.status, 200);
     let store = &h.ports().store;
     let pending = store.totp_row(&session.user_id).unwrap();
-    // A concurrent begin replaced the pending secret after the code was
-    // checked against the first one.
     let mut other = pending.clone();
     other.sealed = vec![1, 2, 3];
     store.set_totp_row(other.clone());
@@ -2647,11 +2580,9 @@ fn a_stale_session_copy_cannot_put_back_a_level_it_lost() {
     let read = h.stored_session(&s);
     assert_eq!(read.level, 2);
     let store = &h.ports().store;
-    // Another tab turns two-step off: the session moves on at level 1.
     pollster::block_on(store.disable_totp(&read.user_id, read.epoch, &read.id, T0))
         .unwrap()
         .unwrap();
-    // The first tab's re-authentication writes its copy read before that.
     let mut stale = read.clone();
     stale.step_at = T0 + 5;
     assert!(!pollster::block_on(store.update_session(&stale)).unwrap());
@@ -2667,8 +2598,6 @@ fn a_reauth_that_loses_to_a_factor_removal_answers_session_invalid() {
     let (secret, _) = h.enable_totp(&s);
     h.advance(30_000);
     let before = h.stored_session(&s);
-    // Two-step is turned off in another tab while this re-authentication
-    // runs: the session is re-stamped at a new epoch and level 1.
     h.ports().store.restamp_before_next_session_update.set(true);
     let r = h.call(
         "POST",
@@ -2688,12 +2617,10 @@ fn a_touch_writes_only_the_time() {
     let s = h.signed_up("ada");
     let read = h.stored_session(&s);
     let store = &h.ports().store;
-    // A re-authentication lands after this request read the session.
     let mut fresh = read.clone();
     fresh.level = 2;
     fresh.step_at = read.step_at + 1_000;
     assert!(pollster::block_on(store.update_session(&fresh)).unwrap());
-    // The old request's touch keeps the newer level and step time.
     assert!(
         pollster::block_on(store.touch_session(&read.id, read.epoch, read.last_seen_at + 7))
             .unwrap()
@@ -2701,7 +2628,6 @@ fn a_touch_writes_only_the_time() {
     let now = h.stored_session(&s);
     assert_eq!((now.level, now.step_at), (2, fresh.step_at));
     assert_eq!(now.last_seen_at, read.last_seen_at + 7);
-    // At another epoch a touch writes nothing.
     assert!(!pollster::block_on(store.touch_session(&read.id, read.epoch + 1, 1)).unwrap());
 }
 
@@ -2711,8 +2637,6 @@ fn a_session_touch_goes_through_the_time_only_write() {
     let s = h.signed_up("ada");
     h.enable_totp(&s);
     let before = h.stored_session(&s);
-    // Due for a touch. The hook fires only on a full session write, so a
-    // touch through `touch_session` leaves it set and the level untouched.
     h.advance(2 * 60 * 60_000);
     h.ports().store.restamp_before_next_session_update.set(true);
     let r = h.call("POST", "session/resolve", Some(&s), None);
@@ -2727,7 +2651,6 @@ fn a_session_touch_goes_through_the_time_only_write() {
         .set(false);
 }
 
-/// A release smoke fixture's address, in the reserved domain.
 fn fixture_addr(local: &str) -> String {
     format!(
         "{local}{}{}",
@@ -2758,18 +2681,15 @@ fn a_smoke_fixture_needs_its_invite_in_every_mode_is_verified_and_gets_no_mail()
         assert_eq!(ok.status, 202, "{}", ok.body);
         let again = h.call("POST", "signup", None, body(Some(&inv), &email));
         assert_eq!(again.code(), "invite_invalid", "{mode:?}: an invite works once");
-        // Verified at creation: it signs in and makes a workspace at once.
         let s = h.login(&email);
         let w = h.call("POST", "workspaces", Some(&s), Some(json!({"name": "Smoke"})));
         assert_eq!(w.status, 201, "{}", w.body);
-        // Mail that would go to the fixture is dropped.
         let forgot = h.call("POST", "password/forgot", None, Some(json!({"email": email})));
         assert_eq!(forgot.status, 202, "{}", forgot.body);
         assert!(
             h.ports().mailer.sent.borrow().is_empty(),
             "{mode:?}: no mail at all"
         );
-        // The mark cannot be gained or lost by changing the address.
         let out = h.call(
             "POST",
             "email/change",
@@ -2792,7 +2712,6 @@ fn a_smoke_fixture_needs_its_invite_in_every_mode_is_verified_and_gets_no_mail()
 fn only_a_smoke_invite_creates_a_fixture() {
     let h = Harness::new(SignupMode::Invite);
     let email = fixture_addr("smoke-legacy");
-    // An invite for the address made any other way (an older script, SQL).
     let legacy = h.invite_with_id(&email, "inv_0123456789abcdef0123456789abcdef");
     let r = h.call(
         "POST",
@@ -2814,7 +2733,6 @@ fn a_pending_email_change_link_cannot_move_an_account_into_or_out_of_the_fixture
     let stored = pollster::block_on(h.ports().store.user(&user))
         .unwrap()
         .unwrap();
-    // A link issued before the domain was reserved.
     let (token, hash) = crypto::new_token([9; 32]);
     pollster::block_on(h.ports().store.insert_email_token(&kofra_account::model::EmailToken {
         token_hash: hash,
@@ -2832,7 +2750,6 @@ fn a_pending_email_change_link_cannot_move_an_account_into_or_out_of_the_fixture
     let r = h.call("POST", "session/resolve", Some(&s), None);
     assert_eq!(r.body["user"]["email"], addr("ada"));
 
-    // Nor out of it: a fixture keeps its address.
     let fixture = fixture_addr("smoke-out");
     let inv = h.invite(&fixture);
     let up = h.call(

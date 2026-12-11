@@ -1,20 +1,3 @@
-//! The account flows.
-//!
-//! Every public method is one call of the account interface (`WIRE.md`).
-//! Rules that hold across them:
-//!
-//! - **No enumeration.** Sign-up, "send it again" and "forgot password"
-//!   answer the same whether or not an address has an account, and a sign-in
-//!   with an unknown address runs one Argon2 verification like a known one.
-//!   Mail failures are therefore never reported to the caller either.
-//! - **Sessions** are bearer tokens of 32 random bytes; only their SHA-256 is
-//!   stored. A second-step session (password accepted, code due) reaches
-//!   only the second step. Sign-in, the second step and a password change
-//!   always issue a new token.
-//! - **Fresh step.** Changing a credential needs a sign-in step in the last
-//!   [`FRESH_STEP_MS`] ([`Accounts::reauth`] gives one).
-//! - **Throttles** answer `rate_limited` with a wait, never lock an account.
-
 use crate::{
     codec,
     crypto::{self, Keys},
@@ -40,49 +23,27 @@ const DAY: u64 = 24 * HOUR;
 /// The longest sign-up challenge token passed on (Turnstile's are shorter).
 const MAX_CAPTCHA_TOKEN: usize = 2048;
 
-/// Absolute life of a signed-in session.
 pub const SESSION_ABSOLUTE_MS: u64 = 30 * DAY;
-/// A signed-in session ends after this long without use.
 pub const SESSION_IDLE_MS: u64 = 7 * DAY;
-/// Life of a second-step session.
 pub const SECOND_STEP_MS: u64 = 10 * MINUTE;
-/// How long a sign-in step counts as fresh.
 pub const FRESH_STEP_MS: u64 = 10 * MINUTE;
-/// `last_seen_at` is written at most this often.
 pub const TOUCH_MS: u64 = HOUR;
-/// Life of a sign-up confirmation link.
 pub const VERIFY_TTL_MS: u64 = DAY;
-/// Life of a password-reset link.
 pub const RESET_TTL_MS: u64 = 30 * MINUTE;
-/// Life of a new-address confirmation link.
 pub const EMAIL_CHANGE_TTL_MS: u64 = DAY;
-/// Provisioning of one workspace is tried at most this often: the wait before
-/// the first retry, and the floor of every later one.
 pub const PROVISION_RETRY_MS: u64 = 10 * SECOND;
-/// The longest wait of the retry job between two attempts for one workspace.
 pub const PROVISION_RETRY_MAX_MS: u64 = HOUR;
 
-/// How long the retry job waits after a provisioning attempt made `age_ms`
-/// after the workspace was created: half that age, from
-/// [`PROVISION_RETRY_MS`] to [`PROVISION_RETRY_MAX_MS`]. A workspace that
-/// keeps failing is tried ever less often, so it cannot crowd out new ones.
 pub fn provision_backoff_ms(age_ms: u64) -> u64 {
     (age_ms / 2).clamp(PROVISION_RETRY_MS, PROVISION_RETRY_MAX_MS)
 }
 
-/// When a workspace's next provisioning attempt is due: at once if never
-/// tried, else [`provision_backoff_ms`] after the last attempt.
 pub fn provision_due_at(w: &WorkspaceRecord) -> u64 {
     w.provision_tried_at.map_or(w.created_at, |t| {
         t.saturating_add(provision_backoff_ms(t.saturating_sub(w.created_at)))
     })
 }
 
-/// One retry batch of at most `limit` from the due workspaces, given newest
-/// first and longest overdue first: half the slots go to the newest, the
-/// rest to the longest overdue, and any slot one side leaves goes to the
-/// other. Neither a burst of new workspaces nor a backlog of old ones can
-/// hold the other back.
 pub fn retry_batch(
     newest: Vec<WorkspaceRecord>,
     overdue: Vec<WorkspaceRecord>,
@@ -101,44 +62,28 @@ pub fn retry_batch(
     }
     out
 }
-/// Longest display name.
 pub const MAX_NAME_CHARS: usize = 100;
 
-/// Who may sign up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignupMode {
-    /// Nobody.
     Closed,
-    /// Holders of an invite for their address.
     Invite,
-    /// Anyone.
     Open,
 }
 
-/// Service settings.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Who may sign up.
     pub signup: SignupMode,
-    /// The console's origin, for links in mail, e.g. `https://console.kofra.app`.
     pub console_origin: String,
-    /// Issuer shown in authenticator apps, and the passkey RP name.
     pub issuer: String,
-    /// The passkey RP ID: the console's host.
     pub rp_id: String,
-    /// Workspaces one user may own.
     pub max_owned_workspaces: u32,
-    /// The plan a new tenant starts on.
     pub signup_plan: String,
-    /// Where a new tenant's data lives.
     pub jurisdiction: String,
-    /// In [`SignupMode::Open`], how many sign-ups without an invite are
-    /// accepted per day across the whole service. `0` accepts none.
     pub open_signup_daily_cap: u32,
 }
 
 impl Config {
-    /// Defaults for a console origin: invite-only sign-up, 2 workspaces.
     pub fn new(console_origin: &str) -> Self {
         let origin = console_origin.trim_end_matches('/');
         let host = origin.split_once("://").map_or(origin, |(_, h)| h);
@@ -156,59 +101,38 @@ impl Config {
     }
 }
 
-/// A sign-up form, as `POST /signup` receives it.
 #[derive(Debug, Clone, Copy)]
 pub struct Signup<'a> {
-    /// The invite token, if any.
     pub invite: Option<&'a str>,
-    /// The address as typed.
     pub email: &'a str,
-    /// The name as typed.
     pub name: &'a str,
-    /// The new password.
     pub password: &'a str,
-    /// The legal documents' version accepted (`YYYY-MM-DD`), if any.
     pub legal_version: Option<&'a str>,
-    /// The browser's sign-up challenge token (Turnstile), if any.
     pub captcha: Option<&'a str>,
 }
 
-/// Facts about the browser request, passed by the console. Used for
-/// throttles and the security log, never for authorisation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Client {
-    /// Client address.
     pub ip: Option<String>,
-    /// Two-letter country.
     pub country: Option<String>,
-    /// User agent, at most 256 characters.
     pub user_agent: String,
 }
 
-/// A session just issued; the token appears here only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issued {
-    /// The bearer token for the cookie.
     pub token: String,
-    /// What it reaches.
     pub stage: Stage,
-    /// Absolute expiry, Unix ms.
     pub expires_at: u64,
 }
 
-/// What the person must do before the console opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Needs {
-    /// The second sign-in step.
     SecondStep,
-    /// Confirm the e-mail address.
     VerifyEmail,
-    /// Create a workspace.
     Workspace,
 }
 
 impl Needs {
-    /// Wire name.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::SecondStep => "second_step",
@@ -218,56 +142,36 @@ impl Needs {
     }
 }
 
-/// A user as the console sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserView {
-    /// The record (the password hash is never put on the wire).
     pub user: UserRecord,
-    /// Authenticator app on.
     pub totp: bool,
-    /// Unused recovery codes.
     pub recovery_codes_left: u32,
-    /// Registered passkeys.
     pub passkeys: u32,
 }
 
-/// The answer to `session/resolve`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
-    /// The user.
     pub user: UserView,
-    /// The session.
     pub session: SessionRecord,
-    /// Workspaces and memberships.
     pub workspaces: Vec<(WorkspaceRecord, MemberRecord)>,
-    /// The session's CSRF token.
     pub csrf: String,
-    /// What is due first.
     pub needs: Option<Needs>,
 }
 
-/// The outcome of an e-mail link. Neither signs anyone in: a link in an
-/// inbox is never a sign-in factor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verified {
-    /// A sign-up link: the address is confirmed.
     Address,
-    /// A new-address link: the address changed.
     EmailChanged,
 }
 
-/// The outcome of one provisioning attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provisioned {
-    /// The tenant exists and the workspace is active.
     Active,
-    /// Not now (another attempt ran recently, or the plane asked to retry).
     Pending,
-    /// The tenant can never be created; the workspace is closed.
     Closed,
 }
 
-/// Outcomes from a completed scheduled provisioning batch.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ProvisioningRetries {
     pub active: usize,
@@ -275,15 +179,11 @@ pub struct ProvisioningRetries {
     pub closed: usize,
 }
 
-/// Every link purpose.
 const ALL_PURPOSES: [Purpose; 3] = [Purpose::Verify, Purpose::Reset, Purpose::EmailChange];
 
-/// A new authenticator-app secret, shown once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TotpSetup {
-    /// Base32 secret.
     pub secret: String,
-    /// `otpauth://` URI.
     pub uri: String,
 }
 
@@ -294,7 +194,6 @@ pub(crate) enum Want {
     Full,
 }
 
-/// The account service.
 pub struct Accounts<P: Ports> {
     pub(crate) ports: P,
     pub(crate) keys: Keys,
@@ -317,7 +216,6 @@ fn invalid_credentials() -> AccountError {
 }
 
 impl<P: Ports> Accounts<P> {
-    /// A service over `ports`, with keys derived from the 32-byte root secret.
     pub fn new(ports: P, root_secret: &[u8; 32], config: Config) -> Self {
         Self {
             ports,
@@ -326,12 +224,10 @@ impl<P: Ports> Accounts<P> {
         }
     }
 
-    /// The ports (tests and the shell's cron use them).
     pub fn ports(&self) -> &P {
         &self.ports
     }
 
-    /// The settings.
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -362,8 +258,6 @@ impl<P: Ports> Accounts<P> {
         }
     }
 
-    /// Like [`Self::limit`], but says only whether the limit was passed, for
-    /// paths that must answer the same either way.
     pub(crate) async fn within(&self, key: &str, limit: u32, window_ms: u64) -> Result<bool> {
         Ok(self
             .ports
@@ -374,13 +268,9 @@ impl<P: Ports> Accounts<P> {
     }
 
     pub(crate) async fn send(&self, m: Mail) {
-        // Release smoke fixtures never receive mail: their domain has no
-        // mailbox, and their links must not exist outside this service.
         if email::is_fixture(&m.to) {
             return;
         }
-        // Never reported: see the module notes on enumeration. The shell's
-        // mailer logs its own failures.
         let _ = self.ports.mailer().send(&m).await;
     }
 
@@ -399,8 +289,6 @@ impl<P: Ports> Accounts<P> {
             country: client.country.clone(),
             user_agent: client.user_agent.clone(),
         };
-        // Best effort: the security log must never undo or block a change
-        // that already happened (a spent recovery code, an enabled factor).
         let _ = self.ports.store().insert_event(&e).await;
         Ok(())
     }
@@ -412,10 +300,6 @@ impl<P: Ports> Accounts<P> {
     async fn check_new_password(&self, pw: &str, email_key: &str, name: &str) -> Result<()> {
         password::check(pw, email_key, name)
             .map_err(|w| AccountError::new(Code::WeakPassword).detail(w.sentence()))?;
-        // A failed check accepts the password: the breach list is a second
-        // line, and an outage of it must not stop sign-up or a reset.
-        // The list is checked with the same normal form that is hashed, so a
-        // Unicode variant of a listed password is caught too.
         if self
             .ports
             .breach()
@@ -504,9 +388,6 @@ impl<P: Ports> Accounts<P> {
         }
         if now.saturating_sub(s.last_seen_at) >= TOUCH_MS {
             s.last_seen_at = now;
-            // Only the time is written, and only at this epoch: a touch never
-            // undoes a re-authentication or an epoch raise that landed
-            // meanwhile.
             store.touch_session(&s.id, s.epoch, now).await?;
         }
         Ok((s, user))
@@ -528,8 +409,6 @@ impl<P: Ports> Accounts<P> {
         if self.now().saturating_sub(s.step_at) > FRESH_STEP_MS {
             return Err(Code::StepRequired.into());
         }
-        // Once a second factor exists, credential changes need a session
-        // that used it: a password-only session cannot remove it.
         if s.level < 2 && self.has_second_factor(&u.id).await? {
             return Err(Code::StepRequired.into());
         }
@@ -545,7 +424,6 @@ impl<P: Ports> Accounts<P> {
             .filter(|t| t.enabled))
     }
 
-    /// Requires the current password when the session has level below 2.
     pub(crate) async fn check_first_factor_password(
         &self,
         session: &SessionRecord,
@@ -566,15 +444,11 @@ impl<P: Ports> Accounts<P> {
         Err(invalid_credentials())
     }
 
-    /// Whether the user has a second factor.
     pub(crate) async fn has_second_factor(&self, user_id: &str) -> Result<bool> {
         Ok(self.totp_enabled(user_id).await?.is_some()
             || !self.ports.store().passkeys(user_id).await?.is_empty())
     }
 
-    /// Checks a second-factor code: six digits are read as an
-    /// authenticator-app code, anything else as a recovery code. Spends what
-    /// it accepts. `false` if neither matches.
     pub(crate) async fn second_factor(
         &self,
         user: &UserRecord,
@@ -585,16 +459,11 @@ impl<P: Ports> Accounts<P> {
         self.check_second_factor(user, code, client).await
     }
 
-    /// Takes one code attempt from the user's bucket. One bucket serves every
-    /// code attempt (sign-in, re-authentication, reset, set-up), so they
-    /// cannot be spread over several allowances.
     pub(crate) async fn charge_second(&self, user_id: &str) -> Result<()> {
         self.limit(&format!("second:{user_id}"), 10, 15 * MINUTE)
             .await
     }
 
-    /// [`Self::second_factor`] without the charge, for a caller that charged
-    /// before an irreversible step.
     pub(crate) async fn check_second_factor(
         &self,
         user: &UserRecord,
@@ -650,8 +519,6 @@ impl<P: Ports> Accounts<P> {
         (codes, hashes)
     }
 
-    /// A first set, when the user has no unused code; `None` when a set
-    /// exists (or another request stored one first).
     pub(crate) async fn first_recovery_codes(
         &self,
         user_id: &str,
@@ -718,9 +585,6 @@ impl<P: Ports> Accounts<P> {
         format!("{prefix}:ip:{ip}")
     }
 
-    // ----- sign-up and e-mail -------------------------------------------
-
-    /// `POST /signup`.
     pub async fn signup(&self, form: &Signup<'_>, client: &Client) -> Result<()> {
         let Signup {
             invite,
@@ -746,13 +610,8 @@ impl<P: Ports> Accounts<P> {
         let name = clean_name(name)?;
         let store = self.ports.store();
         let now = self.now();
-        // A release smoke fixture's address (its test mark) needs an invite
-        // for that address in every sign-up mode: only the operator mints
-        // them, so no one else can create a marked account. In open mode an
-        // invite that is sent is checked too, never just ignored.
         let fixture = email::is_fixture(&email.key);
         let needs_invite = self.config.signup == SignupMode::Invite || fixture || invite.is_some();
-        // Whether the invite confirms the address (see below).
         let mut invite_confirms = false;
         let invite_hash = match (needs_invite, invite) {
             (true, None) => return Err(Code::InviteInvalid.into()),
@@ -761,9 +620,6 @@ impl<P: Ports> Accounts<P> {
                     return Err(Code::InviteInvalid.into());
                 }
                 let h = crypto::token_hash(t);
-                // A fixture's invite must also be one the operator minted as
-                // a smoke invite: an invite made any other way never creates
-                // a marked account.
                 let Some(found) = store.invite(&h).await?.filter(|i| {
                     i.used_at.is_none()
                         && i.expires_at > now
@@ -780,16 +636,10 @@ impl<P: Ports> Accounts<P> {
         let open_enrollment = self.config.signup == SignupMode::Open && invite_hash.is_none();
         const OPEN_SIGNUP_COUNTER: &str = "signup:open:day";
         if open_enrollment {
-            // Open sign-up without an invite: the browser's Turnstile
-            // challenge must pass, and a daily cap bounds what a farm of
-            // solved challenges can open. Both fail closed.
             let token = captcha
                 .map(str::trim)
                 .filter(|t| !t.is_empty() && t.len() <= MAX_CAPTCHA_TOKEN)
                 .ok_or(Code::CaptchaFailed)?;
-            // Return the retry time before contacting either verifier when
-            // the allowance is already exhausted. The final hit still
-            // admits concurrent requests atomically.
             if let Some(wait) = self
                 .ports
                 .throttle()
@@ -835,19 +685,13 @@ impl<P: Ports> Accounts<P> {
         }
         self.check_new_password(pw, &email.key, &name).await?;
         if open_enrollment {
-            // Charged only for a sign-up that can go through, and before the
-            // address lookup, so new and known addresses meet the same gate.
             self.limit(OPEN_SIGNUP_COUNTER, self.config.open_signup_daily_cap, DAY)
                 .await?;
         }
-        // Counted for every address, so a known and a new one do the same
-        // writes; only a known one's mail uses the answer.
         let mail_allowed = self
             .within(&format!("signup:mail:{}", email.key), 3, HOUR)
             .await?;
         if let Some(existing) = store.user_by_email(&email.key).await? {
-            // The same work as a new account (Argon2, two writes), so that
-            // timing does not tell.
             let _ = self.hash_password(pw)?;
             store.equalise().await?;
             store.equalise().await?;
@@ -868,10 +712,6 @@ impl<P: Ports> Accounts<P> {
             email_key: email.key.clone(),
             name,
             password_hash: self.hash_password(pw)?,
-            // An operator invite minted for delivery to exactly this address
-            // stands in for the confirmation link (a fixture's address has no
-            // mailbox at all): its holder goes straight on, with no mail to
-            // wait for. Older invites still need the link.
             email_verified_at: invite_confirms.then_some(now),
             epoch: 0,
             created_at: now,
@@ -882,7 +722,6 @@ impl<P: Ports> Accounts<P> {
             .await?
         {
             InsertUser::Created => {}
-            // Another request created the account in between: same answer.
             InsertUser::AddressTaken => return Ok(()),
             InsertUser::InviteUnusable => return Err(Code::InviteInvalid.into()),
         }
@@ -895,7 +734,6 @@ impl<P: Ports> Accounts<P> {
         self.send_link(&user, Purpose::Verify, &user.email).await
     }
 
-    /// `POST /email/resend`.
     pub async fn resend_verification(&self, email_in: &str, client: &Client) -> Result<()> {
         self.limit(&Self::ip_key("resend", client), 20, HOUR)
             .await?;
@@ -915,15 +753,6 @@ impl<P: Ports> Accounts<P> {
         Ok(())
     }
 
-    /// `POST /email/verify`: a sign-up link or a new-address link. On the
-    /// first confirmation every session of the account ends and every other
-    /// confirmation link is voided: whoever created the account before the
-    /// owner of the address confirmed it keeps nothing.
-    ///
-    /// A sign-up link also needs the account's password: whoever confirms
-    /// the address must be the person who chose the password, so that an
-    /// account created by someone else for this address cannot be activated
-    /// by its owner clicking the link (they reset the password instead).
     pub async fn verify_email(
         &self,
         token: &str,
@@ -971,9 +800,6 @@ impl<P: Ports> Accounts<P> {
         {
             let user = store.user(&t.user_id).await?.ok_or(Code::TokenInvalid)?;
             let new = email::parse(&t.email).ok_or(Code::TokenInvalid)?;
-            // Checked again here, not only when the link was sent: a link
-            // made before the fixture domain was reserved must not move an
-            // account into or out of it.
             if email::is_fixture(&new.key) || email::is_fixture(&user.email_key) {
                 return Err(Code::TokenInvalid.into());
             }
@@ -1002,9 +828,6 @@ impl<P: Ports> Accounts<P> {
         Err(Code::TokenInvalid.into())
     }
 
-    // ----- sign-in ------------------------------------------------------
-
-    /// `POST /login/password`.
     pub async fn login_password(
         &self,
         email_in: &str,
@@ -1019,8 +842,6 @@ impl<P: Ports> Accounts<P> {
             .chars()
             .take(email::MAX_LEN)
             .collect();
-        // Per address and network, so that strangers elsewhere cannot lock
-        // the owner out; and a wider per-address cap against spread guessing.
         self.limit(
             &format!("login:mail:{key}:{}", Self::ip_key("", client)),
             10,
@@ -1034,8 +855,6 @@ impl<P: Ports> Accounts<P> {
             None => None,
         };
         let Some(user) = user else {
-            // Same work as for a known address: the hash, and one write in
-            // place of its failed sign-in event.
             let _ = password::verify(pw, password::DUMMY_HASH);
             self.ports.store().equalise().await?;
             return Err(invalid_credentials());
@@ -1045,11 +864,6 @@ impl<P: Ports> Accounts<P> {
                 .await?;
             return Err(invalid_credentials());
         }
-        // Anyone could have created this account for an address they do not
-        // own (open sign-up, then perhaps a switch back to invites): until the
-        // address is confirmed it cannot sign in, in any mode, with the answer
-        // of a wrong password, so a sign-in after a sign-up never tells
-        // whether the address already had an account.
         if user.email_verified_at.is_none() {
             self.event(&user.id, EventKind::SignInFailed, client)
                 .await?;
@@ -1080,7 +894,6 @@ impl<P: Ports> Accounts<P> {
                 .await?;
             return Err(Code::CodeInvalid.into());
         }
-        // Revoked meanwhile (a reset ended every session): no sign-in.
         if !self.ports.store().delete_session(&user.id, &s.id).await? {
             return Err(Code::SessionInvalid.into());
         }
@@ -1088,7 +901,6 @@ impl<P: Ports> Accounts<P> {
         self.issue(&user, Stage::Full, 2, None, client).await
     }
 
-    /// `POST /login/totp`.
     pub async fn login_totp(
         &self,
         token: Option<&str>,
@@ -1098,7 +910,6 @@ impl<P: Ports> Accounts<P> {
         self.finish_second_step(token, code, false, client).await
     }
 
-    /// `POST /login/recovery`.
     pub async fn login_recovery(
         &self,
         token: Option<&str>,
@@ -1108,14 +919,9 @@ impl<P: Ports> Accounts<P> {
         self.finish_second_step(token, code, true, client).await
     }
 
-    // ----- sessions -----------------------------------------------------
-
-    /// `POST /session/resolve`. Also retries provisioning of the user's
-    /// workspaces whose next attempt is due.
     pub async fn resolve(&self, token: Option<&str>) -> Result<Resolved> {
         let (session, user) = self.session(token, Want::Any).await?;
         let store = self.ports.store();
-        // A second-step session opens nothing but the second step.
         let mut workspaces = if session.stage == Stage::Full {
             store.memberships(&user.id).await?
         } else {
@@ -1150,14 +956,12 @@ impl<P: Ports> Accounts<P> {
         })
     }
 
-    /// `POST /logout`.
     pub async fn logout(&self, token: Option<&str>, client: &Client) -> Result<()> {
         let (s, user) = self.session(token, Want::Any).await?;
         self.ports.store().delete_session(&user.id, &s.id).await?;
         self.event(&user.id, EventKind::SignedOut, client).await
     }
 
-    /// `GET /sessions`: the sessions, and which one is the caller's.
     pub async fn sessions(&self, token: Option<&str>) -> Result<(String, Vec<SessionRecord>)> {
         let (s, user) = self.session(token, Want::Full).await?;
         let now = self.now();
@@ -1176,7 +980,6 @@ impl<P: Ports> Accounts<P> {
         Ok((s.id, all))
     }
 
-    /// `DELETE /sessions/{id}`.
     pub async fn revoke_session(
         &self,
         token: Option<&str>,
@@ -1191,7 +994,6 @@ impl<P: Ports> Accounts<P> {
             .await
     }
 
-    /// `POST /sessions/revoke-others`.
     pub async fn revoke_other_sessions(&self, token: Option<&str>, client: &Client) -> Result<()> {
         let (s, user) = self.session(token, Want::Full).await?;
         self.ports
@@ -1202,8 +1004,6 @@ impl<P: Ports> Accounts<P> {
             .await
     }
 
-    /// `POST /reauth`: a fresh step for sensitive actions. Returns the new
-    /// `step_at`.
     pub async fn reauth(
         &self,
         token: Option<&str>,
@@ -1233,16 +1033,12 @@ impl<P: Ports> Accounts<P> {
         }
         s.step_at = self.now();
         s.last_seen_at = s.step_at;
-        // A factor change that re-stamped this session meanwhile wins.
         if !self.ports.store().update_session(&s).await? {
             return Err(Code::SessionInvalid.into());
         }
         Ok(s.step_at)
     }
 
-    // ----- passwords ----------------------------------------------------
-
-    /// `POST /password/forgot`.
     pub async fn forgot_password(&self, email_in: &str, client: &Client) -> Result<()> {
         self.limit(&Self::ip_key("forgot", client), 20, HOUR)
             .await?;
@@ -1270,22 +1066,17 @@ impl<P: Ports> Accounts<P> {
             .await?
             .ok_or(Code::TokenInvalid)?;
         let user = store.user(&t.user_id).await?.ok_or(Code::TokenInvalid)?;
-        // A link made before a credential change is refused here, before any
-        // second factor could be spent on it.
         if user.email != t.email || user.epoch != t.epoch {
             return Err(Code::TokenInvalid.into());
         }
         Ok((t, user))
     }
 
-    /// `POST /password/reset/check`: whether the reset will ask for a code.
     pub async fn reset_check(&self, token: &str) -> Result<bool> {
         let (_, user) = self.reset_user(token).await?;
         self.has_second_factor(&user.id).await
     }
 
-    /// `POST /password/reset`. A reset never removes two-step verification:
-    /// a user who has it must also give a code.
     pub async fn reset_password(
         &self,
         token: &str,
@@ -1303,13 +1094,9 @@ impl<P: Ports> Accounts<P> {
             return Err(Code::CodeInvalid.into());
         }
         if needs_factor {
-            // Charged before the link is spent, so that a throttled attempt
-            // leaves the link usable after the wait.
             self.charge_second(&user.id).await?;
         }
         let store = self.ports.store();
-        // The link is spent before any second factor is, so that a link
-        // expiring mid-request can never cost the person a recovery code.
         if store
             .take_email_token(&t.token_hash, Purpose::Reset, self.now())
             .await?
@@ -1330,8 +1117,6 @@ impl<P: Ports> Accounts<P> {
             }
         }
         let now = self.now();
-        // Only under the epoch the link was made for: a factor added or a
-        // password changed since then voids the reset.
         if store
             .set_password_hash(&user.id, &self.hash_password(pw)?, t.epoch, now)
             .await?
@@ -1339,7 +1124,6 @@ impl<P: Ports> Accounts<P> {
         {
             return Err(Code::TokenInvalid.into());
         }
-        // The link proved control of the inbox.
         store.mark_email_verified(&user.id, now).await?;
         store
             .void_email_tokens(&user.id, &ALL_PURPOSES, now)
@@ -1356,10 +1140,6 @@ impl<P: Ports> Accounts<P> {
         Ok(())
     }
 
-    /// `POST /password/change`. Ends every other session and issues a new
-    /// token for this one. `current` may be left out only by a session that
-    /// used two factors (a passkey sign-in) within the fresh-step window, so
-    /// that a person who signs in with a passkey can set a password.
     pub async fn change_password(
         &self,
         token: Option<&str>,
@@ -1387,7 +1167,6 @@ impl<P: Ports> Accounts<P> {
             .set_password_hash(&user.id, &self.hash_password(new)?, s.epoch, now)
             .await?
         else {
-            // A credential changed while this request ran.
             return Err(Code::SessionInvalid.into());
         };
         store
@@ -1407,10 +1186,6 @@ impl<P: Ports> Accounts<P> {
             .await
     }
 
-    // ----- profile and address -----------------------------------------
-
-    /// `POST /email/change`: sends a link to the new address and a notice to
-    /// the current one. The address changes when the link is used.
     pub async fn change_email(
         &self,
         token: Option<&str>,
@@ -1419,8 +1194,6 @@ impl<P: Ports> Accounts<P> {
     ) -> Result<()> {
         let (_, user) = self.fresh(token).await?;
         let new = email::parse(new_in).ok_or(Code::InvalidEmail)?;
-        // The fixture domain is a test mark: no address moves into it, and a
-        // fixture keeps its address until it is erased.
         if email::is_fixture(&new.key) || email::is_fixture(&user.email_key) {
             return Err(Code::InvalidEmail.into());
         }
@@ -1448,7 +1221,6 @@ impl<P: Ports> Accounts<P> {
         Ok(())
     }
 
-    /// `PATCH /profile`.
     pub async fn update_profile(&self, token: Option<&str>, name: &str) -> Result<UserView> {
         let (_, mut user) = self.full_verified(token).await?;
         user.name = clean_name(name)?;
@@ -1470,9 +1242,6 @@ impl<P: Ports> Accounts<P> {
         })
     }
 
-    // ----- authenticator app and recovery codes ------------------------
-
-    /// `POST /totp/begin`: a new secret, pending until confirmed.
     pub async fn totp_begin(&self, token: Option<&str>) -> Result<TotpSetup> {
         let (s, user) = self.fresh(token).await?;
         if self.totp_enabled(&user.id).await?.is_some() {
@@ -1508,11 +1277,6 @@ impl<P: Ports> Accounts<P> {
         })
     }
 
-    /// `POST /totp/confirm`: turns the pending secret on with a first code.
-    /// Returns new recovery codes when this is the user's first second
-    /// factor.
-    ///
-    /// A session below level 2 also needs the current password.
     pub async fn totp_confirm(
         &self,
         token: Option<&str>,
@@ -1553,8 +1317,6 @@ impl<P: Ports> Accounts<P> {
         Ok(codes)
     }
 
-    /// `DELETE /totp`: turns the authenticator app off and signs out other
-    /// devices. Voids recovery codes if this was the last second factor.
     pub async fn totp_disable(&self, token: Option<&str>, client: &Client) -> Result<()> {
         let (s, user) = self.fresh(token).await?;
         let store = self.ports.store();
@@ -1580,7 +1342,6 @@ impl<P: Ports> Accounts<P> {
         Ok(())
     }
 
-    /// `POST /recovery-codes`: a new set; the old one stops working.
     pub async fn regenerate_recovery_codes(
         &self,
         token: Option<&str>,
@@ -1605,12 +1366,6 @@ impl<P: Ports> Accounts<P> {
         Ok(codes)
     }
 
-    // ----- workspaces ---------------------------------------------------
-
-    /// `POST /workspaces`: creates the workspace and its owner, then
-    /// provisions the storage tenant (tenancy design §6.4). A tenancy failure
-    /// leaves the workspace `setting_up`; [`Self::resolve`] and
-    /// [`Self::retry_provisioning`] try again.
     pub async fn create_workspace(
         &self,
         token: Option<&str>,
@@ -1618,7 +1373,6 @@ impl<P: Ports> Accounts<P> {
     ) -> Result<(WorkspaceRecord, MemberRecord)> {
         let (_, user) = self.full_verified(token).await?;
         let name = clean_name(name)?;
-        // The workspace table allows 64 characters.
         if name.chars().count() > 64 {
             return Err(AccountError::new(Code::InvalidRequest)
                 .detail("Use a workspace name of 1 to 64 characters."));
@@ -1657,7 +1411,6 @@ impl<P: Ports> Accounts<P> {
             e.retry_after = Some(5);
             return Err(e);
         }
-        // Best effort: the workspace exists whatever this read answers.
         let found = store
             .memberships(&user.id)
             .await
@@ -1667,10 +1420,6 @@ impl<P: Ports> Accounts<P> {
         Ok(found)
     }
 
-    /// One provisioning attempt for a workspace when its backoff has elapsed
-    /// ([`provision_due_at`]). Once storage returns a tenant ID, the
-    /// workspace becomes active. The workspace ID lets a retry find the
-    /// same tenant if the account store did not record the first answer.
     pub async fn provision(&self, workspace_id: &str) -> Result<Provisioned> {
         let store = self.ports.store();
         if !store.claim_provisioning(workspace_id, self.now()).await? {
@@ -1701,7 +1450,6 @@ impl<P: Ports> Accounts<P> {
         {
             Ok(t) => t,
             Err(TenancyError::Retry) => return Ok(Provisioned::Pending),
-            // Never retried: the workspace leaves the queue and frees its slot.
             Err(TenancyError::Gone) => {
                 store.close_workspace(workspace_id).await?;
                 return Ok(Provisioned::Closed);
@@ -1711,9 +1459,6 @@ impl<P: Ports> Accounts<P> {
         Ok(Provisioned::Active)
     }
 
-    /// For the shell's cron: one attempt for up to `limit` workspaces still
-    /// setting up whose next attempt is due ([`provision_backoff_ms`]),
-    /// shared between the newest and the longest overdue ([`retry_batch`]).
     pub async fn retry_provisioning(&self, limit: usize) -> Result<ProvisioningRetries> {
         let due = self
             .ports
@@ -1731,7 +1476,6 @@ impl<P: Ports> Accounts<P> {
         Ok(outcomes)
     }
 
-    /// `GET /security-log`.
     pub async fn security_log(&self, token: Option<&str>) -> Result<Vec<SecurityEvent>> {
         let (_, user) = self.session(token, Want::Full).await?;
         Ok(self.ports.store().events(&user.id, 50).await?)

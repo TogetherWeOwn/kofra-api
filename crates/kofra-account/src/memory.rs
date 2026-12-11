@@ -1,6 +1,3 @@
-//! In-memory ports, for tests and local development. Not for production:
-//! [`TestEnv`]'s random source is deterministic.
-
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -21,10 +18,8 @@ use crate::{
     },
 };
 
-/// A stored recovery code: user, hash, when used.
 type RecoveryRow = (String, [u8; 32], Option<u64>);
 
-/// The account database in memory.
 #[derive(Default)]
 pub struct MemoryStore {
     users: RefCell<Vec<UserRecord>>,
@@ -39,25 +34,15 @@ pub struct MemoryStore {
     events: RefCell<Vec<SecurityEvent>>,
     passkeys: RefCell<Vec<PasskeyRecord>>,
     challenges: RefCell<Vec<ChallengeRecord>>,
-    /// When set, every call fails with this error (to test outages).
     pub fail: Cell<Option<PortError>>,
-    /// Calls of `equalise`, for tests.
     pub equalised: Cell<u32>,
-    /// When set, the next `take_email_token` finds nothing, as if the link
-    /// expired between the first read and the take (for tests).
     pub expire_next_take: Cell<bool>,
-    /// When set, the next `insert_passkey` first raises the user's epoch, as
-    /// if a password reset committed while the enrolment ran (for tests).
     pub bump_epoch_before_passkey_insert: Cell<bool>,
-    /// Raises the user's epoch before the next guarded credential write.
     pub raise_epoch_before_next_write: Cell<bool>,
-    /// Before the next `update_session`, re-stamps that session at a new
-    /// epoch and level 1, as a concurrent factor removal would (for tests).
     pub restamp_before_next_session_update: Cell<bool>,
 }
 
 impl MemoryStore {
-    /// The version accepted when the user signed up, if recorded.
     pub fn legal_version(&self, user_id: &str) -> Option<String> {
         self.legal_versions.borrow().get(user_id).cloned()
     }
@@ -108,34 +93,28 @@ impl MemoryStore {
         user.epoch
     }
 
-    /// Adds an invite directly (the operator's script does this in D1).
     pub fn add_invite(&self, invite: InviteRecord) {
         self.invites.borrow_mut().push(invite);
     }
 
-    /// Every session row, for assertions.
     pub fn all_sessions(&self) -> Vec<SessionRecord> {
         self.sessions.borrow().clone()
     }
 
-    /// Every workspace row, for assertions.
     pub fn all_workspaces(&self) -> Vec<WorkspaceRecord> {
         self.workspaces.borrow().clone()
     }
 
-    /// Stored WebAuthn challenges, for assertions.
     pub fn challenge_count(&self) -> usize {
         self.challenges.borrow().len()
     }
 
-    /// Sets a TOTP row directly for tests.
     pub fn set_totp_row(&self, record: TotpRecord) {
         self.totp
             .borrow_mut()
             .insert(record.user_id.clone(), record);
     }
 
-    /// The user's stored TOTP row, for assertions.
     pub fn totp_row(&self, user_id: &str) -> Option<TotpRecord> {
         self.totp.borrow().get(user_id).cloned()
     }
@@ -916,23 +895,18 @@ impl Store for MemoryStore {
         let Some(i) = all.iter().position(|c| c.id == id) else {
             return Ok(None);
         };
-        // Taken whether or not it fits, so a wrong guess also spends it.
         let c = all.remove(i);
         Ok((c.purpose == purpose && c.expires_at > now_ms).then_some(c))
     }
 }
 
-/// Keeps sent mail in a list.
 #[derive(Default)]
 pub struct MemoryMailer {
-    /// Sent messages, oldest first.
     pub sent: RefCell<Vec<Mail>>,
-    /// When set, sending fails.
     pub fail: Cell<bool>,
 }
 
 impl MemoryMailer {
-    /// The last message to `to`.
     pub fn last_to(&self, to: &str) -> Option<Mail> {
         self.sent
             .borrow()
@@ -953,24 +927,15 @@ impl Mailer for MemoryMailer {
     }
 }
 
-/// The tenancy plane until the real one exists: idempotent on
-/// `external_ref`, with the tenant ID `t_` + 16 hex characters of the
-/// reference's SHA-256, as the real `m/tref/` record would answer the same
-/// tenant on a retry.
 #[derive(Default)]
 pub struct StubTenancy {
-    /// Tenants created, by external reference.
     pub tenants: RefCell<HashMap<String, String>>,
-    /// Principals created: (tenant, owner_ref).
     pub principals: RefCell<Vec<(String, String)>>,
-    /// Answers `Retry` this many more times before succeeding.
     pub fail_next: Cell<u32>,
-    /// When set, answers `Gone`.
     pub gone: Cell<bool>,
 }
 
 impl StubTenancy {
-    /// The tenant ID the stub gives a reference.
     pub fn tenant_id_for(external_ref: &str) -> String {
         let h = Sha256::digest(external_ref.as_bytes());
         format!("t_{}", crate::codec::hex(&h[..8]))
@@ -1004,7 +969,6 @@ impl Tenancy for StubTenancy {
     }
 }
 
-/// Fixed windows in memory.
 #[derive(Default)]
 pub struct MemoryThrottle {
     windows: RefCell<HashMap<String, (u64, u32)>>,
@@ -1044,8 +1008,6 @@ impl Throttle for MemoryThrottle {
         let window_ms = window_ms.max(1);
         let start = now_ms - now_ms % window_ms;
         let e = w.entry(key.to_owned()).or_insert((start, 0));
-        // The stored window never moves back: a late hit from an older
-        // window counts in the newer one.
         if start > e.0 {
             *e = (start, 0);
         }
@@ -1060,12 +1022,9 @@ impl Throttle for MemoryThrottle {
     }
 }
 
-/// A breach list of fixed passwords.
 #[derive(Default)]
 pub struct MemoryBreach {
-    /// Known-breached passwords.
     pub list: RefCell<Vec<String>>,
-    /// When set, the check fails (the service must then accept).
     pub fail: Cell<bool>,
 }
 
@@ -1078,13 +1037,9 @@ impl BreachCheck for MemoryBreach {
     }
 }
 
-/// A challenge for tests: a token passes when it starts with `pass-` and was
-/// not used before (a real token passes once).
 #[derive(Default)]
 pub struct MemoryCaptcha {
-    /// Every token asked about, with its client address.
     pub seen: RefCell<Vec<(String, Option<String>)>>,
-    /// When set, the check fails (the service must then refuse).
     pub fail: Cell<bool>,
     /// When set, a used token passes again, as Turnstile's eventually
     /// consistent replay check can let it.
@@ -1103,15 +1058,12 @@ impl Captcha for MemoryCaptcha {
     }
 }
 
-/// A settable clock and a deterministic random source.
 pub struct TestEnv {
-    /// Now, Unix ms.
     pub now: Cell<u64>,
     counter: Cell<u64>,
 }
 
 impl TestEnv {
-    /// Starts at `now_ms`.
     pub fn new(now_ms: u64) -> Self {
         Self {
             now: Cell::new(now_ms),
@@ -1119,7 +1071,6 @@ impl TestEnv {
         }
     }
 
-    /// Moves the clock forward.
     pub fn advance(&self, ms: u64) {
         self.now.set(self.now.get() + ms);
     }
@@ -1140,26 +1091,17 @@ impl Env for TestEnv {
     }
 }
 
-/// Every in-memory port.
 pub struct MemoryPorts {
-    /// Database.
     pub store: MemoryStore,
-    /// Mail.
     pub mailer: MemoryMailer,
-    /// Tenancy stub.
     pub tenancy: StubTenancy,
-    /// Throttle.
     pub throttle: MemoryThrottle,
-    /// Breach list.
     pub breach: MemoryBreach,
-    /// Sign-up challenge.
     pub captcha: MemoryCaptcha,
-    /// Clock and randomness.
     pub env: TestEnv,
 }
 
 impl MemoryPorts {
-    /// Empty ports with the clock at `now_ms`.
     pub fn new(now_ms: u64) -> Self {
         Self {
             store: MemoryStore::default(),

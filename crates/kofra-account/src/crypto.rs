@@ -1,10 +1,3 @@
-//! Keys, tokens, MACs and sealing.
-//!
-//! One 32-byte Worker secret, `ACCOUNT_SECRET_KEY`, is the root. HKDF-SHA256
-//! derives one key per purpose with a distinct label, so a key can never be
-//! used for another purpose by mistake, and a leaked CSRF token says nothing
-//! about the recovery-code key.
-
 use aes_gcm::{
     Aes256Gcm,
     aead::{Aead, KeyInit, Payload},
@@ -18,11 +11,8 @@ use crate::codec;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// The current sealing key's ID, stored in front of every sealed value so
-/// that a later key can be added without re-sealing at once.
 pub const SEAL_KEY_ID: u8 = 1;
 
-/// The keys derived from the root secret.
 #[derive(Clone)]
 pub struct Keys {
     csrf: [u8; 32],
@@ -48,7 +38,6 @@ fn derive(root: &[u8; 32], label: &[u8]) -> [u8; 32] {
 }
 
 impl Keys {
-    /// Derives every key from the root secret.
     pub fn derive(root: &[u8; 32]) -> Self {
         Self {
             csrf: derive(root, b"csrf"),
@@ -58,7 +47,6 @@ impl Keys {
         }
     }
 
-    /// The CSRF token of a session: a MAC of its ID.
     pub fn csrf(&self, session_id: &str) -> String {
         codec::b64url(&mac(&self.csrf, &[b"csrf\0", session_id.as_bytes()]))
     }
@@ -69,7 +57,6 @@ impl Keys {
         mac(&self.handle, &[b"user-handle\0", user_id.as_bytes()])
     }
 
-    /// The stored form of a recovery code, bound to its user.
     pub fn recovery_hash(&self, user_id: &str, normalised_code: &str) -> [u8; 32] {
         mac(
             &self.recovery,
@@ -77,8 +64,6 @@ impl Keys {
         )
     }
 
-    /// Seals `plain` for `purpose` and `user_id` (the associated data): key
-    /// ID, 12-byte nonce, ciphertext and tag.
     pub fn seal(&self, purpose: &str, user_id: &str, plain: &[u8], nonce: [u8; 12]) -> Vec<u8> {
         let cipher = Aes256Gcm::new((&self.seal).into());
         let aad = aad(purpose, user_id);
@@ -98,7 +83,6 @@ impl Keys {
         out
     }
 
-    /// Opens a value sealed by [`Keys::seal`] for the same purpose and user.
     pub fn open(&self, purpose: &str, user_id: &str, sealed: &[u8]) -> Option<Vec<u8>> {
         let (&id, rest) = sealed.split_first()?;
         if id != SEAL_KEY_ID || rest.len() < 12 + 16 {
@@ -136,27 +120,20 @@ fn mac(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
     m.finalize().into_bytes().into()
 }
 
-/// SHA-256.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
 
-/// A bearer secret (session token, e-mail link, invite): 32 random bytes as
-/// base64url. Returns the token and the hash that is stored.
 pub fn new_token(random: [u8; 32]) -> (String, [u8; 32]) {
     let token = codec::b64url(&random);
     let hash = token_hash(&token);
     (token, hash)
 }
 
-/// The stored hash of a presented bearer secret. A value of the wrong shape
-/// still hashes, so it is simply not found.
 pub fn token_hash(token: &str) -> [u8; 32] {
     sha256(token.as_bytes())
 }
 
-/// Whether a presented token has the shape [`new_token`] makes (43
-/// base64url characters). Checked before any lookup.
 pub fn token_shape_ok(token: &str) -> bool {
     token.len() == 43
         && token
@@ -164,7 +141,6 @@ pub fn token_shape_ok(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Constant-time equality of two byte strings of any length.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.ct_eq(b).unwrap_u8() == 1
 }

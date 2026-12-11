@@ -1,54 +1,30 @@
-//! Errors of the account interface, as problem codes.
-
 use crate::ports::PortError;
 
-/// A stable error code of the account interface (`WIRE.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Code {
-    /// Malformed request.
     InvalidRequest,
-    /// Not an e-mail address.
     InvalidEmail,
-    /// The password breaks the policy.
     WeakPassword,
-    /// The password is in a public breach list.
     BreachedPassword,
-    /// E-mail and password do not match.
     InvalidCredentials,
-    /// Wrong, reused or expired one-time code.
     CodeInvalid,
-    /// No usable session for this call.
     SessionInvalid,
-    /// The passkey could not be used.
     PasskeyInvalid,
-    /// The action needs a recent sign-in step.
     StepRequired,
-    /// Sign-up is closed.
     SignupClosed,
-    /// The invite cannot be used.
     InviteInvalid,
-    /// The sign-up challenge (Turnstile) was missing or not passed.
     CaptchaFailed,
-    /// An e-mail link token cannot be used.
     TokenInvalid,
-    /// The e-mail address is not confirmed yet.
     EmailUnverified,
-    /// Already set up.
     AlreadyEnabled,
-    /// No such thing.
     NotFound,
-    /// The user owns as many workspaces as allowed.
     WorkspaceLimitReached,
-    /// Too many requests.
     RateLimited,
-    /// A dependency is down.
     ServiceUnavailable,
-    /// Anything else.
     Internal,
 }
 
 impl Code {
-    /// The code string.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::InvalidRequest => "invalid_request",
@@ -74,7 +50,6 @@ impl Code {
         }
     }
 
-    /// The HTTP status.
     pub fn status(self) -> u16 {
         match self {
             Self::InvalidRequest | Self::TokenInvalid | Self::CaptchaFailed => 400,
@@ -95,7 +70,6 @@ impl Code {
         }
     }
 
-    /// A short title.
     pub fn title(self) -> &'static str {
         match self {
             Self::InvalidRequest => "Invalid request",
@@ -122,19 +96,14 @@ impl Code {
     }
 }
 
-/// An error answer: a code, an optional detail and an optional wait.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountError {
-    /// The code.
     pub code: Code,
-    /// One sentence for the person, when the code alone is not enough.
     pub detail: Option<String>,
-    /// Seconds to wait, for `429` and `503`.
     pub retry_after: Option<u32>,
 }
 
 impl AccountError {
-    /// An error with only a code.
     pub fn new(code: Code) -> Self {
         Self {
             code,
@@ -143,13 +112,11 @@ impl AccountError {
         }
     }
 
-    /// With a detail sentence.
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
         self
     }
 
-    /// `rate_limited` with `Retry-After`.
     pub fn rate_limited(retry_after: u32) -> Self {
         Self {
             code: Code::RateLimited,
@@ -178,5 +145,4 @@ impl From<PortError> for AccountError {
     }
 }
 
-/// Result of an account operation.
 pub type Result<T> = std::result::Result<T, AccountError>;
