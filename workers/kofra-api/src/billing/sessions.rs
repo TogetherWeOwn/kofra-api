@@ -32,16 +32,16 @@ pub(super) struct CheckoutMetadata {
 impl Checkout {
     pub(super) fn check(
         &self,
-        stripe: &stripe::Stripe,
+        live: bool,
         customer: &str,
         workspace: &str,
         attempt: &str,
     ) -> BillingResult<()> {
-        if self.livemode != stripe.live
+        if self.livemode != live
             || self.customer != customer
             || self.client_reference_id.as_deref() != Some(workspace)
             || self.metadata.kofra_attempt.as_deref() != Some(attempt)
-            || !stripe::checkout_id(&self.id, stripe.live)
+            || !stripe::checkout_id(&self.id, live)
         {
             return Err(Fault::Unavailable);
         }
@@ -313,7 +313,7 @@ async fn checkout_locked(
     let current = existing_checkout(stripe, &row).await?;
     if let Some(session) = current {
         session.check(
-            stripe,
+            stripe.live,
             &row.text("customer_id")?,
             lease.workspace,
             &row.text("attempt_id")?,
@@ -438,7 +438,7 @@ async fn checkout_locked(
         started,
     )
     .await?;
-    session.check(stripe, &customer, lease.workspace, &attempt)?;
+    session.check(stripe.live, &customer, lease.workspace, &attempt)?;
     lease
         .update("checkout_id = ?4", vec![(&session.id).into()])
         .await?;
@@ -756,4 +756,31 @@ pub(super) fn reset_checkout() -> (&'static str, Vec<Value>) {
       founding_state = CASE WHEN founding_state = 1 THEN 0 ELSE founding_state END",
         vec![],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(attempt: &str) -> Checkout {
+        serde_json::from_value(json!({
+            "id": "cs_test_fixture", "livemode": false, "status": "complete",
+            "customer": "cus_fixture", "subscription": "sub_fixture",
+            "client_reference_id": "ws_fixture", "metadata": {"kofra_attempt": attempt},
+            "url": null
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_session_completes_only_the_persisted_attempt() {
+        let check = |live, customer, workspace, attempt| {
+            session("attempt_new").check(live, customer, workspace, attempt)
+        };
+        assert!(check(false, "cus_fixture", "ws_fixture", "attempt_new").is_ok());
+        assert!(check(false, "cus_fixture", "ws_fixture", "attempt_old").is_err());
+        assert!(check(false, "cus_other", "ws_fixture", "attempt_new").is_err());
+        assert!(check(false, "cus_fixture", "ws_other", "attempt_new").is_err());
+        assert!(check(true, "cus_fixture", "ws_fixture", "attempt_new").is_err());
+    }
 }

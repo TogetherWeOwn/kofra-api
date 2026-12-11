@@ -192,7 +192,7 @@ async fn reconcile(
             if session.metadata.kofra_attempt.as_deref() != Some(&attempt) {
                 return Ok(());
             }
-            session.check(stripe, customer, lease.workspace, &attempt)?;
+            session.check(stripe.live, customer, lease.workspace, &attempt)?;
             if session.status == "expired" && linked_sub.is_none() {
                 let (set, params) = sessions::reset_checkout();
                 return lease.update(set, params).await;
@@ -719,6 +719,130 @@ mod tests {
             assert!(window(&answer).is_err(), "{field}");
         }
     }
+    fn subscription(invoice: Option<Value>, items: Value) -> Subscription {
+        serde_json::from_value(serde_json::json!({
+            "id": "sub_fixture", "customer": "cus_fixture", "livemode": false,
+            "status": "active", "collection_method": "charge_automatically",
+            "start_date": 1, "cancel_at_period_end": false,
+            "latest_invoice": invoice, "items": {"data": items, "has_more": false}
+        }))
+        .unwrap()
+    }
+
+    fn item(price: &str, meter: Option<&str>, quantity: Option<u64>, end: i64) -> Value {
+        serde_json::json!({
+            "price": {"id": price, "unit_amount": 60_000, "recurring": {"meter": meter}},
+            "quantity": quantity, "current_period_start": 100, "current_period_end": end
+        })
+    }
+
+    fn account(funded: Option<i64>) -> Row {
+        Row(vec![
+            ("base_price_id".into(), "price_base".into()),
+            ("overage_price_id".into(), "price_over".into()),
+            ("funded_through".into(), funded.into()),
+        ])
+    }
+
+    fn receipt(price: &str, status: &str, paid: i64, end: i64) -> Value {
+        serde_json::json!({
+            "id": "in_fixture", "status": status, "amount_paid": paid,
+            "collection_method": "charge_automatically", "total_taxes": [],
+            "payments": {"has_more": false, "data": [{
+                "status": "paid", "amount_paid": paid, "payment": {"type": "payment_intent"}}]},
+            "lines": {"data": [{
+                "amount": paid, "period": {"start": 100, "end": end},
+                "pricing": {"price_details": {"price": price}}}]}
+        })
+    }
+
+    #[test]
+    fn unpaid_coverage_never_extends_the_stored_period() {
+        let policy = super::super::tests::test_policy();
+        let vault = Plan::find(&policy, "vault-12m").unwrap();
+        let items = serde_json::json!([item("price_base", None, Some(1), 200)]);
+        let funded = |invoice, previous| {
+            let sub = subscription(invoice, items.clone());
+            licensed_payment(&sub, &account(previous), &vault, "price_base").unwrap()
+        };
+        assert_eq!(funded(None, Some(150)), 150);
+        assert_eq!(funded(None, None), 0);
+        assert_eq!(
+            funded(Some(receipt("price_base", "open", 0, 200)), Some(150)),
+            150
+        );
+        assert_eq!(
+            funded(
+                Some(receipt("price_download", "paid", 60_000, 200)),
+                Some(150)
+            ),
+            150
+        );
+        assert_eq!(
+            funded(Some(receipt("price_base", "paid", 60_000, 150)), Some(120)),
+            120
+        );
+        assert_eq!(
+            funded(Some(receipt("price_base", "paid", 60_000, 200)), Some(150)),
+            200
+        );
+        assert_eq!(
+            funded(Some(receipt("price_base", "paid", 60_000, 200)), Some(300)),
+            300
+        );
+    }
+
+    #[test]
+    fn a_malformed_or_edited_price_is_not_a_usable_subscription() {
+        let policy = super::super::tests::test_policy();
+        let vault = Plan::find(&policy, "vault-12m").unwrap();
+        let metered = Plan::find(&policy, "storage-1m").unwrap();
+        let usable = |plan: &Plan, items: Value| {
+            verify_items(&subscription(None, items), &account(None), plan).is_ok()
+        };
+        let base = || item("price_base", None, Some(1), 200);
+        let over = || item("price_over", Some("mtr_download"), None, 200);
+        assert!(usable(&vault, serde_json::json!([base(), over()])));
+        assert!(!usable(
+            &vault,
+            serde_json::json!([item("price_edited", None, Some(1), 200), over()])
+        ));
+        assert!(!usable(
+            &vault,
+            serde_json::json!([item("price_base", None, Some(2), 200), over()])
+        ));
+        assert!(!usable(
+            &vault,
+            serde_json::json!([
+                item("price_base", Some("mtr_storage"), Some(1), 200),
+                over()
+            ])
+        ));
+        assert!(!usable(
+            &vault,
+            serde_json::json!([base(), item("price_over", None, None, 200)])
+        ));
+        assert!(!usable(
+            &vault,
+            serde_json::json!([
+                base(),
+                item("price_over", Some("mtr_download"), None, 100 + 33 * 86_400)
+            ])
+        ));
+        assert!(!usable(
+            &vault,
+            serde_json::json!([base(), over(), item("price_extra", None, None, 200)])
+        ));
+        assert!(!usable(&metered, serde_json::json!([base(), over()])));
+        assert!(usable(
+            &metered,
+            serde_json::json!([item("price_base", Some("mtr_storage"), None, 200), over()])
+        ));
+        let mut more = subscription(None, serde_json::json!([base(), over()]));
+        more.items.has_more = true;
+        assert!(verify_items(&more, &account(None), &vault).is_err());
+    }
+
     use std::fmt::Write;
 
     use hmac::{Hmac, Mac};
