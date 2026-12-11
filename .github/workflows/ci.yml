@@ -288,7 +288,7 @@ jobs:
         run: node --test e2e/run.mjs
 
   migrations:
-    name: Migrations
+    name: Compatibility
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -298,11 +298,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check the migrations are rollback-safe
+      - name: Setup Node
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: ./.github/actions/setup-node-deps
+
+      - name: Check shipped migrations are unchanged and new ones rollback-safe
         if: ${{ github.event_name == 'pull_request' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: node .github/scripts/check-migration-safety.cjs "$BASE_SHA" migrations/
+
+      - name: Check /v1 is additive
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node .github/scripts/check-contract-additive.cjs "$BASE_SHA"
 
   # Branch protection requires this job by its name, `Check`. It fails when any
   # other job fails, is cancelled, or is skipped without a reason, so splitting

@@ -23,7 +23,6 @@ The contract has rules of its own:
 
 - `openapi/openapi.src.yaml` and `errors/catalogue.yaml` are the sources of truth. A new operation also
   needs a row in `registry/operations.yaml`.
-- Changes inside `/v1` are additive only. Never rename or remove an error `code`.
 - Never commit secrets or production configuration values.
 
 Now that all of this has been said, let's discuss the best practices when contributing to Kofra API.

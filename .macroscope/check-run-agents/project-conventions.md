@@ -27,7 +27,7 @@ showToolCalls: true
 
 # Project conventions review
 
-- `/v1` changes are additive only; an existing error `code` is never renamed or removed.
+- A `/v1` change never changes a field's type, narrows a limit, makes a request field required or drops a response header. CI catches removed names, not these.
 - Examples and tests use synthetic data; no credentials, production values, personal data or internal identifiers in public files.
 - `kofra-api-core` reaches nothing outside the process except through the traits in `ports.rs`.
 - Every error answer is a catalogued problem with a request ID; no ad hoc error bodies.
