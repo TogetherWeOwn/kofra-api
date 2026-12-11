@@ -592,6 +592,20 @@ fn challenges_work_once_and_belong_to_their_purpose() {
         Some(json!({"challenge_id": reg.body["challenge_id"], "credential": cred})),
     );
     assert_eq!(wrong.code(), "passkey_invalid");
+    let cred = Authenticator::es256(40).registration_json(&reg.body["options"]);
+    let spent = h.call(
+        "POST",
+        "passkeys/register/finish",
+        Some(&s),
+        Some(
+            json!({"challenge_id": reg.body["challenge_id"], "name": "Laptop", "credential": cred, "password": PW}),
+        ),
+    );
+    assert_eq!(
+        spent.code(),
+        "passkey_invalid",
+        "a guess at the wrong endpoint spends the challenge"
+    );
 }
 
 #[test]
