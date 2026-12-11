@@ -1,3 +1,6 @@
+//! Read-only comparison of one closed period's reports with Stripe summaries.
+//! An event summary is evidence of aggregation, not of invoice settlement.
+
 use kofra_api_core::{ids, problem::Problem};
 use kofra_store::{Db, Row};
 use serde::{Deserialize, Serialize};

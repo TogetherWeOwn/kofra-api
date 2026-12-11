@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# worker-build would
+# Builds the Worker into build/ with pinned tools only. worker-build would
 # otherwise download esbuild, wasm-bindgen and wasm-opt itself, unchecked.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"

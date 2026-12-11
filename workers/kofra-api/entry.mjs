@@ -6,6 +6,9 @@ import { countError, internalError, served } from './request-log.mjs';
 
 const MARK = 'KOFRA_CONSOLE_INGRESS';
 const PRIVATE_FETCH = 'KOFRA_PRIVATE_FETCH';
+// The Rust handler gets an environment with a function under KOFRA_CONSOLE_INGRESS.
+// No variable, secret or binding can hold a function, so no configuration can make
+// a public request look like a console one.
 function consoleIngress() {}
 
 function apiEnvironment(env, console = false) {

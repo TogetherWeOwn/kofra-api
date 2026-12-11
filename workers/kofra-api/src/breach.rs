@@ -1,3 +1,8 @@
+//! The breached-password check: the k-anonymity range query of Have I Been
+//! Pwned. Only the first five hex digits of the password's SHA-1 leave the
+//! Worker; the answer is padded (`Add-Padding`), so its size does not tell
+//! which range was asked.
+
 use std::time::Duration;
 
 use futures_util::future::{Either, select};

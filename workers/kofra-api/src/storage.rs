@@ -100,6 +100,8 @@ impl Transport for ServiceTransport {
             .map_err(|_| TransportError::Unreachable)?;
         let retry_after = resp.headers().get("Retry-After").ok().flatten();
         let body = if resp.body().is_some() {
+            // The adapter needs contiguous bytes to parse JSON. Let the runtime
+            // collect the stream, then copy it into Wasm once.
             let buffer = resp
                 .array_buffer()
                 .map_err(|_| TransportError::Unreachable)?;
