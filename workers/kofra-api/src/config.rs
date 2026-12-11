@@ -455,7 +455,14 @@ mod tests {
         assert!(s.breach_check);
         assert_eq!(s.accounts().rp_id, "console.example.com");
         assert_eq!(s.api().console_key, Some([0x22; 32]));
-        assert!(!format!("{s:?}").contains("11111111"));
+        let shown = format!("{s:?}");
+        for key in [s.account_secret, s.console_key, s.cursor_key] {
+            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            assert!(
+                !shown.contains(&format!("{key:?}")) && !shown.contains(&hex),
+                "{shown}"
+            );
+        }
     }
 
     #[test]
@@ -613,6 +620,7 @@ mod tests {
             ("ASSERTION_KEY", Some(&"00".repeat(32))),
             ("CURSOR_KEY", Some(&"zz".repeat(32))),
             ("CURSOR_KEY", Some(&"22".repeat(32))),
+            ("CURSOR_KEY", Some(&"11".repeat(32))),
             ("ASSERTION_KEY", Some(&"11".repeat(32))),
             ("BREACH_CHECK", Some("off")),
         ] {
@@ -712,6 +720,16 @@ mod tests {
         m.insert("ACCOUNT_SECRET_KEY", "44".repeat(32));
         assert_ne!(parse(&m).unwrap().subkey(b"a"), s.subkey(b"a"));
         assert_ne!(s.subkey(b"a"), s.account_secret);
+        assert_ne!(s.subkey(crate::THROTTLE_KEY), s.subkey(crate::MAIL_TAG_KEY));
+        let throttle: String = s
+            .subkey(crate::THROTTLE_KEY)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            throttle,
+            "d01420fb35b709f49a53536dbd3f08603d2251cfd178f1c06a59ff57a3663518"
+        );
     }
 
     #[test]
