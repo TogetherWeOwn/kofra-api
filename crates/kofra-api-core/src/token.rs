@@ -114,6 +114,8 @@ mod tests {
         let p = parse(&t).expect("parses");
         assert_eq!(p.id, format!("tok_{body}"));
         assert!(matches(&t, &hash(&t)));
+        let whole: [u8; 32] = Sha256::digest(t.as_bytes()).into();
+        assert_eq!(hash(&t), whole);
     }
 
     #[test]
@@ -133,5 +135,22 @@ mod tests {
     #[test]
     fn crc32_matches_the_standard_check_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn bytes_that_would_bias_the_secret_are_skipped() {
+        let mut calls = 0;
+        let t = mint(&ids::body(1, [1; 10]), |buf: &mut [u8]| {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = if calls == 0 {
+                    248 + (i % 8) as u8
+                } else {
+                    i as u8
+                };
+            }
+            calls += 1;
+        });
+        let secret = &t[PREFIX.len() + ids::LEN + 1..t.len() - CHECKSUM_LEN];
+        assert_eq!(secret, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcd");
     }
 }
