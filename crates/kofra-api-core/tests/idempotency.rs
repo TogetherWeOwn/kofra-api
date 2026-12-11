@@ -1,5 +1,3 @@
-//! Idempotency-Key: replay, refusal, takeover, release, secret removal.
-
 mod common;
 
 use common::*;
@@ -57,7 +55,6 @@ fn the_same_request_replays_the_first_answer_without_running_again() {
         .filter(|e| e.type_.as_str() == "bucket.created")
         .count();
     assert_eq!(created, 1);
-    // One audit row: the replay did not run the handler.
     assert_eq!(h.api.ports.audit.rows().len(), 1);
 }
 
@@ -95,7 +92,6 @@ fn a_reused_key_for_another_request_or_credential_is_refused() {
         json!({ "name": "first-one" }),
     );
     assert_eq!(code(&r), "idempotency_key_reused");
-    // Another workspace has its own keys.
     let other = h
         .token(Tok {
             ws: "ws_b",
@@ -164,6 +160,7 @@ fn a_server_error_releases_the_key_and_a_refusal_keeps_it() {
         .storage
         .fail_next
         .set(Some(StorageError::Unavailable { retry_after: 3 }));
+    h.api.ports.storage.fail_skip.set(1);
     let r = keyed(
         &h,
         "POST",
@@ -193,8 +190,6 @@ fn a_server_error_releases_the_key_and_a_refusal_keeps_it() {
     );
     assert_eq!(code(&r), "bucket_already_exists");
     assert_eq!(r.header("Kofra-Problem"), Some("bucket_already_exists"));
-    // The internal header is never stored: a Worker that does not remove it
-    // (a rollback) would send it on a replay.
     let names = h
         .api
         .ports
@@ -217,7 +212,6 @@ fn a_server_error_releases_the_key_and_a_refusal_keeps_it() {
     );
     assert_eq!(again.body, r.body);
     assert_eq!(again.header("Idempotent-Replayed"), Some("true"));
-    // The replay's log line still has the code, from the stored body.
     assert_eq!(again.header("Kofra-Problem"), Some("bucket_already_exists"));
 }
 
@@ -235,7 +229,6 @@ fn a_taken_bucket_name_explains_how_to_continue() {
             json!({ "name": name }),
         )
     };
-    // Let the tenant lookup succeed and refuse the create in storage.
     let storage = &h.api.ports.storage;
     storage.fail_skip.set(1);
     storage
@@ -329,7 +322,6 @@ fn a_replay_returns_the_first_answer_whatever_the_account_state_is_now() {
         json!({ "name": "kept" }),
     );
     assert_eq!((again.status, again.body.clone()), (201, first.body));
-    // A refusal for the account state claims no key.
     let r = keyed(
         &h,
         "POST",

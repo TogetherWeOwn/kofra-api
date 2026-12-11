@@ -1,5 +1,4 @@
-//! A new idempotency claim costs one database statement; only a refused
-//! claim adds the read that tells why.
+#![allow(clippy::unwrap_used)]
 
 #[path = "common/sqlite.rs"]
 #[allow(dead_code)]
@@ -16,7 +15,6 @@ const T0: u64 = 1_795_082_400_000;
 const LEASE: u64 = 60_000;
 const TTL: u64 = 500_000;
 
-/// Counts the statements that reach the database.
 struct Counting {
     inner: Rc<SqliteDb>,
     statements: Cell<u32>,
@@ -54,18 +52,14 @@ fn a_new_claim_is_one_statement_and_a_refusal_two_more() {
     assert_eq!(begin, Begin::Started { claimed_at_ms: T0 });
     assert_eq!(db.take(), 1, "a new claim");
 
-    // The same request while its claim is held: refused, then classified
-    // from the same transaction as a second claim attempt.
     let begin = block_on(store.begin("ws_a", "k", &fp, T0 + 1, LEASE, TTL)).unwrap();
     assert_eq!(begin, Begin::InFlight);
     assert_eq!(db.take(), 3, "a refused claim");
 
-    // A different request with the key is refused the same way.
     let begin = block_on(store.begin("ws_a", "k", &[2_u8; 32], T0 + 1, LEASE, TTL)).unwrap();
     assert_eq!(begin, Begin::Mismatch);
     assert_eq!(db.take(), 3, "a mismatched claim");
 
-    // A claim past its lease is taken over in one statement.
     let begin = block_on(store.begin("ws_a", "k", &fp, T0 + LEASE, LEASE, TTL)).unwrap();
     assert_eq!(
         begin,

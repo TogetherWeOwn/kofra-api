@@ -1,5 +1,3 @@
-// Local-only service binding fake. The response shapes follow the wire examples
-// in crates/mgmt-types/src/examples.rs. No S3 traffic is handled here.
 import { fixtureTokens } from './tests/storage-tokens.mjs';
 
 const tenants = new Map();
@@ -19,10 +17,6 @@ const refusal = (status, code) => json({ code }, status);
 const missing = () => refusal(404, 'not_found');
 const page = (items) => json({ items, next: null });
 
-/**
- * The fake management plane, checking the two service tokens it is given. The test-site fixture
- * (test-site/dunning-storage) reuses it with per-run tokens.
- */
 export function storageFake(tokens) {
 	return async function fetch(request) {
 		const url = new URL(request.url);
@@ -103,7 +97,6 @@ export function storageFake(tokens) {
 		}
 		if (method === 'GET' && route === '/keys') return page(tenant.key ? [tenant.key] : []);
 		if (method === 'GET' && route === '/usage') {
-			// A newly provisioned tenant has no measured usage or allowances yet.
 			if (!tenant.bucket) {
 				return json({
 					as_of_ms: 1763856000000,
@@ -154,7 +147,6 @@ export function storageFake(tokens) {
 					next: null
 				})
 			);
-			// Split inside the first é to exercise reassembly before decoding.
 			const split = bytes.indexOf(0xc3) + 1;
 			const stream = new ReadableStream({
 				start(controller) {

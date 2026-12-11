@@ -1,7 +1,3 @@
-// The body of the `passkeys` suite. It runs on the ports named `TestPorts` by the file that
-// includes it: `tests/passkeys.rs` (in-memory ports) and the SQL store's copy in
-// `crates/kofra-store/tests/` (SQLite, the statements D1 runs).
-
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ciborium::Value;
 use kofra_account::{
@@ -34,13 +30,11 @@ enum Key {
     Ed(ed25519_dalek::SigningKey),
 }
 
-/// A software authenticator with one credential.
 struct Authenticator {
     key: Key,
     cred_id: Vec<u8>,
     count: u32,
     flags: u8,
-    /// The user handle it stores at registration.
     handle: Option<Vec<u8>>,
 }
 
@@ -130,7 +124,6 @@ impl Authenticator {
         ad
     }
 
-    /// (clientDataJSON, attestationObject)
     fn register_raw(&self, challenge: &str, flags: u8, cdj: Option<Vec<u8>>) -> (Vec<u8>, Vec<u8>) {
         let cdj = cdj.unwrap_or_else(|| Self::client_data("webauthn.create", challenge, ORIGIN));
         let att = cbor(&Value::Map(vec![
@@ -162,7 +155,6 @@ impl Authenticator {
         })
     }
 
-    /// (clientDataJSON, authenticatorData, signature)
     fn assert_raw(&mut self, challenge: &str, flags: u8) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         if !matches!(self.key, Key::Es256(_)) || self.flags & BE == 0 {
             self.count += 1;
@@ -192,8 +184,6 @@ impl Authenticator {
         })
     }
 }
-
-// ----- the checks ------------------------------------------------------
 
 const CH: [u8; 32] = [9; 32];
 
@@ -282,7 +272,6 @@ fn registration_refuses_each_broken_check() {
             Err(want)
         );
     }
-    // Another RP ID.
     let (cdj, _) = a.register_raw(&ch(), UP | UV, None);
     let att = cbor(&Value::Map(vec![(
         Value::Text("authData".into()),
@@ -292,7 +281,6 @@ fn registration_refuses_each_broken_check() {
         webauthn::verify_registration(&RP, &CH, &cdj, &att),
         Err(Refused::RpId)
     );
-    // Trailing bytes after the credential.
     let mut ad = a.auth_data(RP_ID, UP | UV, true);
     ad.push(0);
     let att = cbor(&Value::Map(vec![(
@@ -303,7 +291,6 @@ fn registration_refuses_each_broken_check() {
         webauthn::verify_registration(&RP, &CH, &cdj, &att),
         Err(Refused::Malformed)
     );
-    // Trailing bytes after the attestation object.
     let (cdj, mut att) = a.register_raw(&ch(), UP | UV, None);
     att.push(0);
     assert_eq!(
@@ -315,7 +302,6 @@ fn registration_refuses_each_broken_check() {
 #[test]
 fn registration_refuses_unsupported_keys() {
     let a = Authenticator::es256(3);
-    // A P-256 key labelled with another algorithm (ES384, -35).
     let cose = cbor(&Value::Map(vec![
         (int(1), int(2)),
         (int(3), int(-35)),
@@ -337,7 +323,6 @@ fn registration_refuses_unsupported_keys() {
         webauthn::verify_registration(&RP, &CH, &cdj, &att),
         Err(Refused::Algorithm)
     );
-    // A 1024-bit RSA key.
     let rsa = cbor(&Value::Map(vec![
         (int(1), int(3)),
         (int(3), int(-257)),
@@ -368,7 +353,7 @@ fn assertions_verify_and_refuse_tampering() {
         bad[last] ^= 1;
         assert!(webauthn::verify_assertion(&RP, &CH, &cdj, &ad, &bad, &key).is_err());
         let mut ad2 = ad.clone();
-        ad2[33] ^= 0xff; // the counter
+        ad2[33] ^= 0xff;
         assert_eq!(
             webauthn::verify_assertion(&RP, &CH, &cdj, &ad2, &sig, &key),
             Err(Refused::Signature)
@@ -387,7 +372,6 @@ fn assertions_verify_and_refuse_tampering() {
             webauthn::verify_assertion(&RP, &CH, &cdj, &ad, &sig, &key),
             Err(Refused::UserVerification)
         );
-        // An assertion must not carry attested credential data.
         let ad_at = a.auth_data(RP_ID, UP | UV, true);
         assert_eq!(
             webauthn::verify_assertion(&RP, &CH, &cdj, &ad_at, &sig, &key),
@@ -395,8 +379,6 @@ fn assertions_verify_and_refuse_tampering() {
         );
     }
 }
-
-// ----- the flows -------------------------------------------------------
 
 struct Harness {
     acc: Accounts<TestPorts>,
@@ -473,7 +455,6 @@ impl Harness {
             None,
             Some(json!({"invite": token, "email": email, "name": "Ada", "password": PW})),
         );
-        // The invite confirms the address.
         let l = self.call(
             "POST",
             "login/password",
@@ -583,6 +564,28 @@ fn a_passkey_completes_the_second_step_after_a_password() {
         h.call("POST", "session/resolve", Some(&half), None).code(),
         "session_invalid"
     );
+    let half = h
+        .call(
+            "POST",
+            "login/password",
+            None,
+            Some(json!({"email": addr("ada"), "password": PW})),
+        )
+        .token();
+    let begin = h.call("POST", "passkeys/login/begin", Some(&half), None);
+    let cred = a.assertion_json(&begin.body["options"]);
+    h.acc.ports().store.race_next_session_delete.set(true);
+    let raced = h.call(
+        "POST",
+        "passkeys/login/finish",
+        Some(&half),
+        Some(json!({"challenge_id": begin.body["challenge_id"], "credential": cred})),
+    );
+    assert_eq!(
+        raced.code(),
+        "session_invalid",
+        "a second step whose session a reset ended meanwhile signs nobody in"
+    );
 }
 
 #[test]
@@ -601,7 +604,6 @@ fn challenges_work_once_and_belong_to_their_purpose() {
     );
     let again = h.call("POST", "passkeys/login/finish", None, Some(body));
     assert_eq!((again.status, again.code()), (401, "passkey_invalid"));
-    // A registration challenge cannot finish a sign-in.
     let reg = h.call("POST", "passkeys/register/begin", Some(&s), None);
     let fake = json!({"challenge": reg.body["options"]["challenge"]});
     let cred = a.assertion_json(&fake);
@@ -612,6 +614,20 @@ fn challenges_work_once_and_belong_to_their_purpose() {
         Some(json!({"challenge_id": reg.body["challenge_id"], "credential": cred})),
     );
     assert_eq!(wrong.code(), "passkey_invalid");
+    let cred = Authenticator::es256(40).registration_json(&reg.body["options"]);
+    let spent = h.call(
+        "POST",
+        "passkeys/register/finish",
+        Some(&s),
+        Some(
+            json!({"challenge_id": reg.body["challenge_id"], "name": "Laptop", "credential": cred, "password": PW}),
+        ),
+    );
+    assert_eq!(
+        spent.code(),
+        "passkey_invalid",
+        "a guess at the wrong endpoint spends the challenge"
+    );
 }
 
 #[test]
@@ -638,6 +654,12 @@ fn a_counter_that_goes_back_is_refused_and_logged() {
     let s = h.signed_up("ada");
     let mut a = Authenticator::ed25519(15);
     h.register(&s, &mut a);
+    h.acc.ports().store.race_next_passkey_use.set(true);
+    assert_eq!(
+        h.login(None, &mut a).code(),
+        "passkey_invalid",
+        "of two assertions racing on one counter, only the first signs in"
+    );
     assert_eq!(h.login(None, &mut a).status, 200);
     a.count = 0;
     let replay = h.login(None, &mut a);
@@ -827,7 +849,6 @@ fn a_level_one_session_cannot_add_a_passkey_once_a_factor_exists() {
     let mut a = Authenticator::es256(31);
     assert_eq!(h.register(&s, &mut a).status, 201);
     let b = h.call("POST", "passkeys/register/begin", Some(&other), None);
-    // Adding the first passkey raised the epoch: the other session is gone.
     assert_eq!(b.code(), "session_invalid");
 }
 
@@ -835,7 +856,7 @@ fn a_level_one_session_cannot_add_a_passkey_once_a_factor_exists() {
 fn single_use_challenges_hold_without_the_counter() {
     let h = Harness::new();
     let s = h.signed_up("ada");
-    let mut a = Authenticator::es256(32); // synced: the counter stays 0
+    let mut a = Authenticator::es256(32);
     h.register(&s, &mut a);
     let b = h.call("POST", "passkeys/login/begin", None, None);
     let cred = a.assertion_json(&b.body["options"]);
@@ -924,7 +945,21 @@ fn a_changed_backup_eligibility_is_refused() {
     let s = h.signed_up("ada");
     let mut a = Authenticator::es256(36);
     h.register(&s, &mut a);
-    a.flags = UP | UV; // no longer backup-eligible
+    let b = h.call("POST", "passkeys/login/begin", None, None);
+    let mut cred = a.assertion_json(&b.body["options"]);
+    cred["response"]["signature"] = json!("AAAA");
+    let bad = h.call(
+        "POST",
+        "passkeys/login/finish",
+        None,
+        Some(json!({"challenge_id": b.body["challenge_id"], "credential": cred})),
+    );
+    assert_eq!(
+        (bad.code(), &bad.body["detail"]),
+        ("passkey_invalid", &Json::Null),
+        "a refusal never says which check failed"
+    );
+    a.flags = UP | UV;
     assert_eq!(h.login(None, &mut a).code(), "passkey_invalid");
 }
 
@@ -956,7 +991,6 @@ fn a_second_step_without_passkeys_offers_none() {
     let s = h.signed_up("ada");
     let b = h.call("POST", "totp/begin", Some(&s), None);
     assert_eq!(b.status, 200);
-    // Turn the app on with the code the service expects.
     let raw = {
         const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
         let mut out = Vec::new();
@@ -1021,7 +1055,6 @@ fn removing_the_last_passkey_ends_sign_ins_in_flight() {
         200,
         "this device stays signed in"
     );
-    // A session written by a sign-in that read the old epoch.
     let (late, hash) = crypto::new_token([4; 32]);
     pollster::block_on(kofra_account::ports::Store::insert_session(
         &h.acc.ports().store,
@@ -1294,8 +1327,6 @@ fn a_credential_change_during_enrolment_refuses_the_passkey() {
     let me = h.call("POST", "session/resolve", Some(&s), None);
     let user_id = me.body["user"]["id"].as_str().unwrap().to_owned();
     let store = &h.acc.ports().store;
-    // The session checks pass; a reset then commits before the passkey is
-    // written, so the write under the epoch the request read is refused.
     store.bump_epoch_before_passkey_insert.set(true);
     let mut a = Authenticator::es256(51);
     let r = h.register(&s, &mut a);
@@ -1319,8 +1350,6 @@ fn enrolling_a_passkey_raises_this_session_for_the_next_steps() {
     let s = h.signed_up("ada");
     let mut a = Authenticator::es256(52);
     assert_eq!(h.register(&s, &mut a).status, 201);
-    // The enrolling session stays signed in, at level 2 with a fresh step,
-    // so the console can go straight on to the next security steps.
     let me = h.call("POST", "session/resolve", Some(&s), None);
     assert_eq!(me.status, 200, "{}", me.body);
     assert_eq!(me.body["session"]["level"], 2);
@@ -1338,8 +1367,6 @@ fn enrolling_a_passkey_does_not_renew_the_fresh_step() {
     h.acc.ports().env.advance(6 * 60_000);
     let mut a = Authenticator::es256(53);
     assert_eq!(h.register(&s, &mut a).status, 201);
-    // A new authenticator proves nothing about the credentials the step was
-    // taken with: the window still runs from the sign-in, 10 minutes.
     h.acc.ports().env.advance(5 * 60_000);
     let codes = h.call("POST", "recovery-codes", Some(&s), None);
     assert_eq!(codes.code(), "step_required", "{}", codes.body);
@@ -1358,7 +1385,6 @@ fn a_passkey_removal_that_loses_the_race_after_its_checks_writes_nothing() {
     let store = &h.acc.ports().store;
     let codes_before =
         pollster::block_on(store.recovery_codes_left(&h.stored_session(&s).user_id)).unwrap();
-    // A reset commits between the request's checks and its write.
     store.raise_epoch_before_next_write.set(true);
     let r = h.call("DELETE", &format!("passkeys/{id}"), Some(&s), None);
     assert_eq!(r.code(), "session_invalid", "{}", r.body);
@@ -1399,8 +1425,6 @@ fn a_keep_session_that_is_not_the_users_cannot_add_a_passkey() {
             created_at: T0,
             last_used_at: None,
         };
-        // The user's epoch matches, but the keep session is not the user's
-        // session at that epoch.
         assert_eq!(
             store
                 .insert_passkey(&record, user.epoch, "ses_missing", T0 + 2)
@@ -1426,8 +1450,6 @@ fn a_passkey_reauth_that_loses_to_a_factor_removal_answers_session_invalid() {
     let before = h.stored_session(&s);
     let b = h.call("POST", "reauth/passkey/begin", Some(&s), None);
     let cred = a.assertion_json(&b.body["options"]);
-    // Another tab removes a factor while this ceremony finishes: the
-    // session is re-stamped at a new epoch and level 1.
     h.acc
         .ports()
         .store

@@ -1,5 +1,3 @@
-//! Billing deadlines and durable work records. Storage and notification workers
-//! need to check the workspace's current subscription again when handling a job.
 use kofra_store::{Db, Value};
 
 use super::{BillingResult, db, now, policy::Policy};
@@ -44,8 +42,6 @@ impl Timeline {
     }
 }
 
-/// Queue work only for a subscription with a verified paid invoice. This
-/// Worker has no storage endpoint capable of applying these transitions.
 pub(super) async fn schedule_due(db: &impl Db, policy: &Policy) -> BillingResult<()> {
     let time = now();
     let rows = db::run(

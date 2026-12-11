@@ -39,10 +39,6 @@ request with `500 internal_error`, and the log names the setting, never its
 value. A missing `EMAIL` binding while mail is sent refuses the account
 interface (the only part that sends mail).
 
-Cron, every minute: expired outbox mail is deleted and workspaces still setting
-up are retried. In the run scheduled for the first minute of each hour, every
-other expired row is deleted (`kofra_store::purge`).
-
 The `provisioning_retries` log counts the results returned by provisioning
 attempts in a completed batch. An `active` result follows a successful tenant
 creation response and workspace update call. A `closed` result follows a
@@ -79,15 +75,8 @@ binding.
 
 ## Working on it
 
-```sh
-pnpm install                      # at the repository root: wrangler
-cargo install --locked worker-build@0.9.0 wasm-bindgen-cli@0.2.130   # the version in Cargo.lock
-cd workers/kofra-api
-./build.sh                        # build/, with pinned tools only (see the script)
-node --test e2e/run.mjs           # local runtime, fresh local D1, a stand-in console
-```
-
-`e2e/caller.mjs` stands in for the console in the local tests only. It is
+Build and test it as the [development runbook](../../docs/operations/00_development.md#the-worker-locally)
+describes. `e2e/caller.mjs` stands in for the console in the local tests only. It is
 never deployed.
 
 Invites (`SIGNUP_MODE=invite`): `node tools/invite.mjs` (it prints its usage)
@@ -117,37 +106,6 @@ a release smoke fixture right after its check, through `POST
 have no other member (`409 fixture_workspace_shared`). For an address with no
 account, it deletes the invites minted for it (a sign-up that never happened)
 with an audit row, in one request, and answers `404 fixture_not_found` when
-there are none. The erase takes several requests, and the script makes them,
-waiting as each answer asks. The first stops the fixture in one transaction:
-it ends its sessions, revokes its API tokens and closes its workspaces, which
-then refuse every credential. It answers `202 draining` with `retry_after`,
-long enough for any request already under way and its storage write to finish,
-and the counts at that moment. A workspace made after the stop starts the
-drain again. After the drain, a fixture with a tenant needs the storage
-management plane (with the stub: `409 fixture_storage_unreachable`), and a
-tenant with a bucket refuses the erase (`409 fixture_storage_not_empty`): this
-path never deletes stored data. Otherwise each access key storage has that is
-not revoked (disabled ones included), and each key the workspace's own audit
-log names (a disabled key, a rotation's source key, or one whose revoke
-stopped half-way; refused and dry-run requests are skipped), is recorded for
-revocation in the workspace's own log, then sent, at most 100 per request
-(`202 revoking` while more are left). Storage is listed again, and anything
-left refuses the erase. Then one transaction deletes the account with its
-links, second factors, passkeys and security events; its invites and captured
-mail; and each workspace with its membership, API tokens, audit rows,
-idempotency records, deletion request, provisioning clock and rate-limit rows.
-Every transaction starts with a guard: if the fixture changed after the lookup
-(its address, its workspaces or their tenants, another member) or a workspace
-has billing records, it rolls back (`409 fixture_not_erasable`), and a repeat
-looks the fixture up again. The answer gives each table's rows naming the
-fixture before and after; the script succeeds only on `200` with every after
-count, key and bucket at zero. The stop, the erase and each refusal write an
-audit row (workspace `_operator`, no address); the operator's invite and erase
-records stay. Throttle rows expire within a day. The isolated smoke tenant
-and its count are checked through the storage binding before fixture rows are
-removed. A legacy tenant retains its ordinary storage identity and is reported
-in `tenants_retained`. Customer deletion stays a request (`account.delete`).
-
-Deploying: give the Worker its own configuration with the database ID and
-the settings, apply `migrations/` with `wrangler d1 migrations apply`, and set
-each secret with `wrangler secret put` from standard input.
+there are none. A tenant with a bucket refuses the erase (`409 fixture_storage_not_empty`): this
+path never deletes stored data. The script succeeds only on `200` with every after count, key and
+bucket at zero. Customer deletion stays a request (`account.delete`).

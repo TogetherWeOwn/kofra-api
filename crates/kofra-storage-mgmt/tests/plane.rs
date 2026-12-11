@@ -1,6 +1,4 @@
-//! The adapter against a fake plane that keeps the contract's rules:
-//! idempotency, token classes, name resolution, paging, grant changes and
-//! every error code.
+#![allow(clippy::unwrap_used)]
 
 mod common;
 
@@ -51,12 +49,10 @@ fn a_retried_bucket_create_with_its_key_answers_the_first_bucket() {
             .count(),
         1
     );
-    // The same key for another bucket is refused, never answered with the first.
     assert_eq!(
         block_on(s.create_bucket(a, "video")).unwrap_err(),
         StorageError::IdempotencyKeyReused
     );
-    // Without a client key each request gets its own random key.
     let none = acting(TENANT, OWNER, None, None);
     assert_eq!(
         block_on(s.create_bucket(none, "music")).unwrap_err(),
@@ -93,8 +89,6 @@ fn a_key_that_can_write_needs_a_confirmed_request_and_a_replay_has_no_secret() {
     let (fake, _) = plane();
     let s = with(&fake);
     let rw = [grant("photos", "read_write")];
-    // Not confirmed: refused before the plane hears of it, even before
-    // the bucket's name is resolved.
     let plain = acting(TENANT, OWNER, Some("k-2"), None);
     assert_eq!(
         block_on(s.create_key(plain, None, &rw)).unwrap_err(),
@@ -111,7 +105,6 @@ fn a_key_that_can_write_needs_a_confirmed_request_and_a_replay_has_no_secret() {
     let replay = block_on(s.create_key(confirmed, Some("w"), &rw)).unwrap();
     assert_eq!(replay.id.as_str(), first.id.as_str());
     assert_eq!(replay.secret_access_key, None);
-    // A read-only key takes the standard token.
     let ro = acting(TENANT, OWNER, Some("k-3"), None);
     block_on(s.create_key(ro, None, &[grant("photos", "read")])).unwrap();
     assert_eq!(
@@ -134,7 +127,6 @@ fn a_grant_member_who_lacks_the_grant_is_refused_by_the_plane() {
         StorageError::GrantNotHeld
     );
     let stranger = acting(TENANT, "usr_stranger", Some("k"), None);
-    // A member storage does not know: a fault of the API.
     assert_eq!(
         block_on(s.create_bucket(stranger, "music")).unwrap_err(),
         StorageError::Upstream
@@ -166,20 +158,22 @@ fn a_rename_takes_the_standard_token_and_a_widening_the_confirmed_one() {
         serde_json::from_slice::<serde_json::Value>(patch.body.as_ref().unwrap()).unwrap(),
         json!({ "name": "renamed", "if_seq": 1 })
     );
-    // Adding a grant without a confirmation: refused before any call, the
-    // key's read included.
+    let held = acting(TENANT, OWNER, Some("u-1b"), CONSOLE);
+    block_on(s.update_key(held, &id, Some("again"), Some(&[grant("photos", "read")]))).unwrap();
+    assert_eq!(
+        class(&writes(&fake).pop().unwrap()),
+        Some(kofra_storage_mgmt::TokenClass::Standard)
+    );
     let before = fake.requests().len();
     assert_eq!(
         block_on(s.update_key(plain, &id, None, Some(&[grant("backups", "read")]))).unwrap_err(),
         StorageError::ConfirmationRequired
     );
-    // So is one the key already holds: the check comes before the read.
     assert_eq!(
         block_on(s.update_key(plain, &id, None, Some(&[grant("photos", "read")]))).unwrap_err(),
         StorageError::ConfirmationRequired
     );
     assert_eq!(fake.requests().len(), before);
-    // Confirmed, the whole merged list goes out.
     let confirmed = acting(TENANT, OWNER, Some("u-2"), CONSOLE);
     let k =
         block_on(s.update_key(confirmed, &id, None, Some(&[grant("backups", "read")]))).unwrap();
@@ -223,12 +217,10 @@ fn a_key_changed_in_between_is_read_and_merged_again_with_the_same_key() {
     fake.add_bucket("extra");
     let id = new_key(&s, "read");
     let start = fake.requests().len();
-    // Another request grants `extra` between each read and write.
     fake.change_key_before_patch(2, Some("extra"));
     let a = acting(TENANT, OWNER, None, CONSOLE);
     let k = block_on(s.update_key(a, &id, None, Some(&[grant("backups", "read")]))).unwrap();
     let sent: Vec<Request> = fake.requests()[start..].to_vec();
-    // Lookup, then (read, write) three times.
     let kinds: Vec<&str> = sent.iter().map(|r| r.method.as_str()).collect();
     assert_eq!(
         kinds,
@@ -240,15 +232,11 @@ fn a_key_changed_in_between_is_read_and_merged_again_with_the_same_key() {
         .collect();
     let key = patches[0].header("Idempotency-Key");
     assert!(key.is_some() && patches.iter().all(|r| r.header("Idempotency-Key") == key));
-    // Each write names the seq its read saw: 1, then 1 + 5 + 1 (the
-    // refused write raised nothing), ...
     let seqs: Vec<u64> = patches
         .iter()
         .map(|r| body(r)["if_seq"].as_u64().unwrap())
         .collect();
     assert_eq!(seqs, [1, 6, 11]);
-    // The retried list keeps the grant the other request added: no lost
-    // update.
     let extra = fake.bucket_id("extra");
     let last = body(patches[2]);
     let ids: Vec<&str> = last["grants"]
@@ -260,7 +248,6 @@ fn a_key_changed_in_between_is_read_and_merged_again_with_the_same_key() {
     assert!(ids.contains(&extra.as_str()) && ids.contains(&fake.bucket_id("backups").as_str()));
     let names: Vec<String> = k.grants.iter().map(|g| g.bucket.to_string()).collect();
     assert_eq!(names, ["photos", "extra", "backups"]);
-    // Changed before every try: after 3 tries, "not now".
     fake.change_key_before_patch(3, None);
     assert_eq!(
         block_on(s.update_key(a, &id, None, Some(&[grant("backups", "read_write")]))).unwrap_err(),
@@ -279,7 +266,6 @@ fn a_grant_on_a_gone_bucket_is_neither_counted_nor_sent_back() {
         &[grant("photos", "read"), grant("backups", "read")],
     ))
     .unwrap();
-    // `backups` is deleted; the plane keeps the grant with no name.
     let gone = fake.bucket_id("backups");
     block_on(s.delete_bucket(acting(TENANT, OWNER, Some("d"), CONSOLE), "backups")).unwrap();
     for key in fake.state.borrow_mut().keys.iter_mut() {
@@ -503,7 +489,6 @@ fn a_revoke_is_always_sent_and_a_repeat_is_ok() {
             .count(),
         2
     );
-    // A revoked key is gone for reads and changes.
     assert_eq!(
         block_on(s.key(TENANT, &id)).unwrap_err(),
         StorageError::KeyNotFound
@@ -517,7 +502,6 @@ fn a_revoke_is_always_sent_and_a_repeat_is_ok() {
         block_on(s.revoke_key(a, "KNOWNOTHING00000")).unwrap_err(),
         StorageError::KeyNotFound
     );
-    // An ID that is not of the form never becomes part of a path.
     let n = fake.requests().len();
     assert_eq!(
         block_on(s.revoke_key(a, "../buckets/b_1")).unwrap_err(),
@@ -548,6 +532,22 @@ fn disabled_keys_and_grants_on_gone_buckets_are_not_shown() {
         StorageError::KeyNotFound
     );
     assert!(block_on(s.keys(TENANT, None, 10)).unwrap().items.is_empty());
+    let sent = fake.requests().len();
+    let a = acting(TENANT, OWNER, Some("u"), None);
+    assert_eq!(
+        block_on(s.update_key(a, &id, Some("x"), None)).unwrap_err(),
+        StorageError::KeyNotFound
+    );
+    assert_eq!(fake.requests().len(), sent + 1, "only the read");
+    {
+        let mut st = fake.state.borrow_mut();
+        st.keys[0].status = mgmt_types::wire::KeyStatus::Active;
+        st.keys[0].kind = mgmt_types::wire::KeyKind::AppPassword;
+    }
+    assert_eq!(
+        block_on(s.key(TENANT, &id)).unwrap_err(),
+        StorageError::KeyNotFound
+    );
 }
 
 #[test]
@@ -577,6 +577,18 @@ fn a_bucket_read_uses_the_counters_from_a_single_name_lookup() {
         StorageError::BucketNotFound
     );
     assert_eq!(fake.requests().len(), 2);
+
+    for n in [u64::MAX, i64::MAX as u64 + 1] {
+        let mut st = fake.state.borrow_mut();
+        st.buckets
+            .iter_mut()
+            .find(|b| b.name == "backups")
+            .unwrap()
+            .stored_bytes = n;
+        drop(st);
+        let large = block_on(s.bucket(TENANT, "backups")).unwrap();
+        assert_eq!(large.stored_bytes, i64::MAX, "{n}");
+    }
 }
 
 #[test]
@@ -593,8 +605,6 @@ fn a_bucket_delete_resolves_the_name_each_time() {
         block_on(s.delete_bucket(a, "photos")).unwrap_err(),
         StorageError::BucketNotEmpty
     );
-    // A bucket deleted and made again has a new ID: a call resolves the
-    // name again and never sends the old ID.
     let old = fake.bucket_id("photos");
     fake.state.borrow_mut().objects.clear();
     block_on(s.delete_bucket(a, "photos")).unwrap();
@@ -609,7 +619,6 @@ fn a_bucket_delete_resolves_the_name_each_time() {
 fn a_deletion_needs_a_confirmation_record_and_its_undo_names_its_seq() {
     let (fake, _) = plane();
     let s = with(&fake);
-    // A console request alone is not enough for a tenant deletion.
     let console = acting(TENANT, OWNER, Some("x"), CONSOLE);
     let plain = acting(TENANT, OWNER, Some("x"), None);
     for a in [console, plain] {
@@ -638,7 +647,6 @@ fn a_deletion_needs_a_confirmation_record_and_its_undo_names_its_seq() {
             .path
             .ends_with("?hold_days=30")
     );
-    // The same confirmation again: the same deletion. Another: refused.
     block_on(s.delete_tenant(first)).unwrap();
     let other = acting(
         TENANT,
@@ -660,12 +668,10 @@ fn a_deletion_needs_a_confirmation_record_and_its_undo_names_its_seq() {
     );
     block_on(s.restore_tenant(undo, seq)).unwrap();
     block_on(s.restore_tenant(undo, seq)).unwrap();
-    // The undone deletion's confirmation cannot delete again.
     assert_eq!(
         block_on(s.delete_tenant(first)).unwrap_err(),
         StorageError::IdempotencyKeyReused
     );
-    // A late undo never cancels a newer deletion.
     block_on(s.delete_tenant(other)).unwrap();
     assert_eq!(
         block_on(s.restore_tenant(undo, seq)).unwrap_err(),
@@ -752,7 +758,6 @@ fn objects_page_with_prefixes_and_never_send_a_key() {
     let a = acting(TENANT, OWNER, Some("ignored"), None);
     let p = block_on(s.objects(a, "photos", Some("2026/"), Some("/"), None, 2)).unwrap();
     let keys: Vec<&str> = p.objects.iter().map(|o| o.key.as_str()).collect();
-    // `2026/11/` sorts before `2026/a.jpg` (UTF-8 bytes).
     assert_eq!(
         (keys, p.prefixes.clone()),
         (vec!["2026/a.jpg"], vec!["2026/11/".to_owned()])
@@ -816,8 +821,6 @@ fn events_pass_positions_through() {
     );
 }
 
-/// The storage error the contract's table gives each code, written out
-/// here independently of the adapter.
 fn expected(code: Code) -> Option<StorageError> {
     use StorageError as E;
     let wait = 30;
@@ -863,7 +866,6 @@ fn expected(code: Code) -> Option<StorageError> {
         "actor_not_permitted" => E::DeletionNotCancellable,
         "idempotency_key_in_use" => E::IdempotencyKeyInUse { retry_after: wait },
         "cap_reached" => E::Busy { retry_after: wait },
-        // Only a grant change re-reads; elsewhere it is a fault.
         "key_changed" => E::Upstream,
         _ => return None,
     })
@@ -922,7 +924,6 @@ fn answers_without_a_known_code() {
             },
             StorageError::Upstream,
         ),
-        // A success the API cannot read is a fault too.
         (
             Response {
                 status: 200,
@@ -977,8 +978,6 @@ fn every_request_carries_the_token_and_debug_never_shows_it() {
     assert!(!format!("{:?}", tokens()).contains(CONFIRMED));
 }
 
-/// The plane's absolute limits that the pinned contract copy does not name
-/// yet map to their own errors, never to "busy".
 #[test]
 fn absolute_limits_map_to_their_own_errors() {
     for (code, want) in [
@@ -996,11 +995,6 @@ fn absolute_limits_map_to_their_own_errors() {
     }
 }
 
-/// The token class of every write, per call and per confirmation: a call
-/// that needs a confirmation takes the confirmed token only with one, and
-/// is refused before any request without it; a tenant deletion and its
-/// undo take it only with a confirmation record; every other write takes
-/// the standard token, confirmed or not.
 #[test]
 fn every_write_takes_the_token_class_its_confirmation_allows() {
     use kofra_storage_mgmt::TokenClass::{Confirmed, Standard};
@@ -1090,7 +1084,6 @@ fn every_write_takes_the_token_class_its_confirmation_allows() {
                     assert_eq!(fake.requests().len(), sent_before, "{label}: nothing sent");
                 }
                 Some(class_wanted) => {
-                    // The call's own write, sent after the setup's.
                     let sent = fake.requests();
                     let write = sent[sent_before..]
                         .iter()
@@ -1098,7 +1091,6 @@ fn every_write_takes_the_token_class_its_confirmation_allows() {
                         .find(|r| r.method != kofra_storage_mgmt::Method::Get)
                         .unwrap_or_else(|| panic!("{label}: no write sent"));
                     assert_eq!(class(write), Some(class_wanted), "{label}");
-                    // Every request of the call carries one of the two tokens.
                     assert!(
                         fake.requests()[sent_before..]
                             .iter()
@@ -1133,4 +1125,46 @@ fn the_fixture_erase_lists_disabled_keys_but_not_revoked_ones() {
     let all = block_on(s.unrevoked_key_ids(TENANT, None, 10)).unwrap();
     assert_eq!(all.items, [ids[0].clone(), ids[1].clone()]);
     assert_eq!(all.next, None);
+}
+
+#[test]
+fn a_fixture_erase_reaches_only_the_smoke_tenant_of_its_workspace() {
+    const WORKSPACE: &str = "ws_0123456789abcdefghjkmnpqrs";
+    const REFERENCE: &str = "smoke-ws_0123456789abcdefghjkmnpqrs";
+    let erase = || Step {
+        expect: Expect {
+            method: "POST",
+            path: mgmt_types::paths::SMOKE_TENANT_ERASE.to_owned(),
+            class: kofra_storage_mgmt::TokenClass::Confirmed,
+            acting: None,
+            key: Some(REFERENCE.to_owned()),
+            body: Some(json!({ "external_ref": REFERENCE })),
+        },
+        status: 200,
+        answer: Some(r#"{"before":1,"after":0}"#.to_owned()),
+    };
+    for tenant in [None, Some("t_smoke_0123456789abcdefghjkmnpqrs")] {
+        let script = Script::new(vec![erase()]);
+        let s = adapter(&script);
+        assert_eq!(
+            block_on(s.erase_smoke_tenant(WORKSPACE, tenant)),
+            Ok(Some(1))
+        );
+        assert!(script.finished(), "{tenant:?}");
+    }
+    for (tenant, want) in [
+        (Some(TENANT), Ok(None)),
+        (Some("t_not-a-tenant"), Err(StorageError::Upstream)),
+    ] {
+        let script = Script::new(Vec::new());
+        let s = adapter(&script);
+        assert_eq!(block_on(s.erase_smoke_tenant(WORKSPACE, tenant)), want);
+        assert!(script.sent.borrow().is_empty(), "{tenant:?}");
+    }
+    let script = Script::new(Vec::new());
+    assert_eq!(
+        block_on(adapter(&script).erase_smoke_tenant("ws_ordinary", None)),
+        Err(StorageError::Upstream)
+    );
+    assert!(script.sent.borrow().is_empty());
 }

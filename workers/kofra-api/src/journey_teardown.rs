@@ -1,13 +1,3 @@
-//! `POST /operator/v1/fixtures/journey-teardown`: prepares a journey
-//! fixture (a `journey-*` smoke fixture that paid in Stripe test mode) for
-//! the normal fixture erase. It ends the fixture's test subscriptions and
-//! deletes its workspaces' billing records, which the erase refuses to touch.
-//! Operator only: the shell routes here only after [`crate::operator::gate`].
-//!
-//! Refused unless the address is a journey fixture, every member of its
-//! workspaces is a journey fixture, and Stripe is in test mode. The answer
-//! holds counts only; the audit row names the user ID, never the address.
-
 use std::rc::Rc;
 
 use kofra_api_core::ports::Env as _;
@@ -19,9 +9,7 @@ use worker::{Env, Response, Result};
 
 use crate::{d1::D1Db, env::WorkerEnv};
 
-/// The path of the teardown.
 pub const PATH: &str = "/operator/v1/fixtures/journey-teardown";
-/// Its audit operation.
 pub const OPERATION: &str = "operator.fixtures.journey_teardown";
 
 #[derive(Deserialize)]
@@ -54,7 +42,6 @@ fn code(status: u16, code: &str, request_id: &str) -> Result<Response> {
     reply(status, &json!({ "error": code }), request_id)
 }
 
-/// Answers one request to [`PATH`] that passed the operator gate.
 pub async fn handle(env: &Env, db: &Rc<D1Db>, method: &str, body: &[u8]) -> Result<Response> {
     let request_id = new_id("req");
     if method != "POST" {
@@ -118,7 +105,6 @@ pub async fn handle(env: &Env, db: &Rc<D1Db>, method: &str, body: &[u8]) -> Resu
     }
     match crate::billing::teardown::journey(env, &**db, &workspaces).await {
         Ok(counts) => {
-            // As the erase does: no success without its audit row.
             if kofra_store::fixture::record(&**db, &audit("succeeded", 200))
                 .await
                 .is_err()

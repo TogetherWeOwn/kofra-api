@@ -1,5 +1,3 @@
-//! `audit.list`: the workspace's audit rows, newest first.
-
 use super::{open_cursor, page_with};
 use crate::{
     audit::{AuditFilter, AuditListBody},
@@ -31,7 +29,6 @@ fn operation_ok(v: &str) -> bool {
             .is_some_and(|(a, b)| segment(a) && segment(b))
 }
 
-/// The filter in the query, validated.
 pub fn filter(q: &Query) -> Result<AuditFilter, Problem> {
     Ok(AuditFilter {
         actor: q.matching(

@@ -3,9 +3,6 @@ use serde::Deserialize;
 
 use super::{BillingResult, Plan, policy::Policy};
 
-/// The paid period never extends past the corresponding licensed item.
-/// A usage-only invoice, a free invoice, and a partially covered period
-/// are insufficient proof of paid capacity.
 pub(super) fn licensed_receipt(
     invoice: Option<&Invoice>,
     base_price: &str,
@@ -177,22 +174,56 @@ fn within_retry(status: &str, failed: Option<i64>, days: i64, clock: i64) -> boo
 mod tests {
     use super::*;
 
+    fn invoice(price: &str, paid: i64, line: i64, end: i64, source: &str) -> Invoice {
+        serde_json::from_value(invoice_json(price, paid, line, end, source)).unwrap()
+    }
+
+    fn invoice_json(
+        price: &str,
+        paid: i64,
+        line: i64,
+        end: i64,
+        source: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": "in_fixture", "status": "paid", "amount_paid": paid,
+            "collection_method": "charge_automatically", "total_taxes": [],
+            "payments": { "has_more": false, "data": [{
+                "status": "paid", "amount_paid": paid, "payment": {"type": source}
+            }] },
+            "lines": { "data": [{
+                "amount": line, "period": {"start": 100, "end": end},
+                "pricing": {"price_details": {"price": price}}
+            }]}
+        })
+    }
+
+    #[test]
+    fn an_invoice_counts_as_paid_only_with_cash_beyond_its_tax() {
+        let collected = |edit: fn(&mut serde_json::Value)| {
+            let mut value = invoice_json("price_base", 60_000, 60_000, 200, "payment_intent");
+            edit(&mut value);
+            serde_json::from_value::<Invoice>(value)
+                .unwrap()
+                .has_collected_payment()
+        };
+        assert!(collected(|_| {}));
+        assert!(!collected(|v| v["status"] = "open".into()));
+        assert!(!collected(|v| v["amount_paid"] = 0.into()));
+        assert!(!collected(|v| v["payments"]["has_more"] = true.into()));
+        assert!(!collected(
+            |v| v["payments"]["data"][0]["payment"]["type"] = "credit_balance".into()
+        ));
+        assert!(!collected(
+            |v| v["total_taxes"] = serde_json::json!([{"amount": 60_000}])
+        ));
+        assert!(!collected(|v| v["total_taxes"] = serde_json::Value::Null));
+    }
+
     #[test]
     fn fixed_capacity_requires_cash_for_the_licensed_period() {
-        let fixture = |price: &str, amount: i64| {
-            serde_json::from_value::<Invoice>(serde_json::json!({
-                "id": "in_fixture", "status": "paid", "amount_paid": amount,
-                "collection_method": "charge_automatically", "total_taxes": [],
-                "payments": { "has_more": false, "data": [{
-                    "status": "paid", "amount_paid": amount, "payment": {"type": "payment_intent"}
-                }] },
-                "lines": { "data": [{
-                    "amount": amount, "period": {"start": 100, "end": 200},
-                    "pricing": {"price_details": {"price": price}}
-                }]}
-            }))
-            .unwrap()
-        };
+        let fixture =
+            |price: &str, amount: i64| invoice(price, amount, amount, 200, "payment_intent");
         assert!(!licensed_receipt(
             Some(&fixture("price_download", 60_000)),
             "price_base",
@@ -217,6 +248,19 @@ mod tests {
             200,
             300,
         ));
+        assert!(!licensed_receipt(
+            Some(&fixture("price_base", 60_000)),
+            "price_base",
+            50,
+            200,
+        ));
+        let partial = invoice("price_base", 60_000, 60_000, 150, "payment_intent");
+        assert!(!licensed_receipt(Some(&partial), "price_base", 100, 200));
+        let discounted = invoice("price_base", 0, 60_000, 200, "payment_intent");
+        assert!(!licensed_receipt(Some(&discounted), "price_base", 100, 200));
+        let credit = invoice("price_base", 60_000, 60_000, 200, "credit_balance");
+        assert!(!licensed_receipt(Some(&credit), "price_base", 100, 200));
+        assert!(!licensed_receipt(None, "price_base", 100, 200));
     }
 
     #[test]

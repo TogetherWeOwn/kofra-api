@@ -1,6 +1,3 @@
-//! The messages the service sends. Plain sentences, no images, no tracking,
-//! and no word about how or where files are stored.
-
 use crate::ports::Mail;
 
 fn escape(s: &str) -> String {
@@ -18,9 +15,13 @@ fn escape(s: &str) -> String {
     out
 }
 
-/// One message: a greeting, paragraphs, an optional button link, and the
-/// footer. The HTML is the same text, escaped.
-fn build(to: &str, subject: &str, name: &str, paras: &[&str], link: Option<(&str, &str)>) -> Mail {
+fn build(
+    to: &str,
+    subject: &'static str,
+    name: &str,
+    paras: &[&str],
+    link: Option<(&str, &str)>,
+) -> Mail {
     let greeting = if name.trim().is_empty() {
         "Hello,".to_owned()
     } else {
@@ -55,13 +56,12 @@ fn build(to: &str, subject: &str, name: &str, paras: &[&str], link: Option<(&str
     ));
     Mail {
         to: to.to_owned(),
-        subject: subject.to_owned(),
+        subject,
         text,
         html,
     }
 }
 
-/// Confirm the address after sign-up.
 pub fn verify(to: &str, name: &str, url: &str) -> Mail {
     build(
         to,
@@ -74,7 +74,6 @@ pub fn verify(to: &str, name: &str, url: &str) -> Mail {
     )
 }
 
-/// Someone signed up with an address that has an account.
 pub fn already_registered(to: &str, name: &str, url: &str) -> Mail {
     build(
         to,
@@ -87,7 +86,6 @@ pub fn already_registered(to: &str, name: &str, url: &str) -> Mail {
     )
 }
 
-/// Reset the password.
 pub fn reset(to: &str, name: &str, url: &str) -> Mail {
     build(
         to,
@@ -100,7 +98,6 @@ pub fn reset(to: &str, name: &str, url: &str) -> Mail {
     )
 }
 
-/// Confirm a new address.
 pub fn email_change(to: &str, name: &str, url: &str) -> Mail {
     build(
         to,
@@ -113,7 +110,6 @@ pub fn email_change(to: &str, name: &str, url: &str) -> Mail {
     )
 }
 
-/// The new address is already in use.
 pub fn email_taken(to: &str) -> Mail {
     build(
         to,
@@ -126,7 +122,6 @@ pub fn email_taken(to: &str) -> Mail {
     )
 }
 
-/// A security notice to the account's address.
 pub fn notice(to: &str, name: &str, what: &str) -> Mail {
     build(
         to,
@@ -159,5 +154,16 @@ mod tests {
                 .contains("https://console.example/verify?token=abc&x=1")
         );
         assert!(m.html.contains("token=abc&amp;x=1"));
+        let url = "https://console.example/x";
+        for m in [
+            verify("a@example.com", "Ada", url),
+            already_registered("a@example.com", "Ada", url),
+            reset("a@example.com", "Ada", url),
+            email_change("a@example.com", "Ada", url),
+            email_taken("a@example.com"),
+            notice("a@example.com", "Ada", "Your password changed."),
+        ] {
+            assert!(!m.html.contains("<img"), "{}: no images", m.subject);
+        }
     }
 }

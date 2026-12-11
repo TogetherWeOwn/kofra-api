@@ -1,10 +1,3 @@
-//! The server-side check of the console's Cloudflare Turnstile challenge,
-//! for open sign-up without an invite. The browser's token goes to
-//! Turnstile's `siteverify` with the secret and the client's address; a token
-//! passes once. The answer must also name the console's hostname and the
-//! `signup` action, so a token solved on another site or form is refused.
-//! Five seconds at most; a timeout or any other failure refuses the sign-up.
-
 use std::time::Duration;
 
 use futures_util::future::{Either, select};
@@ -13,11 +6,8 @@ use serde::Deserialize;
 
 const SITEVERIFY: &str = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
 const TIMEOUT: Duration = Duration::from_secs(5);
-/// The widget's `data-action` on the console's sign-up form.
 pub const ACTION: &str = "signup";
 
-/// The check, with the secret, for the console at `hostname`. Without a
-/// secret (sign-up is not open) no token passes.
 pub struct Turnstile {
     pub secret: Option<String>,
     pub hostname: String,
@@ -33,16 +23,12 @@ struct Answer {
     error_codes: Vec<String>,
 }
 
-/// Error codes that say the check could not run, rather than that the token
-/// failed it.
 const NOT_RUN: [&str; 3] = [
     "missing-input-secret",
     "invalid-input-secret",
     "internal-error",
 ];
 
-/// Whether `siteverify`'s answer passes a sign-up on `hostname`; `None`
-/// when the answer is not one siteverify gives (the check could not run).
 pub fn passes(body: &str, hostname: &str) -> Option<bool> {
     let a = serde_json::from_str::<Answer>(body).ok()?;
     if !a.success
@@ -59,16 +45,26 @@ pub fn passes(body: &str, hostname: &str) -> Option<bool> {
     )
 }
 
+fn form(secret: Option<&str>, token: &str, ip: Option<&str>) -> Option<String> {
+    let mut form = serde_json::json!({ "secret": secret?, "response": token });
+    if let Some(ip) = ip {
+        form["remoteip"] = ip.into();
+    }
+    Some(form.to_string())
+}
+
+fn verdict(raced: Either<Option<String>, ()>, hostname: &str) -> Option<bool> {
+    match raced {
+        Either::Left(Some(answer)) => passes(&answer, hostname),
+        Either::Left(None) | Either::Right(()) => None,
+    }
+}
+
 impl Captcha for Turnstile {
     async fn passed(&self, token: &str, ip: Option<&str>) -> PortResult<bool> {
-        let Some(secret) = &self.secret else {
+        let Some(body) = form(self.secret.as_deref(), token, ip) else {
             return Ok(false);
         };
-        let mut form = serde_json::json!({ "secret": secret, "response": token });
-        if let Some(ip) = ip {
-            form["remoteip"] = ip.into();
-        }
-        let body = form.to_string();
         let fetch = Box::pin(async move {
             let headers = worker::Headers::new();
             headers.set("Content-Type", "application/json").ok()?;
@@ -87,17 +83,15 @@ impl Captcha for Turnstile {
             resp.text().await.ok()
         });
         let timer = Box::pin(worker::Delay::from(TIMEOUT));
-        match select(fetch, timer).await {
-            Either::Left((Some(answer), _))
-                if let Some(passed) = passes(&answer, &self.hostname) =>
-            {
-                Ok(passed)
-            }
-            Either::Left(_) | Either::Right(_) => {
-                worker::console_error!("turnstile: check unavailable; sign-up refused");
-                Err(PortError::Unavailable { retry_after: 5 })
-            }
+        let raced = match select(fetch, timer).await {
+            Either::Left((answer, _)) => Either::Left(answer),
+            Either::Right(_) => Either::Right(()),
+        };
+        if let Some(passed) = verdict(raced, &self.hostname) {
+            return Ok(passed);
         }
+        worker::console_error!("turnstile: check unavailable; sign-up refused");
+        Err(PortError::Unavailable { retry_after: 5 })
     }
 }
 
@@ -111,7 +105,6 @@ mod tests {
         let ok = r#"{"success":true,"hostname":"console.example.com","action":"signup","error-codes":[]}"#;
         assert_eq!(passes(ok, host), Some(true));
         assert_eq!(passes(ok, "Console.Example.com"), Some(true));
-        // Not an answer siteverify gives: the check could not run.
         for broken in [
             r#"{"success":"true"}"#,
             "not json",
@@ -131,5 +124,14 @@ mod tests {
         ] {
             assert_eq!(passes(bad, host), Some(false), "{bad}");
         }
+        assert_eq!(form(None, "tok", Some("203.0.113.9")), None);
+        let sent = form(Some("0xsecret"), "tok", Some("203.0.113.9")).unwrap();
+        assert!(
+            sent.contains("0xsecret") && sent.contains("203.0.113.9"),
+            "{sent}"
+        );
+        assert_eq!(verdict(Either::Left(Some(ok.to_owned())), host), Some(true));
+        assert_eq!(verdict(Either::Left(None), host), None);
+        assert_eq!(verdict(Either::Right(()), host), None);
     }
 }

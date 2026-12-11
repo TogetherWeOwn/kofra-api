@@ -1,11 +1,3 @@
-//! API token verification and lifecycle.
-//!
-//! A token acts as the member who made it, and can never hold more than the
-//! credential that made it: its scopes, bucket list, address list and expiry
-//! are each inside the creator's. An Owner or Admin sees and revokes every
-//! token of the workspace; any other member only their own. A token of
-//! another member is answered `token_not_found`, as if it did not exist.
-
 use serde_json::{Value, json};
 
 use super::{Input, open_cursor, page_with, param, plan};
@@ -21,7 +13,6 @@ use crate::{
     token,
 };
 
-/// The token as the contract's `ApiToken`.
 pub fn to_json(t: &TokenRecord) -> Value {
     json!({
         "id": t.id,
@@ -71,14 +62,12 @@ fn buckets_covered(p: &crate::auth::Principal, t: &TokenRecord) -> bool {
             .is_some_and(|list| list.iter().all(|b| p.bucket_allowed(b)))
 }
 
-/// One API token list page ready for serialization.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct TokenListBody {
     data: Vec<ListedToken>,
     next_cursor: Option<String>,
 }
 
-/// Public list fields in alphabetical order, matching the release Worker's JSON maps.
 #[derive(Debug, Clone, serde::Serialize)]
 struct ListedToken {
     agent: bool,
@@ -120,9 +109,6 @@ pub(super) async fn list<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Proble
     };
     let p = &ctx.principal;
     let only = (!p.role.manages_credentials()).then_some(p.user_id.as_str());
-    // A bucket-limited caller sees only tokens limited to buckets it can see
-    // itself, so no answer names a bucket hidden from it. Pages it cannot see
-    // are read past, bounded like the other lists.
     let mut data = Vec::new();
     let mut next = None;
     for _ in 0..super::SCAN_PAGES {
@@ -175,7 +161,6 @@ pub(super) async fn create<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
     }
     let p = &ctx.principal;
 
-    // Scopes: each one held by the creating credential and allowed by the role.
     let requested = ScopeSet::of(body.scopes.as_slice());
     for scope in requested.to_vec() {
         let name = scope.to_string();
@@ -208,7 +193,6 @@ pub(super) async fn create<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
         ));
     }
 
-    // Buckets: inside the creator's list, when it has one.
     let buckets: Option<Vec<String>> = body
         .buckets
         .as_ref()
@@ -228,7 +212,6 @@ pub(super) async fn create<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
         }
     }
 
-    // Addresses: valid blocks, inside the creator's list when it has one.
     let allowed_ips = match &body.allowed_ips {
         None => None,
         Some(list) => {
@@ -264,7 +247,6 @@ pub(super) async fn create<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
         }
     }
 
-    // Expiry: never later than the creator's.
     let wanted = body.expires_in_days.map(|d| u64::from(d.get()));
     let mut expires_at_ms = ctx.now_ms + wanted.unwrap_or(90) * DAY_MS;
     if let Some(limit) = p.expires_at_ms
@@ -304,8 +286,6 @@ pub(super) async fn create<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
         idempotency_fingerprint: ctx.idempotency_fingerprint,
     };
     if let Some(existing) = ctx.api.ports.directory().insert_token(&record).await? {
-        // A retry after its first run lost its idempotency record: the token
-        // exists; its secret is not shown again.
         let mut shown = to_json(&existing);
         shown["token"] = Value::Null;
         return Ok(Reply {

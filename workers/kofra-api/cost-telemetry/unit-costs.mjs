@@ -110,7 +110,6 @@ export function readWorkerRate(sample) {
 	}));
 	const gb = pairs.reduce((total, pair) => total + pair.gb, 0);
 	const usdPerGb = pairs.reduce((total, pair) => total + pair.cost, 0) / gb;
-	// Linearized standard error of a ratio of paired cost and volume totals.
 	const residualSquares = pairs.reduce(
 		(total, pair) => total + (pair.cost - usdPerGb * pair.gb) ** 2,
 		0

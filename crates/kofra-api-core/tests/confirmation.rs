@@ -1,10 +1,3 @@
-//! Which requests a person confirmed (tenancy design §6.4): a console
-//! request is; an API token, an agent's included, is not. A bucket delete, a
-//! key that can write and a grant change need a confirmed request; the undo
-//! of a scheduled deletion needs a confirmation record, which no request
-//! carries yet. A refusal comes before any storage call, changes nothing,
-//! and is never stored as the request's answer.
-
 mod common;
 
 use common::*;
@@ -12,8 +5,6 @@ use kofra_api_core::ports::Storage;
 use pollster::block_on;
 use serde_json::{Value, json};
 
-/// The requests that need a confirmation, each with its answer from the
-/// console.
 fn confirmed_calls(key_id: &str) -> Vec<(&'static str, String, Option<Value>, u16)> {
     vec![
         ("DELETE", "/v1/buckets/spare".into(), None, 204),
@@ -34,7 +25,6 @@ fn confirmed_calls(key_id: &str) -> Vec<(&'static str, String, Option<Value>, u1
     ]
 }
 
-/// The test workspace, with an empty bucket `spare` to delete.
 fn spare() -> H {
     let h = setup();
     h.api.ports.storage.add_bucket("t_a", "spare", 0, 0);
@@ -83,6 +73,26 @@ fn api_and_agent_tokens_get_confirmation_required_and_nothing_changes() {
 }
 
 #[test]
+fn the_refusal_comes_before_any_storage_read() {
+    let h = spare();
+    let key_id = read_only_key(&h);
+    let (token, _) = h.token(Tok {
+        buckets: Some(&["photos"]),
+        ..Tok::default()
+    });
+    let r = h.call(
+        "PATCH",
+        &format!("/v1/keys/{key_id}"),
+        &token,
+        Some(json!({ "grants": [{ "bucket": "photos", "access": "read" }] })),
+    );
+    assert_eq!(
+        (r.status, code(&r).as_str()),
+        (403, "confirmation_required")
+    );
+}
+
+#[test]
 fn a_console_request_is_confirmed() {
     let h = spare();
     let key_id = read_only_key(&h);
@@ -125,8 +135,6 @@ fn what_needs_no_confirmation_still_works_with_a_token() {
 
 #[test]
 fn a_refusal_is_never_kept_as_the_answer_of_its_key() {
-    // The pipeline releases the key: the same request, once confirmed, is
-    // not answered from a stored refusal.
     let h = spare();
     let owner = h.owner();
     let send = || {

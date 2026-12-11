@@ -1,13 +1,7 @@
-//! Scopes, workspace roles, and the rule that joins them: a request's
-//! effective permission is the credential's scopes limited by the member's
-//! role.
-
 use std::fmt;
 
 pub use kofra_api_types::Scope;
 
-/// Every scope of the contract, in contract order. A test checks this list
-/// against the contract's `Scope` enum.
 pub const ALL: [Scope; 13] = [
     Scope::AccountRead,
     Scope::AccountDelete,
@@ -29,58 +23,47 @@ fn bit(scope: Scope) -> u32 {
     1 << i
 }
 
-/// A set of scopes.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct ScopeSet(u32);
 
 impl ScopeSet {
-    /// No scope.
     pub const EMPTY: Self = Self(0);
 
-    /// Every scope.
     pub fn all() -> Self {
         Self(ALL.iter().fold(0, |acc, s| acc | bit(*s)))
     }
 
-    /// The set of `scopes`.
     pub fn of(scopes: &[Scope]) -> Self {
         Self(scopes.iter().fold(0, |acc, s| acc | bit(*s)))
     }
 
-    /// Whether `scope` is in the set.
     pub fn has(self, scope: Scope) -> bool {
         self.0 & bit(scope) != 0
     }
 
-    /// The scopes in both sets.
     #[must_use]
     pub fn intersect(self, other: Self) -> Self {
         Self(self.0 & other.0)
     }
 
-    /// The set without `scope`.
     #[must_use]
     pub fn without(self, scope: Scope) -> Self {
         Self(self.0 & !bit(scope))
     }
 
-    /// The set with `scope`.
     #[must_use]
     pub fn with(self, scope: Scope) -> Self {
         Self(self.0 | bit(scope))
     }
 
-    /// Whether every scope of `self` is in `other`.
     pub fn is_subset(self, other: Self) -> bool {
         self.0 & !other.0 == 0
     }
 
-    /// The scopes, in contract order.
     pub fn to_vec(self) -> Vec<Scope> {
         ALL.iter().copied().filter(|s| self.has(*s)).collect()
     }
 
-    /// The scope names, in contract order.
     pub fn names(self) -> Vec<String> {
         self.to_vec().iter().map(ToString::to_string).collect()
     }
@@ -102,24 +85,16 @@ impl fmt::Debug for ScopeSet {
     }
 }
 
-/// A member's role in a workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
-    /// Everything, including deleting the workspace.
     Owner,
-    /// Everything except deleting the workspace.
     Admin,
-    /// Account, usage and their own API tokens; no bucket or key access.
     Billing,
-    /// Day-to-day storage work: buckets, keys, objects; no bucket deletion,
-    /// no audit log, no workspace deletion.
     Member,
-    /// Reads only, plus their own read-only API tokens.
     Viewer,
 }
 
 impl Role {
-    /// The role's name as stored.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Owner => "owner",
@@ -130,7 +105,6 @@ impl Role {
         }
     }
 
-    /// The role from its stored name.
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "owner" => Self::Owner,
@@ -142,13 +116,10 @@ impl Role {
         })
     }
 
-    /// Whether the role manages other members' credentials (lists and
-    /// revokes every API token of the workspace).
     pub fn manages_credentials(self) -> bool {
         matches!(self, Self::Owner | Self::Admin)
     }
 
-    /// The scopes the role allows.
     pub fn scopes(self) -> ScopeSet {
         use Scope::*;
         let s: &[Scope] = match self {
@@ -214,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_owner_can_delete_the_workspace_and_every_role_can_make_tokens() {
+    fn each_role_has_its_scopes_and_no_more() {
         for role in [Role::Admin, Role::Billing, Role::Member, Role::Viewer] {
             assert!(!role.scopes().has(Scope::AccountDelete), "{role:?}");
         }
@@ -229,9 +200,28 @@ mod tests {
             assert_eq!(Role::parse(role.as_str()), Some(role));
         }
         assert!(Role::Owner.scopes() == ScopeSet::all());
-        assert!(!Role::Viewer.scopes().has(Scope::BucketsWrite));
-        assert!(!Role::Member.scopes().has(Scope::BucketsDelete));
-        assert!(!Role::Billing.scopes().has(Scope::BucketsRead));
+        assert_eq!(
+            Role::Admin.scopes(),
+            ScopeSet::all().without(Scope::AccountDelete)
+        );
+        for scope in [
+            Scope::BucketsRead,
+            Scope::BucketsWrite,
+            Scope::BucketsDelete,
+            Scope::KeysRead,
+            Scope::KeysWrite,
+            Scope::ObjectsRead,
+        ] {
+            assert!(!Role::Billing.scopes().has(scope), "{scope:?}");
+        }
+        for scope in [Scope::BucketsDelete, Scope::AuditRead] {
+            assert!(!Role::Member.scopes().has(scope), "{scope:?}");
+        }
+        let viewer = Role::Viewer.scopes().without(Scope::TokensWrite);
+        assert!(
+            viewer.names().iter().all(|n| n.ends_with(":read")),
+            "{viewer:?}"
+        );
     }
 
     #[test]

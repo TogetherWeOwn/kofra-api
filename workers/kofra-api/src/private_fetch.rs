@@ -11,7 +11,6 @@ pub(crate) async fn send(env: &Env, request: &Request) -> Result<Response> {
     Ok(send_raw(env, request).await?.into())
 }
 
-/// Return the native response for callers that consume its body in one read.
 pub(crate) async fn send_raw(env: &Env, request: &Request) -> Result<web_sys::Response> {
     let send = crate::private_fetch_binding(env)?;
     let pending: Promise = send

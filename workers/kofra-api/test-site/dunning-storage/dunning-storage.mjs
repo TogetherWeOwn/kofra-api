@@ -1,15 +1,3 @@
-// TEST SITE ONLY. Operator steps for the temporary storage fixture of the staging dunning probe:
-//
-//   node workers/kofra-api/test-site/dunning-storage/dunning-storage.mjs --deploy
-//       deploy the fixture with new random tokens and point the staging environment at it
-//   node workers/kofra-api/test-site/dunning-storage/dunning-storage.mjs --unset
-//       remove the four staging storage settings again
-//   node workers/kofra-api/test-site/dunning-storage/dunning-storage.mjs --delete
-//       delete the fixture Worker (after the staging release without it) and read back its absence
-//
-// Needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID for Wrangler and a gh login that can edit
-// the staging environment. The tokens are generated here and reach Wrangler and gh only on stdin;
-// nothing prints them or any command output.
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
@@ -35,7 +23,6 @@ export function newTokens(random = randomBytes) {
 	return { standard, confirmed };
 }
 
-/** The deploy commands. Each value travels in `input`, never in the argument list. */
 export function deploySteps(tokens) {
 	const secrets = JSON.stringify({
 		FIXTURE_TOKEN: tokens.standard,
@@ -91,7 +78,6 @@ export function deleteSteps() {
 	];
 }
 
-/** The script's own failures. Only these messages are printed; anything else gets a fixed one. */
 export class FixtureError extends Error {}
 
 export function cloudflareEnv(env) {
@@ -122,7 +108,6 @@ function spawn(step, env) {
 	return result.status === 0;
 }
 
-/** The names (never the values) of the staging environment's secrets. */
 export function stagingSecretNames(env) {
 	const result = spawnSync(
 		'gh',
@@ -141,7 +126,6 @@ export function stagingSecretNames(env) {
 	}
 }
 
-/** Reads the fixture Worker from the Cloudflare API: true while it exists. */
 export async function workerExists(env, fetch = globalThis.fetch) {
 	const response = await fetch(
 		`https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${WORKER}/settings`,
@@ -191,7 +175,6 @@ export async function main(
 		log(`${step.label}: ${ok ? 'success' : 'failed'}`);
 		if (!ok) {
 			failed++;
-			// A half-deployed fixture must not be pointed at; stop at the first deploy failure.
 			if (mode === '--deploy') break;
 		}
 	}

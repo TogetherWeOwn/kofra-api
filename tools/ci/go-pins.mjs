@@ -2,8 +2,6 @@
 // Every actions/setup-go step names the exact Go release that sdk/go/go.mod
 // declares. A runner that resolves only `go-version` (not `go-version-file`)
 // otherwise gets an empty version and fails the sdk job before any Go runs.
-//
-// Usage: node tools/ci/go-pins.mjs   (exits 1 and lists each bad step)
 import { readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,23 +9,17 @@ import YAML from 'yaml';
 
 const EXACT = /^\d+\.\d+\.\d+$/;
 
-/** The `go` directive of a go.mod, such as `1.26.11`. */
 export function goDirective(goMod) {
 	const match = /^go\s+(\S+)\s*(?:\/\/.*)?$/m.exec(goMod);
 	if (!match) throw new Error('sdk/go/go.mod has no go directive');
 	return match[1];
 }
 
-/** Steps of every job in a workflow and of a composite action. */
 function steps(document) {
 	const jobs = Object.values(document?.jobs ?? {});
 	return [...jobs.flatMap((job) => job?.steps ?? []), ...(document?.runs?.steps ?? [])];
 }
 
-/**
- * Problems with the setup-go steps in `files` (path -> YAML text), checked
- * against the go.mod text. An empty list means every step is pinned.
- */
 export function setupGoProblems(files, goMod) {
 	const want = goDirective(goMod);
 	const problems = [];
@@ -61,7 +53,6 @@ function yamlFiles(root, dir, pick) {
 	return entries.filter(pick).map((name) => join(dir, name));
 }
 
-/** Problems in the checked-out tree at `root`. */
 export function checkTree(root) {
 	const paths = [
 		...yamlFiles(root, '.github/workflows', (name) => /\.ya?ml$/.test(name)),

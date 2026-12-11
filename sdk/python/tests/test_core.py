@@ -1,6 +1,3 @@
-"""The Python SDK's core against scripted transports: retries, error bodies,
-idempotency keys, base URL rules, path arguments and token redaction."""
-
 from __future__ import annotations
 
 import json
@@ -32,8 +29,6 @@ BUSY_409 = {
 
 
 class Script:
-    """Answers requests from a list of (status, body, headers) or exceptions."""
-
     def __init__(self, *answers):
         self.answers = list(answers)
         self.requests: list[httpx2.Request] = []
@@ -209,7 +204,6 @@ ACCOUNT = {
 
 
 def test_an_unknown_response_enum_value_reads_as_other_and_keeps_its_value():
-    # The contract adds enum values within /v1; a client reads an unknown one as "other".
     body = {**ACCOUNT, "state": "archived", "access": "read_only_plus"}
     account = client(Script((200, body, {}))).account.get()
     assert account.state.name == "OTHER"
@@ -218,7 +212,6 @@ def test_an_unknown_response_enum_value_reads_as_other_and_keeps_its_value():
     assert account.state.value == "archived"
     assert account.state != "active"
     assert account.to_dict()["state"] == "archived"
-    # Known values are unchanged.
     known = client(Script((200, ACCOUNT, {}))).account.get()
     assert known.state.name == "ACTIVE"
 
@@ -247,8 +240,6 @@ def test_request_only_enums_stay_strict():
 
 
 def test_every_generated_enum_but_the_request_only_ones_tolerates_new_values():
-    # Catches a single enum losing its hook. A new request-only enum must be
-    # added here on purpose.
     import enum
     import importlib
     import pkgutil

@@ -123,7 +123,6 @@ test('a mistyped recovery run still erases this run, then fails; a run refuses i
 		return response({ error: 'fixture_not_found' }, 404);
 	};
 	await assert.rejects(runOnboardProbe(env, '--erase', fetch), /Invalid earlier probe run/);
-	// Both attempts of this run, every sample slot.
 	assert.equal(asked.length, 16);
 	assert.ok(asked.includes(probeAddress('123:1', 0)) && asked.includes(probeAddress('123:2', 7)));
 	await assert.rejects(
@@ -166,7 +165,6 @@ async function probeFixture(t) {
 			(init) => {
 				assert.equal(init.body.get('email'), email);
 				assert.equal(init.body.get('legal_version'), '2026-01-01');
-				// A console that signs an invited account in at once.
 				return redirect('/', session);
 			}
 		],
@@ -249,14 +247,12 @@ test('the probe reads the first signed response byte, then erases each sample', 
 	assert.match(summary, /\| first_api_byte \|/);
 	assert.match(summary, /\| Read first bucket-list response byte \| \d+ \| \d+ \| \d+ \|/);
 	assert.doesNotMatch(summary, /fixtures\.kofra\.invalid|synthetic/);
-	// The erase mode finds nothing left of this run.
 	await runOnboardProbe(env, '--erase', fetch);
 });
 
 test('an elapsed start budget reports only completed samples and fails the run', async (t) => {
 	const { env, fetch, erased, canceled } = await probeFixture(t);
 	const now = Date.now();
-	// Expire the start budget after the first sample, past its workspace readiness checks.
 	t.mock.method(Date, 'now', () => now + (erased.length > 0 ? 600_000 : 0));
 	await assert.rejects(runOnboardProbe(env, '--run', fetch), /completed 1 of 2 samples/);
 	assert.equal(canceled(), 1);
@@ -403,7 +399,6 @@ test('an erase the API reports incomplete is not retried into a false success', 
 	let calls = 0;
 	const fetch = async () => {
 		calls++;
-		// First answer: rows gone but a storage tenant retained; a retry would find nothing.
 		if (calls === 1)
 			return response({
 				complete: true,

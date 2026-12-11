@@ -17,12 +17,56 @@ pub(super) enum MeterEventDelivery {
     Duplicate,
 }
 
+pub(super) struct TestMode<'a>(&'a Stripe);
+
+pub(super) struct ReadOnly<'a>(&'a Stripe);
+
+impl std::ops::Deref for TestMode<'_> {
+    type Target = Stripe;
+
+    fn deref(&self) -> &Stripe {
+        self.0
+    }
+}
+
+impl TestMode<'_> {
+    pub(super) async fn delete<T: DeserializeOwned>(&self, path: &str) -> BillingResult<T> {
+        self.0
+            .send(Method::Delete, path, None, None)
+            .await
+            .map_err(|err| match err {
+                Fault::NotFound => Fault::Unavailable,
+                other => other,
+            })
+    }
+}
+
+impl ReadOnly<'_> {
+    pub(super) fn live(&self) -> bool {
+        self.0.live
+    }
+
+    pub(super) async fn get<T: DeserializeOwned>(&self, path: &str) -> BillingResult<T> {
+        self.0.get(path).await
+    }
+}
+
 impl Stripe {
+    pub(super) fn test_mode(&self) -> BillingResult<TestMode<'_>> {
+        if self.live {
+            return Err(Fault::BadConfig("test-mode Stripe keys"));
+        }
+        Ok(TestMode(self))
+    }
+
+    pub(super) fn read_only(&self) -> ReadOnly<'_> {
+        ReadOnly(self)
+    }
+
     pub(super) async fn get<T: DeserializeOwned>(&self, path: &str) -> BillingResult<T> {
         self.call(path, None, None).await
     }
 
-    /// `GET`, with `None` when Stripe answers 404 (the object is gone).
     pub(super) async fn get_existing<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -32,16 +76,6 @@ impl Stripe {
             Err(Fault::NotFound) => Ok(None),
             Err(err) => Err(err),
         }
-    }
-
-    /// `DELETE`: used only to end a journey fixture's test-mode subscription.
-    pub(super) async fn delete<T: DeserializeOwned>(&self, path: &str) -> BillingResult<T> {
-        self.send(Method::Delete, path, None, None)
-            .await
-            .map_err(|err| match err {
-                Fault::NotFound => Fault::Unavailable,
-                other => other,
-            })
     }
 
     pub(super) async fn post<T: DeserializeOwned>(
@@ -98,7 +132,6 @@ impl Stripe {
         } else {
             Method::Get
         };
-        // Only `get_existing` tells a missing object apart.
         self.send(method, path, fields, idempotency)
             .await
             .map_err(|err| match err {

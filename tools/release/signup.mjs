@@ -1,10 +1,6 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
-// Release settings for sign-up. Unset, sign-up stays invite-only. Open
-// sign-up needs its abuse controls (a Turnstile site key and secret, a daily
-// cap) and the self-serve path, whose console form sends the challenge.
-// The console treats a site key over 100 characters as unset.
 const siteKey = /^[0-9]x[A-Za-z0-9_-]{20,98}$/;
 const secretKey = /^[0-9]x[A-Za-z0-9_-]{20,126}$/;
 const dailyCap = /^(?:[1-9][0-9]{0,3}|10000)$/;
@@ -36,10 +32,6 @@ export function signupConfig(env, { selfServe }) {
 	return open;
 }
 
-/**
- * Whether the console bundle in `dir` has the open sign-up form: its Turnstile widget for the
- * `signup` action. Open mode is never released with a console that cannot send the challenge.
- */
 export function consoleHasOpenSignup(dir) {
 	const files = [];
 	const walk = (d) => {

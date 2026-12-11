@@ -19,11 +19,6 @@ no route or deployed caller.
   currently has no usage charge and Hyperdrive is included in Workers Paid.
 - The Workers Paid subscription and the configured monthly PlanetScale plan.
 
-The collector retries missing results for the last three UTC days and refreshes
-the previous two each morning. Each successful dataset replaces its own daily
-snapshot. A failed refresh or empty replacement preserves earlier observations. A new install can
-build daily coverage from the most recent three days. The report distinguishes
-unobserved days and measured zeros, and reports available sampling intervals.
 The collector stores resource roles and quantities. It keeps provider names,
 resource IDs, tokens and raw responses out of D1.
 
@@ -41,47 +36,9 @@ allowances. It calculates two estimates from observed usage.
 
 The fixed monthly costs are prorated over calendar days at the configured plan
 price. The report holds these costs outside the storage and activity pools.
-For launch margin analysis, use `listUsd.infrastructureWithStorageBackend`,
-which adds the prorated `listUsd.storageBackend` fee to the infrastructure
-subtotal. The combined estimate is `null` if the fee is unconfigured or the
-subtotal is unavailable. An explicitly configured zero fee counts as known.
+For launch margin analysis, use `listUsd.infrastructureWithStorageBackend`.
 The estimate covers the listed infrastructure. A price that recovers total
 operating cost must also include AI spend and any other vendor charges.
-
-For month-to-date or closed-month operating estimates, `marginalUsd.storage`
-and `marginalUsd.activity` sum the project's estimated contribution to account
-overage. `marginalUsd.infrastructure` adds the same prorated Workers and
-PlanetScale fees used in `listUsd`. `marginalUsd.infrastructureWithStorageBackend`
-also adds the configured recurring storage backend fee. The pools require
-complete coverage of their billed sources from the first UTC day of the month.
-A month-to-date report applies the full monthly allowances to usage through
-the last closed UTC day.
-An unpriced account-wide R2 operation or storage class can leave the affected
-pool and both marginal infrastructure estimates unset. The estimate with the
-backend fee also requires that fee to be known. A `day` report leaves all
-marginal totals unset.
-
-`unitCosts.activityUsdPerMillionStorageFetchesBySource` breaks the activity
-estimate into Workers requests and CPU (`workers`), D1 rows read and written
-(`d1`), R2 operations and retrieval (`r2`), and Queues and Durable Object
-activity (`other`). Each component uses the same covered storage Worker fetch
-count and includes background activity for its scoped resources. This is a
-project-level activity rate, with storage and subscriptions reported separately.
-A component is `null` when its activity coverage is incomplete or when the
-fetch count is missing, partial or zero. The combined rate is available when
-all four components are available.
-
-`managementPlane.listUsd` breaks out the API and console Workers, D1 row
-activity and D1 storage. `apiCron` prices scheduled invocations and CPU as
-a subset of `apiWorker`. `total` adds the two Workers and two D1 components
-already included in the infrastructure estimate. Shared subscriptions and
-storage-plane resources are outside this subtotal. Each component requires
-coverage of its source on every day of the selected period. A covered zero
-remains zero. `total` is `null` if any of its four components is unavailable.
-The Worker estimate assigns the request charge for service-binding calls to the
-calling Worker and CPU to the Worker that used it. The daily snapshots record API
-fetch totals by script and event type, leaving direct public API ingress request
-charges unpriced in this estimate.
 
 ## Read the report
 
@@ -94,12 +51,7 @@ caller must authorize access because the binding grants platform-wide visibility
 
 Workspace logical bytes come from the existing storage usage request, sampled
 during the first two hours after midnight UTC. These are point-in-time readings.
-The sampler processes up to 960 workspaces per day. Incomplete coverage leaves
-the workspace allocation unset.
-R2 storage dollars can be allocated by the share of logical GB-months when
-sampling completed and the configured workspace population covers the measured
-buckets. The estimate keeps storage from untracked workspaces outside the
-allocation by default. Request metrics have no workspace dimension, so tenant
+Incomplete coverage leaves the workspace allocation unset. Request metrics have no workspace dimension, so tenant
 request cost is unset. Unknown R2 operations or a billed Infrequent Access
 minimum duration can leave a unit cost unset.
 
@@ -110,36 +62,10 @@ subscription and configured recurring storage backend fees. Hyperdrive is
 included in the subscription. Variable R2 storage is split between hot cache
 and SAFETY, then divided by covered logical TB-months at list rates. A dated
 catalogue snapshot can supply the denominator when workspace coverage is
-incomplete. Both the physical R2 and logical storage totals use 30 days per
-month for this ratio. The 1, 10, 50 and 100 TB views allocate the fixed total over each
+incomplete. The 1, 10, 50 and 100 TB views allocate the fixed total over each
 capacity and retain the observed R2-to-logical storage ratio. Cache occupancy,
 pinned copies and database plan changes can change the actual rates. Other
 provider storage charges remain visible as separate report lines.
-
-The modeled Standard R2 read rate is about $0.00002146 per decimal GB at one
-Class B `GetObject` per 16 MiB of payload and zero internet egress cost. Smaller
-responses raise the operation cost per GB. The confidence range is unmeasured.
-Once covered R2 analytics have positive `GetObject` response bytes, the same
-collector reports the list-rate cost per GB returned by R2 from observed
-operation and response totals. It includes Infrequent Access retrieval charges
-where applicable. Provider reads may include internal traffic.
-
-`downloads.streamedObjectGb` is the weighted total of plaintext bytes streamed
-by external S3 object GETs, including ranges and partial responses. The
-collector uses `get.body.v1` points with the provider's sampling weight. It
-excludes listings and internal fan-out responses. A day without body points
-has unknown coverage because absence can also mean missing instrumentation.
-The report returns `null` for the total when any day in the range is missing.
-The existing `sampledResponseGb` field still reports declared GET response
-lengths, which can include listings or bytes promised before a disconnect.
-Coverage for the two sources is tracked independently.
-
-`downloads.r2BucketGetUsdPerStreamedGb` divides the list-price cost of provider
-GET operations and applicable retrieval fees by the streamed object volume for
-the same UTC range. It requires positive streamed volume and covered R2 GET
-analytics. Its numerator includes background GETs in the configured buckets.
-GET attempts remain priced when R2 returns no payload. The per-R2-response-GB
-rate in `r2ReadRates` requires positive R2 volume.
 
 A download Worker price requires paired observations of completed object GETs
 from production or isolated staging. Each sample must contain measured body bytes,

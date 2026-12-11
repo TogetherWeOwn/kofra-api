@@ -1,30 +1,10 @@
-//! The Kofra API on Cloudflare Workers: the shell around `kofra-api-core`
-//! (the management API, `/v1/*`) and `kofra-account` (the account
-//! interface, `/account/v1/*`).
-//!
-//! Entry points (`entry.mjs`):
-//! - the default one, for the public hostname: the API with API tokens;
-//! - `Console`, a named entry point with no route, for the console's
-//!   service binding: the API with console session assertions, and the
-//!   account interface. `entry.mjs` marks its requests by giving the Rust
-//!   handler an environment with a function under [`CONSOLE_MARK`]. No
-//!   variable, secret or binding can hold a function, so configuration can
-//!   never make a public request look like a console one.
-//!
-//! Bindings: `DB` (D1, the console's database, `migrations/`), `EMAIL`
-//! (Email Service, when mail is sent). Settings: [`config`]. The storage
-//! plane is a stub until its management entry point ships ([`storage`]).
-//!
-//! Logs carry the request ID, the status and error classes only: never a
-//! token, a body, an address or a secret.
-
-// The test-only confirmations must never reach a deployed Worker: they
-// would let code confirm a request no person confirmed.
 #[cfg(target_arch = "wasm32")]
 const _: () = assert!(
     !kofra_api_core::confirm::TEST_SUPPORT,
     "the test-support feature of kofra-api-core is on in a Worker build"
 );
+
+const _: () = assert!(kofra_api_core::idempotency::LEASE_MS > HANDLER_DEADLINE_MS);
 
 mod billing;
 pub mod breach;
@@ -62,21 +42,32 @@ use crate::{
     config::{BadSetting, Settings, StorageSetting},
     d1::D1Db,
     env::WorkerEnv,
-    mail::WorkerMailer,
+    mail::{WaitUntil, WorkerMailer},
     route::Target,
     storage::{StoragePlane, TenancyPlane},
 };
 
-/// The environment key under which `entry.mjs` marks console requests.
 pub const CONSOLE_MARK: &str = "KOFRA_CONSOLE_INGRESS";
 
-/// Purpose of the subkey that hashes throttle keys (`Settings::subkey`).
-/// Every copy of the Worker on one database derives the same key.
 pub const THROTTLE_KEY: &[u8] = b"throttle keys";
-/// Purpose of the subkey that tags addresses in mail logs.
 pub const MAIL_TAG_KEY: &[u8] = b"mail log tags";
 
-/// The API's ports on the Worker.
+fn is_console_smoke(smoke_workspace: Option<&str>, workspace: &str) -> bool {
+    smoke_workspace == Some(workspace)
+}
+
+fn fixture_may_write(
+    kind: kofra_store::operator::Fixture,
+    journey_paid: impl FnOnce() -> bool,
+) -> bool {
+    use kofra_store::operator::Fixture;
+    match kind {
+        Fixture::None => true,
+        Fixture::Journey => journey_paid(),
+        Fixture::Smoke => false,
+    }
+}
+
 pub struct ApiPorts {
     directory: SqlDirectory<Rc<D1Db>>,
     idempotency: SqlIdempotency<Rc<D1Db>>,
@@ -112,22 +103,18 @@ impl kofra_api_core::ports::Ports for ApiPorts {
         &self.storage
     }
     async fn check_storage_write(&self, workspace: &str) -> std::result::Result<(), Problem> {
-        if self.smoke_workspace.as_deref() == Some(workspace) {
+        if is_console_smoke(self.smoke_workspace.as_deref(), workspace) {
             return Err(Problem::new("account_read_only")
                 .detail("The release smoke workspace cannot issue upload keys."));
         }
-        // Release smoke fixtures stay at zero bytes, configured or not. A
-        // journey fixture writes only after a verified (test-mode) payment,
-        // so never while billing is off.
-        use kofra_store::operator::Fixture;
         match kofra_store::operator::fixture_kind(&*self.db, workspace).await {
-            Ok(Fixture::None) => {}
-            Ok(Fixture::Journey)
-                if self
-                    .billing
-                    .as_ref()
-                    .is_some_and(|(_, env)| billing::self_serve(env)) => {}
-            Ok(Fixture::Smoke | Fixture::Journey) => {
+            Ok(kind)
+                if fixture_may_write(kind, || {
+                    self.billing
+                        .as_ref()
+                        .is_some_and(|(_, env)| billing::self_serve(env))
+                }) => {}
+            Ok(_) => {
                 return Err(Problem::new("account_read_only")
                     .detail("A release smoke fixture cannot issue upload keys."));
             }
@@ -143,7 +130,6 @@ impl kofra_api_core::ports::Ports for ApiPorts {
     }
 }
 
-/// The account service's ports on the Worker.
 pub struct AccountPorts {
     store: SqlStore<Rc<D1Db>>,
     mailer: WorkerMailer,
@@ -192,9 +178,6 @@ thread_local! {
     static SETTINGS: std::cell::OnceCell<Rc<Settings>> = const { std::cell::OnceCell::new() };
 }
 
-/// The settings, read and checked on the isolate's first request. A refused
-/// setting is not kept: every request reads it again and is refused, with
-/// the setting at fault in its log line.
 fn settings(env: &Env) -> std::result::Result<Rc<Settings>, BadSetting> {
     if let Some(s) = SETTINGS.with(|cell| cell.get().cloned()) {
         return Ok(s);
@@ -206,14 +189,10 @@ fn settings(env: &Env) -> std::result::Result<Rc<Settings>, BadSetting> {
     Ok(SETTINGS.with(|cell| Rc::clone(cell.get_or_init(|| s))))
 }
 
-/// The outbound function supplied by the JS entry point.
 fn private_fetch_binding(env: &Env) -> Result<Function> {
     Ok(Reflect::get(env, &JsValue::from_str("KOFRA_PRIVATE_FETCH"))?.dyn_into()?)
 }
 
-/// The operator interface's token hash: read here, with the other settings,
-/// and before them, so a request without the token is refused before the
-/// settings, the body or the database are read.
 fn operator_setting(env: &Env) -> Option<String> {
     Reflect::get(env, &JsValue::from_str(operator::TOKEN_SETTING))
         .ok()?
@@ -238,9 +217,8 @@ fn token_canary_settings(env: &Env) -> Option<(&'static str, String)> {
     Some((host, env.secret("TOKEN_CANARY_CONFIG").ok()?.to_string()))
 }
 
-/// The billing module can ask only for bindings in its own configuration.
-fn billing_variable(env: &Env, name: &str) -> Option<String> {
-    if matches!(
+fn billing_variable_name(name: &str) -> bool {
+    matches!(
         name,
         "BILLING_ENABLED"
             | "BILLING_METER_EVENTS_ENABLED"
@@ -252,15 +230,10 @@ fn billing_variable(env: &Env, name: &str) -> Option<String> {
             | "STRIPE_PORTAL_CONFIGURATION"
     ) || name.starts_with("STRIPE_PRICE_")
         || name.starts_with("STRIPE_METER_")
-    {
-        env.var(name).ok().map(|value| value.to_string())
-    } else {
-        None
-    }
 }
 
-fn billing_secret(env: &Env, name: &str) -> Option<String> {
-    if matches!(
+fn billing_secret_name(name: &str) -> bool {
+    matches!(
         name,
         "STRIPE_SECRET_KEY"
             | "STRIPE_WEBHOOK_SECRET"
@@ -270,7 +243,19 @@ fn billing_secret(env: &Env, name: &str) -> Option<String> {
             | "SELLER_JURISDICTION"
             | "SUPPORT_EMAIL"
             | "BACKUP_PURGE_DAYS"
-    ) {
+    )
+}
+
+fn billing_variable(env: &Env, name: &str) -> Option<String> {
+    if billing_variable_name(name) {
+        env.var(name).ok().map(|value| value.to_string())
+    } else {
+        None
+    }
+}
+
+fn billing_secret(env: &Env, name: &str) -> Option<String> {
+    if billing_secret_name(name) {
         env.secret(name).ok().map(|value| value.to_string())
     } else {
         None
@@ -281,8 +266,6 @@ fn database(env: &Env) -> Option<Rc<D1Db>> {
     env.d1("DB").ok().map(|db| Rc::new(D1Db::new(db)))
 }
 
-/// The storage plane the settings pick. `None` when the management plane
-/// is picked but its binding is missing (the request is refused).
 fn storage_plane(s: &Settings, env: &Env) -> Option<StoragePlane> {
     use kofra_api_core::ports::Env as _;
     match &s.storage {
@@ -311,9 +294,6 @@ fn api(db: &Rc<D1Db>, s: &Settings, storage: StoragePlane, env: &Env) -> Api<Api
     )
 }
 
-/// The tenancy plane the settings pick. With the management plane picked
-/// but its binding missing, provisioning answers `Retry` (workspaces stay
-/// setting up) and pages.
 fn tenancy_plane(s: &Settings, env: &Env) -> TenancyPlane {
     match &s.storage {
         StorageSetting::Stub => TenancyPlane::Off,
@@ -327,12 +307,7 @@ fn tenancy_plane(s: &Settings, env: &Env) -> TenancyPlane {
     }
 }
 
-fn accounts(
-    db: &Rc<D1Db>,
-    s: &Settings,
-    env: &Env,
-    ctx: Option<Rc<Context>>,
-) -> Accounts<AccountPorts> {
+fn accounts(db: &Rc<D1Db>, s: &Settings, env: &Env, ctx: WaitUntil) -> Accounts<AccountPorts> {
     Accounts::new(
         AccountPorts {
             store: SqlStore::new(Rc::clone(db)),
@@ -388,7 +363,6 @@ struct Plain {
     body: Vec<u8>,
 }
 
-/// Reads at most [`route::MAX_BODY`] bytes of the body; `None` if larger.
 async fn read_body(req: &mut Request) -> Result<Option<Vec<u8>>> {
     use futures_util::StreamExt;
     if !route::body_allowed(req.headers().get("Content-Length")?.as_deref()) {
@@ -399,8 +373,7 @@ async fn read_body(req: &mut Request) -> Result<Option<Vec<u8>>> {
     };
     let mut body = Vec::new();
     while let Some(chunk) = stream.next().await {
-        body.extend_from_slice(&chunk?);
-        if body.len() as u64 > route::MAX_BODY {
+        if !route::extend_within_limit(&mut body, &chunk?) {
             return Ok(None);
         }
     }
@@ -462,8 +435,6 @@ fn set_body_bytes(response: &mut Response) {
     }
 }
 
-/// An answer the shell gives itself, with a request ID of its own, as the
-/// API gives every answer.
 fn problem(code: &'static str, retry_after: Option<u32>) -> Result<Response> {
     let mut p = Problem::new(code);
     if let Some(s) = retry_after {
@@ -472,20 +443,22 @@ fn problem(code: &'static str, retry_after: Option<u32>) -> Result<Response> {
     refuse(p)
 }
 
-/// [`problem`] for a refusal built by the caller.
+fn refusal(p: &Problem, request_id: &str) -> kofra_api_core::http::Response {
+    let mut r = p.render(request_id);
+    r.set_header("Kofra-Request-Id", request_id);
+    r.set_header("Cache-Control", "no-store");
+    r
+}
+
 fn refuse(p: Problem) -> Result<Response> {
     use kofra_api_core::ports::Env as _;
     let mut random = [0_u8; 10];
     WorkerEnv.fill_random(&mut random);
     let id = kofra_api_core::ids::make("req", WorkerEnv.now_ms(), random);
-    let mut r = p.render(&id);
-    r.set_header("Kofra-Request-Id", id);
-    r.set_header("Cache-Control", "no-store");
+    let r = refusal(&p, &id);
     respond(r.status, &r.headers, r.body)
 }
 
-/// Runs `work`, or answers `503` once the handler deadline passes (the
-/// idempotency lease relies on no handler outliving it).
 async fn with_deadline<F, T>(work: F) -> Option<T>
 where
     F: std::future::Future<Output = T>,
@@ -497,8 +470,7 @@ where
     }
 }
 
-/// Every answer names its operation for the log line `entry.mjs` writes
-/// ([`route::OPERATION_HEADER`]). An error is answered here as
+/// An error is answered here as
 /// `internal_error`: returned to the runtime, its text (which can hold the
 /// request URL) would be logged and the client would get no request ID.
 #[event(fetch)]
@@ -547,20 +519,13 @@ async fn answer(
     let billing_closed = target == Target::Billing
         && (!billing::enabled(&env)
             || (ingress == Ingress::Public && !billing::public_webhook_enabled(&env)));
-    // Both self-serve routes are dark while the flag is off, before any
-    // configuration or body read.
     let plans_closed = ((target == Target::Plans
         || (target == Target::Billing && path == billing::FIRST_PUT))
         && !self_serve)
-        // The teardown only needs billing: journey fixtures left from a run
-        // stay erasable after self-serve is switched off.
         || (target == Target::Operator
             && path == journey_teardown::PATH
             && !billing::enabled(&env));
     if target == Target::NotFound {
-        // A path outside `/v1` that would reach an API operation with `/v1`
-        // in front says so. The Worker's other routes, closed or not, are not
-        // mentioned: they answer like any unknown path.
         return refuse(kofra_api_core::router::not_found(&method, path));
     }
     if billing_closed || plans_closed {
@@ -582,17 +547,7 @@ async fn answer(
         worker::console_error!("config: no DB binding");
         return problem("internal_error", None);
     };
-    // The client address: the edge's, on the public hostname only. Console
-    // requests carry the browser's address in `Kofra-Client-IP`, which only
-    // the account interface reads, and only for throttles and its log.
-    let client_ip = match ingress {
-        Ingress::Public => req
-            .headers()
-            .get("CF-Connecting-IP")?
-            .and_then(|v| v.trim().parse().ok()),
-        Ingress::Console => None,
-    };
-    // The API reads four request headers; the other services read their own.
+    let client_ip = route::client_ip(ingress, || req.headers().get("CF-Connecting-IP"))?;
     let wanted = (target == Target::Api).then_some(&kofra_api_core::http::READ_HEADERS[..]);
     let Some(p) = plain(req, method, &url, wanted).await? else {
         return problem("payload_too_large", None);
@@ -622,12 +577,11 @@ async fn answer(
             }
         }
         Target::Account => {
-            // Mail that would be dropped is refused here, not lost later.
             if s.mail.sends() && !has_email_binding(&env) {
                 worker::console_error!("config: MAIL_MODE sends but there is no EMAIL binding");
                 return problem("internal_error", None);
             }
-            let acc = accounts(&db, &s, &env, Some(Rc::new(ctx)));
+            let acc = accounts(&db, &s, &env, WaitUntil::Fetch(Rc::new(ctx)));
             let request = kofra_account::handler::Request {
                 method: p.method,
                 path: p.path,
@@ -654,21 +608,13 @@ async fn answer(
             }
         }
         Target::Operator if p.path == fixture_erase::PATH => {
-            // The real storage plane only: the stub would list a fixture's
-            // tenant as empty.
-            let storage = match &s.storage {
-                StorageSetting::Stub => None,
-                StorageSetting::Mgmt { .. } => {
-                    let Some(storage) = storage_plane(&s, &env) else {
-                        worker::console_error!("config: no STORAGE_MGMT binding");
-                        return problem("internal_error", None);
-                    };
-                    Some(storage)
-                }
+            let Some(plane) = storage_plane(&s, &env) else {
+                worker::console_error!("config: no STORAGE_MGMT binding");
+                return problem("internal_error", None);
             };
             match with_deadline(fixture_erase::handle(
                 &db,
-                storage.as_ref(),
+                plane.as_mgmt(),
                 &p.method,
                 &p.body,
             ))
@@ -684,8 +630,6 @@ async fn answer(
                 response.headers_mut().set("Allow", "GET")?;
                 return Ok(response);
             }
-            // One answer per colo for its `max-age`: the public list costs no
-            // database read per request. Cache errors only skip the cache.
             let cache = worker::Cache::default();
             let key = format!(
                 "https://{}{}",
@@ -717,14 +661,15 @@ async fn answer(
     }
 }
 
-/// Every minute: delete expired outbox mail (it holds working links) and
-/// retry workspaces still setting up. In the run scheduled for the first
-/// minute of each hour (the event's own scheduled time, so a late start
-/// still counts): delete expired rows and clear old client data
-/// ([`kofra_store::purge`]).
-/// Retention cutoffs use the clock.
+async fn with_outbox_purged<T>(db: &impl kofra_store::Db, now: u64, next: impl FnOnce() -> T) -> T {
+    if kofra_store::purge::outbox(db, now).await.is_err() {
+        worker::console_error!("cron: outbox purge failed");
+    }
+    next()
+}
+
 #[event(scheduled)]
-async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
     let Some(db) = database(&env) else {
         worker::console_error!("cron: no DB binding");
         return;
@@ -733,11 +678,7 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         use kofra_api_core::ports::Env as _;
         WorkerEnv.now_ms()
     };
-    // Before the settings are read: a refused setting must not keep links.
-    if kofra_store::purge::outbox(&*db, now).await.is_err() {
-        worker::console_error!("cron: outbox purge failed");
-    }
-    let s = match settings(&env) {
+    let s = match with_outbox_purged(&*db, now, || settings(&env)).await {
         Ok(s) => s,
         Err(BadSetting(name)) => {
             worker::console_error!("cron: refused setting {name}");
@@ -747,7 +688,7 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let scheduled_at = event.schedule().max(0.0) as u64;
     let hourly = scheduled_at % 3_600_000 < 60_000;
-    let acc = accounts(&db, &s, &env, None);
+    let acc = accounts(&db, &s, &env, WaitUntil::Scheduled(Rc::new(ctx)));
     match acc.retry_provisioning(10).await {
         Ok(outcomes) if hourly || outcomes.active + outcomes.pending + outcomes.closed > 0 => {
             worker::console_log!(
@@ -804,5 +745,86 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
             s.smoke_workspace.as_deref(),
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kofra_store::operator::Fixture;
+
+    use super::*;
+
+    struct Trace(std::cell::RefCell<Vec<&'static str>>);
+
+    impl kofra_store::Db for Trace {
+        async fn run(
+            &self,
+            _stmt: &kofra_store::Stmt,
+        ) -> Result<kofra_store::Done, kofra_store::DbError> {
+            self.0.borrow_mut().push("purge");
+            Ok(kofra_store::Done {
+                rows: Vec::new(),
+                changes: 0,
+            })
+        }
+
+        async fn batch(
+            &self,
+            _stmts: &[kofra_store::Stmt],
+        ) -> Result<Vec<kofra_store::Done>, kofra_store::DbError> {
+            Err(kofra_store::DbError::Other)
+        }
+    }
+
+    #[test]
+    fn expired_mail_is_deleted_before_the_settings_are_read() {
+        let db = Trace(Default::default());
+        pollster::block_on(with_outbox_purged(&db, 1, || {
+            db.0.borrow_mut().push("settings");
+        }));
+        assert_eq!(*db.0.borrow(), ["purge", "settings"]);
+    }
+
+    #[test]
+    fn a_smoke_fixture_never_writes_and_a_journey_fixture_only_while_billed() {
+        assert!(fixture_may_write(Fixture::None, || panic!("not asked")));
+        assert!(!fixture_may_write(Fixture::Smoke, || panic!("not asked")));
+        assert!(fixture_may_write(Fixture::Journey, || true));
+        assert!(!fixture_may_write(Fixture::Journey, || false));
+        assert!(is_console_smoke(Some("ws_a"), "ws_a"));
+        assert!(!is_console_smoke(Some("ws_a"), "ws_b"));
+        assert!(!is_console_smoke(None, "ws_a"));
+    }
+
+    #[test]
+    fn billing_reads_only_its_own_settings() {
+        for name in ["STRIPE_SECRET_KEY", "SELLER_LEGAL_NAME", "SUPPORT_EMAIL"] {
+            assert!(billing_secret_name(name), "{name}");
+        }
+        for name in [
+            "ACCOUNT_SECRET_KEY",
+            "ASSERTION_KEY",
+            "CURSOR_KEY",
+            "OPERATOR_TOKEN_SHA256",
+            "TURNSTILE_SECRET",
+            "STORAGE_MGMT_TOKEN",
+            "TOKEN_CANARY_CONFIG",
+        ] {
+            assert!(!billing_secret_name(name), "{name}");
+            assert!(!billing_variable_name(name), "{name}");
+        }
+        assert!(billing_variable_name("KOFRA_ENV"));
+        assert!(billing_variable_name("STRIPE_PRICE_STORAGE"));
+        assert!(!billing_variable_name("STRIPE_SECRET_KEY"));
+    }
+
+    #[test]
+    fn every_answer_the_shell_gives_carries_its_request_id() {
+        for code in ["not_found", "internal_error", "service_unavailable"] {
+            let r = refusal(&Problem::new(code), "req_abc");
+            let header = r.headers.iter().find(|(n, _)| n == "Kofra-Request-Id");
+            assert_eq!(header.map(|(_, v)| v.as_str()), Some("req_abc"), "{code}");
+            assert_eq!(r.json_body()["request_id"], "req_abc", "{code}");
+        }
     }
 }

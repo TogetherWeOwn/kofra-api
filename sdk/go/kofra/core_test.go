@@ -14,7 +14,6 @@ import (
 	"github.com/TogetherWeOwn/kofra-api/sdk/go/kofra/api"
 )
 
-// answer is one scripted reply: a status with body and headers, or an error.
 type answer struct {
 	status  int
 	body    string
@@ -22,7 +21,6 @@ type answer struct {
 	err     error
 }
 
-// script answers requests from a list, without a network.
 type script struct {
 	mu       sync.Mutex
 	answers  []answer

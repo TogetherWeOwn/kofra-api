@@ -1,29 +1,10 @@
-//! A fake management plane for one tenant, built on the contract crate:
-//! its paths, query and body parsers, positions, codes and fingerprint. It
-//! keeps the plane's rules that the adapter depends on:
-//!
-//! - the token class per call (`403 insufficient_scope` otherwise);
-//! - the acting header on writes and object calls, resolved to a principal;
-//!   the subset rule (`403 grant_not_held`); creator grants on a new bucket;
-//! - `Idempotency-Key` on writes (not on `presign`): opening calls keep a
-//!   reservation row with the answer and no secret (same request: the
-//!   answer; another request: `422 idempotency_key_reused`); closing calls
-//!   are idempotent by state; a tenant deletion keeps its key hash; an undo
-//!   names its deletion's seq;
-//! - lists with `{items, next}` and positions built from the last row;
-//! - `if_seq` on a grant change (`409 key_changed`).
-//!
-//! Tests can queue a raw answer for the next request ([`Fake::answer_next`])
-//! and make a key change between the adapter's read and write
-//! ([`Fake::change_key_before_patch`]).
-
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use kofra_storage_mgmt::{Method, Request, Response, TokenClass, Transport, TransportError};
 use mgmt_types::{
     codes::Code,
-    fingerprint, idem, key_hash, parse_request,
+    fingerprint, key_hash, parse_request,
     position::{EventPosition, KeyPosition, NamePosition, ObjectPosition},
     query::{BucketQuery, KeyQuery, List, UsageDaysQuery, parse_hold_days},
     wire as w,
@@ -62,19 +43,13 @@ pub struct State {
     pub keys: Vec<w::Key>,
     principals: BTreeMap<String, Principal>,
     reservations: BTreeMap<(String, [u8; 32]), Reservation>,
-    /// Objects per bucket ID: key to size.
     pub objects: BTreeMap<String, BTreeMap<String, u64>>,
     pub events: Vec<w::Event>,
     next_id: u64,
     change_before_patch: u32,
-    /// The bucket the concurrent change grants (read-only) on the key.
     change_grant: Option<String>,
-    /// Tenants by `external_ref` (create or adopt); the fake serves one.
     pub tenant_refs: BTreeMap<String, String>,
-    /// `external_ref`s whose tenant was shredded.
     pub retired_refs: Vec<String>,
-    /// Principals made by a principal create, by `owner_ref`.
-    pub created_principals: Vec<String>,
 }
 
 #[derive(Default)]
@@ -109,14 +84,11 @@ fn empty(status: u16) -> Response {
     }
 }
 
-/// Whether `held` covers `access` (`rw` covers `ro`).
 fn covers(held: w::Access, access: w::Access) -> bool {
     held == w::Access::Rw || access == w::Access::Ro
 }
 
 impl Fake {
-    /// A tenant whose owner holds `rw` on two buckets, `photos` (with three
-    /// objects) and `backups`, and a member with no grant.
     pub fn new() -> Self {
         let f = Fake::default();
         {
@@ -157,7 +129,6 @@ impl Fake {
         }
     }
 
-    /// A bucket the owner holds `rw` on.
     pub fn add_bucket(&self, name: &str) -> String {
         let mut s = self.state.borrow_mut();
         let id = Self::id(&mut s, "b");
@@ -187,22 +158,16 @@ impl Fake {
             .expect("bucket")
     }
 
-    /// Answers the next request with `response`, whatever it is.
     pub fn answer_next(&self, response: Response) {
         self.queued.borrow_mut().push_back(response);
     }
 
-    /// Answers the next request whose path ends with `suffix` with
-    /// `response`.
     pub fn answer_next_to(&self, suffix: &str, response: Response) {
         self.queued_for
             .borrow_mut()
             .push((suffix.to_owned(), response));
     }
 
-    /// Changes the key right before each of the next `n` grant changes is
-    /// handled, as another request would: raises its `seq` by 5 and, when
-    /// `grant` names a bucket, adds a read-only grant on it.
     pub fn change_key_before_patch(&self, n: u32, grant: Option<&str>) {
         let id = grant.map(|g| self.bucket_id(g));
         let mut s = self.state.borrow_mut();
@@ -243,7 +208,6 @@ impl Fake {
         use Method::*;
         match (req.method, parts.as_slice()) {
             (Get, []) => answer(200, &tenant(&s)),
-            (Post, ["principals"]) => self.create_principal(&mut s, req, class, &body),
             (Get, ["reach"]) => answer(
                 200,
                 &w::Reach {
@@ -306,7 +270,6 @@ impl Fake {
         }
     }
 
-    /// The acting principal of a write or an object call.
     fn acting(s: &State, req: &Request) -> Result<Principal, Response> {
         let owner_ref = req
             .header("Kofra-Acting-Owner-Ref")
@@ -324,7 +287,6 @@ impl Fake {
             .ok_or_else(|| err(Code::IdempotencyKeyRequired))
     }
 
-    /// A capped opening call: its reservation row answers a replay.
     fn opening(
         &self,
         s: &mut State,
@@ -412,55 +374,6 @@ impl Fake {
         answer(status, &tenant(s))
     }
 
-    fn create_principal(
-        &self,
-        s: &mut State,
-        req: &Request,
-        class: TokenClass,
-        body: &[u8],
-    ) -> Response {
-        if class != TokenClass::Confirmed {
-            return err(Code::InsufficientScope);
-        }
-        if let Err(r) = Self::key_of(req) {
-            return r;
-        }
-        let c: w::PrincipalCreate = match parse_request(body) {
-            Ok(c) => c,
-            Err(c) => return err(c),
-        };
-        // Without an acting member, the list must be empty (sign-up).
-        if req.header("Kofra-Acting-Owner-Ref").is_none() && !c.grants.is_empty() {
-            return err(Code::BadRequest);
-        }
-        let status = match s.principals.get(&c.owner_ref) {
-            Some(p) if p.grants.is_empty() => 200,
-            Some(_) => return err(Code::PrincipalExists),
-            None => {
-                let id = format!("p_{}", s.principals.len());
-                s.principals.insert(
-                    c.owner_ref.clone(),
-                    Principal {
-                        id,
-                        grants: Vec::new(),
-                    },
-                );
-                s.created_principals.push(c.owner_ref.clone());
-                201
-            }
-        };
-        let p = &s.principals[&c.owner_ref];
-        answer(
-            status,
-            &w::Principal {
-                id: p.id.clone(),
-                owner_ref: c.owner_ref,
-                status: w::PrincipalStatus::Active,
-                grants: Vec::new(),
-            },
-        )
-    }
-
     fn create_bucket(s: &mut State, p: &Principal, body: &[u8]) -> Response {
         let c: w::BucketCreate = match parse_request(body) {
             Ok(c) => c,
@@ -479,7 +392,6 @@ impl Fake {
         };
         s.buckets.push(b.clone());
         s.buckets.sort_by(|a, b| a.name.cmp(&b.name));
-        // Creator grant: the creator can write the new bucket.
         for q in s.principals.values_mut() {
             if q.id == p.id {
                 q.grants.push((id.clone(), w::Access::Rw));
@@ -508,7 +420,6 @@ impl Fake {
             .collect()
     }
 
-    /// The subset rule, and that every bucket is the tenant's.
     fn check_grants(s: &State, p: &Principal, grants: &[w::GrantIn]) -> Result<(), Response> {
         for g in grants {
             if !s.buckets.iter().any(|b| b.id == g.bucket_id) {
@@ -619,7 +530,6 @@ impl Fake {
             &u.fingerprint_body(),
         );
         let scope = (p.id.clone(), key_hash(&key));
-        // (1) the same request: its answer.
         if let Some(r) = s.reservations.get(&scope)
             && r.fingerprint == fp
         {
@@ -636,19 +546,15 @@ impl Fake {
             .map(|g| Self::grants_out(s, g))
             .unwrap_or_else(|| current.grants.clone());
         let new_name = u.name.clone().or_else(|| current.name.clone());
-        // (2) the key already has it.
         if new_grants == current.grants && new_name == current.name {
             return answer(200, &current);
         }
-        // (3) the key with another request.
         if s.reservations.contains_key(&scope) {
             return err(Code::IdempotencyKeyReused);
         }
-        // (4) the version read.
         if u.if_seq != current.seq {
             return err(Code::KeyChanged);
         }
-        // (5) a widening needs the confirmed token and the subset rule.
         let widens = new_grants.iter().any(|g| {
             !current
                 .grants
@@ -792,7 +698,6 @@ impl Fake {
         }
     }
 
-    /// The bucket of an object call, held by the acting principal.
     fn object_bucket(s: &State, req: &Request, bucket_id: &str) -> Result<(), Response> {
         let p = Self::acting(s, req)?;
         if !s.buckets.iter().any(|b| b.id == bucket_id) {
@@ -873,7 +778,6 @@ impl Fake {
 
     fn presign(&self, s: &State, req: &Request, _class: TokenClass, body: &[u8]) -> Response {
         if req.header("Idempotency-Key").is_some() {
-            // The adapter never sends one: a presign keeps no record.
             return err(Code::BadRequest);
         }
         let p: w::Presign = match parse_request(body) {
@@ -1080,7 +984,3 @@ impl Transport for Fake {
         Ok(self.handle(req))
     }
 }
-
-// The crate's fingerprint and token classes, used by the fake as the plane
-// uses them.
-const _: fn(idem::TokenClass) -> &'static str = idem::TokenClass::as_str;

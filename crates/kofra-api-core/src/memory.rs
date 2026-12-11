@@ -1,5 +1,3 @@
-//! In-memory implementations of every port, for tests and local development.
-
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     cmp::Reverse,
@@ -20,24 +18,16 @@ use crate::{
     timefmt::{self, DAY_MS},
 };
 
-/// A single-threaded collection of in-memory ports.
 pub struct Memory {
-    /// Shared test clock and deterministic random source.
     pub env: Rc<MemoryEnv>,
-    /// Workspace, membership and token records.
     pub directory: MemoryDirectory,
-    /// API idempotency claims and responses.
     pub idempotency: MemoryIdempotency,
-    /// Audit log.
     pub audit: MemoryAudit,
-    /// Rate limit state.
     pub rate: MemoryRate,
-    /// Storage tenant state.
     pub storage: MemoryStorage,
 }
 
 impl Memory {
-    /// Creates empty ports with the clock set to `now_ms`.
     pub fn new(now_ms: u64) -> Self {
         let env = Rc::new(MemoryEnv {
             now: Cell::new(now_ms),
@@ -96,12 +86,10 @@ pub struct MemoryEnv {
 }
 
 impl MemoryEnv {
-    /// Sets the clock to a Unix timestamp in milliseconds.
     pub fn set_now(&self, ms: u64) {
         self.now.set(ms);
     }
 
-    /// Advances the clock by milliseconds, saturating at the clock's maximum.
     pub fn advance(&self, ms: u64) {
         self.set_now(self.now_ms().saturating_add(ms));
     }
@@ -136,10 +124,8 @@ fn is_after(time: u64, id: &str, after: Option<&After>) -> bool {
     after.is_none_or(|(at, last)| (time, id) < (*at, last.as_str()))
 }
 
-/// In-memory workspace, membership, token and deletion request records.
 #[derive(Default)]
 pub struct MemoryDirectory {
-    /// Error returned by every port call until cleared.
     pub fail: Cell<Option<PortError>>,
     workspaces: RefCell<BTreeMap<String, WorkspaceRecord>>,
     members: RefCell<BTreeMap<StringPair, MemberRecord>>,
@@ -148,7 +134,6 @@ pub struct MemoryDirectory {
 }
 
 impl MemoryDirectory {
-    /// Inserts or replaces a workspace.
     pub fn add_workspace(&self, id: &str, tenant_id: Option<&str>, state: WorkspaceState) {
         self.workspaces.borrow_mut().insert(
             id.to_owned(),
@@ -160,7 +145,6 @@ impl MemoryDirectory {
         );
     }
 
-    /// Inserts or replaces the member of a workspace.
     pub fn add_member(&self, workspace: &str, user: &str, role: Role, status: MemberStatus) {
         self.members.borrow_mut().insert(
             (workspace.to_owned(), user.to_owned()),
@@ -173,7 +157,6 @@ impl MemoryDirectory {
         );
     }
 
-    /// Copies all token records, including revoked tokens.
     pub fn tokens(&self) -> Vec<TokenRecord> {
         self.tokens.borrow().values().cloned().collect()
     }
@@ -352,34 +335,27 @@ struct Claim {
     state: ClaimState,
 }
 
-/// In-memory API idempotency claims and stored responses.
 #[derive(Default)]
 pub struct MemoryIdempotency {
-    /// Error returned by every port call until cleared.
     pub fail: Cell<Option<PortError>>,
     claims: RefCell<BTreeMap<StringPair, Claim>>,
 }
 
 impl MemoryIdempotency {
-    /// Counts stored claims, including expired claims awaiting replacement.
     pub fn len(&self) -> usize {
         self.claims.borrow().len()
     }
 
-    /// Drops a record whatever its state, as if it had never been written
-    /// (tests of lost records).
     pub fn forget(&self, workspace: &str, key: &str) {
         self.claims
             .borrow_mut()
             .remove(&(workspace.to_owned(), key.to_owned()));
     }
 
-    /// Whether there are no stored claims.
     pub fn is_empty(&self) -> bool {
         self.claims.borrow().is_empty()
     }
 
-    /// The header names of the stored response for `key`, if one is stored.
     pub fn stored_header_names(&self, workspace: &str, key: &str) -> Option<Vec<String>> {
         match &self
             .claims
@@ -483,24 +459,35 @@ impl IdempotencyStore for MemoryIdempotency {
     }
 }
 
-/// In-memory audit log.
 #[derive(Default)]
 pub struct MemoryAudit {
-    /// Error returned by every port call until cleared.
     pub fail: Cell<Option<PortError>>,
+    pub fail_next: Cell<Option<PortError>>,
+    pub fail_skip: Cell<u32>,
     rows: RefCell<Vec<AuditRecord>>,
 }
 
 impl MemoryAudit {
-    /// Copies the audit records in insertion order.
     pub fn rows(&self) -> Vec<AuditRecord> {
         self.rows.borrow().clone()
+    }
+
+    fn check(&self) -> Result<(), PortError> {
+        check_failure(&self.fail)?;
+        if self.fail_next.get().is_some() {
+            if self.fail_skip.get() > 0 {
+                self.fail_skip.set(self.fail_skip.get() - 1);
+            } else if let Some(error) = self.fail_next.take() {
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 }
 
 impl AuditStore for MemoryAudit {
     async fn begin(&self, row: &AuditRecord) -> Result<(), PortError> {
-        check_failure(&self.fail)?;
+        self.check()?;
         self.rows.borrow_mut().push(row.clone());
         Ok(())
     }
@@ -514,7 +501,7 @@ impl AuditStore for MemoryAudit {
         code: Option<&str>,
         target: Option<&str>,
     ) -> Result<(), PortError> {
-        check_failure(&self.fail)?;
+        self.check()?;
         if let Some(row) = self
             .rows
             .borrow_mut()
@@ -538,7 +525,7 @@ impl AuditStore for MemoryAudit {
         after: Option<&After>,
         limit: usize,
     ) -> Result<Vec<AuditRecord>, PortError> {
-        check_failure(&self.fail)?;
+        self.check()?;
         let records = self.rows.borrow();
         let mut rows: Vec<_> = records
             .iter()
@@ -553,10 +540,8 @@ impl AuditStore for MemoryAudit {
     }
 }
 
-/// In-memory rate limit state, isolated by key and policy name.
 #[derive(Default)]
 pub struct MemoryRate {
-    /// Error returned by every port call until cleared.
     pub fail: Cell<Option<PortError>>,
     tat: RefCell<BTreeMap<(String, &'static str), u64>>,
 }
@@ -567,7 +552,6 @@ impl RateLimiter for MemoryRate {
         let mut tat = self.tat.borrow_mut();
         let key = (key.to_owned(), policy.name);
         let stored = tat.get(&key).copied();
-        // GCRA needs room for the next theoretical arrival time.
         if stored
             .unwrap_or(now_ms)
             .max(now_ms)
@@ -589,24 +573,15 @@ const S3_ENDPOINT: &str = "https://s3.kofra.io";
 #[derive(Clone)]
 enum Created {
     Bucket(t::Bucket),
-    /// A created key as a replay answers it: with no secret.
     Key(t::AccessKeyCreated),
     KeyUpdated(t::AccessKey),
 }
 
-/// The tenant deletion in force and the last one undone, as storage's tenant
-/// record keeps them (tenancy design §2.5 and §6.4).
 #[derive(Default)]
 struct Deletions {
-    /// The tenant record's sequence number, raised by every deletion and undo.
     seq: u64,
-    /// The idempotency key of the request that set the deletion in force.
     key: Option<String>,
-    /// The sequence number of the last undone deletion.
     last_undone: Option<u64>,
-    /// The key of the last undone deletion (one, not a history: a newer
-    /// undo replaces it). A deletion request with it is a replay of the
-    /// undone request, and is refused.
     last_undone_key: Option<String>,
 }
 
@@ -618,15 +593,10 @@ struct TenantData {
     events: Vec<t::Event>,
     usage: t::Usage,
     days: Vec<t::UsageDay>,
-    /// Storage-side idempotency of opening calls: (principal, key) to the
-    /// request it was first used for and its answer. Another principal or
-    /// another request with the same key never gets that answer. Closing
-    /// calls keep no record: they are idempotent by state.
     created: BTreeMap<StringPair, (String, Created, u64)>,
     deletions: Deletions,
 }
 
-/// The storage idempotency slot of a call, if it carries a key.
 fn slot(acting: &Acting<'_>) -> Option<StringPair> {
     acting
         .storage_key()
@@ -720,8 +690,6 @@ fn grant(input: &t::GrantInput) -> t::Grant {
     }
 }
 
-/// Where an object listing stopped: after an object key, or after a whole
-/// rolled-up prefix. Written as `k<key>` or `p<prefix>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ListPosition {
     Key(String),
@@ -745,7 +713,6 @@ impl ListPosition {
     }
 }
 
-/// One page of an S3-style listing over `keys` (sorted by byte order).
 fn list_objects(
     keys: &BTreeMap<String, t::ObjectSummary>,
     prefix: &str,
@@ -801,7 +768,6 @@ fn list_objects(
     }
 }
 
-/// In-memory storage management, usage and event feeds.
 pub struct MemoryStorage {
     /// Error returned and cleared by the next storage port call.
     pub fail_next: Cell<Option<StorageError>>,
@@ -809,7 +775,6 @@ pub struct MemoryStorage {
     pub fail_skip: Cell<u32>,
     env: Rc<MemoryEnv>,
     tenants: RefCell<BTreeMap<String, TenantData>>,
-    /// Objects per (tenant, bucket), by key.
     objects: RefCell<BTreeMap<(String, String), BTreeMap<String, t::ObjectSummary>>>,
 }
 
@@ -876,8 +841,6 @@ impl MemoryStorage {
             });
     }
 
-    /// Schedules a deletion of an existing tenant that its customer did not
-    /// start (for non-payment): the customer cannot undo it.
     pub fn schedule_billing_deletion(&self, tenant: &str) {
         let now = self.env.now_ms();
         if let Some(data) = self.tenants.borrow_mut().get_mut(tenant) {
@@ -899,7 +862,6 @@ impl MemoryStorage {
         }
     }
 
-    /// Sets the account state and access of an existing tenant.
     pub fn set_access(&self, tenant: &str, state: t::AccountState, access: t::AccountAccess) {
         if let Some(data) = self.tenants.borrow_mut().get_mut(tenant) {
             data.tenant.state = state;
@@ -907,7 +869,6 @@ impl MemoryStorage {
         }
     }
 
-    /// Seeds a bucket and its usage for an existing tenant and a valid bucket name.
     pub fn add_bucket(&self, tenant: &str, name: &str, stored_bytes: i64, object_count: i64) {
         if let Some(data) = self.tenants.borrow_mut().get_mut(tenant)
             && let Ok(name_type) = name.parse()
@@ -924,9 +885,6 @@ impl MemoryStorage {
         }
     }
 
-    /// Seeds an object in an existing bucket, and counts it in the bucket's
-    /// size. A key that is already there is replaced; a key the contract
-    /// refuses (empty, or over 1024 bytes) is ignored.
     pub fn add_object(&self, tenant: &str, bucket: &str, key: &str, size_bytes: i64) {
         let mut tenants = self.tenants.borrow_mut();
         let Some(b) = tenants
@@ -963,14 +921,12 @@ impl MemoryStorage {
         }
     }
 
-    /// Appends a daily usage entry for an existing tenant.
     pub fn add_usage_day(&self, tenant: &str, day: t::UsageDay) {
         if let Some(data) = self.tenants.borrow_mut().get_mut(tenant) {
             data.days.push(day);
         }
     }
 
-    /// Copies the tenant's bucket names in name order.
     pub fn bucket_names(&self, tenant: &str) -> Vec<String> {
         self.tenants
             .borrow()
@@ -979,7 +935,6 @@ impl MemoryStorage {
             .unwrap_or_default()
     }
 
-    /// Counts the tenant's active access keys.
     pub fn key_count(&self, tenant: &str) -> usize {
         self.tenants
             .borrow()
@@ -987,7 +942,6 @@ impl MemoryStorage {
             .map_or(0, TenantData::active_key_count)
     }
 
-    /// Copies the tenant's events in feed order.
     pub fn events_of(&self, tenant: &str) -> Vec<t::Event> {
         self.tenants
             .borrow()
@@ -1020,9 +974,6 @@ impl MemoryStorage {
             .map_err(|_| StorageError::Upstream)
     }
 
-    /// The first answer to this principal's request with this key, if it
-    /// was made less than 24 hours ago; an error if the key was used for
-    /// another request (storage answers a conflict, never the old result).
     fn recall(
         &self,
         data: &TenantData,
@@ -1040,7 +991,6 @@ impl MemoryStorage {
         })
     }
 
-    /// Records the answer to this principal's request with this key.
     fn remember(
         &self,
         data: &mut TenantData,
@@ -1100,8 +1050,6 @@ impl Storage for MemoryStorage {
         let mut data = self.write(acting.tenant)?;
         let key = acting.storage_key();
         if let Some(deletion) = &data.tenant.deletion {
-            // Idempotent by state: the request that set this deletion gets
-            // it again; any other request is refused.
             return if key.is_some() && data.deletions.key.as_deref() == key {
                 Ok(deletion.clone())
             } else {
@@ -1109,8 +1057,6 @@ impl Storage for MemoryStorage {
             };
         }
         if key.is_some() && data.deletions.last_undone_key.as_deref() == key {
-            // The key of a deletion that was undone: a late replay of it
-            // must not delete the tenant again.
             return Err(StorageError::IdempotencyKeyReused);
         }
         let erase_at = self.env.now_ms().saturating_add(30 * DAY_MS);
@@ -1139,8 +1085,6 @@ impl Storage for MemoryStorage {
         acting.require(confirm::RESTORE_TENANT)?;
         let mut data = self.write(acting.tenant)?;
         let Some(deletion) = data.tenant.deletion.as_ref() else {
-            // A repeat of an undo that succeeded answers `Ok`; any other
-            // deletion is not this request's to undo.
             return if data.deletions.last_undone == Some(deletion_seq) {
                 Ok(())
             } else {
@@ -1226,7 +1170,6 @@ impl Storage for MemoryStorage {
 
     async fn delete_bucket(&self, acting: Acting<'_>, name: &str) -> Result<(), StorageError> {
         acting.require(confirm::DELETE_BUCKET)?;
-        // Closing, so idempotent by state: a repeat finds no bucket.
         let mut data = self.write(acting.tenant)?;
         let bucket = data.buckets.get(name).ok_or(StorageError::BucketNotFound)?;
         if bucket.object_count > 0 {
@@ -1338,7 +1281,6 @@ impl Storage for MemoryStorage {
         let event = self.event("key.created", "key_id", &id)?;
         data.keys.push(key);
         data.events.push(event);
-        // Storage never keeps a secret: a replay answers the key without it.
         let replay = t::AccessKeyCreated {
             secret_access_key: None,
             ..created.clone()
@@ -1361,10 +1303,6 @@ impl Storage for MemoryStorage {
             name.unwrap_or_default(),
             serde_json::to_string(&grants).unwrap_or_default()
         );
-        // Only a change that adds or widens a grant keeps a record (it opens
-        // something); a rename is idempotent by state. In order: the stored
-        // answer of the same request; then a change the key already has
-        // answers the key and writes nothing; then a reused key is refused.
         let recalled = self.recall(&data, &acting, &request);
         if let Some(Ok(Created::KeyUpdated(k))) = recalled {
             return Ok(k);
@@ -1418,8 +1356,6 @@ impl Storage for MemoryStorage {
     }
 
     async fn revoke_key(&self, acting: Acting<'_>, id: &str) -> Result<(), StorageError> {
-        // Closing, so idempotent by state: revoking a revoked key answers
-        // `Ok` and writes nothing.
         let mut data = self.write(acting.tenant)?;
         data.key_index(id)?;
         if data.revoked.contains(id) {
@@ -1573,8 +1509,6 @@ mod tests {
     use crate::{audit::ActorType, ratelimit::CREDENTIAL_DEFAULT, scope::ScopeSet};
     use pollster::block_on;
 
-    /// A console request: these tests are about storage's own rules, so
-    /// every call is confirmed (`confirm` has the confirmation rules).
     const ACT: Acting<'static> = Acting {
         tenant: "tenant",
         principal: "usr_a",
@@ -1615,7 +1549,6 @@ mod tests {
                 headers: vec![],
                 body: vec![1],
             };
-            // Another fingerprint, or the claim that was taken over, acts on nothing.
             store.finish("ws", "key", &b, 10, &result).await.unwrap();
             store.release("ws", "key", &b, 10).await.unwrap();
             store.release("ws", "key", &a, 0).await.unwrap();
@@ -1910,12 +1843,10 @@ mod tests {
                     .0
                     .is_empty()
             );
-            // A position past the feed's end: the feed was reset.
             assert_eq!(
                 store.events(ACT.tenant, Some("e3"), 1).await.unwrap_err(),
                 StorageError::FeedReset
             );
-            // A position that does not parse was not made by this feed.
             for invalid in ["2", "e-1", "e+1", "e", "invalid"] {
                 assert_eq!(
                     store
@@ -1940,8 +1871,6 @@ mod tests {
             store.create_bucket(bucket_act, "first").await.unwrap();
             let bucket = store.create_bucket(bucket_act, "first").await.unwrap();
             assert_eq!(bucket.name.as_str(), "first");
-            // The same key for another request, or from another principal,
-            // never gets the first answer.
             assert_eq!(
                 store.create_bucket(bucket_act, "second").await.unwrap_err(),
                 StorageError::IdempotencyKeyReused
@@ -1988,8 +1917,6 @@ mod tests {
                     .unwrap_err(),
                 StorageError::IdempotencyKeyReused
             );
-            // The replay is the first answer without the secret: storage
-            // never keeps one.
             assert_eq!(replay.secret_access_key, None);
             let mut first = serde_json::to_value(key).unwrap();
             first["secret_access_key"] = serde_json::Value::Null;

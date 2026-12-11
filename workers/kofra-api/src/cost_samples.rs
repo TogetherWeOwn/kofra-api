@@ -1,5 +1,3 @@
-//! Logical usage snapshots from the existing read-only storage port.
-
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -13,8 +11,6 @@ const DAY_MS: u64 = 86_400_000;
 const SAMPLE_WINDOW_MS: u64 = 2 * 3_600_000;
 const PAGE_SIZE: usize = 8;
 
-// The data and its cursor advance in one transaction. Both statements compare
-// the cursor, so two cron invocations that fetched the same page only count it once.
 const INSERT_SAMPLES: &str = include_str!("cost_samples/insert.sql");
 const ADVANCE: &str = include_str!("cost_samples/advance.sql");
 

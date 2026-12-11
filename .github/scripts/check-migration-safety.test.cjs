@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { inspect } = require("./check-migration-safety.cjs");
+const { inspect, shippedChanges } = require("./check-migration-safety.cjs");
 
 const kinds = (sql) => inspect(sql).map((f) => `${f.kind}:${f.name}`);
 
@@ -54,4 +54,16 @@ test("DEFAULT and NOT NULL are read from the column, not from quoted text or CHE
 test("a table created after its drop is a rebuild of a live table, not exempt", () => {
   assert.deepEqual(kinds("DROP TABLE live; CREATE TABLE live (k TEXT);"), ["reference:live"]);
   assert.deepEqual(kinds("CREATE TABLE fresh (k TEXT); DROP TABLE fresh;"), []);
+});
+
+test("a shipped migration may only move to another migration directory unchanged", () => {
+  const flagged = (line) => shippedChanges(line).map((c) => c.file);
+  assert.deepEqual(flagged("A\tmigrations/0011_new.sql"), []);
+  assert.deepEqual(flagged("R100\tmigrations/pending/audit/0009_audit.sql\tmigrations/0009_audit.sql"), []);
+  assert.deepEqual(flagged("M\tmigrations/0001_api_foundation.sql"), ["migrations/0001_api_foundation.sql"]);
+  assert.deepEqual(flagged("D\tmigrations/0002_accounts.sql"), ["migrations/0002_accounts.sql"]);
+  assert.deepEqual(flagged("R100\tmigrations/0002_accounts.sql\tmigrations/0012_accounts.sql"), ["migrations/0002_accounts.sql"]);
+  assert.deepEqual(flagged("R091\tmigrations/pending/audit/0009_audit.sql\tmigrations/0009_audit.sql"), [
+    "migrations/pending/audit/0009_audit.sql",
+  ]);
 });

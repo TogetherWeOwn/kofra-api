@@ -1,23 +1,4 @@
-//! The storage side of the API: the management plane's `Storage` (buckets,
-//! keys, usage, objects) and the account service's `Tenancy` (tenant
-//! creation for a workspace).
-//!
-//! Everything that reaches storage goes through [`StoragePlane`]. The
-//! `STORAGE_PLANE` setting picks it: `stub` (the default) or `mgmt`, the
-//! storage management plane over the `STORAGE_MGMT` service binding
-//! (`kofra_storage_mgmt`). The switch moves reads and writes together, and
-//! is made only once the plane serves every call on the deployment it is
-//! bound to; no checked-in configuration sets `mgmt`.
-//!
-//! The stub:
-//! - tenant creation waits for the management plane; it never invents a tenant;
-//! - reads answer an empty, active tenant with the free allowance: no
-//!   buckets, no keys, zero usage, no events;
-//! - every write answers `service_unavailable` with `Retry-After`, so a
-//!   console click says "try again later" and nothing pretends to be
-//!   stored.
-
-use kofra_account::ports::{CreatePrincipal, CreateTenant, Tenancy, TenancyError};
+use kofra_account::ports::{CreateTenant, Tenancy, TenancyError};
 use kofra_api_core::{
     memory::Memory,
     ports::{Acting, ObjectPage, Page, Reach, Storage, StorageError, Tenant},
@@ -31,19 +12,15 @@ use worker::js_sys::{Uint8Array, futures::JsFuture};
 
 use crate::env::WorkerEnv;
 
-/// How long a refused write asks the client to wait, in seconds.
 pub const RETRY_AFTER_SECS: u32 = 3600;
 
-/// The storage plane of one request: the stub (the default), or the
-/// management plane when the `STORAGE_PLANE` setting says `mgmt`.
+pub type Mgmt = MgmtStorage<ServiceTransport, WorkerEnv>;
+
 pub enum StoragePlane {
-    /// No storage yet (see the module docs).
     Stub(Box<StubStorage>),
-    /// The management plane over the `STORAGE_MGMT` service binding.
-    Mgmt(MgmtStorage<ServiceTransport, WorkerEnv>),
+    Mgmt(Mgmt),
 }
 
-/// Runs `$e` on the plane in use.
 macro_rules! plane {
     ($self:expr, $p:ident => $e:expr) => {
         match $self {
@@ -54,12 +31,10 @@ macro_rules! plane {
 }
 
 impl StoragePlane {
-    /// The stub for this request.
     pub fn stub(now_ms: u64) -> Self {
         Self::Stub(Box::new(StubStorage::new(now_ms)))
     }
 
-    /// The management plane over the private fetch bridge, with its two service tokens.
     pub fn mgmt(env: worker::Env, tokens: Tokens, s3_endpoint: &str) -> Self {
         Self::Mgmt(MgmtStorage::new(
             ServiceTransport { env },
@@ -68,17 +43,21 @@ impl StoragePlane {
             s3_endpoint,
         ))
     }
+
+    pub fn as_mgmt(&self) -> Option<&Mgmt> {
+        match self {
+            Self::Stub(_) => None,
+            Self::Mgmt(m) => Some(m),
+        }
+    }
 }
 
-/// The largest answer read from the plane. Its biggest answer, a page of
-/// 1,000 keys with their grants, is far below this.
 pub const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 
 /// The base URL of requests over the service binding. A service binding
 /// ignores the host; only the path and query reach the plane.
 const BINDING_ORIGIN: &str = "https://storage-mgmt.internal";
 
-/// [`Transport`] over the `STORAGE_MGMT` service binding.
 pub struct ServiceTransport {
     env: worker::Env,
 }
@@ -145,13 +124,11 @@ impl Transport for ServiceTransport {
     }
 }
 
-/// Reads answered from an empty in-memory tenant; writes refused.
 pub struct StubStorage {
     reads: Memory,
 }
 
 impl StubStorage {
-    /// A stub for one request.
     pub fn new(now_ms: u64) -> Self {
         Self {
             reads: Memory::new(now_ms),
@@ -159,7 +136,6 @@ impl StubStorage {
     }
 
     fn read(&self, tenant: &str) -> &kofra_api_core::memory::MemoryStorage {
-        // Adds an empty tenant with the default limits, once.
         self.reads.storage.add_tenant(tenant);
         &self.reads.storage
     }
@@ -462,24 +438,17 @@ impl Storage for StubStorage {
     }
 }
 
-/// Workspace provisioning waits unless the management plane is available.
 pub enum TenancyPlane {
-    /// Management is disabled or the binding is unavailable.
     Off,
-    /// Tenant creation over the management service binding.
     Mgmt(MgmtTenancy<ServiceTransport, LogPager>),
 }
 
 impl TenancyPlane {
-    /// The management plane over the private fetch bridge. Workspace creation uses the
-    /// confirmed token.
     pub fn mgmt(env: worker::Env, tokens: Tokens) -> Self {
         Self::Mgmt(MgmtTenancy::new(ServiceTransport { env }, tokens, LogPager))
     }
 }
 
-/// Pages by a log line (`page: tenancy …`), which the alerts watch. It
-/// names the call and a code, never request data.
 pub struct LogPager;
 
 impl Pager for LogPager {
@@ -494,11 +463,6 @@ impl Tenancy for TenancyPlane {
             Self::Off => Err(TenancyError::Retry),
             Self::Mgmt(mgmt) => mgmt.create_tenant(req).await,
         }
-    }
-
-    async fn create_principal(&self, _: &CreatePrincipal) -> Result<(), TenancyError> {
-        // Not served in the initial release. Provisioning does not call this.
-        Err(TenancyError::Retry)
     }
 }
 
@@ -540,13 +504,24 @@ mod tests {
             idempotency_key: None,
             confirmation: None,
         };
+        let wait = Some(StorageError::Unavailable {
+            retry_after: RETRY_AFTER_SECS,
+        });
+        assert_eq!(block_on(s.create_bucket(acting, "photos")).err(), wait);
+        assert_eq!(block_on(s.delete_bucket(acting, "photos")).err(), wait);
+        assert_eq!(block_on(s.create_key(acting, None, &[])).err(), wait);
         assert_eq!(
-            block_on(s.create_bucket(acting, "photos")).err(),
-            Some(StorageError::Unavailable {
-                retry_after: RETRY_AFTER_SECS
-            })
+            block_on(s.update_key(acting, "key_1", None, None)).err(),
+            wait
         );
-        // Nothing was stored by the refused write.
+        assert_eq!(block_on(s.revoke_key(acting, "key_1")).err(), wait);
+        assert_eq!(block_on(s.delete_tenant(acting)).err(), wait);
+        assert_eq!(block_on(s.restore_tenant(acting, 1)).err(), wait);
+        let presign: t::PresignRequest = serde_json::from_value(
+            serde_json::json!({"bucket": "photos", "key": "a.txt", "method": "GET"}),
+        )
+        .unwrap();
+        assert_eq!(block_on(s.presign(acting, &presign)).err(), wait);
         assert!(
             block_on(s.buckets("t_1", None, 10))
                 .unwrap()

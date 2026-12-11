@@ -1,7 +1,5 @@
 name: Onboarding probe
 
-# Times both the new customer path through the console and API and the signed S3 object path.
-# Each check has a separate fixture and environment switch.
 on:
   schedule:
     - cron: '17 */6 * * *'
@@ -37,8 +35,6 @@ jobs:
     if: github.event_name == 'schedule' || inputs.check == 'onboarding'
     name: Probe ${{ inputs.target || 'production' }}
     runs-on: ubuntu-latest
-    # No sample starts after 10 minutes; the last one may wait 3 minutes for its workspace and
-    # its erase drain may take longer. Anything left goes to the erase job.
     timeout-minutes: 40
     environment: ${{ inputs.target || 'production' }}
     outputs:
@@ -51,8 +47,6 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
-      # Recorded before any fixture can exist, so cleanup runs for this run even if the switch is
-      # turned off meanwhile or this job fails or times out.
       - name: Mark that this run may create fixtures
         id: mark
         if: vars.CONSOLE_SMOKE_EPHEMERAL == 'true'
@@ -71,8 +65,6 @@ jobs:
           ONBOARD_PROBE_RECOVER_RUN: ${{ inputs.recover }}
         run: node tools/release/onboard-probe.mjs --run
 
-  # A separate job with its own time limit: cleanup still runs when the probe job times out, and
-  # a requested recovery runs even while new probes are switched off.
   erase:
     name: Erase probe fixtures (${{ inputs.target || 'production' }})
     needs: probe
@@ -134,7 +126,6 @@ jobs:
 
   s3_cleanup:
     name: Recover S3 probe object
-    # A separate time budget covers an interrupted PUT or a timed-out probe job.
     if: always() && github.ref == 'refs/heads/main' && (inputs.check == 's3-cleanup' || needs.s3_probe.result == 'failure' || needs.s3_probe.result == 'cancelled')
     needs: s3_probe
     runs-on: ubuntu-latest

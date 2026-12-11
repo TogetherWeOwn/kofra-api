@@ -1,21 +1,3 @@
-// OPERATOR SCRIPT: mints a single-use sign-up invite through the API's
-// operator interface (`POST /operator/v1/invites`), which stores the
-// invite and its audit row. No database access or Cloudflare credentials.
-//
-//   KOFRA_OPERATOR_TOKEN=... node tools/invite.mjs --api https://api.example.com \
-//     (--email <address> | --smoke [--email <fixture address>]) --out <file> \
-//     [--ttl-minutes <n>] [--console <console origin the link must use>]
-//
-// The operator token comes from the environment (or `--token-file`, a file
-// readable by its owner only), never from the command line. The link is
-// written to a new file readable by its owner only (mode 0600), never to the
-// terminal or a log. The account made with the link is confirmed at once (no
-// confirmation mail to wait for), so send the link only to that address.
-// `--smoke` mints an invite for a release smoke fixture
-// (an address in the reserved fixture domain, generated when none is given):
-// the account it creates is verified at once, gets no mail, cannot issue
-// upload keys and is never billed. Prints the invite ID, its expiry and, for
-// a smoke invite only, the fixture's synthetic address.
 import { closeSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
 import path from 'node:path';
 
@@ -30,7 +12,6 @@ const smoke = args.includes('--smoke');
 const out = opt('--out');
 const ttl = opt('--ttl-minutes');
 const tokenFile = opt('--token-file');
-// The console origin the link must point at, when given.
 const consoleOrigin = args.includes('--console')
 	? (opt('--console') ?? '').replace(/\/$/, '')
 	: undefined;
@@ -85,8 +66,6 @@ if (!/^[A-Za-z0-9._~+/=-]{1,512}$/.test(token)) {
 	console.error('the operator token is malformed');
 	process.exit(2);
 }
-// Problem codes the operator interface answers with; anything else is not
-// repeated, so no unexpected text from the network reaches the terminal.
 const knownCodes = new Set([
 	'unauthenticated',
 	'not_found',
@@ -97,8 +76,6 @@ const knownCodes = new Set([
 	'internal_error'
 ]);
 
-// The link's file first: new (never an existing file or a link to one),
-// readable by its owner only. Removed again if the mint fails.
 const file = path.resolve(out);
 const fd = openSync(file, 'wx', 0o600);
 let minted;
@@ -120,8 +97,6 @@ try {
 		const code = knownCodes.has(body?.code) ? ` ${body.code}` : '';
 		throw new Error(`invite refused: HTTP ${response.status}${code}`);
 	}
-	// Only a well-formed answer is used, so nothing unexpected (a link or a
-	// token in another field) reaches the terminal or the file.
 	minted = wellFormed(body);
 	if (!minted) throw new Error('invite refused: the answer was not a well-formed invite');
 } catch (e) {
@@ -141,17 +116,14 @@ console.log(
 			: '')
 );
 
-/** The answer's fields, checked and formatted; `null` if any is off. */
 function wellFormed(body) {
 	if (typeof body !== 'object' || body === null || body.smoke !== smoke) return null;
 	const id = body.id;
 	if (
 		typeof id !== 'string' ||
-		// A customer invite from an API before confirming invites is plain `inv_`.
 		!new RegExp(`^${smoke ? 'inv_smoke_' : 'inv_(?:conf_)?'}[0-9a-hjkmnp-tv-z]{26}$`).test(id)
 	)
 		return null;
-	// Expires in the future and within the longest lifetime (30 days).
 	const at = body.expires_at_ms;
 	if (!Number.isSafeInteger(at) || at <= Date.now() || at > Date.now() + 31 * 86_400_000)
 		return null;
@@ -176,8 +148,6 @@ function wellFormed(body) {
 		return null;
 	let address;
 	if (smoke) {
-		// Only an address this run already knows the shape of is printed: the
-		// one asked for, or the Worker's generated `smoke-<16 hex>`.
 		address = body.email;
 		const expected =
 			email !== undefined

@@ -47,7 +47,6 @@ test('operations kept out of MCP by the design are absent from the tool column',
 		assert.equal(tool[id], null, id);
 });
 
-// Property names a schema can answer, following $ref, allOf, oneOf and anyOf.
 function propertyNames(schema, seen = new Set()) {
 	if (!schema || typeof schema !== 'object') return [];
 	if (schema.$ref) {

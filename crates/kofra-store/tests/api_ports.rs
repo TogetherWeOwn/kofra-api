@@ -1,6 +1,4 @@
-//! The API's ports on SQLite answer exactly as the in-memory ports of
-//! `kofra-api-core` (the reference the API's own tests run on): the same
-//! random sequences of calls go to both, and every answer must match.
+#![allow(clippy::unwrap_used)]
 
 #[path = "common/sqlite.rs"]
 mod sqlite;
@@ -28,7 +26,6 @@ use sqlite::SqliteDb;
 
 const T0: u64 = 1_795_082_400_000;
 
-/// xorshift64*: a small deterministic source for the call sequences.
 struct Rng(u64);
 
 impl Rng {
@@ -115,9 +112,6 @@ fn workspaces_and_members_read_back() {
     }
 }
 
-/// Authentication reads a token with its workspace and member, or a
-/// workspace with a member, in one statement that seeks only primary keys,
-/// and answers as the separate reads do.
 #[test]
 fn memberships_read_in_one_keyed_statement_as_the_reference() {
     let db = db();
@@ -129,7 +123,6 @@ fn memberships_read_in_one_keyed_statement_as_the_reference() {
     });
     let sql = SqlDirectory::new(Rc::clone(&rec));
     let mut rng = Rng(7);
-    // A member of the closed workspace (tokens need a member row).
     db.exec(
         "INSERT INTO api_members (workspace_id, user_id, role, status, created_at) \
          VALUES ('ws_c', 'usr_1', 'owner', 'active', 1)",
@@ -402,7 +395,6 @@ fn audit_matches_the_reference_over_random_calls() {
     let mut now = T0;
     let mut ids = Vec::new();
     for n in 0..400_u32 {
-        // Several rows share a millisecond, so paging must order by ID too.
         now += rng.below(3);
         match rng.below(4) {
             0 | 1 => {
@@ -465,7 +457,6 @@ fn rate_limits_match_gcra_over_random_calls() {
         let mut now = T0;
         let mut refused = 0;
         for n in 0..2_000_u32 {
-            // Bursts (many takes in one millisecond) and pauses.
             if rng.below(3) == 0 {
                 now += rng.below(2_500);
             }
@@ -480,7 +471,6 @@ fn rate_limits_match_gcra_over_random_calls() {
     }
 }
 
-/// Counts the calls that reach the database.
 struct Counting {
     inner: Rc<SqliteDb>,
     runs: std::cell::Cell<u32>,
@@ -521,8 +511,6 @@ fn an_allowed_take_is_one_statement_and_only_a_refusal_reads() {
         assert!(block_on(sql.take("tok_a", &policy, T0)).unwrap().allowed);
     }
     assert_eq!((counting.runs.get(), counting.batches.get()), (2, 0));
-    // The refusal writes nothing, and the time it is computed from is read
-    // in the same transaction as the write it retries.
     let before = counting.inner.rows("SELECT tat FROM api_rate_limits", &[]);
     assert!(!block_on(sql.take("tok_a", &policy, T0)).unwrap().allowed);
     assert_eq!((counting.runs.get(), counting.batches.get()), (3, 1));
@@ -540,7 +528,6 @@ fn the_purge_deletes_only_what_has_expired() {
          updated_at) VALUES ('usr_p', 'p@example.com', 'p@example.com', 'P', 'h', 0, 1, 1)",
         &[],
     );
-    // One row that has expired and one that has not, per table.
     let cases: [(&str, &str, u64, u64); 8] = [
         (
             "api_rate_limits",
@@ -603,7 +590,6 @@ fn the_purge_deletes_only_what_has_expired() {
     }
     let counts = block_on(kofra_store::purge::run(&*db, T0, false)).unwrap();
     assert_eq!(counts.deleted, vec![1; 8]);
-    // The row left is the live one: its time column holds the newer value.
     let times = [
         "tat",
         "window_start",
@@ -741,7 +727,6 @@ fn the_purge_clears_the_oldest_audit_rows_in_bounded_batches() {
     );
 }
 
-/// Records every statement it runs, for query-plan checks.
 struct Recording {
     db: Rc<SqliteDb>,
     seen: std::cell::RefCell<Vec<kofra_store::Stmt>>,
@@ -806,7 +791,6 @@ fn filtered_lists_seek_the_index_of_their_filter() {
         let s = rec.seen.borrow_mut().pop().unwrap();
         let p = plan(&db, &s);
         assert!(p.contains(index), "{p}");
-        // The cursor bounds the index range: the search starts at it.
         assert!(p.contains("(created_at,id)<(?,?)"), "cursor as range: {p}");
         assert!(!p.contains("TEMP B-TREE"), "no sort step: {p}");
     }

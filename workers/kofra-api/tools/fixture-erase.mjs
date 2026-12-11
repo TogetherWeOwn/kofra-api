@@ -1,14 +1,3 @@
-// OPERATOR SCRIPT: erases one release smoke fixture through the API's
-// operator interface (`POST /operator/v1/fixtures/erase`) and prints each
-// table's row count before and after. Only an address in the fixture domain
-// (fixtures.kofra.invalid) is accepted; the API refuses any other.
-//
-//   KOFRA_OPERATOR_TOKEN=... node tools/fixture-erase.mjs \
-//     --api https://api.example.com --email smoke-<id>@fixtures.kofra.invalid
-//
-// The operator token comes from the environment (or `--token-file`, a file
-// readable by its owner only), never from the command line. Exits 0 only
-// when the API answers 200 with every after count zero.
 import { readFileSync, statSync } from 'node:fs';
 
 const args = process.argv.slice(2);
@@ -49,8 +38,6 @@ if (!/@fixtures\.kofra\.invalid$/i.test(email)) {
 	process.exit(2);
 }
 
-// The erase takes two requests: the first stops the fixture and answers
-// 202 with `retry_after` (seconds); the second, after that wait, erases.
 async function send() {
 	try {
 		return await fetch(`${api}/operator/v1/fixtures/erase`, {
@@ -65,10 +52,6 @@ async function send() {
 	}
 }
 
-// Waits out a drain or a revocation batch as the API asks, a bounded number
-// of times: enough for a fixture's storage keys (at most 500, 100 per
-// request), the keys its log names (100 per request) and a few drain
-// restarts.
 const ATTEMPTS = 40;
 let res;
 let body;
@@ -97,7 +80,6 @@ const s = body.storage ?? {};
 console.log(
 	`storage: ${s.keys_revoked} key(s) revoked, ${s.keys_left} key(s) and ${s.buckets} bucket(s) left, ${s.tenants_retained} empty tenant(s) kept`
 );
-// Success is checked on the counts themselves, not only on the status.
 const clean =
 	res.status === 200 &&
 	body.complete === true &&

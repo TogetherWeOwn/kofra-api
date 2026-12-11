@@ -1,30 +1,22 @@
-//! The periodic clean-up of expired rows and client data. The Workers shell
-//! runs it from its hourly cron; every statement is safe to repeat.
-
 use crate::{Db, DbError, Stmt, params};
 
 const HOUR: u64 = 3_600_000;
 const DAY: u64 = 24 * HOUR;
 
-/// Security events are kept this long (accounts design §7: 400 days).
 pub const EVENT_RETENTION_MS: u64 = 400 * DAY;
 
 const CLIENT_DATA_RETENTION_MS: u64 = 365 * DAY;
 const CLIENT_DATA_BATCH_SIZE: u64 = 1_000;
 
-/// Captured staging mail is kept this long: it holds working links.
 pub const OUTBOX_RETENTION_MS: u64 = HOUR;
 
-/// The clean-up statements for `now_ms`.
 pub fn statements(now_ms: u64) -> Vec<Stmt> {
     let before = |ms: u64| now_ms.saturating_sub(ms);
     vec![
-        // A rate-limit time in the past is a full allowance.
         Stmt::new(
             "DELETE FROM api_rate_limits WHERE tat < ?1",
             params![now_ms],
         ),
-        // The longest throttle window is a day (workspace creation).
         Stmt::new(
             "DELETE FROM account_throttle WHERE window_start < ?1",
             params![before(DAY)],
@@ -53,8 +45,6 @@ pub fn statements(now_ms: u64) -> Vec<Stmt> {
             "DELETE FROM account_security_events WHERE at < ?1",
             params![before(EVENT_RETENTION_MS)],
         ),
-        // Clear only the oldest eligible batch. The partial indexes exclude
-        // previously cleared rows, including when there is no work left.
         Stmt::new(
             "UPDATE api_audit SET ip = NULL, user_agent = NULL WHERE rowid IN (\
                 SELECT rowid FROM api_audit INDEXED BY api_audit_client_data_by_time \
@@ -75,17 +65,12 @@ pub fn statements(now_ms: u64) -> Vec<Stmt> {
     ]
 }
 
-/// Rows affected by one hourly purge.
 pub struct PurgeCounts {
-    /// Rows deleted by each expiry statement, in statement order.
     pub deleted: Vec<u64>,
-    /// Audit rows whose IP address or user agent was cleared.
     pub api_audit_redacted: u64,
-    /// Security event rows whose IP address or user agent was cleared.
     pub account_security_events_redacted: u64,
 }
 
-/// Runs the clean-up and returns the affected row counts.
 pub async fn run<D: Db>(
     db: &D,
     now_ms: u64,
@@ -103,8 +88,6 @@ pub async fn run<D: Db>(
         return Ok(counts);
     }
 
-    // A full batch can have more eligible rows behind it. Finish the backlog
-    // in separate transactions so each write holds the lock for one batch.
     loop {
         let results = db.batch(updates).await?;
         let [audit, security_events] = results.as_slice() else {
@@ -118,8 +101,6 @@ pub async fn run<D: Db>(
     }
 }
 
-/// Deletes captured staging mail older than [`OUTBOX_RETENTION_MS`] only:
-/// the shell runs it every minute, since the rows hold working links.
 pub async fn outbox<D: Db>(db: &D, now_ms: u64) -> Result<u64, DbError> {
     Ok(db
         .run(&Stmt::new(

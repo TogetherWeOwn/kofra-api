@@ -1,15 +1,9 @@
-//! One result row and typed reads of its columns. A column that is missing
-//! or has an unexpected type is [`DbError::Other`]: a decode error, never a
-//! default value.
-
 use crate::{DbError, Value};
 
-/// One row: column names and values, in the order of the query.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Row(pub Vec<(String, Value)>);
 
 impl Row {
-    /// The value of a column.
     pub fn get(&self, name: &str) -> Result<&Value, DbError> {
         self.0
             .iter()
@@ -18,7 +12,6 @@ impl Row {
             .ok_or(DbError::Other)
     }
 
-    /// A `TEXT` column.
     pub fn text(&self, name: &str) -> Result<String, DbError> {
         match self.get(name)? {
             Value::Text(s) => Ok(s.clone()),
@@ -26,7 +19,6 @@ impl Row {
         }
     }
 
-    /// A `TEXT` column that may be `NULL`.
     pub fn opt_text(&self, name: &str) -> Result<Option<String>, DbError> {
         match self.get(name)? {
             Value::Null => Ok(None),
@@ -35,7 +27,6 @@ impl Row {
         }
     }
 
-    /// An `INTEGER` column as `i64`.
     pub fn i64(&self, name: &str) -> Result<i64, DbError> {
         match self.get(name)? {
             Value::Int(i) => Ok(*i),
@@ -50,12 +41,10 @@ impl Row {
         }
     }
 
-    /// A non-negative `INTEGER` column as `u64`.
     pub fn u64(&self, name: &str) -> Result<u64, DbError> {
         u64::try_from(self.i64(name)?).map_err(|_| DbError::Other)
     }
 
-    /// A non-negative `INTEGER` column that may be `NULL`.
     pub fn opt_u64(&self, name: &str) -> Result<Option<u64>, DbError> {
         match self.get(name)? {
             Value::Null => Ok(None),
@@ -63,12 +52,10 @@ impl Row {
         }
     }
 
-    /// An `INTEGER` column as `u32`.
     pub fn u32(&self, name: &str) -> Result<u32, DbError> {
         u32::try_from(self.i64(name)?).map_err(|_| DbError::Other)
     }
 
-    /// A `0`/`1` column.
     pub fn bool(&self, name: &str) -> Result<bool, DbError> {
         match self.i64(name)? {
             0 => Ok(false),
@@ -77,7 +64,6 @@ impl Row {
         }
     }
 
-    /// A `BLOB` column.
     pub fn blob(&self, name: &str) -> Result<Vec<u8>, DbError> {
         match self.get(name)? {
             Value::Blob(b) => Ok(b.clone()),
@@ -85,7 +71,6 @@ impl Row {
         }
     }
 
-    /// A `BLOB` column that may be `NULL`.
     pub fn opt_blob(&self, name: &str) -> Result<Option<Vec<u8>>, DbError> {
         match self.get(name)? {
             Value::Null => Ok(None),
@@ -94,12 +79,10 @@ impl Row {
         }
     }
 
-    /// A 32-byte `BLOB` column (a hash).
     pub fn hash(&self, name: &str) -> Result<[u8; 32], DbError> {
         self.blob(name)?.try_into().map_err(|_| DbError::Other)
     }
 
-    /// A 32-byte `BLOB` column that may be `NULL`.
     pub fn opt_hash(&self, name: &str) -> Result<Option<[u8; 32]>, DbError> {
         self.opt_blob(name)?
             .map(|b| b.try_into().map_err(|_| DbError::Other))

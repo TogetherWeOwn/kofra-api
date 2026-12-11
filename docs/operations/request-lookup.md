@@ -14,31 +14,10 @@ error, hold the ray ID without the data center suffix (`a634c5475fe2fe80`).
 ## The log line
 
 The Worker's loopback RPC handlers write one JSON line for each HTTP request through
-[`request-log.mjs`](../../workers/kofra-api/request-log.mjs). Workers Logs indexes
-these fields:
-
-| Field        | Value                                                                       |
-| ------------ | --------------------------------------------------------------------------- |
-| `msg`        | `request`                                                                   |
-| `requestId`  | the `Kofra-Request-Id` of the answer                                        |
-| `cfRay`      | the ray ID of the request without its data center suffix, or `null`         |
-| `entry`      | `public`, `console` or `cost_report` for the HTTP entry point               |
-| `method`     | the HTTP method                                                             |
-| `op`         | the operation ID from the contract, `account`, `billing` or `unrouted`      |
-| `status`     | the HTTP status the client received                                         |
-| `durationMs` | the time from receipt to the answer's headers                               |
-| `bytesIn`    | the request's `Content-Length`, or `null`                                   |
-| `bytesOut`   | response body bytes before transport encoding, or `null` if unknown         |
-| `errorClass` | `null` below 400; otherwise the problem `code`, `http_<status>` or `thrown` |
-
-The line holds fixed names and numbers only. It never holds a path, query,
-header value or body, because paths can contain bucket names and IDs and headers
-can contain credentials. The problem code, operation and serialized body length
-reach the line through internal response headers that the Worker removes. For
-other responses the log uses `Content-Length` when available. HEAD and bodyless
-responses count as zero. A thrown error or a Rust error is answered with
-`500 internal_error` and a request ID. Its line says
-`thrown` or `internal_error` and holds nothing of the error.
+[`request-log.mjs`](../../workers/kofra-api/request-log.mjs), with `msg` `request`. The line
+never holds a path, query, header value or body, because paths can contain bucket names and IDs
+and headers can contain credentials. A thrown error or a Rust error is answered with
+`500 internal_error` and a request ID; its line holds nothing of the error.
 
 If the loopback call fails, the HTTP entry point returns `500 internal_error`
 with a new request ID and counts `rpc_failed` in Worker error metrics. It emits

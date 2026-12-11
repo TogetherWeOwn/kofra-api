@@ -1,7 +1,3 @@
-//! Every example in the contract deserializes into the generated Rust type of
-//! its schema and serializes back to the same JSON. This is the proof that the
-//! Rust types and the contract agree, value for value.
-
 use kofra_api_types::*;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -57,8 +53,6 @@ fn schema_name(media: &Value) -> Option<&str> {
     media.pointer("/schema/$ref")?.as_str()?.rsplit('/').next()
 }
 
-/// Example values a schema carries itself: `example` and the JSON Schema
-/// `examples` array.
 fn schema_examples(schema: &Value) -> Vec<&Value> {
     schema
         .get("example")
@@ -73,8 +67,6 @@ fn schema_examples(schema: &Value) -> Vec<&Value> {
         .collect()
 }
 
-/// Every example value of a media type: the `examples` map, the singular
-/// `example`, and the examples on its schema.
 fn media_examples(media: &Value) -> Vec<&Value> {
     let named = media
         .get("examples")
@@ -113,8 +105,6 @@ fn every_contract_example_round_trips_through_the_rust_types() {
                     if examples.is_empty() {
                         continue;
                     }
-                    // Every media type with examples is checked: an inline
-                    // (non-$ref) schema would otherwise be skipped silently.
                     let schema = schema_name(media).unwrap_or_else(|| {
                         panic!("{media_type}: examples under a schema without a $ref name")
                     });
@@ -128,7 +118,6 @@ fn every_contract_example_round_trips_through_the_rust_types() {
             }
         }
     }
-    // Examples on the named schemas themselves.
     for (name, schema) in spec["components"]["schemas"].as_object().expect("schemas") {
         let examples = schema_examples(schema);
         if !examples.is_empty() {

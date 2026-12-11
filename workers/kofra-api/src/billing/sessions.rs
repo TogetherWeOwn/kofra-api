@@ -32,16 +32,16 @@ pub(super) struct CheckoutMetadata {
 impl Checkout {
     pub(super) fn check(
         &self,
-        stripe: &stripe::Stripe,
+        live: bool,
         customer: &str,
         workspace: &str,
         attempt: &str,
     ) -> BillingResult<()> {
-        if self.livemode != stripe.live
+        if self.livemode != live
             || self.customer != customer
             || self.client_reference_id.as_deref() != Some(workspace)
             || self.metadata.kofra_attempt.as_deref() != Some(attempt)
-            || !stripe::checkout_id(&self.id, stripe.live)
+            || !stripe::checkout_id(&self.id, live)
         {
             return Err(Fault::Unavailable);
         }
@@ -264,8 +264,6 @@ pub(super) async fn checkout(
         return Err(Fault::Unavailable);
     }
     let stripe = stripe_config(env)?;
-    // Journey teardown holds the billing lease until the workspace closes.
-    // Once closed, checkout must neither insert an account nor take a lease.
     db::run(
         db,
         "INSERT OR IGNORE INTO billing_accounts (workspace_id)
@@ -306,8 +304,6 @@ async fn checkout_locked(
         && row.opt_text("customer_id")?.is_none()
         && now() >= row.i64("attempt_started_at")? + 25 * 60
     {
-        // An initial customer request can be retried safely on its own. The
-        // next step will reconcile sessions before changing the attempt.
         require_consent(lease.db, &attempt, selection).await?;
         recover_customer(lease, stripe, &row).await?;
         row = db::account(lease.db, lease.workspace)
@@ -317,7 +313,7 @@ async fn checkout_locked(
     let current = existing_checkout(stripe, &row).await?;
     if let Some(session) = current {
         session.check(
-            stripe,
+            stripe.live,
             &row.text("customer_id")?,
             lease.workspace,
             &row.text("attempt_id")?,
@@ -325,7 +321,6 @@ async fn checkout_locked(
         if session.status == "open" && row.text("plan")? == plan.id {
             require_consent(lease.db, &row.text("attempt_id")?, selection).await?;
             set_invoice_footer(stripe, &session.customer, disclosures.terms).await?;
-            // A session whose create answer was lost is counted here.
             count_checkout(lease, env, &session.id, &plan.id).await;
             return checkout_link(session);
         }
@@ -443,7 +438,7 @@ async fn checkout_locked(
         started,
     )
     .await?;
-    session.check(stripe, &customer, lease.workspace, &attempt)?;
+    session.check(stripe.live, &customer, lease.workspace, &attempt)?;
     lease
         .update("checkout_id = ?4", vec![(&session.id).into()])
         .await?;
@@ -451,12 +446,7 @@ async fn checkout_locked(
     checkout_link(session)
 }
 
-/// Counts the funnel's `checkout_start` for `session` once (a fenced mark),
-/// whether the session was just created or recovered. A failed mark loses
-/// the count, never the checkout.
 async fn count_checkout(lease: &db::Lease<'_, impl Db>, env: &Env, session: &str, plan: &str) {
-    // The mark is only taken while self-serve is on: a session from before
-    // the switch-on is counted if checkout is asked for it again.
     if !super::self_serve(env) {
         return;
     }
@@ -490,7 +480,6 @@ async fn existing_checkout(stripe: &stripe::Stripe, row: &Row) -> BillingResult<
         return Ok(None);
     }
     let Some(customer) = row.opt_text("customer_id")? else {
-        // A Checkout Session cannot have been created without a persisted customer ID.
         return Err(Fault::Unavailable);
     };
     if !stripe::object_id(&customer, "cus_") {
@@ -767,4 +756,31 @@ pub(super) fn reset_checkout() -> (&'static str, Vec<Value>) {
       founding_state = CASE WHEN founding_state = 1 THEN 0 ELSE founding_state END",
         vec![],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(attempt: &str) -> Checkout {
+        serde_json::from_value(json!({
+            "id": "cs_test_fixture", "livemode": false, "status": "complete",
+            "customer": "cus_fixture", "subscription": "sub_fixture",
+            "client_reference_id": "ws_fixture", "metadata": {"kofra_attempt": attempt},
+            "url": null
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_session_completes_only_the_persisted_attempt() {
+        let check = |live, customer, workspace, attempt| {
+            session("attempt_new").check(live, customer, workspace, attempt)
+        };
+        assert!(check(false, "cus_fixture", "ws_fixture", "attempt_new").is_ok());
+        assert!(check(false, "cus_fixture", "ws_fixture", "attempt_old").is_err());
+        assert!(check(false, "cus_other", "ws_fixture", "attempt_new").is_err());
+        assert!(check(false, "cus_fixture", "ws_other", "attempt_new").is_err());
+        assert!(check(true, "cus_fixture", "ws_fixture", "attempt_new").is_err());
+    }
 }

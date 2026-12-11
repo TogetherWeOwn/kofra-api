@@ -1,18 +1,4 @@
 #!/usr/bin/env node
-// Generates the SDKs and the CLI command table from generated/openapi.json and
-// registry/operations.yaml, with open-source generators only:
-//
-//   TypeScript  openapi-typescript (types)          -> sdk/typescript/src/schema.ts
-//   Python      openapi-python-client (models, IO)  -> sdk/python/src/kofra/_generated/
-//   Go          oapi-codegen (models, client)       -> sdk/go/kofra/api/gen.go
-//
-// plus, from the registry, the thin per-operation layer of each SDK
-// (client.<resource>.<method>()) and the CLI's command table. The hand-written
-// cores (auth, retries, idempotency keys, errors, pagination) are not touched.
-// CI runs this and fails on any difference from the committed files.
-//
-// Needs: node, uv (Python generator, locked in tools/sdk/python/uv.lock), go (Go
-// generator, pinned as a go.mod tool).
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, rmSync, mkdirSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -31,17 +17,9 @@ const camel = (s) => s.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
 const pascal = (s) => camel(s).replace(/^[a-z]/, (c) => c.toUpperCase());
 const snake = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '_');
 
-// Every key of an OpenAPI path item that names an HTTP method.
 const HTTP_METHODS = ['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace', 'query'];
-// The methods the SDK layers and the CLI know how to call.
 const HANDLED = ['get', 'post', 'patch', 'delete'];
 
-/**
- * Every operation with what the generators need to know about it. Throws on a
- * method the generators do not handle, and on a DELETE or dry-run operation
- * whose registry row does not say `destructive: true` (the CLI's --yes and the
- * SDKs' dry-run hints come from that field, not from the HTTP method).
- */
 export function operations(spec, registry) {
 	const resolve = (o) =>
 		o?.$ref
@@ -99,8 +77,6 @@ export function operations(spec, registry) {
 }
 
 const resources = (ops) => [...new Set(ops.map((o) => o.resource))];
-
-// ---------------------------------------------------------------- TypeScript
 
 async function typescript(ops) {
 	const ast = await openapiTS(spec);
@@ -165,8 +141,6 @@ async function typescript(ops) {
 	);
 	writeFileSync(join(root, 'sdk/typescript/src/operations.ts'), lines.join('\n'));
 }
-
-// -------------------------------------------------------------------- Python
 
 function python(ops) {
 	const out = join(root, 'sdk/python/src/kofra/_generated');
@@ -244,15 +218,6 @@ function python(ops) {
 	);
 }
 
-// The contract lets the API add enum values within /v1 and asks clients to
-// treat an unknown one in a response as "other". The generated StrEnums raise
-// on an unknown value, which would fail a whole answer, so every enum a
-// response can carry gets a _missing_ hook: the unknown value decodes to a
-// member named OTHER that keeps the value as sent (str() and to_dict() return
-// it unchanged). Enums used only in request bodies stay strict, so a typo is
-// refused before it is sent.
-
-/** Component schema names a response body refers to directly. */
 export function responseSchemaNames(spec) {
 	const names = new Set();
 	for (const item of Object.values(spec.paths ?? {}))
@@ -271,11 +236,6 @@ export function responseSchemaNames(spec) {
 	return names;
 }
 
-/**
- * The enum modules reachable from response models, given the generated model
- * sources ({ module: source }) and the response schema names. Follows each
- * model's `from ..models.<module> import` lines.
- */
 export function responseEnumModules(sources, roots) {
 	const moduleOf = new Map();
 	for (const [mod, src] of Object.entries(sources))
@@ -326,8 +286,6 @@ function tolerateNewEnumValues(dir, roots) {
 		writeFileSync(join(dir, `${mod}.py`), src.replace(anchor, anchor + hook));
 	}
 }
-
-// ------------------------------------------------------------------------ Go
 
 function goType(p) {
 	const ref = p.schema?.$ref;

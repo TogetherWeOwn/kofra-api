@@ -1,4 +1,5 @@
-# Tests may unwrap: a panic there is the failure message.
 allow-unwrap-in-tests = true
-allow-expect-in-tests = true
 allow-dbg-in-tests = true
+disallowed-methods = [
+    { path = "js_sys::Math::random", reason = "no fallback random source: fill secrets only through WorkerEnv::fill_random (crypto.getRandomValues)" },
+]

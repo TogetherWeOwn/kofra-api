@@ -1,7 +1,3 @@
-// Hand-written core of the TypeScript SDK: authentication, base URL, retries,
-// idempotency keys and errors. The per-operation layer (operations.ts) and the
-// types (schema.ts) are generated from the contract.
-
 /** RFC 9457 problem details as the Kofra API returns them. */
 export interface Problem {
 	type: string;
@@ -99,7 +95,6 @@ export class Core {
 		checkBaseUrl(this.baseUrl, options.allowInsecureHttp ?? false);
 		this.#maxRetries = options.maxRetries ?? 2;
 		this.#maxWait = options.maxRetryWaitSeconds ?? 30;
-		// NaN or Infinity would never exhaust the retry loop.
 		if (!Number.isSafeInteger(this.#maxRetries) || this.#maxRetries < 0)
 			throw new Error('Kofra: `maxRetries` must be a non-negative integer.');
 		if (!Number.isFinite(this.#maxWait) || this.#maxWait < 0)
@@ -162,9 +157,6 @@ export class Core {
 			try {
 				text = await res.text();
 			} catch (err) {
-				// The body broke off after the headers. A busy answer (429, 503) is
-				// retryable on its status alone, so the lost body does not use up
-				// the call; anything else, or an abort, surfaces the read error.
 				const busy = res.status === 429 || res.status === 503;
 				if (!busy || attempt >= this.#maxRetries || options.signal?.aborted) throw err;
 				const wait = this.#backoff(attempt, res.headers.get('retry-after'));
@@ -185,7 +177,6 @@ export class Core {
 		}
 	}
 
-	/** Milliseconds before the next attempt, or null when the server asks for longer than the max wait. */
 	#backoff(attempt: number, retryAfter: string | null): number | null {
 		const asked = retryAfterSeconds(retryAfter);
 		if (asked !== null) return asked <= this.#maxWait ? asked * 1000 : null;
@@ -200,7 +191,6 @@ function trimTrailingSlashes(url: string): string {
 	return url.slice(0, end);
 }
 
-/** Seconds from a Retry-After header: delta-seconds or an HTTP date. */
 function retryAfterSeconds(value: string | null): number | null {
 	if (!value) return null;
 	const v = value.trim();
@@ -222,9 +212,7 @@ function checkBaseUrl(baseUrl: string, allowInsecureHttp: boolean): void {
 	let url: URL | undefined;
 	try {
 		url = new URL(baseUrl);
-	} catch {
-		// Reported below.
-	}
+	} catch {}
 	if (url?.protocol === 'https:' && url.hostname) return;
 	if (url?.protocol === 'http:' && url.hostname && (allowInsecureHttp || isLoopback(url.hostname)))
 		return;
@@ -242,9 +230,7 @@ function toProblem(res: Response, text: string): Problem {
 	try {
 		const p = JSON.parse(text) as Problem;
 		if (p && typeof p.code === 'string') return p;
-	} catch {
-		// Not a problem body; fall through.
-	}
+	} catch {}
 	return {
 		type: 'about:blank',
 		title: res.statusText || 'HTTP error',

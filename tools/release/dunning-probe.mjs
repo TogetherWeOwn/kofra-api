@@ -1,13 +1,3 @@
-// Staging dunning-notice probe: proves in Stripe test mode that one subscription dunning episode
-// yields exactly one actionable payment-failure notice, whatever Stripe retries or replays.
-//
-//   node tools/release/dunning-probe.mjs --run      # seed, two episodes, wait for the hourly tick
-//   node tools/release/dunning-probe.mjs --cleanup  # erase this run's records (and a recovered run's)
-//
-// Staging only. Stripe objects live on a test clock whose time starts in the past, so every event
-// is dated no later than the wall clock whichever time Stripe stamps on it. Records use ids derived
-// from the run ID, so a later run can erase them again. Output holds counts, step names and UTC
-// times only: no ids, addresses, tokens or response bodies.
 import { createHash, createHmac } from 'node:crypto';
 import { appendFile, readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -20,19 +10,16 @@ export function assert(condition, message) {
 	if (!condition) throw new ProbeError(message);
 }
 
-// Must equal the Worker's Stripe-Version (src/billing/stripe.rs) and the provisioned endpoint.
 export const STRIPE_VERSION = '2026-11-18.endive';
 export const STAGING_HOST = 'api-staging.kofra.app';
 export const NOTICE_SUBJECT = 'Kofra payment failed';
 const HOUR_MS = 3_600_000;
 const DAY = 86_400;
-// The episodes must finish before the next hourly notice run; the run starts after one if needed.
 export const EPISODE_BUDGET_MS = 30 * 60_000;
 const TICK_GRACE_MS = 45_000;
 const TICK_WAIT_MS = 10 * 60_000;
 const WEBHOOK_WAIT_MS = 4 * 60_000;
 const CLOCK_WAIT_MS = 5 * 60_000;
-// Renewal is dated this far before the wall clock, which leaves room for the retry window.
 const RENEWAL_LEAD_S = 20 * DAY;
 const RETRY_ADVANCE_S = 4 * DAY;
 const RETRY_SETTLE_MS = 30_000;
@@ -44,11 +31,6 @@ const objectId = (id, prefix) =>
 	typeof id === 'string' && new RegExp(`^${prefix}[A-Za-z0-9_]{1,200}$`).test(id);
 const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 
-/**
- * The records of probe run `run` ("run-id:attempt"). Nothing here is secret: a later run derives
- * them again to erase an interrupted run. The address is synthetic and outside the fixture domain,
- * so staging keeps the notice in its outbox instead of dropping it.
- */
 export function probeIds(run) {
 	assert(runPattern.test(run ?? ''), 'Invalid probe run');
 	const hash = (label) => createHash('sha256').update(`dunning-probe:v1:${run}:${label}`).digest();
@@ -63,7 +45,6 @@ export function probeIds(run) {
 	};
 }
 
-/** The prepaid plan the probe subscribes to, with the snapshot the Worker stores at checkout. */
 export function probePlan(env) {
 	let catalog;
 	try {
@@ -95,7 +76,6 @@ export function probePlan(env) {
 	assert(objectId(overage, 'price_'), 'Invalid setting STRIPE_PRICE_DOWNLOAD_OVERAGE');
 	assert(base !== overage, 'The plan and overage prices must differ');
 	const { renewal, first } = termPrices(plan, term);
-	// Field for field the Worker's catalog::Plan (serde names), so Plan::from_row reads it.
 	const snapshot = {
 		id: `${plan.id}-${term.months}m`,
 		label: plan.label,
@@ -117,7 +97,6 @@ function stripeKey(env) {
 	return key;
 }
 
-/** Settings shared by both modes. Both refuse anything but staging and a test-mode key. */
 export function baseSettings(env) {
 	assert(env.KOFRA_ENV === 'staging', 'The dunning probe runs only against staging');
 	assert(env.PUBLIC_API_HOST === STAGING_HOST, 'PUBLIC_API_HOST must be the staging API host');
@@ -158,7 +137,6 @@ export function runSettings(env) {
 	return { ...base, webhookSecret, allow, plan: probePlan(env) };
 }
 
-/** True when staging would really send mail to `address` instead of keeping it in the outbox. */
 export function allowedRecipient(allow, address) {
 	const to = address.toLowerCase();
 	const domain = `@${to.split('@')[1]}`;
@@ -167,7 +145,6 @@ export function allowedRecipient(allow, address) {
 
 const retryable = (status) => status === 429 || status >= 500;
 
-/** A Stripe client that names each call by `label` in errors instead of quoting the path. */
 export function stripeClient(key, fetch, sleep) {
 	return async function stripe(method, path, params, { label, idempotency, allow = [] } = {}) {
 		assert(label, 'Unlabelled Stripe call');
@@ -210,7 +187,6 @@ export function stripeClient(key, fetch, sleep) {
 	};
 }
 
-/** The D1 REST query API. Every probe query is a point or range read on the probe's own keys. */
 export function d1Client({ account, database, token }, fetch) {
 	return async function d1(sql, params = []) {
 		let body;
@@ -244,14 +220,12 @@ async function until(check, { timeout, what, now, sleep, every = 5_000 }) {
 	}
 }
 
-/** Adds whole calendar months in UTC, as Stripe does for a subscription period. */
 export function addMonths(seconds, months) {
 	const date = new Date(seconds * 1000);
 	date.setUTCMonth(date.getUTCMonth() + months);
 	return Math.floor(date.getTime() / 1000);
 }
 
-/** Milliseconds from `ms` to the next top of the hour, when the Worker delivers notices. */
 export function nextTick(ms) {
 	return Math.floor(ms / HOUR_MS) * HOUR_MS + HOUR_MS;
 }
@@ -272,7 +246,6 @@ function stepLog(log, steps, now) {
 	};
 }
 
-/** The probe: preflight, seed, two dunning episodes, then the hourly notice run. */
 export async function runDunningProbe(env, deps = {}) {
 	const fetch = deps.fetch ?? globalThis.fetch;
 	const now = deps.now ?? Date.now;
@@ -296,7 +269,6 @@ export async function runDunningProbe(env, deps = {}) {
 	const { snapshot, base, overage, months } = settings.plan;
 	const webhookUrl = `https://${settings.host}/webhooks/stripe`;
 
-	// Preflight: the gate is open, the Stripe endpoint is live, and nothing would really be mailed.
 	assert(
 		!allowedRecipient(settings.allow, ids.email),
 		'The probe address is in MAIL_ALLOW; staging would send real mail'
@@ -348,7 +320,6 @@ export async function runDunningProbe(env, deps = {}) {
 		'Webhook gate HTTP 400, Stripe endpoint enabled, address not allowed'
 	);
 
-	// Start right after an hourly run if the next one would fall inside the episodes.
 	let tick = nextTick(now());
 	if (tick - now() < EPISODE_BUDGET_MS) {
 		record(
@@ -362,7 +333,6 @@ export async function runDunningProbe(env, deps = {}) {
 	const beforeTick = (what) =>
 		assert(now() < tick - 60_000, `The hourly notice run started during ${what}; rerun the probe`);
 
-	// Seed the owner, workspace and member. The address has a verified e-mail for notices only.
 	const seededAt = now();
 	await d1(
 		`INSERT INTO account_users (id, email, email_key, name, password_hash, email_verified_at,
@@ -380,7 +350,6 @@ export async function runDunningProbe(env, deps = {}) {
 		[ids.workspace, ids.user, seededAt]
 	);
 
-	// Stripe: a test clock that starts one term plus the lead before the wall clock.
 	const wall = Math.floor(now() / 1000);
 	const start = addMonths(wall - RENEWAL_LEAD_S, -months);
 	const clock = await stripe(
@@ -442,7 +411,6 @@ export async function runDunningProbe(env, deps = {}) {
 			{ label: `set ${step} card as default`, idempotency: key(`default-${step}`) }
 		);
 	await useCard(goodCard, 'good');
-	// As Checkout does for a prepaid plan: the licensed price only, flexible billing mode.
 	const created = await stripe(
 		'POST',
 		'/subscriptions',
@@ -468,7 +436,6 @@ export async function runDunningProbe(env, deps = {}) {
 		'The subscription renews too close to the wall clock'
 	);
 	const sub = created.id;
-	// The account an owner has after a paid checkout of this plan.
 	await d1(
 		`INSERT INTO billing_accounts (workspace_id, customer_id, subscription_id, status, plan,
 			plan_snapshot, base_price_id, overage_price_id, ever_billed, contract_started_at,
@@ -537,7 +504,6 @@ export async function runDunningProbe(env, deps = {}) {
 		);
 		return rows;
 	};
-	// Waits until Stripe lists `count` failures for `invoice` and staging processed every one.
 	const failuresProcessed = (invoice, count, what) =>
 		wait(
 			async () => {
@@ -565,7 +531,6 @@ export async function runDunningProbe(env, deps = {}) {
 	const eventClock = (events) =>
 		events[0].created < wall - DAY ? 'simulated test-clock time' : 'wall-clock time';
 
-	// Episode 1: the renewal invoice fails, then Stripe retries and manual retries fail again.
 	await useCard(badCard, 'failing-1');
 	let frozen = await advance(renewalAt + 3_900, 'renewal');
 	let invoice = await latestInvoice();
@@ -582,7 +547,6 @@ export async function runDunningProbe(env, deps = {}) {
 	const first = invoice.id;
 	await failuresProcessed(first, 1, 'the first renewal failure');
 	frozen = await advance(frozen + RETRY_ADVANCE_S, 'retry window');
-	// Let Stripe emit and deliver any scheduled retry before counting.
 	await sleep(RETRY_SETTLE_MS);
 	let episodeOne = await failuresProcessed(first, 1, 'Stripe retries');
 	const automatic = episodeOne.length;
@@ -617,7 +581,6 @@ export async function runDunningProbe(env, deps = {}) {
 		`${episodeOne.length} invoice.payment_failed events for one invoice (${automatic} from Stripe, ${manual} manual), all processed; 1 notice dated at the first failure (${eventClock(episodeOne)})`
 	);
 
-	// Replay one delivered event, signed now, as a duplicate delivery would arrive.
 	const replayed = episodeOne.at(-1);
 	const [before] = await processed([replayed]);
 	const raw = JSON.stringify(
@@ -651,7 +614,6 @@ export async function runDunningProbe(env, deps = {}) {
 	record('Signed replay', 'Pass', 'HTTP 204; event record, account and notice count unchanged');
 	beforeTick('episode 1');
 
-	// Recovery before the hourly run: a good card pays the invoice.
 	await useCard(goodCard, 'good-2');
 	const paid = await stripe(
 		'POST',
@@ -681,7 +643,6 @@ export async function runDunningProbe(env, deps = {}) {
 	);
 	beforeTick('recovery');
 
-	// Episode 2: a new invoice fails, and one manual retry fails again.
 	frozen = await advance(frozen + 3_600, 'before episode 2');
 	await useCard(badCard, 'failing-2');
 	const reset = await stripe(
@@ -740,7 +701,6 @@ export async function runDunningProbe(env, deps = {}) {
 	);
 	beforeTick('episode 2');
 
-	// The hourly run delivers the current episode's notice and retires the recovered one.
 	await sleep(Math.max(0, tick + TICK_GRACE_MS - now()));
 	notices = await wait(
 		async () => {
@@ -812,7 +772,6 @@ export function markdown(steps) {
 	].join('\n');
 }
 
-/** Erases the probe's Stripe objects and D1 rows for each run, then reads back zero of each. */
 export async function cleanupDunningProbe(env, deps = {}) {
 	const fetch = deps.fetch ?? globalThis.fetch;
 	const sleep = deps.sleep ?? ((ms) => delay(ms));
@@ -820,8 +779,6 @@ export async function cleanupDunningProbe(env, deps = {}) {
 	const settings = baseSettings(env);
 	const stripe = stripeClient(settings.stripeKey, fetch, sleep);
 	const d1 = d1Client(settings.cloudflare, fetch);
-	// This attempt and the requested run first, then every earlier attempt of this run: a re-run of
-	// failed jobs has a new attempt number and must still erase what an earlier attempt left.
 	const [runId, attempt] = settings.run.split(':');
 	const earlier = [];
 	for (let a = Number(attempt) - 1; a >= 1; a--) earlier.push(`${runId}:${a}`);
@@ -844,7 +801,6 @@ export async function cleanupDunningProbe(env, deps = {}) {
 					[ids.workspace]
 				)
 			)[0];
-			// Unlink first so late webhooks for these Stripe objects find no workspace.
 			if (linked)
 				await d1(
 					'UPDATE billing_accounts SET customer_id = NULL, subscription_id = NULL WHERE workspace_id = ?1',
@@ -928,7 +884,6 @@ async function eraseStripe(stripe, ids, linked) {
 	return clocks.length;
 }
 
-// Children before parents. Each statement is a point or prefix lookup on the probe's own keys.
 const ERASE = [
 	[
 		`DELETE FROM billing_meter_delivery WHERE identifier IN

@@ -3,21 +3,16 @@
 //!
 //! Why our own: the maintained Rust libraries call `SystemTime::now()` while
 //! registering a credential, which panics on `wasm32-unknown-unknown`, the
-//! Workers target. This module keeps to what a passkey sign-in needs:
+//! Workers target.
 //!
 //! - **Attestation `none`.** The service asks for no attestation, so the
 //!   attestation statement is not checked, whatever its format: the
 //!   credential is trusted as much as the account that registers it, which
 //!   is the WebAuthn model for RPs that do not need authenticator models.
-//! - **Algorithms:** ES256 (P-256), EdDSA (Ed25519) and RS256 (RSA PKCS#1
-//!   v1.5 with SHA-256, 2048 to 4096 bits). RS256 verification is a public
-//!   key operation written here on `num-bigint`, so that no RSA private-key
-//!   code (and its timing advisory) enters the build.
-//! - **User verification is required**, so a passkey sign-in counts as two
-//!   factors.
 //!
-//! Every check of the specification that applies is made; the step numbers
-//! are in the comments.
+//! RS256 verification is a public key operation written here on
+//! `num-bigint`, so that no RSA private-key code (and its timing advisory)
+//! enters the build.
 
 use std::fmt;
 
@@ -41,38 +36,23 @@ pub const MAX_CREDENTIAL_ID: usize = 1023;
 /// COSE algorithm identifiers offered, in order of preference.
 pub const ALGORITHMS: [i64; 3] = [-7, -8, -257];
 
-/// The relying party.
 #[derive(Debug, Clone, Copy)]
 pub struct Rp<'a> {
-    /// RP ID: the console's host, e.g. `console.kofra.app`.
     pub id: &'a str,
-    /// The exact origin, e.g. `https://console.kofra.app`.
     pub origin: &'a str,
 }
 
-/// A refused ceremony. The variants name the failed check, for tests and
-/// logs; the person only ever sees "the passkey could not be used".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
-    /// clientDataJSON is not valid JSON of the expected shape.
     ClientData,
-    /// The ceremony type is wrong.
     Type,
-    /// The challenge does not match.
     Challenge,
-    /// The origin does not match, or the call came from a cross-origin frame.
     Origin,
-    /// Authenticator data or the attestation object is malformed.
     Malformed,
-    /// The RP ID hash does not match.
     RpId,
-    /// User presence or user verification is missing.
     UserVerification,
-    /// Backup flags are inconsistent.
     BackupFlags,
-    /// The key type or algorithm is not supported.
     Algorithm,
-    /// The signature does not verify.
     Signature,
 }
 
@@ -82,31 +62,20 @@ impl fmt::Display for Refused {
     }
 }
 
-/// A credential that passed registration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewCredential {
-    /// Credential ID.
     pub credential_id: Vec<u8>,
-    /// COSE public key, as received.
     pub public_key: Vec<u8>,
-    /// COSE algorithm.
     pub alg: i64,
-    /// Signature counter at registration.
     pub sign_count: u32,
-    /// The credential may be synced (BE flag).
     pub backup_eligible: bool,
-    /// The credential is synced now (BS flag).
     pub backed_up: bool,
 }
 
-/// What a verified assertion says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Asserted {
-    /// The new signature counter.
     pub sign_count: u32,
-    /// The BE flag (must match the stored credential).
     pub backup_eligible: bool,
-    /// The credential is synced now.
     pub backed_up: bool,
 }
 
@@ -140,8 +109,6 @@ fn check_client_data(
     if origin != rp.origin {
         return Err(Refused::Origin);
     }
-    // A ceremony from inside a cross-origin iframe is refused: the console
-    // never embeds itself elsewhere.
     match obj.get("crossOrigin") {
         None | Some(Json::Bool(false)) => {}
         _ => return Err(Refused::Origin),
@@ -155,11 +122,9 @@ fn check_client_data(
 struct AuthData<'a> {
     flags: u8,
     sign_count: u32,
-    /// Attested credential data: (credential ID, COSE key bytes).
     attested: Option<(&'a [u8], &'a [u8])>,
 }
 
-/// Reads one CBOR item from the front of `bytes`; returns it and its length.
 fn cbor_item(bytes: &[u8]) -> Result<(Value, usize), Refused> {
     let mut rest = bytes;
     let v: Value = ciborium::de::from_reader(&mut rest).map_err(|_| Refused::Malformed)?;
@@ -246,7 +211,6 @@ fn bytes(v: Option<&Value>) -> Option<&[u8]> {
     }
 }
 
-/// A public key from a COSE_Key.
 enum PublicKey {
     Es256(p256::ecdsa::VerifyingKey),
     EdDsa(ed25519_dalek::VerifyingKey),
@@ -368,8 +332,6 @@ fn verify_signature(key: &PublicKey, msg: &[u8], sig: &[u8]) -> bool {
     }
 }
 
-/// Registration (section 7.1). `challenge` is the one issued for this
-/// ceremony, already taken from the store (single use).
 pub fn verify_registration(
     rp: &Rp<'_>,
     challenge: &[u8],
@@ -409,9 +371,6 @@ pub fn verify_registration(
     })
 }
 
-/// Authentication (section 7.2) against a stored COSE key. The caller has
-/// already matched the credential ID to a stored credential and the user
-/// handle to its user, and checks the counter with [`counter_ok`].
 pub fn verify_assertion(
     rp: &Rp<'_>,
     challenge: &[u8],
@@ -454,8 +413,6 @@ mod tests {
             .collect()
     }
 
-    // Generated once with `openssl genrsa 2048` and `openssl dgst -sha256
-    // -sign`; only the public modulus and the signature are kept.
     const RSA_N: &str = include_str!("../tests/data/rs256-n.hex");
     const RSA_SIG: &str = include_str!("../tests/data/rs256-sig.hex");
     const RSA_MSG: &[u8] = b"kofra webauthn rs256 test message";
@@ -487,7 +444,6 @@ mod tests {
 
     #[test]
     fn cbor_items_are_read_one_at_a_time() {
-        // {1: 2} followed by h'00'
         let data = [0xa1, 0x01, 0x02, 0x41, 0x00];
         let (v, n) = cbor_item(&data).unwrap();
         assert!(matches!(v, Value::Map(_)));

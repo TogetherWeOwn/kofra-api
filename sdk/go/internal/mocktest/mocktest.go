@@ -1,5 +1,3 @@
-// Package mocktest starts the contract's mock server (tools/mock/server.mjs,
-// run with Node) for the Go tests.
 package mocktest
 
 import (
@@ -14,8 +12,6 @@ import (
 
 var listening = regexp.MustCompile(`http://[0-9.]+:\d+`)
 
-// Start runs the mock on a free port and returns its base URL. The mock is
-// stopped when the test ends.
 func Start(t testing.TB) string {
 	t.Helper()
 	server := findServer(t)

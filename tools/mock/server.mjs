@@ -1,10 +1,4 @@
 #!/usr/bin/env node
-// Kofra API mock server, driven entirely by generated/openapi.json.
-//
-// It routes every operation in the contract, validates the request against the
-// contract (path, query, headers, JSON body, unknown fields), and answers with
-// the contract's own examples. It keeps no state.
-//
 // Choosing an answer:
 //   default                 the operation's normal success (x-kofra-success)
 //   ?dry_run=true           the 200 plan, on operations that offer dry runs
@@ -53,7 +47,6 @@ const resolve = (spec, obj) => {
 	return obj;
 };
 
-/** Validator for a schema found at a JSON pointer inside the spec. */
 export function validatorAt(ajv, pointer) {
 	return ajv.getSchema(`${SPEC_ID}#${pointer}`) ?? ajv.compile({ $ref: `${SPEC_ID}#${pointer}` });
 }
@@ -109,26 +102,18 @@ function compileRoutes(spec, ajv) {
 	return routes;
 }
 
-// A parameter given by $ref lives under components; use its own pointer.
 function paramPointer(spec, p, fallback) {
 	for (const [name, comp] of Object.entries(spec.components.parameters ?? {}))
 		if (comp === p) return `/components/parameters/${name}`;
 	return fallback;
 }
 
-// "GET", "GET or POST", "GET, POST or PUT".
 const joinOr = (list) =>
 	list.length < 2 ? list.join('') : `${list.slice(0, -1).join(', ')} or ${list.at(-1)}`;
 const esc = (s) => s.replace(/~/g, '~0').replace(/\//g, '~1');
 
-/**
- * Name/value items of a Prefer header, split on "," and ";" outside quoted
- * strings; quoted values are unquoted. An item after ";" is a parameter of the
- * preference before it (RFC 7240 2), marked `param: true`; an item after ","
- * or at the start is a preference of its own. Null when the header is
- * malformed: a quoted string is not closed, or a ";" parameter has no
- * preference before it (at the start, or right after a ",").
- */
+// An item after ";" is a parameter of the preference before it (RFC 7240 2),
+// marked `param: true`; an item after "," or at the start is a preference of its own.
 export function splitPrefer(header) {
 	const items = [];
 	let cur = '';
@@ -267,16 +252,13 @@ export function createMock({ spec = loadSpec(), errors = loadErrors() } = {}) {
 			};
 		const { op } = entry;
 
-		// Authentication and scopes. The scheme name is case-insensitive (RFC 9110 11.1).
+		// The scheme name is case-insensitive (RFC 9110 11.1).
 		const auth = req.headers['authorization'];
 		const SEND = '`Authorization: Bearer <token>`';
 		if (auth === undefined)
 			return fail('unauthenticated', {
 				detail: `The request has no \`Authorization\` header. Send ${SEND}.`
 			});
-		// Another scheme (or no scheme) or no token after it is no Bearer
-		// credential at all: the plain challenge. A Bearer value that is not
-		// a token adds invalid_token.
 		const space = auth.indexOf(' ');
 		const scheme = space < 0 ? auth : auth.slice(0, space);
 		const token = space < 0 ? '' : auth.slice(space).replace(/^ +/, '');
@@ -317,7 +299,6 @@ export function createMock({ spec = loadSpec(), errors = loadErrors() } = {}) {
 				});
 		}
 
-		// Parameters.
 		let pathValues;
 		try {
 			pathValues = Object.fromEntries(
@@ -331,7 +312,6 @@ export function createMock({ spec = loadSpec(), errors = loadErrors() } = {}) {
 				]
 			});
 		}
-		// Undeclared or repeated query parameters are refused, like unknown body fields.
 		const declared = new Set(entry.params.filter((p) => p.in === 'query').map((p) => p.name));
 		const names = [...url.searchParams.keys()];
 		const unknownQuery = [...new Set(names.filter((n) => !declared.has(n)))];
@@ -403,7 +383,6 @@ export function createMock({ spec = loadSpec(), errors = loadErrors() } = {}) {
 		)
 			return fail('invalid_cursor');
 
-		// Body.
 		if (entry.body) {
 			const type = (req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
 			if (type !== 'application/json')
@@ -428,7 +407,6 @@ export function createMock({ spec = loadSpec(), errors = loadErrors() } = {}) {
 						detail: `The field "${unknown[0].pointer}" is not accepted by this operation.`,
 						errors: unknown
 					});
-				// A bad bucket name has its own code where the operation declares it.
 				const names = new Set(
 					entry.body.errors
 						.filter((e) => e.schemaPath.startsWith('#/components/schemas/BucketName/'))
@@ -445,7 +423,6 @@ export function createMock({ spec = loadSpec(), errors = loadErrors() } = {}) {
 					errors: errs
 				});
 			}
-			// Each bucket may appear at most once in a grants list.
 			if (Array.isArray(body.grants)) {
 				const seen = new Set();
 				const dup = body.grants.findIndex((g) => seen.has(g.bucket) || !seen.add(g.bucket));
@@ -463,17 +440,6 @@ export function createMock({ spec = loadSpec(), errors = loadErrors() } = {}) {
 			}
 		}
 
-		// Choose the answer.
-		// Prefer (RFC 7240, RFC 9110 5.6): preferences are separated by ",", a
-		// preference's parameters by ";", both outside quoted strings, and a value
-		// splits from its name on the first "=". Only top-level preferences named
-		// code or example select an answer; they take one plain token, and
-		// anything else there, or a malformed header, is refused. Other
-		// preferences, and parameters of any preference, are ignored.
-		// The selector is a mock-only control, not part of the API, so its
-		// refusal is not an API problem: a text/plain 400 marked with the
-		// Kofra-Mock-Error header, never a code from the error catalogue. It is
-		// the one 4xx the mock generates that is not application/problem+json.
 		const badPrefer = (detail) => ({
 			...reply(400, null, { 'Kofra-Mock-Error': 'prefer' }),
 			text: `Mock: ${detail}\n`
@@ -508,9 +474,6 @@ export function createMock({ spec = loadSpec(), errors = loadErrors() } = {}) {
 		const resp = op.responses[status];
 		const headers = {};
 		if (status === '204' || !resp.content) return reply(Number(status), null, headers);
-		// A later page of a list. The mock keeps no data, so every later page is
-		// empty: the end for a list (`next_cursor: null`), and for a feed whose
-		// `next_cursor` is never null, the poll position, which is the cursor sent.
 		if (
 			op['x-kofra-paginated'] &&
 			status === '200' &&
@@ -518,7 +481,6 @@ export function createMock({ spec = loadSpec(), errors = loadErrors() } = {}) {
 			preferCode === undefined &&
 			preferExample === undefined
 		) {
-			// Every other list field of the page (such as `prefixes`) is empty too.
 			const sample = Object.values(pickExample(resp.content).examples ?? {})[0]?.value ?? {};
 			const lists = Object.fromEntries(
 				Object.entries(sample)
@@ -551,8 +513,6 @@ export function createMock({ spec = loadSpec(), errors = loadErrors() } = {}) {
 		return reply(Number(status), body, headers);
 	}
 
-	// Never rejects: a client that goes away mid-request ends the exchange
-	// without an answer, and any other failure answers 500.
 	return async function listener(req, res) {
 		res.on('error', () => {});
 		let out;
