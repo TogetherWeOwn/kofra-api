@@ -148,5 +148,16 @@ mod tests {
                 .contains("https://console.example/verify?token=abc&x=1")
         );
         assert!(m.html.contains("token=abc&amp;x=1"));
+        let url = "https://console.example/x";
+        for m in [
+            verify("a@example.com", "Ada", url),
+            already_registered("a@example.com", "Ada", url),
+            reset("a@example.com", "Ada", url),
+            email_change("a@example.com", "Ada", url),
+            email_taken("a@example.com"),
+            notice("a@example.com", "Ada", "Your password changed."),
+        ] {
+            assert!(!m.html.contains("<img"), "{}: no images", m.subject);
+        }
     }
 }
