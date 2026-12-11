@@ -13,7 +13,14 @@ pub const DIGITS: u32 = 6;
 /// Secret length in bytes (160 bits, as RFC 4226 recommends).
 pub const SECRET_LEN: usize = 20;
 
+#[cfg(test)]
+thread_local! {
+    static HOTP_RUNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 pub fn hotp(secret: &[u8], counter: u64, digits: u32) -> u32 {
+    #[cfg(test)]
+    HOTP_RUNS.with(|n| n.set(n.get() + 1));
     let Ok(mut mac) = Hmac::<Sha1>::new_from_slice(secret) else {
         return u32::MAX;
     };
@@ -105,6 +112,22 @@ mod tests {
         let far = hotp(RFC_SECRET, s + 2, 6);
         if far != code && far != prev && far != next {
             assert_eq!(verify(RFC_SECRET, far, now, 0), None);
+        }
+    }
+
+    #[test]
+    fn verify_computes_every_candidate_step_whichever_matches() {
+        let now = 1_763_546_400_000u64;
+        let s = step(now);
+        for (matching, last_step) in [(s - 1, 0), (s, 0), (s + 1, 0), (s, s), (s + 5, 0)] {
+            let code = hotp(RFC_SECRET, matching, 6);
+            HOTP_RUNS.with(|n| n.set(0));
+            verify(RFC_SECRET, code, now, last_step);
+            assert_eq!(
+                HOTP_RUNS.with(std::cell::Cell::get),
+                3,
+                "a code for step {matching} must cost the same three HOTP runs as any other"
+            );
         }
     }
 
