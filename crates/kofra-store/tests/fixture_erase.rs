@@ -441,6 +441,7 @@ fn a_workspace_with_billing_records_rolls_the_whole_erase_back() {
         &[t(&ws)],
     );
     let f = the_fixture(&db);
+    assert!(f.billing);
     let before = whole(&db);
     assert!(block_on(fixture::reserve(&db, &f, 1, None)).is_err());
     assert!(block_on(fixture::erase(&db, &f, &audit(None))).is_err());
