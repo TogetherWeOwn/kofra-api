@@ -157,5 +157,18 @@ mod tests {
             "$argon2id$v=19$m=4096,t=1,p=1$c29tZXNhbHQ$2lBNbJ+5BRfVWx2YKaWv5VK2LrlnC0wsvo+Zl14pXuQ";
         assert!(needs_rehash(weak));
         assert!(needs_rehash("garbage"));
+        let older = Argon2::new(
+            Algorithm::Argon2id,
+            Version::V0x13,
+            Params::new(4096, 1, 1, Some(32)).unwrap(),
+        )
+        .hash_password_with_salt(b"correct horse battery", &[3; 16])
+        .unwrap()
+        .to_string();
+        assert!(needs_rehash(&older));
+        assert!(
+            verify("correct horse battery", &older),
+            "a hash made under older parameters still signs in"
+        );
     }
 }
