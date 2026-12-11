@@ -945,6 +945,20 @@ fn a_changed_backup_eligibility_is_refused() {
     let s = h.signed_up("ada");
     let mut a = Authenticator::es256(36);
     h.register(&s, &mut a);
+    let b = h.call("POST", "passkeys/login/begin", None, None);
+    let mut cred = a.assertion_json(&b.body["options"]);
+    cred["response"]["signature"] = json!("AAAA");
+    let bad = h.call(
+        "POST",
+        "passkeys/login/finish",
+        None,
+        Some(json!({"challenge_id": b.body["challenge_id"], "credential": cred})),
+    );
+    assert_eq!(
+        (bad.code(), &bad.body["detail"]),
+        ("passkey_invalid", &Json::Null),
+        "a refusal never says which check failed"
+    );
     a.flags = UP | UV;
     assert_eq!(h.login(None, &mut a).code(), "passkey_invalid");
 }
