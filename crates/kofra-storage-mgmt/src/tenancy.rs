@@ -1,11 +1,8 @@
-use kofra_account::{
-    model::Role,
-    ports::{CreatePrincipal, CreateTenant, Tenancy, TenancyError},
-};
+use kofra_account::ports::{CreateTenant, Tenancy, TenancyError};
 use mgmt_types::{
     codes::TenancyMapping,
     headers,
-    ids::{SMOKE_TENANT_ID_PREFIX, valid_external_ref, valid_owner_ref, valid_tenant_id},
+    ids::{SMOKE_TENANT_ID_PREFIX, valid_external_ref, valid_tenant_id},
     paths, wire as w,
 };
 
@@ -17,12 +14,6 @@ use crate::{
 
 pub trait Pager {
     fn page(&self, call: &'static str, what: &str);
-}
-
-pub fn signup_grants(role: Role) -> Vec<w::GrantIn> {
-    match role {
-        Role::Owner | Role::Admin | Role::Billing | Role::Member | Role::Viewer => Vec::new(),
-    }
 }
 
 /// - No `limits`: a new tenant gets the plane's free allowance, which is the
@@ -153,25 +144,5 @@ impl<T: Transport, P: Pager> Tenancy for MgmtTenancy<T, P> {
             None => return Err(self.fault(CALL, "bad_tenant_id")),
         }
         Ok(tenant.id)
-    }
-
-    async fn create_principal(&self, req: &CreatePrincipal) -> Result<(), TenancyError> {
-        const CALL: &str = "create_principal";
-        if !valid_owner_ref(&req.owner_ref) {
-            return Err(self.fault(CALL, "bad_owner_ref"));
-        }
-        let Some(path) = paths::principals(&req.tenant_id) else {
-            return Err(self.fault(CALL, "bad_tenant_id"));
-        };
-        let body = serde_json::to_vec(&w::PrincipalCreate {
-            owner_ref: req.owner_ref.clone(),
-            grants: signup_grants(req.role),
-        })
-        .map_err(|_| self.fault(CALL, "unserializable"))?;
-        let principal: w::Principal = self.send(CALL, path, &req.idempotency_key, body).await?;
-        if principal.owner_ref != req.owner_ref {
-            return Err(self.fault(CALL, "other_principal"));
-        }
-        Ok(())
     }
 }

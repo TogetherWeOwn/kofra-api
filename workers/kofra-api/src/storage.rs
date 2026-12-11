@@ -1,4 +1,4 @@
-use kofra_account::ports::{CreatePrincipal, CreateTenant, Tenancy, TenancyError};
+use kofra_account::ports::{CreateTenant, Tenancy, TenancyError};
 use kofra_api_core::{
     memory::Memory,
     ports::{Acting, ObjectPage, Page, Reach, Storage, StorageError, Tenant},
@@ -461,11 +461,6 @@ impl Tenancy for TenancyPlane {
             Self::Off => Err(TenancyError::Retry),
             Self::Mgmt(mgmt) => mgmt.create_tenant(req).await,
         }
-    }
-
-    async fn create_principal(&self, _: &CreatePrincipal) -> Result<(), TenancyError> {
-        // Not served in the initial release. Provisioning does not call this.
-        Err(TenancyError::Retry)
     }
 }
 

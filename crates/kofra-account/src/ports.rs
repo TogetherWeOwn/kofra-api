@@ -5,7 +5,7 @@
 
 use crate::model::{
     ChallengePurpose, ChallengeRecord, EmailToken, InviteRecord, MemberRecord, PasskeyRecord,
-    Purpose, Role, SecurityEvent, SessionRecord, TotpRecord, UserRecord, WorkspaceRecord,
+    Purpose, SecurityEvent, SessionRecord, TotpRecord, UserRecord, WorkspaceRecord,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,17 +255,8 @@ pub struct CreateTenant {
     pub jurisdiction: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreatePrincipal {
-    pub tenant_id: String,
-    pub owner_ref: String,
-    pub role: Role,
-    pub idempotency_key: String,
-}
-
 pub trait Tenancy {
     async fn create_tenant(&self, req: &CreateTenant) -> Result<String, TenancyError>;
-    async fn create_principal(&self, req: &CreatePrincipal) -> Result<(), TenancyError>;
 }
 
 pub trait Throttle {

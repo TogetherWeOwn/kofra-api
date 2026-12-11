@@ -10,7 +10,7 @@ use kofra_account::{
     Accounts, Config,
     memory::{MemoryBreach, MemoryMailer, MemoryStore, MemoryThrottle, TestEnv as AccountEnv},
     model::{MemberRecord, Role, UserRecord, WorkspaceRecord, WorkspaceState},
-    ports::{CreatePrincipal, CreateTenant, Ports, Store, Tenancy, TenancyError},
+    ports::{CreateTenant, Ports, Store, Tenancy, TenancyError},
     service::{PROVISION_RETRY_MS, Provisioned},
 };
 use kofra_storage_mgmt::{MgmtTenancy, Pager, Response};
@@ -64,34 +64,6 @@ fn create_tenant_sends_the_example() {
     .unwrap();
     assert_eq!(id, "t_1a2b3c4d5e6f7a8b");
     assert!(script.finished() && pages.0.borrow().is_empty());
-}
-
-#[test]
-fn create_principal_sends_the_example_with_no_role_and_no_acting_member() {
-    let script = Script::new(vec![step("Tenancy::create_principal")]);
-    let pages = Pages::default();
-    let t = MgmtTenancy::new(&script, tokens(), &pages);
-    block_on(t.create_principal(&CreatePrincipal {
-        tenant_id: "t_1a2b3c4d5e6f7a8b".into(),
-        owner_ref: "usr_01JD2Q9A7M".into(),
-        role: Role::Owner,
-        idempotency_key: "ws_01JD2Q8V5X/usr_01JD2Q9A7M".into(),
-    }))
-    .unwrap();
-    assert!(script.finished());
-}
-
-#[test]
-fn every_role_gets_no_grant_at_sign_up() {
-    for role in [
-        Role::Owner,
-        Role::Admin,
-        Role::Billing,
-        Role::Member,
-        Role::Viewer,
-    ] {
-        assert!(kofra_storage_mgmt::tenancy::signup_grants(role).is_empty());
-    }
 }
 
 fn coded(code: &str, status: u16) -> Response {
@@ -183,15 +155,8 @@ fn sign_up_takes_the_confirmed_token() {
     let pages = Pages::default();
     let t = MgmtTenancy::new(&fake, tokens(), &pages);
     create(&t).unwrap();
-    let p = CreatePrincipal {
-        tenant_id: TENANT.into(),
-        owner_ref: "usr_a".into(),
-        role: Role::Owner,
-        idempotency_key: "ws_a/usr_a".into(),
-    };
-    block_on(t.create_principal(&p)).unwrap();
     let sent = fake.requests();
-    assert_eq!(sent.len(), 2);
+    assert_eq!(sent.len(), 1);
     for r in &sent {
         assert_eq!(
             r.header("Authorization"),
@@ -370,18 +335,8 @@ fn a_plane_that_does_not_answer_is_retried_without_a_page_and_a_local_fault_page
             jurisdiction: "us".into(),
         };
         assert_eq!(block_on(t.create_tenant(&req)), Err(TenancyError::Retry));
-        let p = CreatePrincipal {
-            tenant_id: TENANT.into(),
-            owner_ref: "usr_a".into(),
-            role: Role::Owner,
-            idempotency_key: "ws_a/usr_a".into(),
-        };
-        assert_eq!(block_on(t.create_principal(&p)), Err(TenancyError::Retry));
         let want: &[(&str, String)] = if paged {
-            &[
-                ("create_tenant", "transport_fault".to_owned()),
-                ("create_principal", "transport_fault".to_owned()),
-            ]
+            &[("create_tenant", "transport_fault".to_owned())]
         } else {
             &[]
         };
@@ -390,11 +345,11 @@ fn a_plane_that_does_not_answer_is_retried_without_a_page_and_a_local_fault_page
 }
 
 #[test]
-fn an_answer_for_another_tenant_or_member_is_never_taken() {
+fn an_answer_for_another_tenant_is_never_taken() {
     let fake = Fake::new();
     let pages = Pages::default();
     let t = MgmtTenancy::new(&fake, tokens(), &pages);
-    let mut bad = serde_json::to_value(mgmt_types::wire::Tenant {
+    let bad = serde_json::to_value(mgmt_types::wire::Tenant {
         id: "t_0000000000000000".into(),
         state: mgmt_types::wire::TenantState::Active,
         access: mgmt_types::wire::TenantAccess::Full,
@@ -415,25 +370,9 @@ fn an_answer_for_another_tenant_or_member_is_never_taken() {
         body: serde_json::to_vec(&bad).unwrap(),
     });
     assert_eq!(create(&t), Err(TenancyError::Retry));
-    bad = serde_json::json!({ "id": "p_1", "owner_ref": "usr_someone_else", "status": "active", "grants": [] });
-    fake.answer_next(Response {
-        status: 201,
-        retry_after: None,
-        body: serde_json::to_vec(&bad).unwrap(),
-    });
-    let p = CreatePrincipal {
-        tenant_id: TENANT.into(),
-        owner_ref: "usr_a".into(),
-        role: Role::Owner,
-        idempotency_key: "ws_a/usr_a".into(),
-    };
-    assert_eq!(block_on(t.create_principal(&p)), Err(TenancyError::Retry));
     assert_eq!(
         pages.0.borrow().as_slice(),
-        [
-            ("create_tenant", "bad_tenant_id".to_owned()),
-            ("create_principal", "other_principal".to_owned())
-        ]
+        [("create_tenant", "bad_tenant_id".to_owned())]
     );
 }
 
@@ -522,36 +461,6 @@ fn upstream_faults_page() {
             "{code}"
         );
     }
-}
-
-#[test]
-fn a_racing_principal_create_retries_in_silence_and_then_succeeds() {
-    let fake = Fake::new();
-    let pages = Pages::default();
-    let t = MgmtTenancy::new(&fake, tokens(), &pages);
-    let p = CreatePrincipal {
-        tenant_id: TENANT.into(),
-        owner_ref: "usr_racer".into(),
-        role: Role::Owner,
-        idempotency_key: "ws_a/usr_racer".into(),
-    };
-    fake.answer_next(Response {
-        status: 503,
-        retry_after: Some("30".into()),
-        body: serde_json::to_vec(&serde_json::json!({ "code": "service_unavailable" })).unwrap(),
-    });
-    assert_eq!(block_on(t.create_principal(&p)), Err(TenancyError::Retry));
-    assert!(pages.0.borrow().is_empty());
-    assert!(fake.state.borrow().created_principals.is_empty());
-    block_on(t.create_principal(&p)).unwrap();
-    assert_eq!(fake.state.borrow().created_principals, ["usr_racer"]);
-    let sent = fake.requests();
-    assert_eq!(sent.len(), 2);
-    for r in &sent {
-        assert_eq!(r.header("Idempotency-Key"), Some("ws_a/usr_racer"));
-    }
-    assert_eq!(sent[0].body, sent[1].body);
-    assert!(pages.0.borrow().is_empty());
 }
 
 #[test]

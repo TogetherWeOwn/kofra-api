@@ -738,7 +738,6 @@ fn workspace_creation_provisions_the_tenant_idempotently() {
         tenants.get(id).map(String::as_str),
         ws[0].tenant_id.as_deref()
     );
-    assert!(h.ports().tenancy.principals.borrow().is_empty());
     let r = h.call("POST", "session/resolve", Some(&s), None);
     assert_eq!(r.body["needs"], Value::Null);
     assert_eq!(r.body["workspaces"][0]["id"], id);

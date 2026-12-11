@@ -12,9 +12,8 @@ use crate::{
         WorkspaceState,
     },
     ports::{
-        BreachCheck, Captcha, CreatePrincipal, CreateTenant, DeletePasskey, Env, InsertPasskey,
-        InsertUser, Mail, Mailer, PortError, PortResult, Ports, Store, Tenancy, TenancyError,
-        Throttle,
+        BreachCheck, Captcha, CreateTenant, DeletePasskey, Env, InsertPasskey, InsertUser, Mail,
+        Mailer, PortError, PortResult, Ports, Store, Tenancy, TenancyError, Throttle,
     },
 };
 
@@ -930,7 +929,6 @@ impl Mailer for MemoryMailer {
 #[derive(Default)]
 pub struct StubTenancy {
     pub tenants: RefCell<HashMap<String, String>>,
-    pub principals: RefCell<Vec<(String, String)>>,
     pub fail_next: Cell<u32>,
     pub gone: Cell<bool>,
 }
@@ -957,15 +955,6 @@ impl Tenancy for StubTenancy {
             .entry(req.external_ref.clone())
             .or_insert_with(|| id.clone());
         Ok(id)
-    }
-
-    async fn create_principal(&self, req: &CreatePrincipal) -> Result<(), TenancyError> {
-        let key = (req.tenant_id.clone(), req.owner_ref.clone());
-        let mut p = self.principals.borrow_mut();
-        if !p.contains(&key) {
-            p.push(key);
-        }
-        Ok(())
     }
 }
 

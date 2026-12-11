@@ -50,7 +50,6 @@ pub struct State {
     change_grant: Option<String>,
     pub tenant_refs: BTreeMap<String, String>,
     pub retired_refs: Vec<String>,
-    pub created_principals: Vec<String>,
 }
 
 #[derive(Default)]
@@ -209,7 +208,6 @@ impl Fake {
         use Method::*;
         match (req.method, parts.as_slice()) {
             (Get, []) => answer(200, &tenant(&s)),
-            (Post, ["principals"]) => self.create_principal(&mut s, req, class, &body),
             (Get, ["reach"]) => answer(
                 200,
                 &w::Reach {
@@ -374,54 +372,6 @@ impl Fake {
         };
         s.tenant_refs.insert(c.external_ref, TENANT.to_owned());
         answer(status, &tenant(s))
-    }
-
-    fn create_principal(
-        &self,
-        s: &mut State,
-        req: &Request,
-        class: TokenClass,
-        body: &[u8],
-    ) -> Response {
-        if class != TokenClass::Confirmed {
-            return err(Code::InsufficientScope);
-        }
-        if let Err(r) = Self::key_of(req) {
-            return r;
-        }
-        let c: w::PrincipalCreate = match parse_request(body) {
-            Ok(c) => c,
-            Err(c) => return err(c),
-        };
-        if req.header("Kofra-Acting-Owner-Ref").is_none() && !c.grants.is_empty() {
-            return err(Code::BadRequest);
-        }
-        let status = match s.principals.get(&c.owner_ref) {
-            Some(p) if p.grants.is_empty() => 200,
-            Some(_) => return err(Code::PrincipalExists),
-            None => {
-                let id = format!("p_{}", s.principals.len());
-                s.principals.insert(
-                    c.owner_ref.clone(),
-                    Principal {
-                        id,
-                        grants: Vec::new(),
-                    },
-                );
-                s.created_principals.push(c.owner_ref.clone());
-                201
-            }
-        };
-        let p = &s.principals[&c.owner_ref];
-        answer(
-            status,
-            &w::Principal {
-                id: p.id.clone(),
-                owner_ref: c.owner_ref,
-                status: w::PrincipalStatus::Active,
-                grants: Vec::new(),
-            },
-        )
     }
 
     fn create_bucket(s: &mut State, p: &Principal, body: &[u8]) -> Response {
