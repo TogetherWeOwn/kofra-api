@@ -525,6 +525,18 @@ fn sign_up_does_not_reveal_existing_accounts() {
     assert_eq!((first.status, &first.body), (second.status, &second.body));
     let last = h.ports().mailer.last_to(&email).unwrap();
     assert_eq!(last.subject, "You already have a Kofra account");
+    h.ports().store.race_next_sign_up.set(true);
+    let raced = h.call(
+        "POST",
+        "signup",
+        None,
+        Some(json!({"email": addr("bea"), "name": "Bea", "password": PW})),
+    );
+    assert_eq!(
+        (raced.status, &raced.body),
+        (first.status, &first.body),
+        "an account created in between answers the same"
+    );
 }
 
 #[test]
@@ -1041,6 +1053,19 @@ fn totp_setup_second_step_and_replay_guard() {
     );
     assert_eq!(replay.code(), "code_invalid");
     h.advance(30_000);
+    h.ports().store.race_next_totp_advance.set(true);
+    let raced = h.call(
+        "POST",
+        "login/totp",
+        Some(&half),
+        Some(json!({"code": h.totp_code(&secret, 0)})),
+    );
+    assert_eq!(
+        raced.code(),
+        "code_invalid",
+        "a step another request accepted first is a replay"
+    );
+    h.advance(30_000);
     let ok = h.call(
         "POST",
         "login/totp",
@@ -1202,6 +1227,19 @@ fn reset_keeps_two_step_and_ends_every_session() {
     assert_eq!(
         new.body["state"], "second_step",
         "two-step stays on after a reset"
+    );
+    h.advance(30_000);
+    h.ports().store.race_next_session_delete.set(true);
+    let raced = h.call(
+        "POST",
+        "login/totp",
+        Some(&new.token()),
+        Some(json!({"code": h.totp_code(&secret, 0)})),
+    );
+    assert_eq!(
+        raced.code(),
+        "session_invalid",
+        "a second step whose session a reset ended meanwhile signs nobody in"
     );
 }
 

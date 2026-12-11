@@ -39,6 +39,10 @@ pub struct MemoryStore {
     pub bump_epoch_before_passkey_insert: Cell<bool>,
     pub raise_epoch_before_next_write: Cell<bool>,
     pub restamp_before_next_session_update: Cell<bool>,
+    pub race_next_sign_up: Cell<bool>,
+    pub race_next_totp_advance: Cell<bool>,
+    pub race_next_passkey_use: Cell<bool>,
+    pub race_next_session_delete: Cell<bool>,
 }
 
 impl MemoryStore {
@@ -144,6 +148,12 @@ impl Store for MemoryStore {
     ) -> PortResult<InsertUser> {
         self.check()?;
         let mut users = self.users.borrow_mut();
+        if self.race_next_sign_up.replace(false) {
+            users.push(UserRecord {
+                id: format!("{}x", user.id),
+                ..user.clone()
+            });
+        }
         if users.iter().any(|u| u.email_key == user.email_key) {
             return Ok(InsertUser::AddressTaken);
         }
@@ -313,6 +323,9 @@ impl Store for MemoryStore {
     async fn delete_session(&self, user_id: &str, id: &str) -> PortResult<bool> {
         self.check()?;
         let mut sessions = self.sessions.borrow_mut();
+        if self.race_next_session_delete.replace(false) {
+            sessions.retain(|s| s.user_id != user_id);
+        }
         let before = sessions.len();
         sessions.retain(|s| !(s.user_id == user_id && s.id == id));
         Ok(sessions.len() != before)
@@ -510,6 +523,9 @@ impl Store for MemoryStore {
         let Some(r) = map.get_mut(user_id) else {
             return Ok(false);
         };
+        if self.race_next_totp_advance.replace(false) {
+            r.last_step = step;
+        }
         if r.last_step >= step {
             return Ok(false);
         }
@@ -813,6 +829,11 @@ impl Store for MemoryStore {
     ) -> PortResult<bool> {
         self.check()?;
         let mut all = self.passkeys.borrow_mut();
+        if self.race_next_passkey_use.replace(false)
+            && let Some(p) = all.iter_mut().find(|p| p.id == id)
+        {
+            p.sign_count = sign_count;
+        }
         let Some(p) = all
             .iter_mut()
             .find(|p| p.id == id && p.sign_count == expected_count)

@@ -564,6 +564,28 @@ fn a_passkey_completes_the_second_step_after_a_password() {
         h.call("POST", "session/resolve", Some(&half), None).code(),
         "session_invalid"
     );
+    let half = h
+        .call(
+            "POST",
+            "login/password",
+            None,
+            Some(json!({"email": addr("ada"), "password": PW})),
+        )
+        .token();
+    let begin = h.call("POST", "passkeys/login/begin", Some(&half), None);
+    let cred = a.assertion_json(&begin.body["options"]);
+    h.acc.ports().store.race_next_session_delete.set(true);
+    let raced = h.call(
+        "POST",
+        "passkeys/login/finish",
+        Some(&half),
+        Some(json!({"challenge_id": begin.body["challenge_id"], "credential": cred})),
+    );
+    assert_eq!(
+        raced.code(),
+        "session_invalid",
+        "a second step whose session a reset ended meanwhile signs nobody in"
+    );
 }
 
 #[test]
@@ -632,6 +654,12 @@ fn a_counter_that_goes_back_is_refused_and_logged() {
     let s = h.signed_up("ada");
     let mut a = Authenticator::ed25519(15);
     h.register(&s, &mut a);
+    h.acc.ports().store.race_next_passkey_use.set(true);
+    assert_eq!(
+        h.login(None, &mut a).code(),
+        "passkey_invalid",
+        "of two assertions racing on one counter, only the first signs in"
+    );
     assert_eq!(h.login(None, &mut a).status, 200);
     a.count = 0;
     let replay = h.login(None, &mut a);
