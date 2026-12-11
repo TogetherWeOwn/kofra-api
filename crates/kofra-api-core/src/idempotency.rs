@@ -11,6 +11,10 @@ pub const TTL_MS: u64 = 24 * 3600 * 1000;
 pub const HANDLER_DEADLINE_MS: u64 = 30_000;
 
 pub const LEASE_MS: u64 = 2 * HANDLER_DEADLINE_MS;
+const _: () = assert!(
+    LEASE_MS >= 2 * HANDLER_DEADLINE_MS,
+    "a claim outlives two handler deadlines"
+);
 
 pub const HEADER: &str = "Idempotency-Key";
 
