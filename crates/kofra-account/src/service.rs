@@ -274,12 +274,12 @@ impl<P: Ports> Accounts<P> {
         let _ = self.ports.mailer().send(&m).await;
     }
 
-    pub(crate) async fn event(
+    pub(crate) async fn log_event_best_effort(
         &self,
         user_id: &str,
         kind: EventKind,
         client: &Client,
-    ) -> Result<()> {
+    ) {
         let e = SecurityEvent {
             id: self.id("sev"),
             user_id: user_id.to_owned(),
@@ -290,7 +290,6 @@ impl<P: Ports> Accounts<P> {
             user_agent: client.user_agent.clone(),
         };
         let _ = self.ports.store().insert_event(&e).await;
-        Ok(())
     }
 
     pub(crate) fn link(&self, path: &str, token: &str) -> String {
@@ -316,6 +315,7 @@ impl<P: Ports> Accounts<P> {
     pub(crate) fn hash_password(&self, pw: &str) -> Result<String> {
         password::hash(pw, self.random()).ok_or_else(|| AccountError::new(Code::Internal))
     }
+
     async fn same_work_as_a_failed_sign_in(&self, pw: &str) -> Result<()> {
         let _ = password::verify(pw, password::DUMMY_HASH);
         Ok(self.ports.store().equalise().await?)
@@ -327,7 +327,6 @@ impl<P: Ports> Accounts<P> {
         store.equalise().await?;
         Ok(store.equalise().await?)
     }
-
 
     pub(crate) async fn issue(
         &self,
@@ -451,8 +450,8 @@ impl<P: Ports> Accounts<P> {
         if password.is_some_and(|p| password::verify(p, &user.password_hash)) {
             return Ok(());
         }
-        self.event(&user.id, EventKind::SignInFailed, client)
-            .await?;
+        self.log_event_best_effort(&user.id, EventKind::SignInFailed, client)
+            .await;
         Err(invalid_credentials())
     }
 
@@ -503,8 +502,8 @@ impl<P: Ports> Accounts<P> {
             .take_recovery_code(&user.id, &hash, self.now())
             .await?
         {
-            self.event(&user.id, EventKind::RecoveryCodeUsed, client)
-                .await?;
+            self.log_event_best_effort(&user.id, EventKind::RecoveryCodeUsed, client)
+                .await;
             let left = store.recovery_codes_left(&user.id).await.unwrap_or(0);
             self.send(mail::notice(
                 &user.email,
@@ -546,8 +545,8 @@ impl<P: Ports> Accounts<P> {
         {
             return Ok(None);
         }
-        self.event(user_id, EventKind::RecoveryCodesCreated, client)
-            .await?;
+        self.log_event_best_effort(user_id, EventKind::RecoveryCodesCreated, client)
+            .await;
         Ok(Some(codes))
     }
 
@@ -739,7 +738,9 @@ impl<P: Ports> Accounts<P> {
             return Ok(());
         }
         if user.email_verified_at.is_some() {
-            return self.event(&user.id, EventKind::EmailVerified, client).await;
+            self.log_event_best_effort(&user.id, EventKind::EmailVerified, client)
+                .await;
+            return Ok(());
         }
         self.send_link(&user, Purpose::Verify, &user.email).await
     }
@@ -799,8 +800,8 @@ impl<P: Ports> Accounts<P> {
                     .void_email_tokens(&user.id, &[Purpose::Verify], now)
                     .await?;
                 store.delete_sessions(&user.id, None).await?;
-                self.event(&user.id, EventKind::EmailVerified, client)
-                    .await?;
+                self.log_event_best_effort(&user.id, EventKind::EmailVerified, client)
+                    .await;
             }
             return Ok(Verified::Address);
         }
@@ -822,8 +823,8 @@ impl<P: Ports> Accounts<P> {
             store
                 .void_email_tokens(&user.id, &ALL_PURPOSES, now)
                 .await?;
-            self.event(&user.id, EventKind::EmailChanged, client)
-                .await?;
+            self.log_event_best_effort(&user.id, EventKind::EmailChanged, client)
+                .await;
             self.send(mail::notice(
                 &user.email,
                 &user.name,
@@ -869,19 +870,20 @@ impl<P: Ports> Accounts<P> {
             return Err(invalid_credentials());
         };
         if !password::verify(pw, &user.password_hash) {
-            self.event(&user.id, EventKind::SignInFailed, client)
-                .await?;
+            self.log_event_best_effort(&user.id, EventKind::SignInFailed, client)
+                .await;
             return Err(invalid_credentials());
         }
         if user.email_verified_at.is_none() {
-            self.event(&user.id, EventKind::SignInFailed, client)
-                .await?;
+            self.log_event_best_effort(&user.id, EventKind::SignInFailed, client)
+                .await;
             return Err(invalid_credentials());
         }
         if self.has_second_factor(&user.id).await? {
             return self.issue(&user, Stage::SecondStep, 1, None, client).await;
         }
-        self.event(&user.id, EventKind::SignIn, client).await?;
+        self.log_event_best_effort(&user.id, EventKind::SignIn, client)
+            .await;
         self.issue(&user, Stage::Full, 1, None, client).await
     }
 
@@ -899,14 +901,15 @@ impl<P: Ports> Accounts<P> {
             totp::parse_code(code).is_some()
         };
         if !shape_ok || !self.second_factor(&user, code, client).await? {
-            self.event(&user.id, EventKind::SecondStepFailed, client)
-                .await?;
+            self.log_event_best_effort(&user.id, EventKind::SecondStepFailed, client)
+                .await;
             return Err(Code::CodeInvalid.into());
         }
         if !self.ports.store().delete_session(&user.id, &s.id).await? {
             return Err(Code::SessionInvalid.into());
         }
-        self.event(&user.id, EventKind::SignIn, client).await?;
+        self.log_event_best_effort(&user.id, EventKind::SignIn, client)
+            .await;
         self.issue(&user, Stage::Full, 2, None, client).await
     }
 
@@ -968,7 +971,9 @@ impl<P: Ports> Accounts<P> {
     pub async fn logout(&self, token: Option<&str>, client: &Client) -> Result<()> {
         let (s, user) = self.session(token, Want::Any).await?;
         self.ports.store().delete_session(&user.id, &s.id).await?;
-        self.event(&user.id, EventKind::SignedOut, client).await
+        self.log_event_best_effort(&user.id, EventKind::SignedOut, client)
+            .await;
+        Ok(())
     }
 
     pub async fn sessions(&self, token: Option<&str>) -> Result<(String, Vec<SessionRecord>)> {
@@ -999,8 +1004,9 @@ impl<P: Ports> Accounts<P> {
         if !self.ports.store().delete_session(&user.id, id).await? {
             return Err(Code::NotFound.into());
         }
-        self.event(&user.id, EventKind::SessionsRevoked, client)
-            .await
+        self.log_event_best_effort(&user.id, EventKind::SessionsRevoked, client)
+            .await;
+        Ok(())
     }
 
     pub async fn revoke_other_sessions(&self, token: Option<&str>, client: &Client) -> Result<()> {
@@ -1009,8 +1015,9 @@ impl<P: Ports> Accounts<P> {
             .store()
             .delete_sessions(&user.id, Some(&s.id))
             .await?;
-        self.event(&user.id, EventKind::SessionsRevoked, client)
-            .await
+        self.log_event_best_effort(&user.id, EventKind::SessionsRevoked, client)
+            .await;
+        Ok(())
     }
 
     pub async fn reauth(
@@ -1024,8 +1031,8 @@ impl<P: Ports> Accounts<P> {
         self.limit(&format!("reauth:{}", user.id), 10, 15 * MINUTE)
             .await?;
         if !password::verify(pw, &user.password_hash) {
-            self.event(&user.id, EventKind::SignInFailed, client)
-                .await?;
+            self.log_event_best_effort(&user.id, EventKind::SignInFailed, client)
+                .await;
             return Err(invalid_credentials());
         }
         if self.has_second_factor(&user.id).await? {
@@ -1034,8 +1041,8 @@ impl<P: Ports> Accounts<P> {
                 None => false,
             };
             if !ok {
-                self.event(&user.id, EventKind::SecondStepFailed, client)
-                    .await?;
+                self.log_event_best_effort(&user.id, EventKind::SecondStepFailed, client)
+                    .await;
                 return Err(Code::CodeInvalid.into());
             }
             s.level = 2;
@@ -1119,8 +1126,8 @@ impl<P: Ports> Accounts<P> {
                 None => false,
             };
             if !ok {
-                self.event(&user.id, EventKind::SecondStepFailed, client)
-                    .await?;
+                self.log_event_best_effort(&user.id, EventKind::SecondStepFailed, client)
+                    .await;
                 return Err(AccountError::new(Code::CodeInvalid)
                     .detail("The code was wrong, and the link is now used. Ask for a new one."));
             }
@@ -1138,8 +1145,8 @@ impl<P: Ports> Accounts<P> {
             .void_email_tokens(&user.id, &ALL_PURPOSES, now)
             .await?;
         store.delete_sessions(&user.id, None).await?;
-        self.event(&user.id, EventKind::PasswordReset, client)
-            .await?;
+        self.log_event_best_effort(&user.id, EventKind::PasswordReset, client)
+            .await;
         self.send(mail::notice(
             &user.email,
             &user.name,
@@ -1164,8 +1171,8 @@ impl<P: Ports> Accounts<P> {
             None => s.level == 2,
         };
         if !current_ok {
-            self.event(&user.id, EventKind::SignInFailed, client)
-                .await?;
+            self.log_event_best_effort(&user.id, EventKind::SignInFailed, client)
+                .await;
             return Err(invalid_credentials());
         }
         self.check_new_password(new, &user.email_key, &user.name)
@@ -1182,8 +1189,8 @@ impl<P: Ports> Accounts<P> {
             .void_email_tokens(&user.id, &ALL_PURPOSES, now)
             .await?;
         store.delete_sessions(&user.id, None).await?;
-        self.event(&user.id, EventKind::PasswordChanged, client)
-            .await?;
+        self.log_event_best_effort(&user.id, EventKind::PasswordChanged, client)
+            .await;
         self.send(mail::notice(
             &user.email,
             &user.name,
@@ -1219,8 +1226,8 @@ impl<P: Ports> Accounts<P> {
             self.send_link(&user, Purpose::EmailChange, &new.display)
                 .await?;
         }
-        self.event(&user.id, EventKind::EmailChangeRequested, client)
-            .await?;
+        self.log_event_best_effort(&user.id, EventKind::EmailChangeRequested, client)
+            .await;
         self.send(mail::notice(
             &user.email,
             &user.name,
@@ -1316,7 +1323,8 @@ impl<P: Ports> Accounts<P> {
             .await?
             .ok_or(Code::SessionInvalid)?;
         let codes = self.first_recovery_codes(&user.id, epoch, client).await?;
-        self.event(&user.id, EventKind::TotpEnabled, client).await?;
+        self.log_event_best_effort(&user.id, EventKind::TotpEnabled, client)
+            .await;
         self.send(mail::notice(
             &user.email,
             &user.name,
@@ -1340,8 +1348,8 @@ impl<P: Ports> Accounts<P> {
             .void_email_tokens(&user.id, &ALL_PURPOSES, self.now())
             .await?;
         store.delete_sessions(&user.id, Some(&s.id)).await?;
-        self.event(&user.id, EventKind::TotpDisabled, client)
-            .await?;
+        self.log_event_best_effort(&user.id, EventKind::TotpDisabled, client)
+            .await;
         let what = if last_factor {
             "Two-step verification was turned off for your account, and your other devices were signed out."
         } else {
@@ -1370,8 +1378,8 @@ impl<P: Ports> Accounts<P> {
         {
             return Err(Code::SessionInvalid.into());
         }
-        self.event(&user.id, EventKind::RecoveryCodesCreated, client)
-            .await?;
+        self.log_event_best_effort(&user.id, EventKind::RecoveryCodesCreated, client)
+            .await;
         Ok(codes)
     }
 

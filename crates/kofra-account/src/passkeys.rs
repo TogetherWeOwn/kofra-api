@@ -269,8 +269,8 @@ impl<P: Ports> Accounts<P> {
         } else {
             None
         };
-        self.event(&user.id, EventKind::PasskeyAdded, client)
-            .await?;
+        self.log_event_best_effort(&user.id, EventKind::PasskeyAdded, client)
+            .await;
         self.send(mail::notice(
             &user.email,
             &user.name,
@@ -344,8 +344,8 @@ impl<P: Ports> Accounts<P> {
             return Err(refused());
         }
         if !webauthn::counter_ok(pk.sign_count, got.sign_count) {
-            self.event(&pk.user_id, EventKind::PasskeyCounterRefused, client)
-                .await?;
+            self.log_event_best_effort(&pk.user_id, EventKind::PasskeyCounterRefused, client)
+                .await;
             return Err(refused());
         }
         if !store
@@ -383,8 +383,8 @@ impl<P: Ports> Accounts<P> {
             Ok(u) => u,
             Err(e) => {
                 if let Some(h) = &half {
-                    self.event(&h.user_id, EventKind::SecondStepFailed, client)
-                        .await?;
+                    self.log_event_best_effort(&h.user_id, EventKind::SecondStepFailed, client)
+                        .await;
                 }
                 return Err(e);
             }
@@ -396,7 +396,8 @@ impl<P: Ports> Accounts<P> {
         {
             return Err(Code::SessionInvalid.into());
         }
-        self.event(&user.id, EventKind::SignIn, client).await?;
+        self.log_event_best_effort(&user.id, EventKind::SignIn, client)
+            .await;
         self.issue(&user, Stage::Full, 2, None, client).await
     }
 
@@ -427,8 +428,8 @@ impl<P: Ports> Accounts<P> {
             return Err(refused());
         }
         if let Err(e) = self.assert(&c, credential, client).await {
-            self.event(&user.id, EventKind::SecondStepFailed, client)
-                .await?;
+            self.log_event_best_effort(&user.id, EventKind::SecondStepFailed, client)
+                .await;
             return Err(e);
         }
         s.level = 2;
@@ -485,8 +486,8 @@ impl<P: Ports> Accounts<P> {
             .void_email_tokens(&user.id, &crate::model::Purpose::ALL, self.now())
             .await?;
         store.delete_sessions(&user.id, Some(&s.id)).await?;
-        self.event(&user.id, EventKind::PasskeyRemoved, client)
-            .await?;
+        self.log_event_best_effort(&user.id, EventKind::PasskeyRemoved, client)
+            .await;
         self.send(mail::notice(
             &user.email,
             &user.name,
