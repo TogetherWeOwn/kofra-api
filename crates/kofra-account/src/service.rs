@@ -316,6 +316,18 @@ impl<P: Ports> Accounts<P> {
     pub(crate) fn hash_password(&self, pw: &str) -> Result<String> {
         password::hash(pw, self.random()).ok_or_else(|| AccountError::new(Code::Internal))
     }
+    async fn same_work_as_a_failed_sign_in(&self, pw: &str) -> Result<()> {
+        let _ = password::verify(pw, password::DUMMY_HASH);
+        Ok(self.ports.store().equalise().await?)
+    }
+
+    async fn same_work_as_a_new_account(&self, pw: &str) -> Result<()> {
+        let _ = self.hash_password(pw)?;
+        let store = self.ports.store();
+        store.equalise().await?;
+        Ok(store.equalise().await?)
+    }
+
 
     pub(crate) async fn issue(
         &self,
@@ -692,9 +704,7 @@ impl<P: Ports> Accounts<P> {
             .within(&format!("signup:mail:{}", email.key), 3, HOUR)
             .await?;
         if let Some(existing) = store.user_by_email(&email.key).await? {
-            let _ = self.hash_password(pw)?;
-            store.equalise().await?;
-            store.equalise().await?;
+            self.same_work_as_a_new_account(pw).await?;
             if mail_allowed {
                 let url = format!("{}/sign-in", self.config.console_origin);
                 self.send(mail::already_registered(
@@ -855,8 +865,7 @@ impl<P: Ports> Accounts<P> {
             None => None,
         };
         let Some(user) = user else {
-            let _ = password::verify(pw, password::DUMMY_HASH);
-            self.ports.store().equalise().await?;
+            self.same_work_as_a_failed_sign_in(pw).await?;
             return Err(invalid_credentials());
         };
         if !password::verify(pw, &user.password_hash) {

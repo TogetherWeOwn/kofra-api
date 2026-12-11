@@ -1845,21 +1845,44 @@ fn a_gone_tenant_reference_closes_the_workspace() {
 }
 
 #[test]
-fn unknown_addresses_cost_the_same_writes() {
-    let h = Harness::new(SignupMode::Invite);
-    h.call(
-        "POST",
-        "password/forgot",
-        None,
-        Some(json!({"email": addr("nobody")})),
+fn unknown_addresses_cost_the_same_work() {
+    let h = Harness::new(SignupMode::Open);
+    h.signed_up_by_link("ada");
+    let post = |path: &str, body: Value| {
+        let writes = h.ports().store.equalised.get();
+        let started = std::time::Instant::now();
+        h.call("POST", path, None, Some(body));
+        (h.ports().store.equalised.get() - writes, started.elapsed())
+    };
+    let (forgot, _) = post("password/forgot", json!({"email": addr("nobody")}));
+    let (resend, _) = post("email/resend", json!({"email": addr("nobody")}));
+    let (_, known) = post(
+        "login/password",
+        json!({"email": addr("ada"), "password": "wrong horse battery"}),
     );
-    h.call(
-        "POST",
-        "email/resend",
-        None,
-        Some(json!({"email": addr("nobody")})),
+    let (login, unknown) = post(
+        "login/password",
+        json!({"email": addr("nobody"), "password": PW}),
     );
-    assert_eq!(h.ports().store.equalised.get(), 2);
+    let (_, new) = post(
+        "signup",
+        json!({"email": addr("bob"), "name": "Bob Example", "password": PW}),
+    );
+    let (signup, taken) = post(
+        "signup",
+        json!({"email": addr("ada"), "name": "Ada Example", "password": PW}),
+    );
+    assert_eq!((forgot, resend, login, signup), (1, 1, 1, 2));
+    assert!(
+        unknown * 10 > known,
+        "sign-in took {unknown:?} for an unknown address and {known:?} for a known one: \
+         same_work_as_a_failed_sign_in must run the Argon2 check"
+    );
+    assert!(
+        taken * 10 > new,
+        "sign-up took {taken:?} for a taken address and {new:?} for a new one: \
+         same_work_as_a_new_account must hash the password"
+    );
 }
 
 #[test]
