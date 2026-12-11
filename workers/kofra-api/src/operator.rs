@@ -156,6 +156,15 @@ pub fn plan(
     }
 }
 
+fn invite_id(smoke: bool, now: u64, random: [u8; 10]) -> String {
+    let prefix = if smoke {
+        email::SMOKE_INVITE_PREFIX
+    } else {
+        email::CONFIRMING_INVITE_PREFIX
+    };
+    codec::time_id(prefix.trim_end_matches('_'), now, random)
+}
+
 fn fixture_address() -> String {
     let mut random = [0_u8; 8];
     WorkerEnv.fill_random(&mut random);
@@ -185,15 +194,7 @@ async fn mint(
     let mut id_random = [0_u8; 10];
     WorkerEnv.fill_random(&mut id_random);
     let invite = InviteRecord {
-        id: codec::time_id(
-            if plan.smoke {
-                email::SMOKE_INVITE_PREFIX.trim_end_matches('_')
-            } else {
-                email::CONFIRMING_INVITE_PREFIX.trim_end_matches('_')
-            },
-            now,
-            id_random,
-        ),
+        id: invite_id(plan.smoke, now, id_random),
         token_hash,
         email_key: plan.email_key,
         created_at: now,
@@ -320,6 +321,8 @@ mod tests {
             plan(real.as_bytes(), named),
             Err("A smoke invite is for an address in the fixture domain.")
         );
+        let id = invite_id(true, 1, [1; 10]);
+        assert!(id.starts_with(email::SMOKE_INVITE_PREFIX), "{id}");
     }
 
     #[test]
@@ -335,6 +338,8 @@ mod tests {
             }
         );
         assert_eq!(plan(b"{}", named), Err("`email` is required."));
+        let id = invite_id(false, 1, [1; 10]);
+        assert!(id.starts_with(email::CONFIRMING_INVITE_PREFIX), "{id}");
         let marked = format!(r#"{{"email": "{}"}}"#, named());
         assert_eq!(
             plan(marked.as_bytes(), named),
