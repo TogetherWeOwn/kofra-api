@@ -180,11 +180,11 @@ jobs:
         run: |
           set -euo pipefail
           node tools/sdk/generate.mjs
-          git diff --exit-code
-          untracked="$(git status --porcelain)"
-          if [ -n "$untracked" ]; then
-            echo "Files changed or added by the generator:"
-            echo "$untracked"
+          drift="$(git status --porcelain)"
+          if [ -n "$drift" ]; then
+            git diff
+            echo "$drift"
+            echo "::error::SDK layers are out of date: run \`node tools/sdk/generate.mjs\` and commit the result."
             exit 1
           fi
 
