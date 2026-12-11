@@ -49,7 +49,7 @@ fn ended(status: &str) -> bool {
     matches!(status, "canceled" | "incomplete_expired")
 }
 
-async fn end_subscription(stripe: &super::stripe::Stripe, sub: &str) -> BillingResult<bool> {
+async fn end_subscription(stripe: &super::stripe::TestMode<'_>, sub: &str) -> BillingResult<bool> {
     if !super::stripe::object_id(sub, "sub_") {
         return Err(Fault::Unavailable);
     }
@@ -68,7 +68,7 @@ async fn end_subscription(stripe: &super::stripe::Stripe, sub: &str) -> BillingR
 }
 
 async fn clear_stripe(
-    stripe: &super::stripe::Stripe,
+    stripe: &super::stripe::TestMode<'_>,
     workspace: &str,
     row: &Row,
 ) -> BillingResult<u64> {
@@ -145,10 +145,8 @@ pub(crate) async fn journey(
         for workspace in workspaces {
             let mut token = Value::Null;
             if db::account(database, workspace).await?.is_some() {
-                let stripe = stripe_config(env)?;
-                if stripe.live {
-                    return Err(Fault::BadConfig("test-mode Stripe keys"));
-                }
+                let config = stripe_config(env)?;
+                let stripe = config.test_mode()?;
                 let lease = db::Lease::acquire(database, workspace).await?;
                 token = lease.token().into();
                 leases.push(lease);

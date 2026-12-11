@@ -142,7 +142,7 @@ fn compare(expected: u64, inner: u64, outer: u64, accepted_in_period: bool) -> O
 }
 
 async fn summary(
-    stripe: &stripe::Stripe,
+    stripe: &stripe::ReadOnly<'_>,
     customer: &str,
     meter: &str,
     window: Window,
@@ -160,11 +160,11 @@ async fn summary(
         .append_pair("limit", "2");
     let path = format!("{path}?{}", url.query().ok_or(Fault::Unavailable)?);
     let list: SummaryList = stripe.get(&path).await?;
-    list.quantity(meter, stripe.live, window)
+    list.quantity(meter, stripe.live(), window)
 }
 
 async fn reconcile_meter(
-    stripe: Option<&stripe::Stripe>,
+    stripe: Option<&stripe::ReadOnly<'_>>,
     period: &Period,
     kind: &'static str,
     meter: &str,
@@ -267,10 +267,11 @@ pub(crate) async fn read(
         return Ok(serde_json::json!({"status": "waiting_for_summary"}));
     }
     let reports = reports(&rows).map_err(unavailable)?;
-    let stripe = (reports.0.is_some() || reports.1.is_some())
+    let config = (reports.0.is_some() || reports.1.is_some())
         .then(|| stripe_config(env))
         .transpose()
         .map_err(unavailable)?;
+    let stripe = config.as_ref().map(stripe::Stripe::read_only);
     let download = reconcile_meter(
         stripe.as_ref(),
         &period,
