@@ -356,7 +356,7 @@ pub struct Confirmation<'a>(pub(crate) ConfirmationKind<'a>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfirmationKind<'a> {
     Console,
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "test-support")), expect(dead_code))]
     Record(&'a str),
 }
 
