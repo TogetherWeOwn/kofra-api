@@ -11,8 +11,6 @@ sdk/typescript/src/schema.ts
 sdk/typescript/src/operations.ts
 sdk/python/
 sdk/go/
-# Rendered from the repository blueprint (the t3code standard) in its own format.
-# Reformatting them here would make every blueprint update a full-file diff.
 .agents/
 .cursor/
 .macroscope/

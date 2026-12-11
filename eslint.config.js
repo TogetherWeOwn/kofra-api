@@ -9,7 +9,6 @@ export default [
 			'target/',
 			'workers/kofra-api/build/',
 			'workers/kofra-api/.wrangler/',
-			// Rendered from the repository blueprint (the t3code standard).
 			'.github/scripts/'
 		]
 	},
