@@ -242,6 +242,7 @@ fn storage_in_use_is_released_with_retry_after_and_the_retry_reaches_storage() {
         .storage
         .fail_next
         .set(Some(StorageError::IdempotencyKeyInUse { retry_after: 30 }));
+    h.api.ports.storage.fail_skip.set(1);
     let r = send();
     assert_eq!(
         (r.status, code(&r).as_str(), r.header("Retry-After")),

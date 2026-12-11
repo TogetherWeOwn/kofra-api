@@ -160,6 +160,7 @@ fn a_server_error_releases_the_key_and_a_refusal_keeps_it() {
         .storage
         .fail_next
         .set(Some(StorageError::Unavailable { retry_after: 3 }));
+    h.api.ports.storage.fail_skip.set(1);
     let r = keyed(
         &h,
         "POST",
