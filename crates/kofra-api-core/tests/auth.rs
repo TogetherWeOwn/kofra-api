@@ -413,7 +413,9 @@ fn every_401_says_which_header_to_send_or_where_to_get_a_token() {
         assert_eq!(r.header("WWW-Authenticate"), Some(challenge), "{what}");
         assert!(detail.contains(says), "{what}: {detail}");
         assert!(names_the_fix(detail), "{what}: {detail}");
-        assert!(!detail.contains(&good), "{what} echoed the token");
+        for sent in [id.trim_start_matches("tok_"), "not-a-token", "dXNlcjpwYXNz"] {
+            assert!(!detail.contains(sent), "{what} echoed what was sent");
+        }
     }
 
     let (old, _) = h.token(Tok {
