@@ -591,19 +591,13 @@ async fn answer(
             }
         }
         Target::Operator if p.path == fixture_erase::PATH => {
-            let storage = match &s.storage {
-                StorageSetting::Stub => None,
-                StorageSetting::Mgmt { .. } => {
-                    let Some(storage) = storage_plane(&s, &env) else {
-                        worker::console_error!("config: no STORAGE_MGMT binding");
-                        return problem("internal_error", None);
-                    };
-                    Some(storage)
-                }
+            let Some(plane) = storage_plane(&s, &env) else {
+                worker::console_error!("config: no STORAGE_MGMT binding");
+                return problem("internal_error", None);
             };
             match with_deadline(fixture_erase::handle(
                 &db,
-                storage.as_ref(),
+                plane.as_mgmt(),
                 &p.method,
                 &p.body,
             ))

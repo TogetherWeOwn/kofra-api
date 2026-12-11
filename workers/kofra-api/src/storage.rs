@@ -14,9 +14,11 @@ use crate::env::WorkerEnv;
 
 pub const RETRY_AFTER_SECS: u32 = 3600;
 
+pub type Mgmt = MgmtStorage<ServiceTransport, WorkerEnv>;
+
 pub enum StoragePlane {
     Stub(Box<StubStorage>),
-    Mgmt(MgmtStorage<ServiceTransport, WorkerEnv>),
+    Mgmt(Mgmt),
 }
 
 macro_rules! plane {
@@ -40,6 +42,13 @@ impl StoragePlane {
             tokens,
             s3_endpoint,
         ))
+    }
+
+    pub fn as_mgmt(&self) -> Option<&Mgmt> {
+        match self {
+            Self::Stub(_) => None,
+            Self::Mgmt(m) => Some(m),
+        }
     }
 }
 

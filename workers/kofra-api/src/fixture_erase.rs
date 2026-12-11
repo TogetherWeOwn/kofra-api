@@ -3,13 +3,13 @@ use std::rc::Rc;
 use kofra_api_core::ports::Env as _;
 use worker::{Response, Result};
 
-use crate::{d1::D1Db, env::WorkerEnv, storage::StoragePlane};
+use crate::{d1::D1Db, env::WorkerEnv, storage::Mgmt};
 
 pub const PATH: &str = "/operator/v1/fixtures/erase";
 
 pub async fn handle(
     db: &Rc<D1Db>,
-    storage: Option<&StoragePlane>,
+    storage: Option<&Mgmt>,
     method: &str,
     body: &[u8],
 ) -> Result<Response> {
