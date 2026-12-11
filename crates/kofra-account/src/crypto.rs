@@ -158,6 +158,10 @@ mod tests {
         assert_ne!(a.csrf, b.csrf);
         assert_ne!(a.csrf("ses_x"), a.csrf("ses_y"));
         assert_eq!(a.csrf("ses_x"), a.csrf("ses_x"));
+        assert_ne!(
+            a.recovery_hash("usr_x", "abcde12345"),
+            a.recovery_hash("usr_y", "abcde12345")
+        );
     }
 
     #[test]
