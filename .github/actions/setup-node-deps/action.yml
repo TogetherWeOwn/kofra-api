@@ -17,7 +17,6 @@ runs:
       shell: bash
       run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
 
-    # Only the default branch saves, so a pull request cannot write a store main later reads.
     - name: Restore pnpm store
       id: pnpm-restore
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

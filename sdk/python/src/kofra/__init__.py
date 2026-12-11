@@ -69,8 +69,6 @@ def paginate(list_fn: Callable[..., Any], **kwargs: Any) -> Iterator[Any]:
     `prefixes`, or of buckets a token cannot see). Only `data` is yielded."""
     while True:
         page = list_fn(**kwargs)
-        # A non-empty page that hands back the cursor it was fetched with would
-        # repeat forever; refuse it before yielding its rows.
         sent = kwargs.get("cursor")
         if page.data and sent not in (None, UNSET) and page.next_cursor == sent:
             raise RuntimeError(

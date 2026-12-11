@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read # Check out the sweep and its tests.
-  pull-requests: read # Check whether a test site's pull request is merged or closed.
+  contents: read
+  pull-requests: read
 
 concurrency:
   group: test-site-sweep

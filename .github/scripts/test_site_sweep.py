@@ -1,29 +1,4 @@
 #!/usr/bin/env python3
-"""Delete finished parallel test sites on Cloudflare. No AI, stdlib only.
-
-Parallel test sites live on workers.dev and are cleaned up automatically.
-
-Owner tag = name prefix. Every test-site resource is named
-    ts-<project>-<key>[-<role>]
-where <key> is `pr<N>` for a pull request or a row slug of lower-case
-letters and digits only (no hyphens: the first hyphen after the key starts
-the role). The Worker
-and its D1 databases, R2 buckets, queues, KV namespaces and Hyperdrive configs
-share the `ts-<project>-<key>` prefix, so deleting a key deletes all of it
-(Worker secrets go with the Worker).
-
-A key is deleted when ANY of:
-  * its PR is merged or closed;
-  * nothing under it changed for --idle-hours (default 24);
-  * it is older than --max-hours (default 72), counted from first creation;
-    a longer-lived site is deleted and recreated, never kept.
-A ts- Worker with a custom domain breaks the workers.dev-only rule: the domain
-is detached, the site deleted, and the run exits 2 so it shows red.
-
-Env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, GITHUB_TOKEN (PR lookups),
-GITHUB_REPOSITORY. Dry run unless --apply (a dry run still writes the
-first-seen marker key `__ts_sweep_seen` into ts- KV namespaces).
-"""
 import argparse, datetime as dt, json, os, re, sys, urllib.error, urllib.parse, urllib.request
 
 CF = "https://api.cloudflare.com/client/v4"
@@ -68,7 +43,7 @@ class Cloudflare:
             if code != 200:
                 raise RuntimeError(f"GET {path}: {code} {str(body)[:200]}")
             res = body.get("result") or []
-            if isinstance(res, dict):  # R2 buckets
+            if isinstance(res, dict):
                 res = res.get(key or "buckets", [])
             first = json.dumps(res[0], sort_keys=True) if res else None
             if not res or first in seen:  # empty, or an endpoint that ignores paging
@@ -83,17 +58,15 @@ class Cloudflare:
                 return out
             page += 1
     def kv_seen(self, ns_id, now):
-        """KV namespaces carry no timestamps: keep a first-seen marker inside the
-        namespace itself, so age and idle rules apply to it with no outside state."""
         url = f"{CF}/accounts/{self.a}/storage/kv/namespaces/{ns_id}/values/__ts_sweep_seen"
         code, body = self.http("GET", url, self.t)
         if code == 200:
             try:
                 return ts(body["seen"])
             except Exception:
-                pass  # unreadable marker: rewrite it below
+                pass
         elif code != 404:
-            return None  # cannot read: age unknown, keep it this run
+            return None
         c, _ = self.http("PUT", url, self.t, json.dumps({"seen": now.strftime("%Y-%m-%dT%H:%M:%SZ")}).encode(), "text/plain")
         return now if c == 200 else None
     def delete(self, path):
@@ -103,13 +76,10 @@ class Cloudflare:
 def owned(name, prefix, workers_and_d1):
     if not name.startswith(prefix):
         return False
-    # Kofra test sites use one key followed by a Worker or database role.
-    # A longer project name can share this prefix.
     suffix = name[len(prefix):]
     return not workers_and_d1 or re.fullmatch(r"[a-z0-9]+(?:-(?:api|console|db))?", suffix) is not None
 
 def inventory(cf, prefix, now=None, workers_and_d1=False):
-    """All ts- resources: list of dicts kind/name/id/time."""
     items = []
     for w in cf.get_all("workers/scripts"):
         if owned(w["id"], prefix, workers_and_d1):
@@ -147,14 +117,13 @@ def pr_state(repo, number, token, http=http):
     return "merged" if body.get("merged_at") else body.get("state")
 
 def decide(groups, now, idle_h, max_h, pr_lookup, only=None):
-    """groups: key -> items. Returns key -> reason for keys to delete."""
     out = {}
     for key, items in groups.items():
         if only and key != only and not any(i["name"] == only for i in items):
             continue
         times_c = [i["created"] for i in items if i["created"]]
         times_m = [i["modified"] or i["created"] for i in items if (i["modified"] or i["created"])]
-        m = re.search(r"-pr(\d+)$", key)  # key has no hyphen after the prefix
+        m = re.search(r"-pr(\d+)$", key)
         state = pr_lookup(int(m.group(1))) if m else None
         if state in ("merged", "closed"):
             out[key] = f"PR {state}"
@@ -180,7 +149,7 @@ def remove(cf, item):
         return cf.delete(f"hyperdrive/configs/{item['id']}")
     if k == "r2":
         ok, code, body = cf.delete(f"r2/buckets/{item['id']}")
-        if not ok:  # not empty: expire everything so the next sweep can delete it
+        if not ok:
             cf.http("PUT", f"{CF}/accounts/{cf.a}/r2/buckets/{item['id']}/lifecycle", cf.t,
                     {"rules": [{"id": "ts-sweep-expire", "enabled": True, "conditions": {"prefix": ""},
                                 "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 86400}},

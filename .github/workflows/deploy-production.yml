@@ -1,10 +1,5 @@
 name: Deploy production
 
-# Every merge to main deploys production: the console and the API, built from this
-# commit and the console's main, then the pending D1 migrations, then both Workers.
-# Migrations only expand the schema (the `migrations` job in ci.yml enforces it), so
-# redeploying an earlier commit stays safe. Run it by hand to redeploy main after a
-# variable or secret change, or to roll forward after a revert.
 on:
   push:
     branches:

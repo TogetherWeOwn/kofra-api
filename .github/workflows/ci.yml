@@ -17,16 +17,7 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
 
-# Heavy jobs run on GitHub-hosted runners. Setting the repository variable
-# CI_HEAVY_RUNNER to `boat` moves them to the self-hosted Boat pool, for this
-# repository's own branches only: a fork's pull request never reaches a self-hosted runner.
-
 jobs:
-  # Skips jobs a pull request cannot affect: a documentation or repository
-  # metadata change runs nothing, and a change under a test directory skips the build.
-  # .github/scripts/ci-changes.cjs maps changed files to the gates below. Pushes to
-  # main still run every job. Detection fails open: if the diff cannot be
-  # resolved, or a path is not listed there, everything runs.
   changes:
     name: Changes
     runs-on: ubuntu-24.04
@@ -36,8 +27,6 @@ jobs:
       build: ${{ steps.detect.outputs.build }}
       test: ${{ steps.detect.outputs.test }}
     steps:
-      # Only the script and its action; it reads the diff, not the sources.
-      # Depth 2 brings the base commit the change is diffed against.
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -51,9 +40,6 @@ jobs:
         id: detect
         uses: ./.github/actions/ci-changes
 
-  # Lint and the build each get a runner so they run side by side.
-  # Lint always runs: it checks every file, docs included. The `Check` job at the
-  # end of this file passes only when every other job passes or was skipped by `changes`.
   lint:
     name: Lint
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-24.04' }}
@@ -70,8 +56,6 @@ jobs:
             exit 1
           fi
 
-      # The release scripts and the workflow safety rules are tested like any code
-      # (the template repo runs the same node --test over .github/scripts in its Test job).
       - name: Test workflow scripts
         run: node --test .github/scripts/*.test.cjs
 
@@ -81,16 +65,12 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      # The Rust types are generated from generated/openapi.json; drift fails.
       - name: Check the Rust types match the contract
         run: cargo run --locked -q -p xtask -- check
 
       - name: Check lints
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      # The contract-derived types, the API core, the account service, the SQL store
-      # and the Worker run on Cloudflare Workers. The store and the Worker are
-      # checked as libraries only: their tests run on native targets.
       - name: Check lints for the Workers target
         run: |
           cargo clippy --locked -p kofra-api-types -p kofra-api-core -p kofra-account --all-targets --target wasm32-unknown-unknown -- -D warnings
@@ -100,16 +80,12 @@ jobs:
       - name: Setup Node
         uses: ./.github/actions/setup-node-deps
 
-      # The published contract, error pages and catalogue are generated from
-      # openapi/ and errors/; a stale generated/ fails here.
       - name: Check the generated contract
         run: pnpm run build:check
 
-      # Prettier, ESLint, and Redocly lint of the published contract.
       - name: Lint the contract and scripts
         run: pnpm run lint
 
-      # F7: every tracked file against the hashed deny-list, generated artefacts included.
       - name: Check for private facts
         run: pnpm run f7
 
@@ -126,8 +102,6 @@ jobs:
       - name: Setup Rust
         uses: ./.github/actions/setup-ci-deps
 
-      # Typecheck and build share one target, so they run one after the other; each
-      # reports on its own so neither result hides the other.
       - name: Typecheck
         id: typecheck
         if: ${{ !cancelled() && needs.changes.outputs.typecheck != 'false' }}
@@ -157,13 +131,9 @@ jobs:
       - name: Setup Node
         uses: ./.github/actions/setup-node-deps
 
-      # Contract self-consistency, catalogue, naming registry, mock server, the
-      # Worker modules and the release tools.
       - name: Test the contract and tools
         run: pnpm test
 
-  # The SDKs' generated layers and the CLI table come from the contract with
-  # pinned generators; the suites run against the mock server.
   sdk:
     name: SDKs
     needs: changes
@@ -259,8 +229,6 @@ jobs:
           path: ${{ steps.go-cache.outputs.paths }}
           key: ${{ steps.go-restore.outputs.cache-primary-key }}
 
-  # Main only, not part of `Check`: every lockfile against known advisories. A new
-  # advisory can land without any change here, so a pull request is not the place to find it.
   deps:
     name: Dependency scan
     if: ${{ github.event_name == 'push' }}
@@ -272,8 +240,6 @@ jobs:
         with:
           persist-credentials: false
 
-      # Bump OSV_VERSION together with OSV_SHA256 (from the release's
-      # osv-scanner_SHA256SUMS), never on its own. Exceptions live in osv-scanner.toml.
       - name: Scan the lockfiles for known vulnerabilities
         env:
           OSV_VERSION: 2.7.1
@@ -290,8 +256,6 @@ jobs:
             --lockfile sdk/go/go.mod --lockfile sdk/python/uv.lock \
             --lockfile tools/sdk/python/uv.lock
 
-  # Main only, not part of `Check`: the Worker built as it is deployed, then run end
-  # to end on the local Workers runtime with a fresh local D1 (workers/kofra-api/e2e).
   worker_e2e:
     name: Worker end to end
     if: ${{ github.event_name == 'push' }}
@@ -309,14 +273,9 @@ jobs:
       - name: Setup Node
         uses: ./.github/actions/setup-node-deps
 
-      # The contract-derived types, the API core, the account service and the SQL
-      # store must build for the Workers target.
       - name: Build the libraries for the Workers target
         run: cargo build --locked -p kofra-api-types -p kofra-api-core -p kofra-account -p kofra-store --target wasm32-unknown-unknown --release
 
-      # The build tools come from Cargo (checksummed) and the pnpm lockfile
-      # only; build.sh refuses a wasm-bindgen that does not match Cargo.lock
-      # and runs no download step of worker-build (workers/kofra-api/build.sh).
       - name: Install the Worker build tools
         run: cargo install --locked worker-build@0.9.0 wasm-bindgen-cli@0.2.130
 
@@ -328,11 +287,6 @@ jobs:
         working-directory: workers/kofra-api
         run: node --test e2e/run.mjs
 
-  # A merge to main deploys production and a database change cannot be taken back by
-  # redeploying the previous commit, so a migration may only expand the schema. This
-  # fails a pull request that drops or renames a table or column the live release still
-  # uses (or this change still uses), or adds a NOT NULL column without a default.
-  # .github/scripts/check-migration-safety.cjs documents the rules and the reviewed exception.
   migrations:
     name: Migrations
     runs-on: ubuntu-24.04
@@ -375,9 +329,6 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          # A job may skip only when `changes` said every gate it represents was
-          # not needed. Gates are keyed by job name, except merged Build and
-          # SDKs, which builds from the same sources as Build.
           echo "$RESULTS" | jq -e '.changes.outputs as $gates
             | {build: ["build", "typecheck"], sdk: ["build"]} as $renamed
             | all(to_entries[];

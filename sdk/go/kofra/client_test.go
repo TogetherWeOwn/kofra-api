@@ -15,9 +15,6 @@ import (
 	"github.com/TogetherWeOwn/kofra-api/sdk/go/kofra/api"
 )
 
-// recorder sends requests on to the mock, records their headers and, for the
-// first `prefer` attempts, asks the mock for a given answer (e.g. code=429).
-// It shortens the mock's Retry-After to 0.
 type recorder struct {
 	mu      sync.Mutex
 	prefer  []string
@@ -37,7 +34,6 @@ func (r *recorder) RoundTrip(req *http.Request) (*http.Response, error) {
 	r.mu.Unlock()
 	resp, err := http.DefaultTransport.RoundTrip(req)
 	if err == nil && resp.Header.Get("Retry-After") != "" {
-		// The mock asks for Retry-After: 1; answer 0 to keep the tests fast.
 		resp.Header.Set("Retry-After", "0")
 	}
 	return resp, err
@@ -313,7 +309,6 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 	if !errors.As(err, &kerr) || kerr.Status != http.StatusMovedPermanently {
 		t.Fatalf("Buckets.Delete: want a 301 error, got %v", err)
 	}
-	// A caller-supplied client that follows redirects is caught too.
 	following := newClient(t, srv.URL, &recorder{})
 	if _, err := following.Do(context.Background(), http.MethodDelete, "/v1/buckets/old-logs", nil, nil); err == nil || !strings.Contains(err.Error(), "redirect") {
 		t.Fatalf("following client: want a redirect error, got %v", err)

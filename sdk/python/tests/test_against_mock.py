@@ -1,5 +1,3 @@
-"""The Python SDK against the contract's mock server (started with Node)."""
-
 from __future__ import annotations
 
 import pathlib
@@ -106,10 +104,8 @@ def test_paginate_refuses_a_repeated_cursor_but_ends_on_empty_feed_pages():
     assert sent == [None, "c1"]
     feed, _ = scripted([Page(["a"], "c1"), Page([], "c1")])
     assert list(paginate(feed)) == ["a"]
-    # An empty page with a new cursor (a bucket limit hid it) is read past.
     hidden, _ = scripted([Page([], "c1"), Page(["b"], None)])
     assert list(paginate(hidden)) == ["b"]
-    # A page with no data but a new cursor (only folder prefixes) is read past.
     folders, sent = scripted([Page(["a"], "c1"), Page([], "c2"), Page(["b"], None)])
     assert list(paginate(folders)) == ["a", "b"]
     assert sent == [None, "c1", "c2"]
