@@ -17,6 +17,17 @@ const EMPTY_PERIOD: i64 = -1;
 const CLOSE_HOLD_SECS: i64 = 300;
 const SEND_DEADLINE_SECS: u64 = 60;
 const RETRY_WINDOW_SECS: i64 = 23 * 3600;
+const _: () = assert!(SEND_DEADLINE_SECS as i64 * 2 <= CLOSE_HOLD_SECS);
+
+const CAN_ENQUEUE: &str = "EXISTS (
+        SELECT 1 FROM billing_usage_periods AS x
+        WHERE x.workspace_id = ?2 AND x.start_at = ?3 AND x.next_check_at >= 0)
+      AND NOT EXISTS (
+        SELECT 1 FROM billing_usage_periods AS y
+        WHERE y.workspace_id = ?2 AND y.start_at <> ?3
+          AND y.next_check_at > ?9 AND y.start_at - y.start_at % 86400 < ?10
+          AND EXISTS (SELECT 1 FROM billing_meter_reports AS r
+                      WHERE r.workspace_id = y.workspace_id AND r.start_at = y.start_at))";
 
 pub(super) async fn current(storage: &StoragePlane, tenant: &str) -> Option<Usage> {
     if matches!(storage, StoragePlane::Stub(_)) {
@@ -531,26 +542,19 @@ async fn enqueue(
         }
         events.push(("storage", meter, storage_mb));
     }
-    const CAN_ENQUEUE: &str = "EXISTS (
-        SELECT 1 FROM billing_usage_periods AS x
-        WHERE x.workspace_id = ?2 AND x.start_at = ?3 AND x.next_check_at >= 0)
-      AND NOT EXISTS (
-        SELECT 1 FROM billing_usage_periods AS y
-        WHERE y.workspace_id = ?2 AND y.start_at <> ?3
-          AND y.next_check_at > ?9 AND y.start_at - y.start_at % 86400 < ?10
-          AND EXISTS (SELECT 1 FROM billing_meter_reports AS r
-                      WHERE r.workspace_id = y.workspace_id AND r.start_at = y.start_at))";
-    let statements = events.into_iter().map(|(meter, event, quantity)| {
-        Ok(Stmt::new(
-            format!("INSERT INTO billing_meter_reports
-              (identifier, workspace_id, start_at, meter, event_name, quantity, event_at, customer_id)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE {CAN_ENQUEUE}
-             ON CONFLICT(workspace_id, start_at, meter) DO NOTHING"),
-            vec![format!("kofra-{workspace}-{start}-{meter}").into(), (&workspace).into(), start.into(),
-              meter.into(), event.into(), i64::try_from(quantity).map_err(|_| Fault::Unavailable)?.into(),
-              time.into(), (&customer).into(), days.0.into(), days.1.into()],
-        ))
-    }).collect::<BillingResult<Vec<_>>>()?;
+    let batch = report_batch(&workspace, &customer, start, days, time, events)?;
+    db.batch(&batch).await?;
+    Ok(time + 3600)
+}
+
+fn report_batch(
+    workspace: &str,
+    customer: &str,
+    start: i64,
+    days: (i64, i64),
+    time: i64,
+    events: Vec<(&'static str, String, u64)>,
+) -> BillingResult<Vec<Stmt>> {
     let mut batch = vec![Stmt::new(
         format!(
             "UPDATE billing_usage_periods SET next_check_at = ?1
@@ -560,7 +564,7 @@ async fn enqueue(
         ),
         vec![
             days.1.into(),
-            (&workspace).into(),
+            workspace.into(),
             start.into(),
             kofra_store::Value::Null,
             kofra_store::Value::Null,
@@ -571,9 +575,26 @@ async fn enqueue(
             days.1.into(),
         ],
     )];
-    batch.extend(statements);
-    db.batch(&batch).await?;
-    Ok(time + 3600)
+    for (meter, event, quantity) in events {
+        batch.push(Stmt::new(
+            format!("INSERT INTO billing_meter_reports
+              (identifier, workspace_id, start_at, meter, event_name, quantity, event_at, customer_id)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE {CAN_ENQUEUE}
+             ON CONFLICT(workspace_id, start_at, meter) DO NOTHING"),
+            vec![format!("kofra-{workspace}-{start}-{meter}").into(), workspace.into(), start.into(),
+              meter.into(), event.into(), i64::try_from(quantity).map_err(|_| Fault::Unavailable)?.into(),
+              time.into(), customer.into(), days.0.into(), days.1.into()],
+        ));
+    }
+    Ok(batch)
+}
+
+fn closing(end: Option<i64>, time: i64) -> bool {
+    end.is_some_and(|end| (end - CLOSE_HOLD_SECS..end).contains(&time))
+}
+
+fn sendable(window: &std::ops::Range<i64>, at: i64) -> bool {
+    window.contains(&at) && window.end - at > CLOSE_HOLD_SECS
 }
 
 async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingResult<()> {
@@ -585,11 +606,7 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
     let current_end = row
         .opt_u64("current_end")?
         .and_then(|end| i64::try_from(end).ok());
-    if [dated_end, current_end]
-        .into_iter()
-        .flatten()
-        .any(|end| (end - CLOSE_HOLD_SECS..end).contains(&time))
-    {
+    if closing(dated_end, time) || closing(current_end, time) {
         return Ok(());
     }
     let delivery = db::one(
@@ -661,7 +678,7 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
         ("payload[value]", &quantity),
     ];
     let send_at = now();
-    if !window.contains(&send_at) || window.end - send_at <= CLOSE_HOLD_SECS {
+    if !sendable(&window, send_at) {
         return Ok(());
     }
     let send = stripe.meter_event(&identifier, &fields, &key);
@@ -834,6 +851,108 @@ mod tests {
             .unwrap(),
             (None, 0)
         );
+    }
+
+    struct Fixed(Vec<Row>);
+
+    impl Db for Fixed {
+        async fn run(&self, _: &Stmt) -> Result<kofra_store::Done, kofra_store::DbError> {
+            Ok(kofra_store::Done {
+                rows: self.0.clone(),
+                changes: 0,
+            })
+        }
+
+        async fn batch(&self, _: &[Stmt]) -> Result<Vec<kofra_store::Done>, kofra_store::DbError> {
+            Err(kofra_store::DbError::Other)
+        }
+    }
+
+    #[test]
+    fn usage_stays_unbilled_until_every_day_has_a_snapshot_and_final_traffic() {
+        let snapshots =
+            |days: usize| Fixed(vec![Row(vec![("stored_bytes".into(), 5_i64.into())]); days]);
+        let measured = |days: usize| {
+            pollster::block_on(measure(
+                &snapshots(days),
+                "ws_a",
+                NOV_1,
+                NOV_1 + 30 * DAY,
+                Traffic::default(),
+            ))
+            .unwrap()
+        };
+        assert!(measured(29).is_none());
+        assert!(measured(30).is_some());
+        assert!(measured(31).is_none());
+
+        let row = |day: &str, status: &str| -> UsageDay {
+            serde_json::from_value(serde_json::json!({
+                "day": day, "status": status, "requests_approx": 1,
+                "downloaded_bytes": 0, "uploaded_bytes": 0, "peak_stored_bytes": 0,
+            }))
+            .unwrap()
+        };
+        let traffic = |rows: Vec<UsageDay>| {
+            Days {
+                after: "2026-10-31".into(),
+                rows,
+            }
+            .traffic(NOV_1, NOV_1 + 2 * DAY)
+        };
+        assert!(traffic(vec![row("2026-11-01", "final"), row("2026-11-02", "final")]).is_some());
+        assert!(traffic(vec![row("2026-11-01", "final")]).is_none());
+        assert!(
+            traffic(vec![
+                row("2026-11-01", "final"),
+                row("2026-11-02", "provisional")
+            ])
+            .is_none()
+        );
+        assert!(
+            traffic(vec![
+                row("2026-11-01", "final"),
+                row("2026-11-01", "final"),
+                row("2026-11-02", "final")
+            ])
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn every_report_write_checks_eligibility_and_the_watermark_goes_first() {
+        let events = vec![
+            ("download", "event_d".to_owned(), 5),
+            ("storage", "event_s".to_owned(), 7),
+        ];
+        let batch = report_batch("ws_a", "cus_a", NOV_1, (NOV_1, NOV_5), NOV_5, events).unwrap();
+        assert_eq!(batch.len(), 3);
+        assert!(
+            batch[0]
+                .sql
+                .starts_with("UPDATE billing_usage_periods SET next_check_at")
+        );
+        assert!(
+            batch[1..]
+                .iter()
+                .all(|stmt| stmt.sql.starts_with("INSERT INTO billing_meter_reports"))
+        );
+        assert!(batch.iter().all(|stmt| stmt.sql.contains(CAN_ENQUEUE)));
+    }
+
+    #[test]
+    fn nothing_is_sent_in_the_last_minutes_of_a_period() {
+        let end = NOV_5;
+        assert!(!closing(Some(end), end - CLOSE_HOLD_SECS - 1));
+        assert!(closing(Some(end), end - CLOSE_HOLD_SECS));
+        assert!(closing(Some(end), end - 1));
+        assert!(!closing(Some(end), end));
+        assert!(!closing(None, end - 1));
+        let window = NOV_1..end;
+        assert!(sendable(&window, end - CLOSE_HOLD_SECS - 1));
+        assert!(!sendable(&window, end - CLOSE_HOLD_SECS));
+        assert!(!sendable(&window, end));
+        assert!(!sendable(&window, NOV_1 - 1));
     }
 
     #[test]

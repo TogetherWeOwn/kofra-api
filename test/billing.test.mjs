@@ -342,6 +342,13 @@ test('every billing write is fenced to the lease, and only for the linked subscr
 	}
 	for (const [name, write] of Object.entries(writes))
 		assert.equal(write('lease', 50).changes, 1, `${name}: the lease holder`);
+	assert.equal(writes.period('lease', 50).changes, 1, 'a repeated period is accepted');
+	assert.equal(
+		writes.period('lease', 50, 0, 90000, 'cus_fixture', 'sub_one', 'payg', 'mtr_a', 'mtr_b', '{}')
+			.changes,
+		0,
+		'a recorded period end is immutable'
+	);
 	assert.equal(writes.action('lease', 50).changes, 1, 'a repeated instruction is accepted');
 	assert.equal(db.prepare('SELECT count(*) AS n FROM billing_customer_actions').get().n, 1);
 });
@@ -651,6 +658,19 @@ test('a cycle reset never bills a day twice, whatever order its webhook arrives 
 		reporterQuery('"UPDATE billing_usage_periods SET next_check_at = ?3')
 	);
 	assert.equal(schedule.run('ws_one', reset, -1).changes, 0);
+	const watermark = db.prepare(
+		rustSql('usage.rs', 'UPDATE billing_usage_periods SET next_check_at = ?1').replace(
+			'{CAN_ENQUEUE}',
+			guard
+		)
+	);
+	const mark = (period, from, to) =>
+		watermark.run({ 1: to, 2: 'ws_one', 3: period, 9: from, 10: to }).changes;
+	assert.equal(mark(reset, midnight + 14 * day, midnight + 45 * day), 0, 'days already billed');
+	assert.equal(mark(start, midnight, midnight + 31 * day), 0, 'a period that has its report');
+	const later = midnight + 46 * day + 3600;
+	period.run(later, later + 31 * day);
+	assert.equal(mark(later, midnight + 45 * day, midnight + 75 * day), 1);
 });
 
 test('meter retries preserve the timestamp used by the acknowledged attempt', () => {
