@@ -270,3 +270,53 @@ pub(super) struct Period<'a> {
     pub download_meter: &'a str,
     pub storage_meter: Option<&'a str>,
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use kofra_store::DbError;
+    use pollster::block_on;
+
+    use super::*;
+
+    struct Changes(RefCell<Vec<u64>>);
+
+    impl Db for Changes {
+        async fn run(&self, _: &Stmt) -> Result<Done, DbError> {
+            Ok(Done {
+                rows: Vec::new(),
+                changes: self.0.borrow_mut().remove(0),
+            })
+        }
+
+        async fn batch(&self, _: &[Stmt]) -> Result<Vec<Done>, DbError> {
+            Err(DbError::Other)
+        }
+    }
+
+    fn lease(db: &Changes) -> Lease<'_, Changes> {
+        Lease {
+            db,
+            workspace: "ws_1",
+            token: "lease_1".into(),
+        }
+    }
+
+    #[test]
+    fn a_write_with_nothing_to_do_fails_once_the_lease_is_lost_so_stripe_retries() {
+        for held in [1, 0] {
+            let db = Changes(RefCell::new(vec![0, held]));
+            let paid = block_on(lease(&db).mark_paid_counted());
+            let db = Changes(RefCell::new(vec![0, held]));
+            let notice = block_on(lease(&db).queue_payment_failure_notice("sub_1", 1));
+            if held == 1 {
+                assert!(matches!(paid, Ok(None)), "{paid:?}");
+                assert!(notice.is_ok(), "{notice:?}");
+            } else {
+                assert!(matches!(paid, Err(Fault::Unavailable)), "{paid:?}");
+                assert!(matches!(notice, Err(Fault::Unavailable)), "{notice:?}");
+            }
+        }
+    }
+}

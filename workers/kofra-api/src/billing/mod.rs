@@ -167,6 +167,9 @@ fn secret(env: &Env, name: &str) -> BillingResult<String> {
 }
 
 fn now() -> i64 {
+    if cfg!(test) {
+        return 1_795_082_400;
+    }
     i64::try_from(WorkerEnv.now_ms() / 1000).unwrap_or(i64::MAX)
 }
 
