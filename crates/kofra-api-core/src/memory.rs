@@ -460,6 +460,8 @@ impl IdempotencyStore for MemoryIdempotency {
 #[derive(Default)]
 pub struct MemoryAudit {
     pub fail: Cell<Option<PortError>>,
+    pub fail_next: Cell<Option<PortError>>,
+    pub fail_skip: Cell<u32>,
     rows: RefCell<Vec<AuditRecord>>,
 }
 
@@ -467,11 +469,23 @@ impl MemoryAudit {
     pub fn rows(&self) -> Vec<AuditRecord> {
         self.rows.borrow().clone()
     }
+
+    fn check(&self) -> Result<(), PortError> {
+        check_failure(&self.fail)?;
+        if self.fail_next.get().is_some() {
+            if self.fail_skip.get() > 0 {
+                self.fail_skip.set(self.fail_skip.get() - 1);
+            } else if let Some(error) = self.fail_next.take() {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl AuditStore for MemoryAudit {
     async fn begin(&self, row: &AuditRecord) -> Result<(), PortError> {
-        check_failure(&self.fail)?;
+        self.check()?;
         self.rows.borrow_mut().push(row.clone());
         Ok(())
     }
@@ -485,7 +499,7 @@ impl AuditStore for MemoryAudit {
         code: Option<&str>,
         target: Option<&str>,
     ) -> Result<(), PortError> {
-        check_failure(&self.fail)?;
+        self.check()?;
         if let Some(row) = self
             .rows
             .borrow_mut()
@@ -509,7 +523,7 @@ impl AuditStore for MemoryAudit {
         after: Option<&After>,
         limit: usize,
     ) -> Result<Vec<AuditRecord>, PortError> {
-        check_failure(&self.fail)?;
+        self.check()?;
         let records = self.rows.borrow();
         let mut rows: Vec<_> = records
             .iter()

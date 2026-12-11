@@ -4,7 +4,8 @@ use common::{H, T0, Tok, setup};
 use kofra_api_core::{
     audit::{ActorType, AuditFilter, Outcome},
     http::{Request, Response},
-    ports::{AuditStore, Directory, PortError},
+    idempotency::LEASE_MS,
+    ports::{AuditStore, Directory, PortError, StorageError},
     token_canary::{Canary, Probe},
 };
 
@@ -118,6 +119,43 @@ fn token_canary_revokes_after_a_failed_probe() {
             .await
             .unwrap();
         assert!(rows.is_empty());
+    });
+}
+
+#[test]
+fn token_canary_never_mints_after_a_crashed_run_or_without_its_intents() {
+    pollster::block_on(async {
+        let h = setup();
+        h.api
+            .ports
+            .storage
+            .fail_next
+            .set(Some(StorageError::Upstream));
+        assert_eq!(
+            h.api
+                .token_canary(&canary(), async |_, _| panic!("a crashed run minted"))
+                .await,
+            Err(PortError::Internal)
+        );
+        h.api.ports.env.advance(2 * LEASE_MS);
+        assert_eq!(
+            h.api
+                .token_canary(&canary(), async |_, _| panic!("took over a crashed run"))
+                .await,
+            Ok(None)
+        );
+
+        for skip in [0, 1] {
+            let h = setup();
+            h.api.ports.audit.fail_next.set(Some(PortError::Internal));
+            h.api.ports.audit.fail_skip.set(skip);
+            assert_eq!(
+                h.api
+                    .token_canary(&canary(), async |_, _| panic!("minted before its intents"))
+                    .await,
+                Err(PortError::Internal)
+            );
+        }
     });
 }
 
