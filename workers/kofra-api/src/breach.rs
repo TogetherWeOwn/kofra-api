@@ -26,6 +26,14 @@ pub fn split_hash(password: &str) -> (String, String) {
     (hex[..5].to_owned(), hex[5..].to_owned())
 }
 
+const RANGE_URL: &str = "https://api.pwnedpasswords.com/range/";
+const HEADERS: [(&str, &str); 2] = [("Add-Padding", "true"), ("User-Agent", "kofra-api")];
+
+fn range_query(password: &str) -> (String, String) {
+    let (prefix, suffix) = split_hash(password);
+    (format!("{RANGE_URL}{prefix}"), suffix)
+}
+
 pub struct Breach {
     pub enabled: bool,
     pub(crate) env: worker::Env,
@@ -38,12 +46,12 @@ impl BreachCheck for Breach {
         if !self.enabled {
             return Ok(false);
         }
-        let (prefix, suffix) = split_hash(password);
-        let url = format!("https://api.pwnedpasswords.com/range/{prefix}");
+        let (url, suffix) = range_query(password);
         let fetch = Box::pin(async move {
             let headers = worker::Headers::new();
-            headers.set("Add-Padding", "true").ok()?;
-            headers.set("User-Agent", "kofra-api").ok()?;
+            for (name, value) in HEADERS {
+                headers.set(name, value).ok()?;
+            }
             let mut init = worker::RequestInit::new();
             init.with_headers(headers);
             let req = worker::Request::new_with_init(&url, &init).ok()?;
@@ -77,6 +85,9 @@ mod tests {
         let (prefix, suffix) = split_hash("password");
         assert_eq!(prefix, "5BAA6");
         assert_eq!(suffix, "1E4C9B93F3F0682250B6CF8331B7EE68FD8");
+        let (url, _) = range_query("password");
+        assert_eq!(url, "https://api.pwnedpasswords.com/range/5BAA6");
+        assert!(HEADERS.contains(&("Add-Padding", "true")));
         let body = "0018A45C4D1DEF81644B54AB7F969B88D65:1\r\n\
                     1E4C9B93F3F0682250B6CF8331B7EE68FD8:10437277\r\n";
         assert!(listed(body, &suffix));
