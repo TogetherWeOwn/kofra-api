@@ -52,6 +52,10 @@ fn a_minted_invite_and_its_audit_row_are_one_write() {
     );
     let r = &rows[0];
     assert_eq!(r.text("workspace_id").unwrap(), AUDIT_WORKSPACE);
+    assert!(
+        !kofra_account::codec::is_id(AUDIT_WORKSPACE, "ws"),
+        "the operator's audit scope is never a workspace's ID"
+    );
     assert_eq!(r.text("actor_type").unwrap(), "token");
     assert_eq!(r.opt_text("actor_id").unwrap(), None);
     assert_eq!(r.text("credential_id").unwrap(), "operator");
