@@ -4,6 +4,8 @@ const _: () = assert!(
     "the test-support feature of kofra-api-core is on in a Worker build"
 );
 
+const _: () = assert!(kofra_api_core::idempotency::LEASE_MS > HANDLER_DEADLINE_MS);
+
 mod billing;
 pub mod breach;
 pub mod config;
@@ -50,6 +52,22 @@ pub const CONSOLE_MARK: &str = "KOFRA_CONSOLE_INGRESS";
 pub const THROTTLE_KEY: &[u8] = b"throttle keys";
 pub const MAIL_TAG_KEY: &[u8] = b"mail log tags";
 
+fn is_console_smoke(smoke_workspace: Option<&str>, workspace: &str) -> bool {
+    smoke_workspace == Some(workspace)
+}
+
+fn fixture_may_write(
+    kind: kofra_store::operator::Fixture,
+    journey_paid: impl FnOnce() -> bool,
+) -> bool {
+    use kofra_store::operator::Fixture;
+    match kind {
+        Fixture::None => true,
+        Fixture::Journey => journey_paid(),
+        Fixture::Smoke => false,
+    }
+}
+
 pub struct ApiPorts {
     directory: SqlDirectory<Rc<D1Db>>,
     idempotency: SqlIdempotency<Rc<D1Db>>,
@@ -85,19 +103,18 @@ impl kofra_api_core::ports::Ports for ApiPorts {
         &self.storage
     }
     async fn check_storage_write(&self, workspace: &str) -> std::result::Result<(), Problem> {
-        if self.smoke_workspace.as_deref() == Some(workspace) {
+        if is_console_smoke(self.smoke_workspace.as_deref(), workspace) {
             return Err(Problem::new("account_read_only")
                 .detail("The release smoke workspace cannot issue upload keys."));
         }
-        use kofra_store::operator::Fixture;
         match kofra_store::operator::fixture_kind(&*self.db, workspace).await {
-            Ok(Fixture::None) => {}
-            Ok(Fixture::Journey)
-                if self
-                    .billing
-                    .as_ref()
-                    .is_some_and(|(_, env)| billing::self_serve(env)) => {}
-            Ok(Fixture::Smoke | Fixture::Journey) => {
+            Ok(kind)
+                if fixture_may_write(kind, || {
+                    self.billing
+                        .as_ref()
+                        .is_some_and(|(_, env)| billing::self_serve(env))
+                }) => {}
+            Ok(_) => {
                 return Err(Problem::new("account_read_only")
                     .detail("A release smoke fixture cannot issue upload keys."));
             }
@@ -200,8 +217,8 @@ fn token_canary_settings(env: &Env) -> Option<(&'static str, String)> {
     Some((host, env.secret("TOKEN_CANARY_CONFIG").ok()?.to_string()))
 }
 
-fn billing_variable(env: &Env, name: &str) -> Option<String> {
-    if matches!(
+fn billing_variable_name(name: &str) -> bool {
+    matches!(
         name,
         "BILLING_ENABLED"
             | "BILLING_METER_EVENTS_ENABLED"
@@ -213,15 +230,10 @@ fn billing_variable(env: &Env, name: &str) -> Option<String> {
             | "STRIPE_PORTAL_CONFIGURATION"
     ) || name.starts_with("STRIPE_PRICE_")
         || name.starts_with("STRIPE_METER_")
-    {
-        env.var(name).ok().map(|value| value.to_string())
-    } else {
-        None
-    }
 }
 
-fn billing_secret(env: &Env, name: &str) -> Option<String> {
-    if matches!(
+fn billing_secret_name(name: &str) -> bool {
+    matches!(
         name,
         "STRIPE_SECRET_KEY"
             | "STRIPE_WEBHOOK_SECRET"
@@ -231,7 +243,19 @@ fn billing_secret(env: &Env, name: &str) -> Option<String> {
             | "SELLER_JURISDICTION"
             | "SUPPORT_EMAIL"
             | "BACKUP_PURGE_DAYS"
-    ) {
+    )
+}
+
+fn billing_variable(env: &Env, name: &str) -> Option<String> {
+    if billing_variable_name(name) {
+        env.var(name).ok().map(|value| value.to_string())
+    } else {
+        None
+    }
+}
+
+fn billing_secret(env: &Env, name: &str) -> Option<String> {
+    if billing_secret_name(name) {
         env.secret(name).ok().map(|value| value.to_string())
     } else {
         None
@@ -419,14 +443,19 @@ fn problem(code: &'static str, retry_after: Option<u32>) -> Result<Response> {
     refuse(p)
 }
 
+fn refusal(p: &Problem, request_id: &str) -> kofra_api_core::http::Response {
+    let mut r = p.render(request_id);
+    r.set_header("Kofra-Request-Id", request_id);
+    r.set_header("Cache-Control", "no-store");
+    r
+}
+
 fn refuse(p: Problem) -> Result<Response> {
     use kofra_api_core::ports::Env as _;
     let mut random = [0_u8; 10];
     WorkerEnv.fill_random(&mut random);
     let id = kofra_api_core::ids::make("req", WorkerEnv.now_ms(), random);
-    let mut r = p.render(&id);
-    r.set_header("Kofra-Request-Id", id);
-    r.set_header("Cache-Control", "no-store");
+    let r = refusal(&p, &id);
     respond(r.status, &r.headers, r.body)
 }
 
@@ -712,5 +741,55 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
             s.smoke_workspace.as_deref(),
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kofra_store::operator::Fixture;
+
+    use super::*;
+
+    #[test]
+    fn a_smoke_fixture_never_writes_and_a_journey_fixture_only_while_billed() {
+        assert!(fixture_may_write(Fixture::None, || panic!("not asked")));
+        assert!(!fixture_may_write(Fixture::Smoke, || panic!("not asked")));
+        assert!(fixture_may_write(Fixture::Journey, || true));
+        assert!(!fixture_may_write(Fixture::Journey, || false));
+        assert!(is_console_smoke(Some("ws_a"), "ws_a"));
+        assert!(!is_console_smoke(Some("ws_a"), "ws_b"));
+        assert!(!is_console_smoke(None, "ws_a"));
+    }
+
+    #[test]
+    fn billing_reads_only_its_own_settings() {
+        for name in ["STRIPE_SECRET_KEY", "SELLER_LEGAL_NAME", "SUPPORT_EMAIL"] {
+            assert!(billing_secret_name(name), "{name}");
+        }
+        for name in [
+            "ACCOUNT_SECRET_KEY",
+            "ASSERTION_KEY",
+            "CURSOR_KEY",
+            "OPERATOR_TOKEN_SHA256",
+            "TURNSTILE_SECRET",
+            "STORAGE_MGMT_TOKEN",
+            "TOKEN_CANARY_CONFIG",
+        ] {
+            assert!(!billing_secret_name(name), "{name}");
+            assert!(!billing_variable_name(name), "{name}");
+        }
+        assert!(billing_variable_name("KOFRA_ENV"));
+        assert!(billing_variable_name("STRIPE_PRICE_STORAGE"));
+        assert!(!billing_variable_name("STRIPE_SECRET_KEY"));
+    }
+
+    #[test]
+    fn every_answer_the_shell_gives_carries_its_request_id() {
+        for code in ["not_found", "internal_error", "service_unavailable"] {
+            let r = refusal(&Problem::new(code), "req_abc");
+            let header = r.headers.iter().find(|(n, _)| n == "Kofra-Request-Id");
+            assert_eq!(header.map(|(_, v)| v.as_str()), Some("req_abc"), "{code}");
+            assert_eq!(r.json_body()["request_id"], "req_abc", "{code}");
+        }
     }
 }

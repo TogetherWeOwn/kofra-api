@@ -50,9 +50,7 @@ fn new_id(prefix: &str) -> String {
 }
 
 fn answer(problem: &Problem, request_id: &str) -> Result<Response> {
-    let mut r = problem.render(request_id);
-    r.set_header("Kofra-Request-Id", request_id.to_owned());
-    r.set_header("Cache-Control", "no-store");
+    let r = crate::refusal(problem, request_id);
     respond(r.status, &r.headers, r.body)
 }
 
