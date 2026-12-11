@@ -185,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_owner_can_delete_the_workspace_and_every_role_can_make_tokens() {
+    fn each_role_has_its_scopes_and_no_more() {
         for role in [Role::Admin, Role::Billing, Role::Member, Role::Viewer] {
             assert!(!role.scopes().has(Scope::AccountDelete), "{role:?}");
         }
@@ -200,9 +200,28 @@ mod tests {
             assert_eq!(Role::parse(role.as_str()), Some(role));
         }
         assert!(Role::Owner.scopes() == ScopeSet::all());
-        assert!(!Role::Viewer.scopes().has(Scope::BucketsWrite));
-        assert!(!Role::Member.scopes().has(Scope::BucketsDelete));
-        assert!(!Role::Billing.scopes().has(Scope::BucketsRead));
+        assert_eq!(
+            Role::Admin.scopes(),
+            ScopeSet::all().without(Scope::AccountDelete)
+        );
+        for scope in [
+            Scope::BucketsRead,
+            Scope::BucketsWrite,
+            Scope::BucketsDelete,
+            Scope::KeysRead,
+            Scope::KeysWrite,
+            Scope::ObjectsRead,
+        ] {
+            assert!(!Role::Billing.scopes().has(scope), "{scope:?}");
+        }
+        for scope in [Scope::BucketsDelete, Scope::AuditRead] {
+            assert!(!Role::Member.scopes().has(scope), "{scope:?}");
+        }
+        let viewer = Role::Viewer.scopes().without(Scope::TokensWrite);
+        assert!(
+            viewer.names().iter().all(|n| n.ends_with(":read")),
+            "{viewer:?}"
+        );
     }
 
     #[test]
