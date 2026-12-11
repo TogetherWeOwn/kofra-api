@@ -1373,6 +1373,21 @@ fn email_change_waits_for_the_new_link_and_notifies_the_old_address() {
 fn sessions_list_revoke_and_logout() {
     let h = Harness::new(SignupMode::Invite);
     let s = h.signed_up("ada");
+    let doubled = Request {
+        method: "POST".into(),
+        path: "/account/v1/session/resolve".into(),
+        headers: vec![
+            ("Kofra-Session".into(), s.clone()),
+            ("kofra-session".into(), s.clone()),
+        ],
+        body: vec![],
+        from_console: true,
+    };
+    assert_eq!(
+        pollster::block_on(handle(&h.acc, &doubled)).status,
+        401,
+        "a repeated header counts as absent"
+    );
     let other = h
         .call(
             "POST",
