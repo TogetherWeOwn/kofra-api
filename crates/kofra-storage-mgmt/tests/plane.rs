@@ -158,6 +158,12 @@ fn a_rename_takes_the_standard_token_and_a_widening_the_confirmed_one() {
         serde_json::from_slice::<serde_json::Value>(patch.body.as_ref().unwrap()).unwrap(),
         json!({ "name": "renamed", "if_seq": 1 })
     );
+    let held = acting(TENANT, OWNER, Some("u-1b"), CONSOLE);
+    block_on(s.update_key(held, &id, Some("again"), Some(&[grant("photos", "read")]))).unwrap();
+    assert_eq!(
+        class(&writes(&fake).pop().unwrap()),
+        Some(kofra_storage_mgmt::TokenClass::Standard)
+    );
     let before = fake.requests().len();
     assert_eq!(
         block_on(s.update_key(plain, &id, None, Some(&[grant("backups", "read")]))).unwrap_err(),
@@ -526,6 +532,22 @@ fn disabled_keys_and_grants_on_gone_buckets_are_not_shown() {
         StorageError::KeyNotFound
     );
     assert!(block_on(s.keys(TENANT, None, 10)).unwrap().items.is_empty());
+    let sent = fake.requests().len();
+    let a = acting(TENANT, OWNER, Some("u"), None);
+    assert_eq!(
+        block_on(s.update_key(a, &id, Some("x"), None)).unwrap_err(),
+        StorageError::KeyNotFound
+    );
+    assert_eq!(fake.requests().len(), sent + 1, "only the read");
+    {
+        let mut st = fake.state.borrow_mut();
+        st.keys[0].status = mgmt_types::wire::KeyStatus::Active;
+        st.keys[0].kind = mgmt_types::wire::KeyKind::AppPassword;
+    }
+    assert_eq!(
+        block_on(s.key(TENANT, &id)).unwrap_err(),
+        StorageError::KeyNotFound
+    );
 }
 
 #[test]
@@ -555,6 +577,18 @@ fn a_bucket_read_uses_the_counters_from_a_single_name_lookup() {
         StorageError::BucketNotFound
     );
     assert_eq!(fake.requests().len(), 2);
+
+    for n in [u64::MAX, i64::MAX as u64 + 1] {
+        let mut st = fake.state.borrow_mut();
+        st.buckets
+            .iter_mut()
+            .find(|b| b.name == "backups")
+            .unwrap()
+            .stored_bytes = n;
+        drop(st);
+        let large = block_on(s.bucket(TENANT, "backups")).unwrap();
+        assert_eq!(large.stored_bytes, i64::MAX, "{n}");
+    }
 }
 
 #[test]
@@ -1091,4 +1125,46 @@ fn the_fixture_erase_lists_disabled_keys_but_not_revoked_ones() {
     let all = block_on(s.unrevoked_key_ids(TENANT, None, 10)).unwrap();
     assert_eq!(all.items, [ids[0].clone(), ids[1].clone()]);
     assert_eq!(all.next, None);
+}
+
+#[test]
+fn a_fixture_erase_reaches_only_the_smoke_tenant_of_its_workspace() {
+    const WORKSPACE: &str = "ws_0123456789abcdefghjkmnpqrs";
+    const REFERENCE: &str = "smoke-ws_0123456789abcdefghjkmnpqrs";
+    let erase = || Step {
+        expect: Expect {
+            method: "POST",
+            path: mgmt_types::paths::SMOKE_TENANT_ERASE.to_owned(),
+            class: kofra_storage_mgmt::TokenClass::Confirmed,
+            acting: None,
+            key: Some(REFERENCE.to_owned()),
+            body: Some(json!({ "external_ref": REFERENCE })),
+        },
+        status: 200,
+        answer: Some(r#"{"before":1,"after":0}"#.to_owned()),
+    };
+    for tenant in [None, Some("t_smoke_0123456789abcdefghjkmnpqrs")] {
+        let script = Script::new(vec![erase()]);
+        let s = adapter(&script);
+        assert_eq!(
+            block_on(s.erase_smoke_tenant(WORKSPACE, tenant)),
+            Ok(Some(1))
+        );
+        assert!(script.finished(), "{tenant:?}");
+    }
+    for (tenant, want) in [
+        (Some(TENANT), Ok(None)),
+        (Some("t_not-a-tenant"), Err(StorageError::Upstream)),
+    ] {
+        let script = Script::new(Vec::new());
+        let s = adapter(&script);
+        assert_eq!(block_on(s.erase_smoke_tenant(WORKSPACE, tenant)), want);
+        assert!(script.sent.borrow().is_empty(), "{tenant:?}");
+    }
+    let script = Script::new(Vec::new());
+    assert_eq!(
+        block_on(adapter(&script).erase_smoke_tenant("ws_ordinary", None)),
+        Err(StorageError::Upstream)
+    );
+    assert!(script.sent.borrow().is_empty());
 }
