@@ -40,7 +40,7 @@ use crate::{
     config::{BadSetting, Settings, StorageSetting},
     d1::D1Db,
     env::WorkerEnv,
-    mail::WorkerMailer,
+    mail::{WaitUntil, WorkerMailer},
     route::Target,
     storage::{StoragePlane, TenancyPlane},
 };
@@ -283,12 +283,7 @@ fn tenancy_plane(s: &Settings, env: &Env) -> TenancyPlane {
     }
 }
 
-fn accounts(
-    db: &Rc<D1Db>,
-    s: &Settings,
-    env: &Env,
-    ctx: Option<Rc<Context>>,
-) -> Accounts<AccountPorts> {
+fn accounts(db: &Rc<D1Db>, s: &Settings, env: &Env, ctx: WaitUntil) -> Accounts<AccountPorts> {
     Accounts::new(
         AccountPorts {
             store: SqlStore::new(Rc::clone(db)),
@@ -564,7 +559,7 @@ async fn answer(
                 worker::console_error!("config: MAIL_MODE sends but there is no EMAIL binding");
                 return problem("internal_error", None);
             }
-            let acc = accounts(&db, &s, &env, Some(Rc::new(ctx)));
+            let acc = accounts(&db, &s, &env, WaitUntil::Fetch(Rc::new(ctx)));
             let request = kofra_account::handler::Request {
                 method: p.method,
                 path: p.path,
@@ -645,7 +640,7 @@ async fn answer(
 }
 
 #[event(scheduled)]
-async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
     let Some(db) = database(&env) else {
         worker::console_error!("cron: no DB binding");
         return;
@@ -667,7 +662,7 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let scheduled_at = event.schedule().max(0.0) as u64;
     let hourly = scheduled_at % 3_600_000 < 60_000;
-    let acc = accounts(&db, &s, &env, None);
+    let acc = accounts(&db, &s, &env, WaitUntil::Scheduled(Rc::new(ctx)));
     match acc.retry_provisioning(10).await {
         Ok(outcomes) if hourly || outcomes.active + outcomes.pending + outcomes.closed > 0 => {
             worker::console_log!(

@@ -1,10 +1,10 @@
 use std::rc::Rc;
 
 use hmac::{Hmac, Mac};
-use kofra_account::ports::{Mail, Mailer, PortResult};
+use kofra_account::ports::{Mail, Mailer};
 use kofra_store::{Db, Stmt, params};
 use sha2::Sha256;
-use worker::{Context, Env};
+use worker::{Context, Env, ScheduleContext};
 
 use crate::config::{MailMode, MailSettings};
 use crate::d1::D1Db;
@@ -44,11 +44,25 @@ fn add_footer(mail: &mut Mail, footer: &str) {
     mail.html.insert_str(end, &format!("<p>{escaped}</p>"));
 }
 
+pub enum WaitUntil {
+    Fetch(Rc<Context>),
+    Scheduled(Rc<ScheduleContext>),
+}
+
+impl WaitUntil {
+    fn hand_off(&self, work: impl Future<Output = ()> + 'static) {
+        match self {
+            Self::Fetch(ctx) => ctx.wait_until(work),
+            Self::Scheduled(ctx) => ctx.wait_until(work),
+        }
+    }
+}
+
 pub struct WorkerMailer {
     settings: MailSettings,
     tag_key: [u8; 32],
     env: Env,
-    ctx: Option<Rc<Context>>,
+    ctx: WaitUntil,
     db: Rc<D1Db>,
 }
 
@@ -57,7 +71,7 @@ impl WorkerMailer {
         settings: MailSettings,
         tag_key: [u8; 32],
         env: Env,
-        ctx: Option<Rc<Context>>,
+        ctx: WaitUntil,
         db: Rc<D1Db>,
     ) -> Self {
         Self {
@@ -71,7 +85,7 @@ impl WorkerMailer {
 }
 
 impl Mailer for WorkerMailer {
-    async fn send(&self, mail: &Mail) -> PortResult<()> {
+    fn send(&self, mail: &Mail) {
         let mode = self.settings.mode_for(&mail.to).clone();
         let mail = mail.clone();
         let tag = address_tag(&self.tag_key, &mail.to);
@@ -95,11 +109,7 @@ impl Mailer for WorkerMailer {
                 ),
             }
         };
-        match &self.ctx {
-            Some(ctx) => ctx.wait_until(work),
-            None => work.await,
-        }
-        Ok(())
+        self.ctx.hand_off(work);
     }
 }
 

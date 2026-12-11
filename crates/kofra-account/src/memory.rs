@@ -938,12 +938,10 @@ impl MemoryMailer {
 }
 
 impl Mailer for MemoryMailer {
-    async fn send(&self, mail: &Mail) -> PortResult<()> {
-        if self.fail.get() {
-            return Err(PortError::Unavailable { retry_after: 30 });
+    fn send(&self, mail: &Mail) {
+        if !self.fail.get() {
+            self.sent.borrow_mut().push(mail.clone());
         }
-        self.sent.borrow_mut().push(mail.clone());
-        Ok(())
     }
 }
 

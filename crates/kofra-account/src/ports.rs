@@ -237,10 +237,7 @@ pub struct Mail {
 }
 
 pub trait Mailer {
-    /// Hands one message over for delivery. The shell must not wait for
-    /// delivery on the request path (it uses `waitUntil`), so that sending
-    /// takes the same short time whoever the recipient is.
-    async fn send(&self, mail: &Mail) -> PortResult<()>;
+    fn send(&self, mail: &Mail);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

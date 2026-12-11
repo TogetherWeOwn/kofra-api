@@ -271,7 +271,7 @@ impl<P: Ports> Accounts<P> {
         if email::is_fixture(&m.to) {
             return;
         }
-        let _ = self.ports.mailer().send(&m).await;
+        self.ports.mailer().send(&m);
     }
 
     pub(crate) async fn log_event_best_effort(
