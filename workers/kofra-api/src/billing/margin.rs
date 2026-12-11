@@ -126,6 +126,11 @@ mod tests {
         assert!(floor.permits(&payg(100), 3, 0.01));
         floor.cost_stripe_fee_pct = 0.01;
         assert!(!floor.permits(&payg(100), 3, 0.01));
+        let mut summed = costs(0.0);
+        summed.cost_var_per_tb_month_usd = 2.5;
+        summed.cost_ingest_per_tb_usd = 0.5;
+        summed.cost_download_per_gb_usd = 0.0;
+        assert!(!summed.permits(&payg(130), 3, 0.01));
     }
 
     #[test]

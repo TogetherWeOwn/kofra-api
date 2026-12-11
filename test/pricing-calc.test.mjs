@@ -135,6 +135,18 @@ test('agrees with the Worker gate at the exact PAYG floor', () => {
 		() => validateMargins(payg, costPolicy({ ...floor, COST_STRIPE_FEE_PCT: 0.01 })),
 		/Billing margin cannot be met for storage/
 	);
+	const summed = {
+		...payg,
+		PLANS: [{ ...payg.PLANS[0], minimum_monthly_cents: 130 }]
+	};
+	assert.throws(
+		() =>
+			validateMargins(
+				summed,
+				costPolicy({ ...floor, COST_VAR_PER_TB_MONTH_USD: 2.5, COST_INGEST_PER_TB_USD: 0.5 })
+			),
+		/Billing margin cannot be met for storage/
+	);
 });
 
 test('charges the Worker GET cost on included downloads', () => {
