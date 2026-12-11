@@ -349,8 +349,7 @@ async fn read_body(req: &mut Request) -> Result<Option<Vec<u8>>> {
     };
     let mut body = Vec::new();
     while let Some(chunk) = stream.next().await {
-        body.extend_from_slice(&chunk?);
-        if body.len() as u64 > route::MAX_BODY {
+        if !route::extend_within_limit(&mut body, &chunk?) {
             return Ok(None);
         }
     }
@@ -519,13 +518,7 @@ async fn answer(
         worker::console_error!("config: no DB binding");
         return problem("internal_error", None);
     };
-    let client_ip = match ingress {
-        Ingress::Public => req
-            .headers()
-            .get("CF-Connecting-IP")?
-            .and_then(|v| v.trim().parse().ok()),
-        Ingress::Console => None,
-    };
+    let client_ip = route::client_ip(ingress, || req.headers().get("CF-Connecting-IP"))?;
     let wanted = (target == Target::Api).then_some(&kofra_api_core::http::READ_HEADERS[..]);
     let Some(p) = plain(req, method, &url, wanted).await? else {
         return problem("payload_too_large", None);

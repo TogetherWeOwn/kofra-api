@@ -58,6 +58,21 @@ pub fn body_allowed(content_length: Option<&str>) -> bool {
     }
 }
 
+pub fn extend_within_limit(body: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    body.extend_from_slice(chunk);
+    body.len() as u64 <= MAX_BODY
+}
+
+pub fn client_ip<E>(
+    ingress: Ingress,
+    edge: impl FnOnce() -> Result<Option<String>, E>,
+) -> Result<Option<std::net::IpAddr>, E> {
+    Ok(match ingress {
+        Ingress::Public => edge()?.and_then(|v| v.trim().parse().ok()),
+        Ingress::Console => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,5 +208,28 @@ mod tests {
         assert!(!body_allowed(Some("1048577")));
         assert!(!body_allowed(Some("-1")));
         assert!(!body_allowed(Some("lots")));
+    }
+
+    #[test]
+    fn a_streamed_body_is_cut_at_the_limit() {
+        let mut body = Vec::new();
+        assert!(extend_within_limit(&mut body, &vec![0; MAX_BODY as usize]));
+        assert!(!extend_within_limit(&mut body, &[0]));
+    }
+
+    #[test]
+    fn the_client_address_is_the_edges_on_the_public_entry_point_only() {
+        let edge = |v: &'static str| move || Ok::<_, ()>(Some(v.to_owned()));
+        assert_eq!(
+            client_ip(Ingress::Public, edge(" 203.0.113.9 ")),
+            Ok(Some("203.0.113.9".parse().unwrap()))
+        );
+        assert_eq!(client_ip(Ingress::Public, edge("not an address")), Ok(None));
+        assert_eq!(
+            client_ip(Ingress::Console, || -> Result<_, ()> {
+                panic!("a console request must not read CF-Connecting-IP")
+            }),
+            Ok(None)
+        );
     }
 }
