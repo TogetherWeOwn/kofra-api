@@ -237,6 +237,9 @@ pub struct Mail {
 }
 
 pub trait Mailer {
+    /// Hands one message over for delivery. The shell must not wait for
+    /// delivery on the request path (it uses `waitUntil`), so that sending
+    /// takes the same short time whoever the recipient is.
     async fn send(&self, mail: &Mail) -> PortResult<()>;
 }
 
@@ -282,6 +285,9 @@ pub trait BreachCheck {
 }
 
 pub trait Captcha {
+    /// Whether `token`, from the browser's challenge, passes (once) for a
+    /// sign-up from `ip`. An error means the check could not run; the
+    /// service then refuses the sign-up.
     async fn passed(&self, token: &str, ip: Option<&str>) -> PortResult<bool>;
 }
 
@@ -293,6 +299,8 @@ impl Captcha for NoCaptcha {
     }
 }
 
+/// The clock and the random source. The random source must be
+/// cryptographically secure (`crypto.getRandomValues` in the shell).
 pub trait Env {
     fn now_ms(&self) -> u64;
     fn fill(&self, buf: &mut [u8]);

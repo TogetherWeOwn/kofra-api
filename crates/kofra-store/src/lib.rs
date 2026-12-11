@@ -159,6 +159,8 @@ pub struct Done {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DbError {
     Unavailable,
+    /// A constraint failed; the text is SQLite's own description of which
+    /// one (for example `UNIQUE constraint failed: account_passkeys.credential_id`).
     Constraint(String),
     Other,
 }

@@ -1,3 +1,7 @@
+//! The Workers shell converts its request to [`Request`], sets
+//! `from_console` from the entry point that received it (never from the
+//! request), calls [`handle`], and converts the [`Response`] back.
+
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 

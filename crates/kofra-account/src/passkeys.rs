@@ -119,6 +119,9 @@ impl<P: Ports> Accounts<P> {
         }
     }
 
+    /// The second-step session the request carries, if any. A missing,
+    /// stale or full session counts as none: a passkey sign-in never needs
+    /// one, and the console forwards whatever cookie it has.
     async fn half_session(
         &self,
         token: Option<&str>,

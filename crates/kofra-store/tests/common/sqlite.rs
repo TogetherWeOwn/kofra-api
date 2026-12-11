@@ -1,3 +1,6 @@
+//! `Db` on an in-process SQLite with the repository's migrations applied,
+//! foreign keys on, as D1 runs them. A batch is one transaction.
+
 use std::cell::RefCell;
 
 use kofra_store::{Db, DbError, Done, Row, Stmt, Value};

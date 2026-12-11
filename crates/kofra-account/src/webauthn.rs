@@ -5,6 +5,11 @@
 //! registering a credential, which panics on `wasm32-unknown-unknown`, the
 //! Workers target.
 //!
+//! - **Attestation `none`.** The service asks for no attestation, so the
+//!   attestation statement is not checked, whatever its format: the
+//!   credential is trusted as much as the account that registers it, which
+//!   is the WebAuthn model for RPs that do not need authenticator models.
+//!
 //! RS256 verification is a public key operation written here on
 //! `num-bigint`, so that no RSA private-key code (and its timing advisory)
 //! enters the build.
