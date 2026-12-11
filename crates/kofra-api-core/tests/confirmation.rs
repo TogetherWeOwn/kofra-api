@@ -73,6 +73,26 @@ fn api_and_agent_tokens_get_confirmation_required_and_nothing_changes() {
 }
 
 #[test]
+fn the_refusal_comes_before_any_storage_read() {
+    let h = spare();
+    let key_id = read_only_key(&h);
+    let (token, _) = h.token(Tok {
+        buckets: Some(&["photos"]),
+        ..Tok::default()
+    });
+    let r = h.call(
+        "PATCH",
+        &format!("/v1/keys/{key_id}"),
+        &token,
+        Some(json!({ "grants": [{ "bucket": "photos", "access": "read" }] })),
+    );
+    assert_eq!(
+        (r.status, code(&r).as_str()),
+        (403, "confirmation_required")
+    );
+}
+
+#[test]
 fn a_console_request_is_confirmed() {
     let h = spare();
     let key_id = read_only_key(&h);
