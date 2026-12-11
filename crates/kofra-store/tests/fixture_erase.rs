@@ -873,6 +873,30 @@ mod operator_request {
     }
 
     #[test]
+    fn a_key_still_listed_after_its_revocation_erases_nothing() {
+        let (db, m) = setup();
+        let (usr, _) = account(&db, 2, &fixture_address());
+        let acting = Acting {
+            tenant: TENANT,
+            principal: &usr,
+            idempotency_key: None,
+            confirmation: None,
+        };
+        block_on(m.storage.create_key(acting, Some("a"), &[])).unwrap();
+        assert_eq!(call(&db, &m, &fixture_address()).status, 202);
+        m.env.advance(fixture::DRAIN_MS);
+        m.storage.fail_skip.set(2);
+        m.storage.fail_next.set(Some(StorageError::KeyNotFound));
+        let r = call(&db, &m, &fixture_address());
+        assert_eq!(
+            (r.status, &r.body),
+            (409, &json!({ "error": "fixture_erase_incomplete" })),
+            "nothing is erased while storage still holds a key"
+        );
+        assert_ne!(found(&db, &fixture_address()), Found::Missing);
+    }
+
+    #[test]
     fn a_tenant_with_a_bucket_is_refused_and_nothing_is_erased() {
         let (db, m) = setup();
         account(&db, 2, &fixture_address());
