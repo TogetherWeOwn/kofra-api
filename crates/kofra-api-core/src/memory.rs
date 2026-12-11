@@ -78,6 +78,8 @@ impl Ports for Memory {
     }
 }
 
+/// A controllable clock and deterministic random source for tests.
+/// SplitMix64 is not cryptographically secure.
 pub struct MemoryEnv {
     now: Cell<u64>,
     random: Cell<u64>,
@@ -891,6 +893,8 @@ impl MemoryStorage {
         else {
             return;
         };
+        // The contract counts the 1024 in bytes; the generated type counts
+        // characters, so the byte length is checked here too.
         if key.is_empty() || key.len() > 1024 {
             return;
         }
@@ -1495,6 +1499,8 @@ impl Storage for MemoryStorage {
     }
 }
 
+/// The most buckets a workspace may have, as storage counts them (a bucket
+/// being deleted still counts until it is gone).
 pub const MAX_BUCKETS: usize = 10_000;
 
 #[cfg(test)]
