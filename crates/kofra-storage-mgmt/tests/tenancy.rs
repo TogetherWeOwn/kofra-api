@@ -1,8 +1,3 @@
-//! The tenancy adapter: the crate's examples for its two calls, and the
-//! account service's provisioning against the fake plane (a retry finds
-//! the same tenant and principal; a retired reference closes the
-//! workspace).
-
 mod common;
 
 use std::cell::RefCell;
@@ -54,7 +49,6 @@ fn create_tenant_sends_the_example() {
     let script = Script::new(vec![step("Tenancy::create_tenant")]);
     let pages = Pages::default();
     let t = MgmtTenancy::new(&script, tokens(), &pages);
-    // The workspace ID of the crate's example.
     let workspace = example("Tenancy::create_tenant")
         .idempotency_key
         .expect("example key");
@@ -204,7 +198,6 @@ fn sign_up_takes_the_confirmed_token() {
     }
 }
 
-/// The account service's ports with the tenancy adapter over the fake.
 struct AccountPorts<'a> {
     store: MemoryStore,
     mailer: MemoryMailer,
@@ -361,9 +354,6 @@ impl kofra_storage_mgmt::Transport for Down {
     }
 }
 
-/// A plane that does not answer is a "not now": a silent retry. A local
-/// fault (a header the runtime refuses, an answer over the size limit) is
-/// not, so it pages.
 #[test]
 fn a_plane_that_does_not_answer_is_retried_without_a_page_and_a_local_fault_pages() {
     use kofra_storage_mgmt::TransportError::{Local, Unreachable};
@@ -445,11 +435,6 @@ fn an_answer_for_another_tenant_or_member_is_never_taken() {
     );
 }
 
-/// The tenant create body, byte for byte: the workspace ID and nothing
-/// else. No `jurisdiction` (the plane refuses every value it does not
-/// serve, and that refusal would page on every sign-up), no `rate_class`
-/// (none is defined) and no `limits` (the free allowance), whatever the
-/// workspace's own region setting says.
 #[test]
 fn the_tenant_create_body_is_the_workspace_id_only() {
     const GOLDEN: &[u8] = br#"{"external_ref":"ws_a"}"#;
@@ -476,11 +461,6 @@ fn the_tenant_create_body_is_the_workspace_id_only() {
     }
 }
 
-/// Every code of the contract, sent to sign-up: only a "not now" retries
-/// in silence, the retired reference closes the workspace, and every other
-/// code pages, `internal_error` and the codes of a fault of this service
-/// included. The silent ones are written out here, independently of the
-/// adapter and of the contract crate's own table.
 #[test]
 fn every_code_pages_on_sign_up_unless_it_is_a_not_now() {
     use mgmt_types::codes::Code;
@@ -516,9 +496,6 @@ fn every_code_pages_on_sign_up_unless_it_is_a_not_now() {
     }
 }
 
-/// `internal_error` from the plane pages, and so do the refusals of a
-/// tenant create that this service must never cause, and the absolute
-/// limits.
 #[test]
 fn upstream_faults_page() {
     for code in [
@@ -528,7 +505,6 @@ fn upstream_faults_page() {
         "bad_request",
         "unauthenticated",
         "limits_not_served",
-        // Absolute limits: never a "not now" at sign-up.
         "bucket_limit_reached",
         "upload_limit_reached",
         "key_limit_reached",
@@ -546,10 +522,6 @@ fn upstream_faults_page() {
     }
 }
 
-/// A principal create that races another for the same member answers
-/// `503` with `Retry-After: 30` while no principal exists yet. That is a
-/// "not now": no page, and the retry, with the same key, finds or makes
-/// the principal.
 #[test]
 fn a_racing_principal_create_retries_in_silence_and_then_succeeds() {
     let fake = Fake::new();
@@ -600,15 +572,12 @@ fn smoke_tenant_create_requires_the_exact_isolated_tenant_and_limits() {
     let t = MgmtTenancy::new(&fake, tokens(), &pages);
     let response: String = example("Tenancy::create_tenant").answer.unwrap().into();
 
-    // A deployed older storage plane rejects the explicit limit. The
-    // adapter must never retry with ordinary provisioning parameters.
     fake.answer_next(coded("limits_not_served", 400));
     assert_eq!(
         block_on(t.create_tenant(&request)),
         Err(TenancyError::Retry)
     );
     assert_eq!(fake.requests().len(), 1);
-    // Even a successful HTTP response cannot adopt a default-quota tenant.
     fake.answer_next(Response {
         status: 201,
         retry_after: None,

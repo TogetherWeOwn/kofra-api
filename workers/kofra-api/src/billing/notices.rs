@@ -54,8 +54,6 @@ async fn deliver_one(
     if claim.changes == 0 {
         return Ok(());
     }
-    // Older builds could queue a notice on every retry. Keep the first notice
-    // in the current episode, or suppress the rest if any has already gone out.
     if kind == "payment_failed"
         && db::one(
             db,
@@ -107,8 +105,6 @@ async fn deliver_one(
     .await?
     .ok_or(Fault::Unavailable)?;
     let text = job.text("message")?;
-    // The template contains the sender's public legal details. Escape them
-    // before rendering the corresponding HTML email.
     let html = format!(
         "<pre>{}</pre>",
         text.replace('&', "&amp;")

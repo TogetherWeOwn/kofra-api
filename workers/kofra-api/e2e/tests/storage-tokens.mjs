@@ -1,4 +1,3 @@
-// Distinct non-secret service-token sentinels for the local-only fake.
 export const fixtureTokens = {
 	standard: 'fixture-standard-token',
 	confirmed: 'fixture-confirmed-token'

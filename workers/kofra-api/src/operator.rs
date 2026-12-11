@@ -1,24 +1,3 @@
-//! The operator interface, `/operator/v1/*`: actions outside any customer
-//! workspace, on the public hostname only and outside the public contract.
-//!
-//! It exists only while `OPERATOR_TOKEN_SHA256` holds the SHA-256 (64
-//! lowercase hex digits) of the operator's bearer token; otherwise every
-//! path answers `404`, as an unknown path does. A request without that
-//! token answers `401` before its body is read or the database is touched.
-//!
-//! - `POST /operator/v1/invites` mints a single-use sign-up invite. With
-//!   `"smoke": true` it is for a release smoke fixture's address
-//!   ([`kofra_account::email::FIXTURE_DOMAIN`], generated when none is
-//!   given) and lives at most a day: the account it creates is verified at
-//!   once, gets no mail, cannot issue upload keys and is never billed.
-//!   Otherwise it is for a person's address and never for that domain. The
-//!   invite and its audit row ([`kofra_store::operator`]) are one write.
-//! - `POST /operator/v1/fixtures/erase` erases one release smoke fixture
-//!   and answers each table's row counts before and after
-//!   ([`crate::fixture_erase`]). The shell routes it before [`handle`].
-//! - `POST /operator/v1/billing/meter-reconciliation` compares a closed PAYG
-//!   period's local reports with Stripe summaries.
-
 use std::rc::Rc;
 
 use kofra_account::{codec, crypto, email, model::InviteRecord};
@@ -29,23 +8,17 @@ use worker::{Env, Request, Response, Result};
 
 use crate::{Plain, config::Settings, d1::D1Db, env::WorkerEnv, respond};
 
-/// Every operator path starts with this.
 pub const PREFIX: &str = "/operator/v1/";
-/// The setting that turns the interface on.
 pub const TOKEN_SETTING: &str = "OPERATOR_TOKEN_SHA256";
 
 const INVITES: &str = "/operator/v1/invites";
-/// Longest bearer token read.
 const MAX_TOKEN_LEN: usize = 512;
 const MINUTE_MS: u64 = 60_000;
 
-/// Whether `path` is on the operator interface.
 pub fn routed(path: &str) -> bool {
     path.starts_with(PREFIX)
 }
 
-/// The configured token hash: exactly 64 lowercase hex digits, else `None`
-/// (the interface is off).
 pub fn token_hash(setting: Option<&str>) -> Option<[u8; 32]> {
     let s = setting?;
     if s.len() != 64 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
@@ -59,8 +32,6 @@ pub fn token_hash(setting: Option<&str>) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Whether an `Authorization` header carries the operator's token: the
-/// SHA-256 of a `Bearer` token, compared in constant time with `expected`.
 pub fn bearer_ok(authorization: Option<&str>, expected: &[u8; 32]) -> bool {
     let Some((scheme, token)) = authorization.and_then(|h| h.trim().split_once(' ')) else {
         return false;
@@ -85,11 +56,6 @@ fn answer(problem: &Problem, request_id: &str) -> Result<Response> {
     respond(r.status, &r.headers, r.body)
 }
 
-/// Refuses a request the operator did not send, before the body is read:
-/// `404` while the interface is off, `401` without the token. `None` lets
-/// the request through.
-/// `setting` is the value of [`TOKEN_SETTING`], read by the shell's single
-/// environment reader.
 pub fn gate(req: &Request, setting: Option<&str>) -> Option<Result<Response>> {
     let request_id = new_id("req");
     let Some(expected) = token_hash(setting) else {
@@ -106,7 +72,6 @@ pub fn gate(req: &Request, setting: Option<&str>) -> Option<Result<Response>> {
     Some(answer(&refused, &request_id))
 }
 
-/// Answers a request that passed [`gate`].
 pub async fn handle(db: &Rc<D1Db>, settings: &Settings, env: &Env, p: Plain) -> Result<Response> {
     let request_id = new_id("req");
     match p.path.as_str() {
@@ -143,19 +108,13 @@ struct MintBody {
     ttl_minutes: Option<u64>,
 }
 
-/// What one mint request asks for, checked.
 #[derive(Debug, PartialEq, Eq)]
 pub struct MintPlan {
-    /// The only address the invite is for (its lookup key).
     pub email_key: String,
-    /// Whether it is for a release smoke fixture.
     pub smoke: bool,
-    /// How long it lives.
     pub ttl_ms: u64,
 }
 
-/// Checks a mint request's body. `generated` names a fixture when a smoke
-/// invite gives no address. The error is the problem's detail.
 pub fn plan(
     body: &[u8],
     generated: impl FnOnce() -> String,
@@ -197,7 +156,6 @@ pub fn plan(
     }
 }
 
-/// A fixture address no one has used: `smoke-<16 hex>@<fixture domain>`.
 fn fixture_address() -> String {
     let mut random = [0_u8; 8];
     WorkerEnv.fill_random(&mut random);
@@ -227,10 +185,6 @@ async fn mint(
     let mut id_random = [0_u8; 10];
     WorkerEnv.fill_random(&mut id_random);
     let invite = InviteRecord {
-        // An invite's ID carries its kind: sign-up in the fixture domain
-        // accepts only a smoke invite (`email::SMOKE_INVITE_PREFIX`), and a
-        // customer invite, delivered to its address only, confirms it
-        // (`email::CONFIRMING_INVITE_PREFIX`).
         id: codec::time_id(
             if plan.smoke {
                 email::SMOKE_INVITE_PREFIX.trim_end_matches('_')
@@ -294,7 +248,6 @@ mod tests {
         assert_eq!(token_hash(Some(&"ab".repeat(31))), None);
         assert_eq!(token_hash(Some(&format!("{hex}0"))), None);
         assert_eq!(token_hash(Some(&"zz".repeat(32))), None);
-        // What the release writes when the interface is off.
         assert_eq!(token_hash(Some("off")), None);
     }
 
@@ -320,7 +273,6 @@ mod tests {
                 "{refused:?} must be refused"
             );
         }
-        // The hash of the token, not the configured value itself, is compared.
         let hex: String = expected.iter().map(|b| format!("{b:02x}")).collect();
         assert!(!bearer_ok(Some(&format!("Bearer {hex}")), &expected));
     }

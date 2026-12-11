@@ -22,7 +22,6 @@ impl Stripe {
         self.call(path, None, None).await
     }
 
-    /// `GET`, with `None` when Stripe answers 404 (the object is gone).
     pub(super) async fn get_existing<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -34,7 +33,6 @@ impl Stripe {
         }
     }
 
-    /// `DELETE`: used only to end a journey fixture's test-mode subscription.
     pub(super) async fn delete<T: DeserializeOwned>(&self, path: &str) -> BillingResult<T> {
         self.send(Method::Delete, path, None, None)
             .await
@@ -98,7 +96,6 @@ impl Stripe {
         } else {
             Method::Get
         };
-        // Only `get_existing` tells a missing object apart.
         self.send(method, path, fields, idempotency)
             .await
             .map_err(|err| match err {

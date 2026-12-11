@@ -1,18 +1,10 @@
-//! The breached-password check: the k-anonymity range query of Have I Been
-//! Pwned. Only the first five hex digits of the password's SHA-1 leave the
-//! Worker; the answer is padded (`Add-Padding`), so its size does not tell
-//! which range was asked. Two seconds at most: on a timeout or any other
-//! failure the port answers an error and the service accepts the password
-//! and logs the event (accounts design §5.1).
-
 use std::time::Duration;
 
 use futures_util::future::{Either, select};
 use kofra_account::ports::{BreachCheck, PortError, PortResult};
 use sha1::{Digest, Sha1};
 
-/// Whether `body` (lines `SUFFIX:COUNT`) lists `suffix` with a count above
-/// zero. Padding lines have a count of zero.
+/// Padding lines have a count of zero.
 pub fn listed(body: &str, suffix: &str) -> bool {
     body.lines().any(|line| {
         let mut parts = line.trim().splitn(2, ':');
@@ -23,16 +15,13 @@ pub fn listed(body: &str, suffix: &str) -> bool {
     })
 }
 
-/// The range prefix (5 hex digits) and the suffix (35) of a password.
 pub fn split_hash(password: &str) -> (String, String) {
     let h = Sha1::digest(password.as_bytes());
     let hex: String = h.iter().map(|b| format!("{b:02X}")).collect();
     (hex[..5].to_owned(), hex[5..].to_owned())
 }
 
-/// The check, or no check (local tests only).
 pub struct Breach {
-    /// Off: every password passes.
     pub enabled: bool,
     pub(crate) env: worker::Env,
 }
@@ -87,7 +76,6 @@ mod tests {
                     1E4C9B93F3F0682250B6CF8331B7EE68FD8:10437277\r\n";
         assert!(listed(body, &suffix));
         assert!(!listed(body, "0000000000000000000000000000000000A"));
-        // A padding line (count 0) is not a breach.
         assert!(!listed("1E4C9B93F3F0682250B6CF8331B7EE68FD8:0\n", &suffix));
         assert!(!listed("garbage", &suffix));
     }

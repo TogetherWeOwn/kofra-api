@@ -136,10 +136,6 @@ pub(super) async fn handle(
         let workspace = row.text("workspace_id")?;
         let lease = db::Lease::acquire(database, &workspace).await?;
         let outcome = reconcile(&lease, &stripe, customer, signal, policy, &event).await;
-        // The funnel's `paid`: the first time this subscription is active with
-        // a verified payment, marked under the lease so it counts once, and
-        // counted as soon as the mark wins. A failed mark fails the delivery
-        // (Stripe retries it); the mark is only taken while self-serve is on.
         let paid = match &outcome {
             Ok(()) if super::self_serve(env) => lease.mark_paid_counted().await,
             _ => Ok(None),
@@ -181,7 +177,7 @@ async fn reconcile(
     let attempt = row.opt_text("attempt_id")?;
     let subscription_id = match signal {
         Signal::Subscription(id) if linked_sub.as_deref() == Some(id) => id.to_owned(),
-        Signal::Subscription(_) => return Ok(()), // Checkout links the first subscription.
+        Signal::Subscription(_) => return Ok(()),
         Signal::Checkout(id) => {
             let Some(attempt) = attempt else {
                 return Ok(());
@@ -193,8 +189,6 @@ async fn reconcile(
                 return Ok(());
             }
             let session = sessions::get_checkout(stripe, id).await?;
-            // An old session may belong to the same customer after a new
-            // attempt. Stripe metadata is matched to the persisted attempt.
             if session.metadata.kofra_attempt.as_deref() != Some(&attempt) {
                 return Ok(());
             }
@@ -237,7 +231,6 @@ async fn reconcile(
             "incomplete" => "checkout_pending",
             _ => "suspended",
         };
-        // A malformed or edited price must never keep local access marked active.
         let failed_at = (event.kind == "invoice.payment_failed"
             && matches!(status, "past_due" | "unpaid")
             && sub.latest_invoice.as_ref().is_some_and(|invoice| {
@@ -413,7 +406,6 @@ fn licensed_payment(
     ) {
         return Ok(previous.max(base.current_period_end));
     }
-    // Untested, unpaid coverage must never extend the stored period.
     Ok(previous)
 }
 

@@ -1,42 +1,20 @@
-//! The plane's error answers, mapped to the storage port's errors by the
-//! contract's table (`mgmt_types::codes`).
-//!
-//! An error answer is `{"code": …}` with `Retry-After` where the code says
-//! so. A code the contract does not know, a body that is not an error body,
-//! and every code that means a fault of this service or its deployment (a
-//! wrong token, a malformed request, an unknown path) map to
-//! [`StorageError::Upstream`]: the client sees `internal_error`, never the
-//! plane's own text.
-
 use kofra_api_core::ports::StorageError;
 use mgmt_types::codes::{ErrorBody, KofraMapping, TenancyMapping};
 
 use crate::transport::Response;
 
-/// `Retry-After` when an answer that needs one has none, or a bad one.
 pub const DEFAULT_RETRY_AFTER: u32 = 1;
 
-/// The longest wait passed on, in seconds.
 pub const MAX_RETRY_AFTER: u32 = 3600;
 
-/// What a refusal means to the adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
-    /// A storage port error.
     Storage(StorageError),
-    /// `key_changed`: the key changed since it was read; read and merge
-    /// again.
     KeyChanged,
-    /// `external_ref_retired`: the workspace's tenant was shredded (tenant
-    /// create only).
     TenancyGone,
-    /// What the tenancy port does with it (sign-up and its retry cron).
     Tenancy(TenancyMapping),
 }
 
-/// The seconds of a `Retry-After` header: decimal seconds, at least 1 and
-/// at most [`MAX_RETRY_AFTER`]; [`DEFAULT_RETRY_AFTER`] when absent or not
-/// a number.
 pub fn retry_after(header: Option<&str>) -> u32 {
     header
         .map(str::trim)
@@ -47,12 +25,10 @@ pub fn retry_after(header: Option<&str>) -> u32 {
         })
 }
 
-/// The error body of an answer, if it has one.
 pub fn error_body(response: &Response) -> Option<ErrorBody> {
     serde_json::from_slice::<ErrorBody>(&response.body).ok()
 }
 
-/// The storage port's error for a refusal of the storage plane.
 pub fn storage_error(response: &Response) -> Refusal {
     let wait = retry_after(response.retry_after.as_deref());
     let Some(body) = error_body(response) else {
@@ -93,7 +69,6 @@ pub fn storage_error(response: &Response) -> Refusal {
     })
 }
 
-/// The refusal as the tenancy port takes it.
 pub fn tenancy_refusal(response: &Response) -> Refusal {
     match error_body(response) {
         Some(body) => Refusal::Tenancy(body.tenancy()),

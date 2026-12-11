@@ -3,9 +3,6 @@ use serde::Deserialize;
 
 use super::{BillingResult, Plan, policy::Policy};
 
-/// The paid period never extends past the corresponding licensed item.
-/// A usage-only invoice, a free invoice, and a partially covered period
-/// are insufficient proof of paid capacity.
 pub(super) fn licensed_receipt(
     invoice: Option<&Invoice>,
     base_price: &str,

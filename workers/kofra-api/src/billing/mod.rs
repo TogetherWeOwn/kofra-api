@@ -1,5 +1,3 @@
-//! The billing interface is private to the console binding. The public API
-//! accepts Stripe-signed webhooks in staging and production.
 use catalog::Plan;
 
 mod actions;
@@ -97,9 +95,6 @@ pub(super) async fn check_storage_write(
     }
 }
 
-/// Why an enrolled workspace cannot issue a key that can write: a workspace
-/// that has never been billed needs its first checkout; any other (a first
-/// payment still being verified, or a lapsed plan) is sent to its plan and payment.
 fn write_refusal(account: Option<&Row>) -> BillingResult<&'static str> {
     Ok(if ever_paid(account)? {
         "This workspace has no verified payment for a current plan, so it cannot issue a key that can write; \
@@ -121,8 +116,6 @@ fn unenrolled_write_allowed(account: Option<&Row>, enrolled: bool) -> BillingRes
     if enrolled {
         return Ok(false);
     }
-    // A Checkout attempt alone must not lock writes after enrollment ends.
-    // Keep the billing policy for workspaces with a verified payment.
     Ok(!ever_paid(account)?)
 }
 
@@ -130,8 +123,6 @@ pub(super) fn enabled(env: &Env) -> bool {
     variable(env, "BILLING_ENABLED").as_deref() == Some("true")
 }
 
-/// Whether the self-serve purchase path is on: the public price list and the
-/// first-upload check. The production owner rollout uses an allow-list.
 pub(super) fn self_serve(env: &Env) -> bool {
     !production(env) && variable(env, "SELF_SERVE_ENABLED").as_deref() == Some("true")
 }
@@ -160,8 +151,6 @@ fn production_checkout_allowed(allowed: Option<&str>, workspace: &str) -> bool {
 }
 
 fn plan_available(plan: &Plan, live: bool, storage_limit_bytes: Option<i64>) -> bool {
-    // Production can sell a prepaid plan only at the tenant's existing limit.
-    // Checkout does not change storage quotas, and meter delivery is disabled.
     !live
         || plan
             .capacity_tb
@@ -319,8 +308,6 @@ pub(super) async fn handle(
         req.path.as_str(),
         CHECKOUT | PORTAL | CANCEL | WITHDRAW | FIRST_PUT
     ) {
-        // The first-upload check is polled by the console's onboarding page
-        // (every 5 seconds at most), so it has its own allowance.
         let limit = if req.path == FIRST_PUT {
             kofra_api_core::ratelimit::Policy {
                 name: "first_put",
@@ -344,8 +331,6 @@ pub(super) async fn handle(
             Err(_) => return problem("service_unavailable", Some(5)),
         }
     }
-    // A release smoke fixture is never billed. A journey fixture pays only
-    // in Stripe test mode, which moves no money.
     if req.path == CHECKOUT {
         use kofra_store::operator::Fixture;
         match kofra_store::operator::fixture_kind(&**db, &workspace).await {
@@ -476,8 +461,6 @@ async fn state(
     }))
 }
 
-/// The plans a customer can buy now (each has its Stripe price configured),
-/// as the console and the public price list show them.
 async fn plan_options(
     db: &impl Db,
     env: &Env,
@@ -520,9 +503,6 @@ async fn plan_options(
     Ok(options)
 }
 
-/// `POST /billing/v1/first-put`: whether the workspace has stored an object
-/// yet. The first time a paid workspace has, it is marked once and counted as
-/// the funnel's `first_put`.
 async fn first_put(
     db: &impl Db,
     env: &Env,
@@ -543,8 +523,6 @@ async fn first_put(
         return Ok(json!({ "stored": false }));
     }
     if account.is_some() {
-        // Only a verified payment counts: the mark and the plan come from the
-        // one conditional update that wins.
         let marked = db::run(
             db,
             include_str!("mark-first-put.sql"),
@@ -562,8 +540,6 @@ async fn first_put(
     Ok(json!({ "stored": true }))
 }
 
-/// The published prepaid catalog is verified against Stripe at release time.
-/// It carries public terms and prices only and never authorizes Checkout.
 pub(super) fn prepaid_plans(method: &str, catalog: &str) -> Result<Response> {
     if !method.eq_ignore_ascii_case("GET") {
         let mut response = problem("method_not_allowed", None)?;
@@ -579,10 +555,6 @@ pub(super) fn prepaid_plans(method: &str, catalog: &str) -> Result<Response> {
     Ok(response)
 }
 
-/// `GET /public/v1/plans`: the public price list, for the marketing site's
-/// pricing page. The same plans and amounts as the console's billing state
-/// (each one purchasable now, from the margin-checked catalogue), and nothing
-/// about any workspace. Answered only while self-serve is on.
 pub(super) async fn plans(env: &Env, db: &D1Db) -> Result<Response> {
     let listed = async {
         policy::Terms::read(env)?;

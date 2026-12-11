@@ -59,7 +59,6 @@ impl<'a, D: Db> Lease<'a, D> {
         })
     }
 
-    /// [`Self::acquire`], only while the workspace is active (checkout).
     pub async fn acquire_active(db: &'a D, workspace: &'a str) -> BillingResult<Self> {
         let token = super::nonce();
         let now = super::now();
@@ -86,7 +85,6 @@ impl<'a, D: Db> Lease<'a, D> {
         })
     }
 
-    /// Every workspace write is fenced, including a write from a stalled Worker.
     pub async fn update(&self, set: &str, args: Vec<Value>) -> BillingResult<()> {
         let sql = format!(
             "UPDATE billing_accounts SET {set}
@@ -99,15 +97,11 @@ impl<'a, D: Db> Lease<'a, D> {
         }
     }
 
-    /// Marks `session` as counted for the funnel's `checkout_start`: true only
-    /// the first time, so a retried or recovered session counts once.
     pub async fn mark_checkout_counted(&self, session: &str) -> BillingResult<bool> {
         self.fenced(include_str!("mark-checkout.sql"), vec![session.into()])
             .await
     }
 
-    /// Marks the current subscription as counted for the funnel's `paid`:
-    /// `Some(plan)` only the first time it is active with a verified payment.
     pub async fn mark_paid_counted(&self) -> BillingResult<Option<Option<String>>> {
         let done = run(
             self.db,
@@ -121,8 +115,6 @@ impl<'a, D: Db> Lease<'a, D> {
         .await?;
         match done.rows.first() {
             Some(row) => Ok(Some(row.opt_text("plan")?)),
-            // Nothing to count, or the lease was lost: a lost lease fails the
-            // delivery, so Stripe retries it instead of the count being lost.
             None => self
                 .update("lease_until = lease_until", vec![])
                 .await
@@ -250,7 +242,6 @@ impl<'a, D: Db> Lease<'a, D> {
             )
             .await?;
         if !queued {
-            // An existing notice is success. A lost lease must fail the webhook so Stripe retries.
             self.update("lease_until = lease_until", vec![]).await?;
         }
         Ok(())

@@ -1,24 +1,3 @@
-//! [`MgmtTenancy`]: the account service's tenancy port (sign-up and its
-//! retry cron) over the management plane.
-//!
-//! - `create_tenant`: `POST /v1/tenants` with the workspace ID as
-//!   `external_ref` and as `Idempotency-Key`, and nothing else in the body
-//!   ([`create_body`]): ordinary tenants get the plane's free allowance.
-//!   Smoke tenants use a reserved reference with a one-byte storage quota
-//!   and no storage credentials. Neither path sends a jurisdiction or a
-//!   rate class. A retry finds the same tenant by `external_ref`.
-//! - Workspace provisioning ends after the returned tenant ID is recorded.
-//!   The initial rollout does not register member principals.
-//! - Tenant creation and its retries use the confirmed token
-//!   ([`Tokens::signup_pass`]) and send no acting-owner reference.
-//! - `external_ref_retired` (the workspace's tenant was shredded) is
-//!   `Gone`. A "not now" is a silent `Retry`: the codes `cap_reached`,
-//!   `service_unavailable`, `tenant_restoring`, `key_moved` and
-//!   `idempotency_key_in_use`, a `429` or `503` without a code, and a plane
-//!   that did not answer. Every other answer is `Retry` with a page,
-//!   including `internal_error`, other faults of this service, and local
-//!   transport faults.
-
 use kofra_account::{
     model::Role,
     ports::{CreatePrincipal, CreateTenant, Tenancy, TenancyError},
@@ -36,31 +15,20 @@ use crate::{
     transport::{Method, Request, Transport, TransportError},
 };
 
-/// Where the adapter reports what must not retry in silence. The Workers
-/// shell writes a log line its alerts watch.
 pub trait Pager {
-    /// `call` (`create_tenant`, `create_principal`) met `what`: a plane
-    /// code, or a fault of this service. Never any request data.
     fn page(&self, call: &'static str, what: &str);
 }
 
-/// The grants a member's principal is created with at sign-up. A new
-/// tenant has no bucket yet, so every role gets none; what a member can
-/// reach later comes from the buckets they create (the creator's grant)
-/// or from a grant change. The plane never sees a role.
 pub fn signup_grants(role: Role) -> Vec<w::GrantIn> {
     match role {
         Role::Owner | Role::Admin | Role::Billing | Role::Member | Role::Viewer => Vec::new(),
     }
 }
 
-/// The body of a tenant create: the workspace ID and nothing else.
-///
 /// - No `limits`: a new tenant gets the plane's free allowance, which is the
 ///   sign-up plan.
 /// - No `jurisdiction`: the plane serves only "no jurisdiction" for now, and
-///   any value it does not serve is refused. The workspace's own region
-///   setting is not a storage placement, so it is never sent.
+///   any value it does not serve is refused.
 /// - No `rate_class`: the plane defines none yet, and refuses one that is
 ///   sent.
 pub fn create_body(external_ref: &str) -> w::TenantCreate {
@@ -72,7 +40,6 @@ pub fn create_body(external_ref: &str) -> w::TenantCreate {
     }
 }
 
-/// The tenancy port over the management plane.
 pub struct MgmtTenancy<T, P> {
     transport: T,
     tokens: Tokens,
@@ -80,7 +47,6 @@ pub struct MgmtTenancy<T, P> {
 }
 
 impl<T: Transport, P: Pager> MgmtTenancy<T, P> {
-    /// The adapter over `transport`.
     pub fn new(transport: T, tokens: Tokens, pager: P) -> Self {
         Self {
             transport,
@@ -89,7 +55,6 @@ impl<T: Transport, P: Pager> MgmtTenancy<T, P> {
         }
     }
 
-    /// Sends a confirmed write with `key` and parses its answer.
     async fn send<X: serde::de::DeserializeOwned>(
         &self,
         call: &'static str,
@@ -110,10 +75,7 @@ impl<T: Transport, P: Pager> MgmtTenancy<T, P> {
         };
         let r = match self.transport.send(&req).await {
             Ok(r) => r,
-            // The plane did not answer: a "not now".
             Err(TransportError::Unreachable) => return Err(TenancyError::Retry),
-            // This service could not send it or take the answer: a retry
-            // does not mend that.
             Err(TransportError::Local) => {
                 self.pager.page(call, "transport_fault");
                 return Err(TenancyError::Retry);
@@ -142,7 +104,6 @@ impl<T: Transport, P: Pager> MgmtTenancy<T, P> {
         }
     }
 
-    /// A refusal before the plane is called: a fault of this service.
     fn fault(&self, call: &'static str, what: &str) -> TenancyError {
         self.pager.page(call, what);
         TenancyError::Retry

@@ -2,8 +2,6 @@ use serde::Deserialize;
 
 use super::catalog::Product;
 
-/// Costs use USD. PAYG covers one ingest at the modeled monthly volume.
-/// A prepaid first term includes one initial ingest. Each payment incurs a Stripe fee.
 #[derive(Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(super) struct UnitCosts {
@@ -59,7 +57,6 @@ impl UnitCosts {
 mod tests {
     use super::{super::catalog::Product, UnitCosts};
 
-    /// Synthetic costs: running cost is $1 + 3 x 1000 x download per TB-month.
     fn costs(worker_get_per_gb: f64) -> UnitCosts {
         UnitCosts {
             margin_floor_pct: 50.0,
@@ -72,7 +69,6 @@ mod tests {
         }
     }
 
-    /// A PAYG plan whose minimum equals 1 TB, and a 10 TB annual plan.
     fn plans(payg_cents: u64, ten_tb_cents: u64) -> Vec<Product> {
         serde_json::from_value(serde_json::json!([
             {"id":"storage","label":"Synthetic metered plan","monthly_cents":payg_cents,
@@ -97,10 +93,8 @@ mod tests {
 
     #[test]
     fn plan_below_the_variable_floor_fails_without_any_fixed_cost() {
-        // Running cost is $22 a month for 10 TB, over half of a $40 price.
         let below = costs(0.0002);
         assert!(!below.permits(&plans(1000, 4000)[1..], 3, 0.01));
-        // PAYG pays $3.20 a TB for running cost and ingest, over half of $6.
         assert!(!below.permits(&plans(600, 7000)[..1], 3, 0.01));
         assert!(below.permits(&plans(1000, 7000), 3, 0.01));
     }
@@ -108,11 +102,9 @@ mod tests {
     #[test]
     fn overage_gate_keeps_its_floor_on_the_full_download_cost() {
         let plans = plans(1000, 7000);
-        // R2 downloads cost $0.0002/GB, so a 50% floor needs at least $0.0004/GB.
         let without_worker = costs(0.0);
         assert!(without_worker.permits(&plans, 3, 0.00041));
         assert!(!without_worker.permits(&plans, 3, 0.00039));
-        // The Worker GET cost raises the bound to $0.0008/GB.
         let with_worker = costs(0.0002);
         assert!(with_worker.permits(&plans, 3, 0.00081));
         assert!(!with_worker.permits(&plans, 3, 0.00079));
@@ -120,7 +112,6 @@ mod tests {
 
     #[test]
     fn payg_crossover_at_the_exact_floor_matches_the_release_validator() {
-        // Shared with test/pricing-calc.test.mjs: the crossover cost is exactly half of $1.
         let mut floor = costs(0.0);
         floor.cost_var_per_tb_month_usd = 2.25;
         floor.cost_ingest_per_tb_usd = 0.75;
@@ -139,7 +130,6 @@ mod tests {
 
     #[test]
     fn parses_release_json_costs_exactly_at_the_overage_floor() {
-        // The release validator accepts these rates: they meet a 50% floor on $0.0007/GB.
         let parsed: UnitCosts = serde_json::from_str(
             r#"{"MARGIN_FLOOR_PCT":50,"COST_STRIPE_FEE_PCT":5,"COST_STRIPE_FEE_PER_PAYMENT_USD":1,
                 "COST_VAR_PER_TB_MONTH_USD":0,"COST_INGEST_PER_TB_USD":0,
@@ -156,7 +146,6 @@ mod tests {
 
     #[test]
     fn worker_get_cost_counts_toward_included_downloads() {
-        // $36 a month for 10 TB with 30 TB of included downloads each month.
         let plans = plans(1000, 3600);
         assert_eq!(costs(0.0002).running_per_tb(3), 2.2);
         assert!(costs(0.0).permits(&plans[1..], 3, 0.01));
@@ -188,8 +177,6 @@ mod tests {
             policy.download_multiple,
             policy.price_extra_per_gb
         ));
-        // $0.12/TB-month applies to all 36 months. It exceeds half of the first
-        // Founders payment, but the same cost fits half of the renewal price.
         policy.costs.cost_var_per_tb_month_usd = 0.12;
         let vault = &policy.plans[1..];
         assert!(

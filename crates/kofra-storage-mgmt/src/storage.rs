@@ -1,5 +1,3 @@
-//! [`MgmtStorage`]: the storage port over the management plane.
-
 use kofra_api_core::{
     confirm,
     ports::{Acting, Env, ObjectPage, Page, Reach, Storage, StorageError, Tenant},
@@ -20,18 +18,12 @@ use crate::{
     transport::{Method, Request, Response, Transport, TransportError},
 };
 
-/// The hold of a customer's tenant deletion, in days: the time to change
-/// one's mind before the data is erased.
 pub const HOLD_DAYS: u32 = 30;
 
-/// How many times a grant change reads the key again after it changed
-/// between the read and the write (`key_changed`).
 pub const KEY_CHANGE_TRIES: u32 = 3;
 
-/// A fault of this service: the client sees `internal_error`.
 const UPSTREAM: StorageError = StorageError::Upstream;
 
-/// The storage port over the management plane (see the crate docs).
 pub struct MgmtStorage<T, E> {
     transport: T,
     env: E,
@@ -39,7 +31,6 @@ pub struct MgmtStorage<T, E> {
     s3_endpoint: String,
 }
 
-/// One call to the plane.
 struct Call {
     method: Method,
     path: String,
@@ -66,13 +57,10 @@ fn json<B: Serialize>(body: &B) -> Result<Vec<u8>, StorageError> {
     serde_json::to_vec(body).map_err(|_| UPSTREAM)
 }
 
-/// A path the plane takes, from the API's own IDs. The tenant ID comes
-/// from the API's database, so a path that cannot be built is a fault.
 fn path(p: Option<String>) -> Result<String, StorageError> {
     p.ok_or(UPSTREAM)
 }
 
-/// `limit` as the plane takes it (1 to 1,000; the API sends at most 200).
 fn limit(n: usize) -> u32 {
     u32::try_from(n)
         .unwrap_or(u32::MAX)
@@ -89,7 +77,6 @@ fn list(after: Option<&str>, n: usize) -> List {
 fn refused<X>(response: &Response) -> Result<X, StorageError> {
     match storage_error(response) {
         Refusal::Storage(e) => Err(e),
-        // `key_changed` outside a grant change, or a tenancy code: a fault.
         Refusal::KeyChanged | Refusal::TenancyGone | Refusal::Tenancy(_) => Err(UPSTREAM),
     }
 }
@@ -114,13 +101,9 @@ fn page<A, B>(
     })
 }
 
-/// A grant list as the plane takes it, in the request's order.
 type Wanted = Vec<(String, w::Access)>;
 
 impl<T: Transport, E: Env> MgmtStorage<T, E> {
-    /// The adapter over `transport`. `env` draws the random
-    /// `Idempotency-Key` of a write that has none; `s3_endpoint` is shown
-    /// with a new access key.
     pub fn new(transport: T, env: E, tokens: Tokens, s3_endpoint: impl Into<String>) -> Self {
         Self {
             transport,
@@ -130,9 +113,6 @@ impl<T: Transport, E: Env> MgmtStorage<T, E> {
         }
     }
 
-    /// The `Idempotency-Key` of a write: the confirmation record's ID, else
-    /// the client's key, else a new random key for this request (kept across
-    /// the adapter's own retries of it).
     fn write_key(&self, acting: &Acting<'_>) -> String {
         match acting.storage_key() {
             Some(k) => k.to_owned(),
@@ -166,16 +146,12 @@ impl<T: Transport, E: Env> MgmtStorage<T, E> {
     }
 
     async fn send_request(&self, req: &Request) -> Result<Response, StorageError> {
-        // The plane did not answer: whether it applied the write is not
-        // known, so the client is asked to retry (with its key, the retry
-        // is safe). A local fault is no "not now".
         self.transport.send(req).await.map_err(|e| match e {
             TransportError::Unreachable => StorageError::Unavailable { retry_after: 1 },
             TransportError::Local => UPSTREAM,
         })
     }
 
-    /// Sends `call` and parses a `2xx` answer as `X`.
     async fn answer<X: DeserializeOwned>(&self, call: Call) -> Result<X, StorageError> {
         let r = self.send(call).await?;
         if (200..300).contains(&r.status) {
@@ -185,7 +161,6 @@ impl<T: Transport, E: Env> MgmtStorage<T, E> {
         }
     }
 
-    /// Sends `call`, which answers `204`.
     async fn done(&self, call: Call) -> Result<(), StorageError> {
         let r = self.send(call).await?;
         if (200..300).contains(&r.status) {
@@ -195,8 +170,6 @@ impl<T: Transport, E: Env> MgmtStorage<T, E> {
         }
     }
 
-    /// The tenant's buckets of these names (each a bucket ID), in the order
-    /// given; `bucket_not_found` for a name the tenant has no bucket of.
     /// Paths and bodies of the plane name buckets by ID, so every call that
     /// names a bucket resolves it first: a bucket deleted and made again
     /// in between has another ID, and the call never reaches it.
@@ -252,9 +225,7 @@ impl<T: Transport, E: Env> MgmtStorage<T, E> {
     }
 }
 
-/// The key's grants with `wanted` added or widened, by the API's rule: a
-/// grant on a bucket the key already has replaces it, a narrowing is
-/// refused. `None` when nothing changes. Grants on buckets that are gone
+/// Grants on buckets that are gone
 /// (`bucket_name: null`) are not shown to clients and not counted, so a
 /// change that writes leaves them out: sending a stale bucket ID back would
 /// be refused, and that key could never be widened again.
@@ -310,16 +281,12 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
         use crate::tenancy::{smoke_tenant_id, smoke_tenant_ref};
 
         let expected = smoke_tenant_id(workspace).ok_or(UPSTREAM)?;
-        // Legacy fixture workspaces can point at an ordinary tenant.
-        // Leave that tenant alone and report it as retained.
         if tenant.is_some_and(|id| id != expected) {
             if tenant.is_some_and(mgmt_types::ids::valid_tenant_id) {
                 return Ok(None);
             }
             return Err(UPSTREAM);
         }
-        // The workspace can be missing its storage ID if it lost the
-        // response to provisioning. The reference is still derivable.
         let reference = smoke_tenant_ref(workspace).ok_or(UPSTREAM)?;
         let request = self.tokens.smoke_erase_request(reference)?;
         let response = self.send_request(&request).await?;
@@ -384,7 +351,6 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
     }
 
     async fn bucket(&self, tenant: &str, name: &str) -> Result<t::Bucket, StorageError> {
-        // The name lookup already includes the bucket's size and object count.
         let buckets = self.resolve(tenant, &[name]).await?;
         shape::bucket(&buckets[0])
     }
@@ -409,7 +375,6 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
     }
 
     async fn delete_bucket(&self, acting: Acting<'_>, name: &str) -> Result<(), StorageError> {
-        // Before the name is resolved: no storage call without it.
         let pass = self
             .tokens
             .pass(acting.confirmation, confirm::DELETE_BUCKET)?;
@@ -479,8 +444,6 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
         name: Option<&str>,
         grants: &[t::GrantInput],
     ) -> Result<t::AccessKeyCreated, StorageError> {
-        // A key that can write needs the confirmed token, decided before
-        // any name is resolved.
         let pass = self
             .tokens
             .pass(acting.confirmation, confirm::create_key(grants))?;
@@ -511,9 +474,6 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
         name: Option<&str>,
         grants: Option<&[t::GrantInput]>,
     ) -> Result<t::AccessKey, StorageError> {
-        // A grant change needs a confirmation, checked before any storage
-        // call; the confirmed token is then used only when the merge adds
-        // or widens a grant.
         let grant_pass = self
             .tokens
             .pass(acting.confirmation, confirm::update_key(grants))?;
@@ -530,7 +490,6 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
             let merged = merge(&current.grants, &wanted)?;
             let rename = name.filter(|n| current.name.as_deref() != Some(*n));
             if merged.is_none() && rename.is_none() {
-                // The key already has this: nothing to write.
                 return shape::key(&current)?.ok_or(StorageError::KeyNotFound);
             }
             // Adding or widening a grant takes the confirmed token; a

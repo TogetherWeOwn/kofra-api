@@ -1,54 +1,29 @@
-//! The Worker's settings, read once per request from its variables and
-//! secrets. Parsing is a pure function of a lookup, so it is tested
-//! natively. A setting that is missing or malformed refuses the request
-//! (fail closed); the error names the setting, never its value.
-
 use kofra_account::SignupMode;
 use kofra_storage_mgmt::{BadToken, Tokens};
 
-/// Where this copy runs. Production refuses the test-only mail modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Deployment {
-    /// `production`
     Production,
-    /// `staging`
     Staging,
-    /// `local` (wrangler dev, the e2e)
     Local,
 }
 
-/// What happens to a message the account service sends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MailMode {
-    /// Send it through the `EMAIL` binding (Email Service).
     Send,
-    /// Write one log line with the message kind and a hash of the address;
-    /// the message itself is dropped.
     Log,
-    /// Keep it in `account_mail_outbox` (staging and local only).
     Outbox,
-    /// POST it to a loopback URL (local e2e only).
     Capture(String),
 }
 
-/// Mail settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailSettings {
-    /// The mode for recipients on the allow-list (everyone when there is
-    /// no list).
     pub mode: MailMode,
-    /// When set, only these addresses (exact, lower-case) or domains
-    /// (`@example.com`) get `mode`; every other recipient gets `others`.
     pub allow: Option<Vec<String>>,
-    /// The mode for recipients not on the allow-list.
     pub others: MailMode,
-    /// Sender address: a no-reply address of the sending domain.
     pub from: String,
-    /// Sender name.
     pub from_name: String,
-    /// Reply-To, when set.
     pub reply_to: Option<String>,
-    /// Operator and support contact appended at delivery.
     pub operator_footer: Option<String>,
 }
 
@@ -86,13 +61,10 @@ pub(crate) fn valid_support_email(value: &str) -> bool {
 }
 
 impl MailSettings {
-    /// Whether any recipient is sent real mail (the `EMAIL` binding is then
-    /// required).
     pub fn sends(&self) -> bool {
         self.mode == MailMode::Send || self.others == MailMode::Send
     }
 
-    /// The mode for one recipient.
     pub fn mode_for(&self, to: &str) -> &MailMode {
         let Some(list) = &self.allow else {
             return &self.mode;
@@ -110,21 +82,10 @@ impl MailSettings {
     }
 }
 
-/// Which storage plane serves the API's storage port.
 #[derive(Clone)]
 pub enum StorageSetting {
-    /// The stub: reads answer an empty tenant, writes wait (the default).
     Stub,
-    /// The storage management plane over the `STORAGE_MGMT` service
-    /// binding, with its two service tokens.
-    Mgmt {
-        /// `STORAGE_MGMT_TOKEN` (standard) and
-        /// `STORAGE_MGMT_TOKEN_CONFIRMED` (confirmed). This is the only
-        /// place the confirmed token is read; from here it goes straight
-        /// into [`Tokens`], which hands it out only behind the confirmation
-        /// checks.
-        tokens: Tokens,
-    },
+    Mgmt { tokens: Tokens },
 }
 
 impl std::fmt::Debug for StorageSetting {
@@ -136,33 +97,19 @@ impl std::fmt::Debug for StorageSetting {
     }
 }
 
-/// Everything the Worker needs from its settings.
 #[derive(Clone)]
 pub struct Settings {
-    /// Where it runs.
     pub deployment: Deployment,
-    /// The console's origin (`https://console.kofra.app`): mail links and
-    /// the passkey RP ID.
     pub console_origin: String,
-    /// The S3 endpoint shown to customers.
     pub s3_endpoint: String,
-    /// Sign-up mode.
     pub signup: SignupMode,
-    /// Open sign-up's abuse controls; `Some` exactly when `signup` is open.
     pub open_signup: Option<OpenSignup>,
-    /// Root secret of the account service (CSRF, recovery codes, TOTP seal).
     pub account_secret: [u8; 32],
-    /// Key of the console's session assertions (shared with the console).
     pub console_key: [u8; 32],
-    /// Key that seals list cursors.
     pub cursor_key: [u8; 32],
-    /// Mail.
     pub mail: MailSettings,
-    /// Run the breached-password check (off only in local tests).
     pub breach_check: bool,
-    /// One empty release fixture that cannot get writable S3 credentials.
     pub smoke_workspace: Option<String>,
-    /// The storage plane.
     pub storage: StorageSetting,
 }
 
@@ -178,18 +125,12 @@ impl std::fmt::Debug for Settings {
     }
 }
 
-/// The abuse controls open sign-up requires (accounts design): the
-/// Turnstile secret for the server-side check of the console's challenge,
-/// and a daily cap on accounts opened without an invite.
 #[derive(Clone)]
 pub struct OpenSignup {
-    /// Turnstile's secret key (a Worker secret; never in Debug output).
     pub turnstile_secret: String,
-    /// Sign-ups without an invite accepted per day, 1 to 10,000.
     pub daily_cap: u32,
 }
 
-/// A refused configuration: the name of the setting at fault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BadSetting(pub &'static str);
 
@@ -211,7 +152,7 @@ fn key(get: &impl Fn(&str) -> Option<String>, name: &'static str) -> Result<[u8;
 
 /// An origin in the form browsers send it (WebAuthn compares it exactly):
 /// `https://host`, or `http://` locally; a port only when it is not the
-/// default one; nothing else. `None` for anything that is not an origin.
+/// default one; nothing else.
 fn origin(v: &str, local: bool) -> Option<String> {
     // As written, before parsing: scheme, host, optional port, an optional
     // final "/", nothing else (parsing would fold `/app/..` into `/`).
@@ -239,8 +180,6 @@ fn origin(v: &str, local: bool) -> Option<String> {
     })
 }
 
-/// An `http` URL on a loopback host, with no user name or password
-/// (`http://127.0.0.1:4180@elsewhere/` is refused).
 fn loopback_url(v: &str) -> bool {
     let Ok(u) = worker::Url::parse(v) else {
         return false;
@@ -279,7 +218,6 @@ fn mail_mode(
 }
 
 impl Settings {
-    /// Reads the settings through `get` (a variable or secret by name).
     pub fn parse(get: impl Fn(&str) -> Option<String>) -> Result<Self, BadSetting> {
         let deployment = match get("KOFRA_ENV").as_deref() {
             Some("production") => Deployment::Production,
@@ -351,8 +289,6 @@ impl Settings {
         } else {
             MailMode::Log
         };
-        // Open sign-up in production must deliver its verification links to
-        // anyone, not only to the allow list.
         if open_signup.is_some() && deployment == Deployment::Production {
             if mode != MailMode::Send {
                 return Err(BadSetting("MAIL_MODE"));
@@ -396,7 +332,6 @@ impl Settings {
             Some("off") if local => false,
             _ => return Err(BadSetting("BREACH_CHECK")),
         };
-        // The stub stays the plane until the setting says otherwise.
         let storage = match get("STORAGE_PLANE").as_deref() {
             None | Some("stub") => StorageSetting::Stub,
             Some("mgmt") => {
@@ -406,7 +341,6 @@ impl Settings {
                     .filter(|t| kofra_storage_mgmt::tokens::well_formed(t))
                     .ok_or(BadSetting(STANDARD))?;
                 let confirmed = get(CONFIRMED).ok_or(BadSetting(CONFIRMED))?;
-                // `Tokens` checks both and that they differ.
                 let tokens = Tokens::new(standard, confirmed).map_err(|e| match e {
                     BadToken::Standard => BadSetting(STANDARD),
                     BadToken::Confirmed => BadSetting(CONFIRMED),
@@ -418,7 +352,6 @@ impl Settings {
         let account_secret = key(&get, "ACCOUNT_SECRET_KEY")?;
         let console_key = key(&get, "ASSERTION_KEY")?;
         let cursor_key = key(&get, "CURSOR_KEY")?;
-        // Each key must be its own; the log names the second of a pair.
         if account_secret == console_key {
             return Err(BadSetting("ASSERTION_KEY"));
         }
@@ -456,10 +389,6 @@ impl Settings {
         })
     }
 
-    /// A key of its own for `purpose`, derived from the account secret
-    /// (HKDF-SHA256). Used for keyed hashes that are stored or logged
-    /// (throttle keys, address tags in logs), so they cannot be reversed by
-    /// guessing.
     pub fn subkey(&self, purpose: &[u8]) -> [u8; 32] {
         let hk =
             hkdf::Hkdf::<sha2::Sha256>::new(Some(b"kofra-api-worker-v1"), &self.account_secret);
@@ -469,7 +398,6 @@ impl Settings {
         out
     }
 
-    /// The account service's settings.
     pub fn accounts(&self) -> kofra_account::Config {
         let mut c = kofra_account::Config::new(&self.console_origin);
         c.signup = self.signup;
@@ -477,7 +405,6 @@ impl Settings {
         c
     }
 
-    /// The API's settings.
     pub fn api(&self) -> kofra_api_core::Config {
         kofra_api_core::Config {
             s3_endpoint: self.s3_endpoint.clone(),
@@ -494,8 +421,6 @@ mod tests {
 
     use super::*;
 
-    /// Builds `local@domain` at run time, so that the repository's address
-    /// scanner does not read test inputs as real addresses.
     fn at(local: &str, domain: &str) -> String {
         format!("{local}{}{domain}", '@')
     }
@@ -530,7 +455,6 @@ mod tests {
         assert!(s.breach_check);
         assert_eq!(s.accounts().rp_id, "console.example.com");
         assert_eq!(s.api().console_key, Some([0x22; 32]));
-        // Debug never shows a key.
         assert!(!format!("{s:?}").contains("11111111"));
     }
 
@@ -591,7 +515,6 @@ mod tests {
         }
         let token = "storage-token-for-tests-0123456789";
         m.insert("STORAGE_MGMT_TOKEN", token.to_owned());
-        // The confirmed token is required too, well formed, and its own.
         assert_eq!(
             parse(&m).err(),
             Some(BadSetting("STORAGE_MGMT_TOKEN_CONFIRMED"))
@@ -608,7 +531,6 @@ mod tests {
         m.insert("STORAGE_MGMT_TOKEN_CONFIRMED", confirmed.to_owned());
         let s = parse(&m).unwrap();
         assert!(matches!(s.storage, StorageSetting::Mgmt { .. }));
-        // Debug never shows a token.
         let shown = format!("{s:?}");
         assert!(
             !shown.contains(token) && !shown.contains(confirmed),
@@ -642,7 +564,6 @@ mod tests {
         assert_eq!(s.signup, SignupMode::Open);
         assert_eq!(s.accounts().open_signup_daily_cap, 200);
         assert_eq!(s.open_signup.as_ref().unwrap().turnstile_secret, secret);
-        // Debug never shows the secret.
         assert!(!format!("{s:?}").contains(&secret));
         for bad in [
             "0xshort",
@@ -656,7 +577,6 @@ mod tests {
                 "{bad}"
             );
         }
-        // In production, open sign-up must mail anyone its verification link.
         let mut prod = m.clone();
         prod.insert("TURNSTILE_SECRET", secret.clone());
         prod.insert("KOFRA_ENV", "production".to_owned());
@@ -667,7 +587,6 @@ mod tests {
         assert!(parse(&prod).unwrap().open_signup.is_some());
         prod.insert("MAIL_MODE", "log".to_owned());
         assert_eq!(parse(&prod).err(), Some(BadSetting("MAIL_MODE")));
-        // Outside open mode a leftover secret or cap is unused, not fatal.
         let mut invite = base();
         invite.insert("TURNSTILE_SECRET", secret);
         invite.insert("SIGNUP_DAILY_CAP", "200".to_owned());
@@ -751,7 +670,6 @@ mod tests {
             m.insert("MAIL_CAPTURE_URL", url.into());
             assert!(parse(&m).is_ok(), "{url}");
         }
-        // The allow-list's other mode follows the same rule.
         let mut m = base();
         m.insert("KOFRA_ENV", "production".into());
         m.insert("MAIL_ALLOW", "owner@example.com".into());
@@ -816,7 +734,6 @@ mod tests {
             &MailMode::Outbox
         );
         assert_eq!(s.mail.mode_for("someone@example.com"), &MailMode::Outbox);
-        // Without a list, everyone gets the mode.
         let s = parse(&base()).unwrap();
         assert_eq!(s.mail.mode_for("anyone@example.net"), &MailMode::Send);
     }

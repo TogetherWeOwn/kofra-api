@@ -1,12 +1,3 @@
-// The Worker's entry points around the Rust build (build/index.js, made by
-// worker-build).
-//
-// - default: the public hostname. The token API and staging Stripe webhook.
-// - Console: a named entry point with no route, reached only by the
-//   console's service binding (`entrypoint = "Console"`). The Rust handler
-//   gets an environment with a function under KOFRA_CONSOLE_INGRESS. No
-//   variable, secret or binding can hold a function, so no configuration
-//   can make a public request look like a console one.
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import Api from './build/index.js';
 import { collect, serveCostReport } from './cost-telemetry/runtime.mjs';
@@ -17,8 +8,6 @@ const MARK = 'KOFRA_CONSOLE_INGRESS';
 const PRIVATE_FETCH = 'KOFRA_PRIVATE_FETCH';
 function consoleIngress() {}
 
-// Adds functions only. The Rust handler reads its settings once per isolate,
-// so this must never vary a variable or secret between requests.
 function apiEnvironment(env, console = false) {
 	return new Proxy(env, {
 		get(target, key) {
@@ -78,7 +67,6 @@ async function forwardHttp({ ctx, env }, request, entry, dispatch, route = 'unro
 		rootSpan?.setAttribute('http.route', operation);
 		return response;
 	} catch {
-		// Count the failure without emitting HTTP invocation logs.
 		countError(env.WORKER_ERRORS, entry, route, 'rpc_failed', 500, { warn: false });
 		return internalError();
 	}
@@ -175,8 +163,6 @@ export class Console extends WorkerEntrypoint {
 	}
 }
 
-// The mail content service validates its signed subject and checks mailbox
-// ownership. This private binding only reads that subject's account-wide epoch.
 export class CredentialEpoch extends WorkerEntrypoint {
 	async credentialEpoch(sub) {
 		if (typeof sub !== 'string' || sub.length !== 30 || !/^usr_[0-9a-hjkmnp-tv-z]{26}$/.test(sub))
@@ -188,7 +174,6 @@ export class CredentialEpoch extends WorkerEntrypoint {
 				.first('epoch');
 			return Number.isSafeInteger(epoch) && epoch >= 0 ? epoch : null;
 		} catch {
-			// A failed lookup must refuse access without exposing backend errors.
 			countError(this.env.WORKER_ERRORS, 'credential_epoch', 'credential_epoch', 'thrown', 500);
 			return null;
 		}

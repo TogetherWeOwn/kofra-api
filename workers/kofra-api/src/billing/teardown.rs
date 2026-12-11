@@ -1,14 +1,3 @@
-//! Journey fixture teardown, before its erase (`crate::journey_teardown`).
-//! A journey fixture pays in Stripe test mode, which leaves a test
-//! subscription and billing records; the fixture erase refuses a workspace
-//! with billing records. This ends each workspace's test subscription and
-//! deletes its billing records, so the normal erase can run.
-//!
-//! Test mode only: with a live key it refuses before reading anything else.
-//! Close the workspaces and delete their billing records in one transaction
-//! after Stripe confirms cleanup. The transaction rechecks fixture membership
-//! and the billing leases before making changes.
-
 use kofra_store::{Db, DbError, Row, Stmt, Value};
 use serde::Deserialize;
 use serde_json::json;
@@ -18,11 +7,8 @@ use super::{BillingResult, Fault, db, stripe_config};
 
 const GUARD: &str = include_str!("journey-teardown-guard.sql");
 
-/// The billing deletes, children first.
 const DELETES: &str = include_str!("journey-teardown.sql");
 
-/// The statements of [`DELETES`]: each ends with `;` at a line end; comment
-/// lines are dropped.
 fn deletes() -> impl Iterator<Item = String> {
     DELETES
         .split(";\n")
@@ -51,25 +37,20 @@ struct SubscriptionList {
     has_more: bool,
 }
 
-/// Check fixture membership before touching Stripe. The final D1 batch
-/// repeats this check in `journey-teardown-guard.sql`.
 const ONLY_JOURNEY: &str = "EXISTS (SELECT 1 FROM api_members WHERE workspace_id = ?1) \
      AND NOT EXISTS (SELECT 1 FROM api_members AS m WHERE m.workspace_id = ?1 \
        AND NOT EXISTS (SELECT 1 FROM account_users AS u \
          WHERE u.id = m.user_id AND u.email_key LIKE ?2))";
 
-/// A Stripe subscription is over (nothing more can be charged).
 fn ended(status: &str) -> bool {
     matches!(status, "canceled" | "incomplete_expired")
 }
 
-/// Ends `sub` in Stripe test mode and confirms it is over.
 async fn end_subscription(stripe: &super::stripe::Stripe, sub: &str) -> BillingResult<bool> {
     if !super::stripe::object_id(sub, "sub_") {
         return Err(Fault::Unavailable);
     }
     let path = format!("/subscriptions/{sub}");
-    // A subscription Stripe no longer has is over.
     let Some(current) = stripe.get_existing::<Subscription>(&path).await? else {
         return Ok(false);
     };
@@ -83,8 +64,6 @@ async fn end_subscription(stripe: &super::stripe::Stripe, sub: &str) -> BillingR
     Ok(true)
 }
 
-/// Expires the customer's Checkout sessions and ends their subscriptions.
-/// Keep the local records if Stripe cannot list or confirm all of them.
 async fn clear_stripe(
     stripe: &super::stripe::Stripe,
     workspace: &str,
@@ -126,7 +105,6 @@ async fn clear_stripe(
         }
     }
 
-    // Include objects whose create response was lost before Kofra recorded them.
     let subscriptions: SubscriptionList = stripe
         .get(&format!(
             "/subscriptions?customer={customer}&status=all&limit=100"
@@ -144,8 +122,6 @@ async fn clear_stripe(
     Ok(ended)
 }
 
-/// Reserve billing while talking to Stripe. Close all the workspaces and delete
-/// billing records only once every billed workspace is ready for final cleanup.
 pub(crate) async fn journey(
     env: &Env,
     database: &impl Db,
@@ -198,8 +174,6 @@ pub(crate) async fn journey(
             ));
         }
 
-        // All guards run before any close or delete. A new billing row, lost
-        // lease or changed member set aborts the transaction for the fixture.
         let now = super::now();
         let statements: Vec<_> = guards
             .into_iter()
@@ -227,8 +201,6 @@ pub(crate) async fn journey(
     }
     .await;
 
-    // Success removed the leased rows. On failure release every lease we
-    // acquired so a retry can finish Stripe cleanup and commit the D1 batch.
     if result.is_err() {
         for lease in leases {
             result = lease.finish(result).await;

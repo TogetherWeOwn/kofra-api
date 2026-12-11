@@ -48,8 +48,6 @@ fn can_withdraw(row: &Row, policy: &Policy) -> BillingResult<bool> {
         .is_some_and(|start| now() >= start && now() - start <= policy.refund_window_days * DAY))
 }
 
-/// Record the customer's instruction once. Acknowledging this record does not
-/// assert that a Stripe cancellation or refund has succeeded.
 pub(super) async fn request(
     db: &impl Db,
     env: &Env,
@@ -108,9 +106,6 @@ struct RemotePrice {
     id: String,
 }
 
-/// Monthly plans and first-year annual blocks outside the refund window
-/// stay active through the committed period. Cases that need a refund are
-/// retained in the customer action queue for a separate settlement.
 async fn schedule_end(
     lease: &db::Lease<'_, impl Db>,
     env: &Env,

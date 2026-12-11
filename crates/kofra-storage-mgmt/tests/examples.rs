@@ -1,8 +1,3 @@
-//! One contract test per call of the storage port, built from the shared
-//! contract crate's examples: the adapter sends exactly the example's
-//! request (method, path and query, token class, acting header,
-//! `Idempotency-Key` and body) and maps the example's answer.
-
 mod common;
 
 use common::*;
@@ -19,7 +14,6 @@ fn example(call: &str) -> &'static Example {
         .unwrap_or_else(|| panic!("no example for {call}"))
 }
 
-/// The step of an example, with the `Idempotency-Key` the adapter is to send.
 fn step(call: &str) -> Step {
     let e = example(call);
     Step {
@@ -38,8 +32,6 @@ fn step(call: &str) -> Step {
     }
 }
 
-/// The name lookup of `photos`, which every call naming a bucket makes
-/// first (answered with the example's bucket).
 fn lookup_photos() -> Step {
     let e = example("(name lookup)");
     Step {

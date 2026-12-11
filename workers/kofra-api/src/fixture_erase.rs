@@ -1,11 +1,3 @@
-//! `POST /operator/v1/fixtures/erase`: erases one release smoke fixture, a
-//! test account in [`kofra_account::email::FIXTURE_DOMAIN`], right after the
-//! release check that used it. Operator only: the shell routes here only
-//! after [`crate::operator::gate`]. This is not customer deletion. Any other
-//! address is refused before anything is read, and a customer's deletion
-//! stays a request (`account.delete`). The steps and answers are
-//! [`kofra_store::fixture::run`]'s.
-
 use std::rc::Rc;
 
 use kofra_api_core::ports::Env as _;
@@ -13,12 +5,8 @@ use worker::{Response, Result};
 
 use crate::{d1::D1Db, env::WorkerEnv, storage::StoragePlane};
 
-/// The path of the erase.
 pub const PATH: &str = "/operator/v1/fixtures/erase";
 
-/// Answers one request to [`PATH`] that passed the operator gate.
-/// `storage` is the management plane; `None` with the stub, which refuses
-/// the erase of a fixture with a tenant.
 pub async fn handle(
     db: &Rc<D1Db>,
     storage: Option<&StoragePlane>,
@@ -37,7 +25,6 @@ pub async fn handle(
         }
     };
     if reply.status >= 500 || reply.status == 409 {
-        // The status only: never an address or an ID.
         worker::console_error!("operator: fixture erase answered {}", reply.status);
     }
     let mut r = Response::from_json(&reply.body)?.with_status(reply.status);

@@ -1,23 +1,13 @@
 //! Hand-written types for request schemas whose bounds typify does not enforce.
-//!
-//! typify does not enforce an integer `maximum`, array item counts or object
-//! property counts, so each such schema in the contract is named and mapped
-//! here by `xtask` (`cargo run -p xtask -- check` fails on any request-body
-//! schema with such a bound that is not mapped). Deserializing rejects every
-//! value outside the contract's bounds.
 
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 
-/// A value outside the bounds of its contract schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutOfBounds {
-    /// The value that was refused.
     pub value: u64,
-    /// The smallest accepted value.
     pub min: u64,
-    /// The largest accepted value.
     pub max: u64,
 }
 
@@ -33,23 +23,16 @@ impl fmt::Display for OutOfBounds {
 
 impl std::error::Error for OutOfBounds {}
 
-/// Lifetime of a presigned URL in seconds: 1 to 900, default 900
-/// (contract schema `PresignLifetime`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct PresignLifetime(u16);
 
 impl PresignLifetime {
-    /// The shortest lifetime, in seconds.
     pub const MIN: u16 = 1;
-    /// The longest lifetime, in seconds (15 minutes).
     pub const MAX: u16 = 900;
-    /// The lifetime in seconds when the request does not give one.
     pub const DEFAULT_SECONDS: u16 = 900;
-    /// The lifetime when the request does not give one.
     pub const DEFAULT: Self = Self(Self::DEFAULT_SECONDS);
 
-    /// The lifetime of `seconds`, if it is within the bounds.
     pub fn new(seconds: u64) -> Result<Self, OutOfBounds> {
         match u16::try_from(seconds) {
             Ok(s) if (Self::MIN..=Self::MAX).contains(&s) => Ok(Self(s)),
@@ -61,7 +44,6 @@ impl PresignLifetime {
         }
     }
 
-    /// The lifetime in seconds.
     pub fn get(self) -> u16 {
         self.0
     }
@@ -93,18 +75,13 @@ impl<'de> Deserialize<'de> for PresignLifetime {
     }
 }
 
-/// The grants of a key request: 1 to 32, each bucket at most once
-/// (contract schema `Grants`).
 #[derive(Debug, Clone, Serialize)]
 #[serde(transparent)]
 pub struct Grants(Vec<crate::GrantInput>);
 
-/// Why a grants list was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrantsError {
-    /// Fewer than 1 or more than 32 grants.
     Count(usize),
-    /// The grant at this index names a bucket an earlier grant already named.
     RepeatedBucket(usize),
 }
 
@@ -122,12 +99,9 @@ impl fmt::Display for GrantsError {
 impl std::error::Error for GrantsError {}
 
 impl Grants {
-    /// The fewest grants in a request.
     pub const MIN: usize = 1;
-    /// The most grants in a request (and on a key).
     pub const MAX: usize = 32;
 
-    /// The grants, if their count and buckets are valid.
     pub fn new(grants: Vec<crate::GrantInput>) -> Result<Self, GrantsError> {
         if !(Self::MIN..=Self::MAX).contains(&grants.len()) {
             return Err(GrantsError::Count(grants.len()));
@@ -140,12 +114,10 @@ impl Grants {
         Ok(Self(grants))
     }
 
-    /// The grants, in request order.
     pub fn as_slice(&self) -> &[crate::GrantInput] {
         &self.0
     }
 
-    /// The grants, in request order.
     pub fn into_vec(self) -> Vec<crate::GrantInput> {
         self.0
     }
@@ -165,14 +137,6 @@ impl<'de> Deserialize<'de> for Grants {
     }
 }
 
-/// The body of `keys.update` (contract schema `AccessKeyUpdate`): at least one
-/// of `name` and `grants`. An absent `grants` keeps the key's grants; an empty
-/// list is refused by [`Grants`]. `null` is refused for both fields.
-///
-/// The fields are private, so an update exists only through
-/// [`AccessKeyUpdate::new`] or deserialization, and an empty one cannot be
-/// built or serialized:
-///
 /// ```compile_fail
 /// let empty = kofra_api_types::AccessKeyUpdate { name: None, grants: None };
 /// ```
@@ -184,7 +148,6 @@ pub struct AccessKeyUpdate {
     grants: Option<Grants>,
 }
 
-/// Why an update body was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EmptyUpdate;
 
@@ -197,10 +160,8 @@ impl fmt::Display for EmptyUpdate {
 impl std::error::Error for EmptyUpdate {}
 
 impl AccessKeyUpdate {
-    /// The fewest fields an update gives.
     pub const MIN_FIELDS: usize = 1;
 
-    /// An update, if it changes something.
     pub fn new(name: Option<crate::KeyName>, grants: Option<Grants>) -> Result<Self, EmptyUpdate> {
         if usize::from(name.is_some()) + usize::from(grants.is_some()) < Self::MIN_FIELDS {
             return Err(EmptyUpdate);
@@ -208,12 +169,10 @@ impl AccessKeyUpdate {
         Ok(Self { name, grants })
     }
 
-    /// The new label, when given.
     pub fn name(&self) -> Option<&crate::KeyName> {
         self.name.as_ref()
     }
 
-    /// Grants to add or widen, when given.
     pub fn grants(&self) -> Option<&Grants> {
         self.grants.as_ref()
     }
@@ -253,19 +212,9 @@ impl<'de> Deserialize<'de> for AccessKeyUpdate {
     }
 }
 
-/// Why a list of distinct items was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListError {
-    /// The list has this many items, outside the bounds.
-    Count {
-        /// Items in the list.
-        len: usize,
-        /// The fewest items accepted.
-        min: usize,
-        /// The most items accepted.
-        max: usize,
-    },
-    /// The item at this index repeats an earlier one.
+    Count { len: usize, min: usize, max: usize },
     Repeated(usize),
 }
 
@@ -294,9 +243,6 @@ fn distinct<T: PartialEq>(items: &[T], min: usize, max: usize) -> Result<(), Lis
     }
 }
 
-/// Declares a list of 1 to `MAX` distinct items that enforces its bounds on
-/// deserialization. The limits are plain `pub const`s in an `impl` block so
-/// that `xtask` can compare them with the contract.
 macro_rules! distinct_list {
     ($(#[$doc:meta])* $name:ident, $item:ty) => {
         $(#[$doc])*
@@ -305,17 +251,14 @@ macro_rules! distinct_list {
         pub struct $name(Vec<$item>);
 
         impl $name {
-            /// The items, if their count is within the bounds and none repeats.
             pub fn new(items: Vec<$item>) -> Result<Self, ListError> {
                 distinct(&items, Self::MIN, Self::MAX).map(|()| Self(items))
             }
 
-            /// The items, in request order.
             pub fn as_slice(&self) -> &[$item] {
                 &self.0
             }
 
-            /// The items, in request order.
             pub fn into_vec(self) -> Vec<$item> {
                 self.0
             }
@@ -337,65 +280,36 @@ macro_rules! distinct_list {
     };
 }
 
-distinct_list!(
-    /// The scopes of a new API token: 1 to 13, each at most once
-    /// (contract schema `TokenScopes`).
-    TokenScopes,
-    crate::Scope
-);
+distinct_list!(TokenScopes, crate::Scope);
 
 impl TokenScopes {
-    /// The fewest scopes.
     pub const MIN: usize = 1;
-    /// The most scopes (every scope once).
     pub const MAX: usize = 13;
 }
 
-distinct_list!(
-    /// The buckets a new API token is limited to: 1 to 32, each at most once
-    /// (contract schema `TokenBuckets`).
-    TokenBuckets,
-    crate::BucketName
-);
+distinct_list!(TokenBuckets, crate::BucketName);
 
 impl TokenBuckets {
-    /// The fewest buckets.
     pub const MIN: usize = 1;
-    /// The most buckets.
     pub const MAX: usize = 32;
 }
 
-distinct_list!(
-    /// The client addresses a new API token is limited to: 1 to 32 entries,
-    /// each at most once (contract schema `AllowedIps`). Each entry matches
-    /// the `IpRange` pattern; whether it is a real address or block is
-    /// checked by the API.
-    AllowedIps,
-    crate::IpRange
-);
+distinct_list!(AllowedIps, crate::IpRange);
 
 impl AllowedIps {
-    /// The fewest entries.
     pub const MIN: usize = 1;
-    /// The most entries.
     pub const MAX: usize = 32;
 }
 
-/// Days until a new API token expires: 1 to 1,000, default 90
-/// (contract schema `TokenLifetimeDays`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct TokenLifetimeDays(u16);
 
 impl TokenLifetimeDays {
-    /// The shortest lifetime, in days.
     pub const MIN: u16 = 1;
-    /// The longest lifetime, in days.
     pub const MAX: u16 = 1000;
-    /// The lifetime in days when the request does not give one.
     pub const DEFAULT_DAYS: u16 = 90;
 
-    /// The lifetime of `days`, if it is within the bounds.
     pub fn new(days: u64) -> Result<Self, OutOfBounds> {
         match u16::try_from(days) {
             Ok(d) if (Self::MIN..=Self::MAX).contains(&d) => Ok(Self(d)),
@@ -407,7 +321,6 @@ impl TokenLifetimeDays {
         }
     }
 
-    /// The lifetime in days.
     pub fn get(self) -> u16 {
         self.0
     }
