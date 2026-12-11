@@ -2747,6 +2747,15 @@ fn a_touch_writes_only_the_time() {
     let now = h.stored_session(&s);
     assert_eq!((now.level, now.step_at), (2, fresh.step_at));
     assert_eq!(now.last_seen_at, read.last_seen_at + 7);
+    assert!(pollster::block_on(store.update_session(&fresh)).unwrap());
+    assert!(
+        pollster::block_on(store.touch_session(&read.id, read.epoch, read.last_seen_at)).unwrap()
+    );
+    assert_eq!(
+        h.stored_session(&s).last_seen_at,
+        read.last_seen_at + 7,
+        "a write from an older read never moves the time back"
+    );
     assert!(!pollster::block_on(store.touch_session(&read.id, read.epoch + 1, 1)).unwrap());
 }
 
