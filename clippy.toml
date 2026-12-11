@@ -1,2 +1,5 @@
 allow-unwrap-in-tests = true
 allow-dbg-in-tests = true
+disallowed-methods = [
+    { path = "js_sys::Math::random", reason = "no fallback random source: fill secrets only through WorkerEnv::fill_random (crypto.getRandomValues)" },
+]
