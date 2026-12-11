@@ -504,12 +504,24 @@ mod tests {
             idempotency_key: None,
             confirmation: None,
         };
+        let wait = Some(StorageError::Unavailable {
+            retry_after: RETRY_AFTER_SECS,
+        });
+        assert_eq!(block_on(s.create_bucket(acting, "photos")).err(), wait);
+        assert_eq!(block_on(s.delete_bucket(acting, "photos")).err(), wait);
+        assert_eq!(block_on(s.create_key(acting, None, &[])).err(), wait);
         assert_eq!(
-            block_on(s.create_bucket(acting, "photos")).err(),
-            Some(StorageError::Unavailable {
-                retry_after: RETRY_AFTER_SECS
-            })
+            block_on(s.update_key(acting, "key_1", None, None)).err(),
+            wait
         );
+        assert_eq!(block_on(s.revoke_key(acting, "key_1")).err(), wait);
+        assert_eq!(block_on(s.delete_tenant(acting)).err(), wait);
+        assert_eq!(block_on(s.restore_tenant(acting, 1)).err(), wait);
+        let presign: t::PresignRequest = serde_json::from_value(
+            serde_json::json!({"bucket": "photos", "key": "a.txt", "method": "GET"}),
+        )
+        .unwrap();
+        assert_eq!(block_on(s.presign(acting, &presign)).err(), wait);
         assert!(
             block_on(s.buckets("t_1", None, 10))
                 .unwrap()
