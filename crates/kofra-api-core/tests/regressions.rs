@@ -89,6 +89,19 @@ fn one_busy_credential_does_not_lock_out_the_workspace() {
     assert_eq!(answers.get("insufficient_scope"), Some(&10));
     assert_eq!(answers.get("rate_limited"), Some(&90));
     assert_eq!(h.api.ports.audit.rows().len(), 10);
+
+    h.api.ports.env.advance(5_000);
+    let mut refused = 0;
+    for _ in 0..6 {
+        let owner = h.owner();
+        for _ in 0..50 {
+            refused += usize::from(h.call("GET", "/v1/buckets", &owner, None).status == 429);
+        }
+    }
+    assert_eq!(
+        refused, 50,
+        "the workspace total binds its credentials together"
+    );
 }
 
 #[test]
@@ -97,6 +110,19 @@ fn rejected_creations_do_not_use_up_the_shared_creation_allowance() {
     let owner = h.owner();
     for _ in 0..40 {
         h.call("POST", "/v1/tokens", &owner, Some(json!({ "name": "" })));
+    }
+    let (limited, _) = h.token(Tok {
+        ips: Some(&["203.0.113.0/24"]),
+        ..Tok::default()
+    });
+    for _ in 0..30 {
+        h.api.ports.env.advance(500);
+        h.call(
+            "POST",
+            "/v1/keys",
+            &limited,
+            Some(json!({ "grants": [{ "bucket": "photos", "access": "read" }] })),
+        );
     }
     let r = h.call(
         "POST",
