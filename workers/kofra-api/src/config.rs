@@ -611,6 +611,22 @@ mod tests {
             ("CONSOLE_ORIGIN", Some("https://console.example.com/?x")),
             ("CONSOLE_ORIGIN", Some("not a url")),
             ("CONSOLE_ORIGIN", Some("https://console.example.com/app/..")),
+            (
+                "CONSOLE_ORIGIN",
+                Some(&format!("https://{}", at("user", "console.example.com"))),
+            ),
+            (
+                "CONSOLE_ORIGIN",
+                Some(&format!("https://{}", at("user:pw", "console.example.com"))),
+            ),
+            ("CONSOLE_ORIGIN", Some("https://console.example.com?x")),
+            ("CONSOLE_ORIGIN", Some("https://console.example.com#x")),
+            ("CONSOLE_ORIGIN", Some("https://console.example.com\\x")),
+            (
+                "S3_ENDPOINT",
+                Some(&format!("https://{}", at("user", "s3.example.com"))),
+            ),
+            ("S3_ENDPOINT", Some("https://s3.example.com/bucket")),
             ("S3_ENDPOINT", None),
             ("SIGNUP_MODE", Some("public")),
             ("SIGNUP_MODE", None),
