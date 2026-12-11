@@ -16,15 +16,8 @@ errors after a merge, and fix forward or revert.
 
 Every deploy snapshots D1 (Time Travel), applies all pending migrations, then deploys. The
 migrations in `migrations/` and its `pending/` directories all apply, in that order. Because the
-deploy cannot be taken back by redeploying the previous commit, a migration only expands the schema:
-
-- add tables, columns (nullable or with a `DEFAULT`) and indexes;
-- stop using a table or column in one release and drop or rename it in a later one;
-- never `DROP`, `RENAME` or add a `NOT NULL` column without a `DEFAULT` in the release that stops using it.
-
-The `Migrations` job in `ci.yml` (part of `Check`) enforces this on a pull request with
-`.github/scripts/check-migration-safety.cjs`. A reviewed exception is a `-- rollback-safe: <reason>`
-comment on the statement.
+deploy cannot be taken back by redeploying the previous commit, a migration only expands the schema;
+the `Migrations` job in `ci.yml` refuses one that does not and names the fix.
 
 ## Rollback
 

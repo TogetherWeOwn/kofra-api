@@ -24,9 +24,7 @@ The contract has rules of its own:
 - `openapi/openapi.src.yaml` and `errors/catalogue.yaml` are the sources of truth. A new operation also
   needs a row in `registry/operations.yaml`.
 - Changes inside `/v1` are additive only. Never rename or remove an error `code`.
-- After a contract change, run `pnpm run build` and `cargo run --locked -p xtask -- gen`, and commit the
-  regenerated files with their sources.
-- Never commit secrets, `.env` or `.dev.vars` files, or production configuration values.
+- Never commit secrets or production configuration values.
 
 Now that all of this has been said, let's discuss the best practices when contributing to Kofra API.
 
@@ -109,9 +107,8 @@ the open PR limit. The [feature PR limit](#vouched-features) still applies to th
 ### A merge deploys production
 
 Every merge to `main` deploys production automatically. There is no staging step to wait for: label a
-same-repository PR `preview` to try its head on staging before merge. A migration must be
-rollback-safe (expand first, drop or rename in a later release); the `Migrations` check in `Check`
-fails a PR that is not. See [the deploy runbook](docs/operations/04_console_api_deploy.md).
+same-repository PR `preview` to try its head on staging before merge. See
+[the deploy runbook](docs/operations/04_console_api_deploy.md).
 
 ## Bans
 

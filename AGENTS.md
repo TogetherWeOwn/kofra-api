@@ -41,28 +41,23 @@ Of note: Most Kofra API changes come from AI agents running in T3 Code on a shar
 ## The ways to hurt yourself
 
 1. **Killing by pattern.** Never `pkill -f`, `pgrep | kill`, or `kill` a PID you found by matching a name, path, or worktree string. Your own agent process has this worktree's path in its argv, and this machine runs several other dev servers at once. Kill only a PID you captured at spawn, or the owner of your port from `ss -H -ltnp` after confirming `/proc/<pid>/cwd` is your worktree.
-2. **Editing generated files.** `generated/`, `crates/kofra-api-types` and the SDKs' generated layers come from the contract. Edit `openapi/openapi.src.yaml` or `errors/catalogue.yaml`, then run `pnpm run build`, `cargo run --locked -p xtask -- gen` and, when the SDKs or CLI are affected, `node tools/sdk/generate.mjs`. Commit the regenerated files with their sources; CI fails on drift.
-3. **Breaking `/v1`.** Changes inside `/v1` are additive only. Never rename or remove an error `code`.
-4. **Publishing private facts.** This repository is public, and `tools/f7/check.mjs` checks every tracked file against a hashed deny-list. Use synthetic data in examples and tests. Keep credentials, production configuration values, personal data, private paths, internal identifiers and nonpublic storage details out of files, commits and PRs.
+2. **Publishing private facts.** This repository is public. Use synthetic data in examples and tests. Keep credentials, production configuration values, personal data, private paths, internal identifiers and nonpublic storage details out of files, commits and PRs.
 
 
 ## Hit every surface
 
 The most common defect in this repo is a change that works on the path you tested and is missing everywhere else. Before calling API work done, walk this list and say which entries applied:
 
-- **Contract.** `openapi/openapi.src.yaml`, `errors/catalogue.yaml` and a `registry/operations.yaml` row for a new operation, then the regenerated `generated/`, Rust types and SDK layers.
-- **Clients.** The TypeScript, Python and Go SDKs, the `kofra` CLI, and the mock server all follow the contract. The console (kofra-web) and the MCP server consume the same names.
+- **Clients.** The console (kofra-web) and the MCP server live in other repositories and consume the contract and the registry names.
 - **Entry points.** The public default entry point (API tokens) and the console's `Console` entry point (session assertions) behave differently; check both.
-- **Runtimes.** Code in `kofra-api-core`, `kofra-account` and `kofra-store` builds natively for tests and for `wasm32-unknown-unknown` in the Worker.
-- **Schema.** A table change is a new file in `migrations/`; it deploys with the merge, so it may only expand the schema: never drop or rename a table or column in the release that stops using it, and give every new NOT NULL column a default (`Migrations` in CI checks this; see [04_console_api_deploy.md](docs/operations/04_console_api_deploy.md)).
-
+- **Schema.** A table change is a new file in `migrations/`, never an edit to one that has shipped. It deploys with the merge ([04_console_api_deploy.md](docs/operations/04_console_api_deploy.md#migrations)).
 - **Docs.** Check whether the change makes existing guidance inaccurate. Follow [Documentation](#documentation).
 
 ## Dev servers and test data
 
 See [00_development.md](docs/operations/00_development.md) for setup, the mock server, the local Worker and the SDKs. Agent-specific rules:
 
-- **Ports:** the mock server listens on 127.0.0.1:4010. Other projects' dev servers share this machine: check a port is free with `ss -H -ltnp` before you bind it, and never take one another process holds.
+- **Ports:** Other projects' dev servers share this machine: check a port is free with `ss -H -ltnp` before you bind it, and never take one another process holds.
 - **Process lifecycle:** Start dev servers, and builds from your own shell so they exit with your session—never detach with `systemd-run`, `nohup`, `setsid`, or `tmux` unless asked. Stop background tasks with your harness's own stop.
 - **Production:** never deploy or call staging or production from a dev session; a merge to `main` deploys production through `deploy-production.yml`, and a PR labeled `preview` deploys to staging through `deploy-preview.yml`.
 - **Extra checkouts:** Put `git worktree add` next to this worktree, not in `/tmp`, and remove it when done.
@@ -70,9 +65,8 @@ See [00_development.md](docs/operations/00_development.md) for setup, the mock s
 ## Verifying
 
 - Before you push, run `cargo fmt --check`, `cargo clippy -p <crate> --all-targets -- -D warnings`, and `cargo test -p <crate>` for each crate you touched. **Do not run workspace-wide checks** (`cargo clippy --workspace`, `cargo test --workspace`) unless asked—CI owns the full suite.
-- Iterate with `cargo test -p <crate> <name>` for one test and `cargo check -p <crate>` for the type check.
-- Proof of a fix is not automatically a permanent test: commit a new test only when it clears the keep bar in [15_testing.md](docs/internals/15_testing.md) (zero new tests is valid, and almost never add a new standalone test file for a single bug fix). Follow [15_testing.md](docs/internals/15_testing.md).
-- Give user-visible API changes one integrated pass in a real client: `test-api` (primary agent only; subagents do not launch dev servers). Inspect the rendered result and walk the flow as a user using the feature—checking layout, visual hierarchy, and ergonomics—and fix anything rough until you are satisfied before handing back. For a change only the deployed Worker can show, say so and leave it to the staging smoke checks.
+- Commit a new test only when it clears the keep bar in [15_testing.md](docs/internals/15_testing.md); almost never add a new standalone test file for a single bug fix.
+- Give user-visible API changes one integrated pass with the `test-api` skill (primary agent only; subagents do not launch dev servers).
 
 ## Pull requests
 
@@ -99,23 +93,7 @@ Most code changes do not need an internal documentation change. Agents can read 
 - Do not commit implementation plans, research notes, or agent scratch files (keep temporary material outside the worktree).
 - Track active maintainer work in its GitHub issue or project item; external proposals belong in Ideas discussions. A merged PR is the implementation record.
 
-## Where code lives
-
-- `openapi/openapi.src.yaml`, `errors/catalogue.yaml`, `registry/operations.yaml`: the hand-written contract, every error code, and one name per operation across SDK, CLI, MCP and console. Start here for any API change.
-- `generated/`: published artefacts built by `pnpm run build` and committed. Never edit by hand.
-- `crates/kofra-api-core`: the API itself, independent of the runtime (pipeline, auth, scopes and roles, handlers) on ports with in-memory implementations.
-- `crates/kofra-account`: the account service behind `/account/v1/*` (sign-up, sessions, credentials).
-- `crates/kofra-store`: the ports of `kofra-api-core` and `kofra-account` on SQLite (D1).
-- `crates/kofra-api-types`: Rust types generated from the contract (`cargo run -p xtask -- gen`); `xtask/` is the generator and its drift check.
-- `crates/kofra-storage-mgmt`, `crates/mgmt-types`: the client and wire types of the storage management plane.
-- `workers/kofra-api`: the Cloudflare Worker shell (JS entry, Rust compiled to wasm), its local e2e and test-site tooling.
-- `migrations/`: D1 migrations for the API's and the account service's tables.
-- `sdk/typescript`, `sdk/python`, `sdk/go`: the SDKs, and the `kofra` CLI under `sdk/go/cmd/kofra`; their generated layers come from `tools/sdk/generate.mjs`.
-- `tools/`: the contract build (`build.mjs`), mock server, F7 deny-list, release and deploy scripts (`tools/release`), observability readbacks.
-- `test/`: Node tests of the contract, catalogue, registry, mock, deny-list and release scripts.
-
-
-### Internal docs by area
+## Internal docs by area
 
 Read the matching doc before changing code in that area; code review enforces them.
 
@@ -131,9 +109,8 @@ Read the matching doc before changing code in that area; code review enforces th
 
 ## Taste
 
-- The contract is the source; code is generated from it, never the other way round.
 - `kofra-api-core` stays independent of the runtime: everything outside the process goes through the traits in `ports.rs`.
-- Inferred types over annotations. `unwrap()` and `unsafe` are the enemy.
+- Inferred types over annotations. `unwrap()` is the enemy.
 - Default to no comment. Write one only for a constraint, external quirk, or invariant the code can't show (1–4 lines max; reviewers enforce this).
 - Security matters, but do not over-index on dev-mode or maintainer-only features. Read [SECURITY.md](SECURITY.md) before auditing or triaging reports.
 - If a rule here fights the task in front of you, say so loudly and get a human sign-off before breaking it.
