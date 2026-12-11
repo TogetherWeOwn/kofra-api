@@ -642,6 +642,27 @@ fn open_sign_up_holds_unconfirmed_accounts_at_sign_in() {
         );
         assert_eq!((l.status, l.code()), (401, "invalid_credentials"), "{email}");
     }
+    let owner = addr("new");
+    h.call("POST", "password/forgot", None, Some(json!({"email": owner})));
+    let link = h.mailed_token(&owner);
+    let r = h.call(
+        "POST",
+        "password/reset",
+        None,
+        Some(json!({"token": link, "password": PW})),
+    );
+    assert!(r.status < 300, "{}", r.body);
+    let l = h.call(
+        "POST",
+        "login/password",
+        None,
+        Some(json!({"email": owner, "password": PW})),
+    );
+    assert_eq!(
+        l.status, 200,
+        "a reset proves the inbox, so it confirms the address: {}",
+        l.body
+    );
 }
 
 #[test]
