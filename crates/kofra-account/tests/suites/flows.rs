@@ -3,7 +3,7 @@ use kofra_account::{
     handler::{Request, handle},
     memory::StubTenancy,
     model::{InviteRecord, Purpose, SessionRecord, WorkspaceState},
-    ports::Store,
+    ports::{Store, Throttle},
     service::ProvisioningRetries,
     totp,
 };
@@ -744,6 +744,22 @@ fn sign_in_is_throttled_per_address_with_a_wait() {
         Some(json!({"email": addr("ada"), "password": PW})),
     );
     assert_eq!(ok.status, 200);
+    let now = h.ports().env.now.get();
+    for _ in 0..100 {
+        let key = format!("login:mail:{}", addr("ada"));
+        pollster::block_on(h.ports().throttle.hit(&key, 100, 15 * MINUTE, now)).unwrap();
+    }
+    let spread = h.send_from(
+        "198.51.100.7",
+        "POST",
+        "login/password",
+        Some(json!({"email": addr("ada"), "password": PW})),
+    );
+    assert_eq!(
+        spread.code(),
+        "rate_limited",
+        "guesses spread over many networks meet a per-address cap"
+    );
 }
 
 #[test]
