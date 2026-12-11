@@ -439,16 +439,19 @@ fn every_code_pages_on_sign_up_unless_it_is_a_not_now() {
 
 #[test]
 fn upstream_faults_page() {
-    for code in [
-        "internal_error",
-        "jurisdiction_not_served",
-        "rate_class_not_served",
-        "bad_request",
-        "unauthenticated",
-        "limits_not_served",
-        "bucket_limit_reached",
-        "upload_limit_reached",
-        "key_limit_reached",
+    let long = "a".repeat(65);
+    for (code, paged_as) in [
+        ("internal_error", "internal_error"),
+        ("jurisdiction_not_served", "jurisdiction_not_served"),
+        ("rate_class_not_served", "rate_class_not_served"),
+        ("bad_request", "bad_request"),
+        ("unauthenticated", "unauthenticated"),
+        ("limits_not_served", "limits_not_served"),
+        ("bucket_limit_reached", "bucket_limit_reached"),
+        ("upload_limit_reached", "upload_limit_reached"),
+        ("key_limit_reached", "key_limit_reached"),
+        ("Unknown tenant ws_a", "no_code"),
+        (long.as_str(), "no_code"),
     ] {
         let fake = Fake::new();
         let pages = Pages::default();
@@ -457,7 +460,7 @@ fn upstream_faults_page() {
         assert_eq!(create(&t), Err(TenancyError::Retry), "{code}");
         assert_eq!(
             pages.0.borrow().as_slice(),
-            [("create_tenant", code.to_owned())],
+            [("create_tenant", paged_as.to_owned())],
             "{code}"
         );
     }
