@@ -314,8 +314,6 @@ test('only the console receives the Web Analytics token', (t) => {
 	const secretUploads = commands()
 		.split('\n')
 		.filter((line) => line.includes('--secrets-file'));
-	// The API's upload carries its own settings. The console's, written last,
-	// carries only the analytics token.
 	assert.equal(secretUploads.length, 2);
 	assert.match(secretUploads[0], /api\/wrangler\.release\.json$/);
 	assert.match(secretUploads[1], /console\/worker\/wrangler\.release\.json$/);
@@ -449,7 +447,6 @@ test('production snapshots an empty database before migrating and deploys privat
 		{ binding: 'WORKER_ERRORS', dataset: 'kofra_api_errors_production' },
 		{ binding: 'FUNNEL', dataset: 'kofra_funnel_production' }
 	]);
-	// The self-serve path stays off unless the release turns it on.
 	assert.equal(api.vars.SELF_SERVE_ENABLED, 'false');
 	assert.equal(console.vars.SELF_SERVE, 'off');
 	assert.deepEqual(console.analytics_engine_datasets, [
@@ -877,7 +874,6 @@ test('invalid or partial spend-alert configuration refuses deployment', (t) => {
 });
 
 test('the operator token hash is uploaded as a secret and checked', (t) => {
-	// Unset, the release overwrites any earlier hash: the interface turns off.
 	const off = release(t, 'production', []);
 	assert.equal(off.result.status, 0, off.result.stderr);
 	assert.deepEqual(off.readUploadedSecrets(), {
@@ -905,7 +901,6 @@ test('the operator token hash is uploaded as a secret and checked', (t) => {
 });
 
 test('the self-serve flag needs billing and is checked', (t) => {
-	// Billing is off in this release: there is nothing to sell, so it is refused.
 	const refused = release(t, 'staging', [], { SELF_SERVE_ENABLED: 'true' });
 	assert.equal(refused.result.status, 1);
 	assert.match(refused.result.stderr, /SELF_SERVE_ENABLED requires billing/);
@@ -952,7 +947,6 @@ test('open sign-up is released only with Turnstile, a daily cap and self-serve',
 	]) {
 		assert.throws(() => signupConfig(settings, { selfServe: true }), message);
 	}
-	// The console bundle must carry the open sign-up form (Turnstile, signup action).
 	const bundle = mkdtempSync(join(tmpdir(), 'kofra-console-'));
 	t.after(() => rmSync(bundle, { recursive: true }));
 	mkdirSync(join(bundle, 'worker/chunks'), { recursive: true });
@@ -963,7 +957,6 @@ test('open sign-up is released only with Turnstile, a daily cap and self-serve',
 		'const w = `<div class="cf-turnstile" data-sitekey="x" data-action="signup"></div>`;'
 	);
 	assert.equal(consoleHasOpenSignup(bundle), true);
-	// The site key is at most 100 characters, as the console reads it.
 	const longest = `0x${'K'.repeat(98)}`;
 	assert.equal(
 		signupConfig({ ...open, TURNSTILE_SITE_KEY: longest }, { selfServe: true }).siteKey,
@@ -973,13 +966,11 @@ test('open sign-up is released only with Turnstile, a daily cap and self-serve',
 		() => signupConfig({ ...open, TURNSTILE_SITE_KEY: `${longest}K` }, { selfServe: true }),
 		/TURNSTILE_SITE_KEY/
 	);
-	// Without the self-serve path the console has no open form: refused.
 	assert.throws(() => signupConfig(open, { selfServe: false }), /requires SELF_SERVE_ENABLED/);
 	const refused = release(t, 'staging', [], open);
 	assert.equal(refused.result.status, 1);
 	assert.match(refused.result.stderr, /SIGNUP_MODE=open requires SELF_SERVE_ENABLED/);
 	assert.ok(!refused.result.stderr.includes(secret));
-	// Unset, sign-up stays invite-only and the console shows no challenge.
 	const invite = release(t, 'staging', [], { TURNSTILE_SECRET: secret, SIGNUP_DAILY_CAP: '5' });
 	assert.equal(invite.result.status, 0, invite.result.stderr);
 	assert.equal(invite.api.vars.SIGNUP_MODE, 'invite');

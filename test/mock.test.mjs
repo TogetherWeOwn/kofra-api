@@ -55,7 +55,6 @@ function assertProblem(r, status, code) {
 	assert.ok(validatorAt(ajv, '/components/schemas/Problem')(r.json));
 }
 
-// A refused Prefer selector is a mock-only answer, not an API problem.
 function assertMockRefusal(r, label) {
 	assert.equal(r.res.status, 400, label);
 	assert.equal(r.res.headers.get('kofra-mock-error'), 'prefer', label);
@@ -372,8 +371,6 @@ test('Prefer values split on the first "=" and odd shapes are refused', async ()
 		(await call('GET', '/v1/usage', { headers: { prefer: 'return=minimal, wait=5' } })).res.status,
 		200
 	);
-	// After ";" a name is a parameter of the preference before it, not a
-	// preference: it selects nothing. After "," it is a preference of its own.
 	for (const prefer of [
 		'return=minimal; code=503',
 		'custom;code="503"',
@@ -466,7 +463,6 @@ test('Prefer quoted-string values are read whole, so separators inside quotes do
 test('a query text is limited in UTF-8 bytes, as the service counts it', async () => {
 	const ok = await call('GET', `/v1/buckets/backups/objects?prefix=${'a'.repeat(1024)}`);
 	assert.equal(ok.res.status, 200);
-	// 600 characters, 1,200 bytes.
 	const long = await call(
 		'GET',
 		`/v1/buckets/backups/objects?prefix=${encodeURIComponent('é'.repeat(600))}`

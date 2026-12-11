@@ -13,7 +13,6 @@ const browserSession = '__Host-kofra_session';
 
 export class FixtureSmokeError extends Error {}
 
-/** The API answered an erase but did not confirm it complete: retrying cannot make it so. */
 export class ErasureIncomplete extends FixtureSmokeError {}
 
 export function assert(condition, message) {
@@ -125,11 +124,6 @@ export function redirectTo(response, origin, path, step) {
 	return target;
 }
 
-/**
- * Signs up with an invite and ends signed in with a workspace. A console that signs an invited
- * account in at once answers the sign-up with the signed-in page (`/start` when it has made the
- * workspace itself); an older one sends it to `/verify`, and the fixture then signs in.
- */
 export async function signUpWithInvite(client, settings, signup, form, mark = () => {}) {
 	const answer = await client(signup, form);
 	expect(answer, 303, 'Fixture sign-up');
@@ -269,14 +263,11 @@ async function erase(settings, run, fetch) {
 	await eraseFixture(settings, fixtureAddress(settings.token, run), fetch);
 }
 
-/** Erases one smoke fixture by address; an address with no fixture is already done. */
 export async function eraseFixture(settings, email, fetch, signal) {
 	const eraseFetch = signal ? withRequestSignal(fetch, signal) : fetch;
 	for (let attempt = 0; attempt < 8; attempt++) {
 		const response = await operator(settings, eraseFetch, '/operator/v1/fixtures/erase', { email });
 		const body = await response.json();
-		// The Worker could not erase everything, or erased the rows but could not count them again:
-		// a repeat would answer 404 and hide that, so these are final.
 		if (
 			body?.error === 'fixture_erase_incomplete' ||
 			body?.error === 'fixture_erased_recount_unavailable'

@@ -20,7 +20,6 @@ test('codes are unique, snake_case, and have every field', () => {
 test('each hint is one sentence', () => {
 	for (const e of cat) {
 		assert.match(e.hint, /[.]$/, e.code);
-		// One sentence: no full stop followed by a capital inside, URLs and paths aside.
 		assert.doesNotMatch(
 			e.hint.replace(/`[^`]*`/g, '').replace(/https?:\/\/\S+/g, ''),
 			/\.\s+[A-Z]/,

@@ -9,7 +9,7 @@ export default [
 			'target/',
 			'workers/kofra-api/build/',
 			'workers/kofra-api/.wrangler/',
-			// Rendered from the repository blueprint (the t3code standard); `node --test` runs them in CI.
+			// Rendered from the repository blueprint (the t3code standard).
 			'.github/scripts/'
 		]
 	},
@@ -17,7 +17,6 @@ export default [
 	{
 		languageOptions: { ecmaVersion: 'latest', sourceType: 'module', globals: { ...globals.node } }
 	},
-	// Worker modules run on the Workers runtime (service-worker globals).
 	{
 		files: [
 			'workers/kofra-api/entry.mjs',

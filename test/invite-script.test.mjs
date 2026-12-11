@@ -1,6 +1,3 @@
-// The operator's invite script calls the API's operator interface: the token
-// travels in the Authorization header from the environment, never argv; the
-// link lands only in a new owner-only file; a refusal leaves no file.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -86,7 +83,6 @@ test('a smoke invite is minted through the operator interface into an owner-only
 				assert.ok(!r.stdout.includes(LINK), 'the link is not printed');
 				assert.ok(!r.stdout.includes(TOKEN) && !r.stderr.includes(TOKEN));
 				assert.match(r.stdout, /fixture smoke-0123456789abcdef/);
-				// A link to another console than the one expected is not used.
 				const elsewhere = path.join(dir, 'elsewhere');
 				const other = await run(
 					['--api', api, '--smoke', '--console', 'https://console.example.org', '--out', elsewhere],
@@ -145,7 +141,6 @@ test('a named fixture is minted, and malformed answers write no file', async () 
 				}
 			);
 		}
-		// A bare or invalid --console is refused before any request.
 		for (const extra of [
 			['--console'],
 			['--console', 'console.example.com'],
@@ -200,10 +195,8 @@ test("a person's invite is minted with the token from an owner-only file", async
 				assert.equal(r.code, 0, r.stderr);
 				assert.deepEqual(JSON.parse(seen[0].body), { smoke: false, email: person });
 				assert.equal(readFileSync(out, 'utf8'), `${LINK}\n`);
-				// A person's address is not printed.
 				assert.ok(!r.stdout.toLowerCase().includes(person.toLowerCase()));
 				assert.match(r.stdout, /^invite inv_conf_0000000000000000000000000c written/);
-				// A token file others can read is refused before any request.
 				chmodSync(tokenFile, 0o640);
 				const shared = path.join(dir, 'shared');
 				const refused = await run([
@@ -276,7 +269,6 @@ test('a refused mint leaves no file, and the token never comes from argv', async
 				assert.equal(existsSync(out), false);
 			}
 		);
-		// A malformed token is refused before any request and never echoed.
 		const secretish = `${TOKEN}\nInjected: header`;
 		const malformed = await run(['--api', 'http://127.0.0.1:9', '--smoke', '--out', out], {
 			KOFRA_OPERATOR_TOKEN: secretish
@@ -284,7 +276,6 @@ test('a refused mint leaves no file, and the token never comes from argv', async
 		assert.equal(malformed.code, 2);
 		assert.ok(!malformed.stderr.includes(TOKEN) && !malformed.stdout.includes(TOKEN));
 		assert.equal(existsSync(out), false);
-		// An unreachable API gives a fixed message.
 		const down = await run(['--api', 'http://127.0.0.1:9', '--smoke', '--out', out], {
 			KOFRA_OPERATOR_TOKEN: TOKEN
 		});

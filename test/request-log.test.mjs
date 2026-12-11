@@ -58,7 +58,6 @@ test('request IDs have the Rust IDs’ shape and sort by time', () => {
 	const b = requestId(1_763_546_400_001, new Uint8Array(10));
 	assert.match(a, ID);
 	assert.ok(a < b);
-	// kofra_api_core::ids::make("req", 0, [0; 10]) and the same with 1 ms.
 	assert.equal(requestId(0, new Uint8Array(10)), `req_${'0'.repeat(26)}`);
 	assert.equal(requestId(1, new Uint8Array(10)), `req_${'0'.repeat(9)}1${'0'.repeat(16)}`);
 });

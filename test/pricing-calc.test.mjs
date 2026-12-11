@@ -120,7 +120,6 @@ test('keeps the overage floor and counts the Worker GET cost in it', () => {
 });
 
 test('agrees with the Worker gate at the exact PAYG floor', () => {
-	// Shared with margin.rs: the crossover cost is exactly half of $1.
 	const payg = {
 		...catalog,
 		PLANS: [{ ...catalog.PLANS.find((plan) => plan.id === 'storage'), minimum_monthly_cents: 100 }]

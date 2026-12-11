@@ -1,33 +1,4 @@
 #!/usr/bin/env node
-// F7 deny-list: customer-facing material must not name how or where data is
-// stored, the internal project, people, or private paths.
-//
-// The terms are stored as SHA-256 hashes (tools/f7/terms.json), because a
-// plain list would itself publish the words it guards. Three classes:
-//
-//   strict   matched as a substring of every word-like token in every file
-//            (tokens join runs of letters and digits split by ".", "_" or
-//            "-", lowercased, separators removed), terms of 5+ characters;
-//   short    terms under 5 characters, matched as the start of a token or of a
-//            token part, so random-looking strings do not trip them;
-//   prose    ordinary words, matched case-insensitively as whole words and as
-//            each hyphen-separated and camelCase part of a word, only in
-//            customer-readable text: Markdown, HTML, plain text, files without
-//            an extension (LICENSE), comments in code, and the description, summary,
-//            title, hint, detail, meaning, reason, note and label strings of
-//            JSON and YAML files. Exact tokens in tools/f7/allow.json are
-//            skipped there (for example the HTTP method name in capitals, and its
-//            plural).
-//
-// Plus two plain-text rules: no e-mail address outside the example, Kofra
-// role and release smoke fixture domains (and the company legal contact,
-// legal@two.gg), and no home-directory path. File
-// paths themselves are checked with the strict, short, e-mail and path
-// rules. It fails closed: a file that cannot be read, or that holds a NUL
-// byte without a binary extension, is a finding.
-//
-// Usage: node tools/f7/check.mjs [paths...]   (default: every tracked file)
-// Exit 1 and one line per hit (file:line, class, the matched text) on failure.
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync, readdirSync, lstatSync, readlinkSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -60,7 +31,6 @@ const PROSE_KEYS = new Set([
 	'example',
 	'message'
 ]);
-// Comments in these files are prose too: generated SDK docs and help text live there.
 const COMMENT_EXT = new Set([
 	'.mjs',
 	'.js',
@@ -77,14 +47,8 @@ const COMMENT = /(?:^|\s)(?:\/\/+|#|\/\*+|\*)\s?(.*)$/;
 const EMAIL = /[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g;
 const EMAIL_OK =
 	/(^legal@two\.gg$)|@(example\.(com|org|net)|kofra\.(app|io)|fixtures\.kofra\.invalid)$/i;
-// Home directories: /home/<name>, /Users/<name>, the root home, ~/<path>, and
-// Windows user folders, with single or doubled (escaped) separators. The root
-// home may end a sentence (a period not followed by a filename character).
 const HOME_PATH =
 	/(^|[^A-Za-z0-9])(\/(home|Users)\/[A-Za-z][A-Za-z0-9._-]*|\/(?:root)(?=\/|$|[^A-Za-z0-9._-]|\.(?![A-Za-z0-9_-]))|[A-Za-z]:\\{1,2}Users\\{1,2})|(^|[\s"'=(:`])~\/[A-Za-z0-9._-]/;
-// Only for the short class: integrity strings, checksums and base64 blobs are
-// random enough to start a token part with a short term by chance, so they are
-// blanked before that class runs. The strict class scans every line whole.
 const BLOB =
 	/(sha(1|256|384|512)-[A-Za-z0-9+/]+=*|h1:[A-Za-z0-9+/]+=*|\b[0-9a-f]{32,}\b|[A-Za-z0-9+/]{40,}(==?|(?=\+))[A-Za-z0-9+/=]*)/g;
 const BINARY_EXT = new Set([
@@ -101,7 +65,6 @@ const BINARY_EXT = new Set([
 	'.pdf'
 ]);
 const SELF = new Set(['tools/f7/terms.json']);
-// Customer-readable as a whole; '' is a file without an extension (LICENSE).
 const PROSE_EXT = new Set(['.md', '.txt', '.html', '']);
 
 const sha = (s) => createHash('sha256').update(s).digest('hex');
@@ -116,11 +79,9 @@ function hashed(s) {
 }
 
 const TOKEN = /[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*/g;
-// Token parts: separators, lower-to-upper, acronym-to-word and letter-digit edges.
 const PART_EDGE =
 	/[._-]|(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[0-9])(?=[A-Za-z])|(?<=[A-Za-z])(?=[0-9])/;
 
-/** Strict and short hits in one line of any file. */
 export function scanLine(line) {
 	const hits = [];
 	for (const m of line.matchAll(TOKEN)) {
@@ -148,7 +109,6 @@ export function scanLine(line) {
 	return hits.filter((h) => !seen.has(h.cls + h.text) && seen.add(h.cls + h.text));
 }
 
-/** Prose hits: whole words of customer-readable text, and their parts. */
 export function scanProse(text) {
 	const hits = [];
 	for (const m of text.matchAll(/[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/g)) {
@@ -168,7 +128,6 @@ export function scanProse(text) {
 	return hits;
 }
 
-/** Strict, short, e-mail and home-path hits in a file path. */
 export function scanPath(path) {
 	const findings = scanLine(path).map((h) => ({ path, line: 0, ...h }));
 	for (const m of path.matchAll(EMAIL))
@@ -200,8 +159,6 @@ export function scanText(path, text) {
 			findings.push({ path, line: i + 1, cls: 'path', text: line.match(HOME_PATH)[0].trim() });
 	});
 	const ext = extname(path);
-	// CI configuration is not customer-facing; its comments use CI words for
-	// concurrency settings. Strict, short, e-mail and path rules still apply there.
 	if (COMMENT_EXT.has(ext) && !path.startsWith('.github/')) {
 		lines.forEach((line, i) => {
 			const c = COMMENT.exec(line);
@@ -223,7 +180,6 @@ export function scanText(path, text) {
 							return d.toJS();
 						});
 		} catch {
-			// Fail closed: text that cannot be parsed cannot be checked.
 			findings.push({ path, line: 1, cls: 'unparsed', text: `${ext} file did not parse` });
 			docs = [];
 		}
@@ -239,7 +195,6 @@ export function scanText(path, text) {
 
 function listFiles(args, root) {
 	if (args.length === 0) {
-		// The contributor trust lists (.github/*.td) hold GitHub handles by design.
 		return execFileSync('git', ['ls-files', '-z', '--', ':!:.github/*.td'], {
 			cwd: root,
 			encoding: 'utf8'
@@ -260,7 +215,6 @@ function listFiles(args, root) {
 	return out;
 }
 
-/** Every finding in `files` (paths relative to `root`), paths included. */
 export function scanFiles(root, files) {
 	const findings = files.flatMap((f) => scanPath(f));
 	for (const f of files) {

@@ -1,6 +1,3 @@
-// The operator's fixture erase script: the token travels in the
-// Authorization header from the environment or an owner-only file, never
-// argv; only a fixture address is sent; success needs every after count zero.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
