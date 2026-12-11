@@ -1,3 +1,7 @@
+//! Rate limits: the generic cell rate algorithm (GCRA), one state per key
+//! and policy, and the `RateLimit` and `RateLimit-Policy` headers of
+//! draft-ietf-httpapi-ratelimit-headers.
+
 use std::fmt::Write as _;
 
 /// One allowance: `quota` requests per `window_secs`, as a burst of `quota`

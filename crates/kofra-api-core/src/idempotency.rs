@@ -1,3 +1,5 @@
+//! `Idempotency-Key` (draft-ietf-httpapi-idempotency-key-header).
+
 use sha2::{Digest, Sha256};
 
 use crate::problem::{FieldError, Problem};

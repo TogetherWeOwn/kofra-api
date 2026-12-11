@@ -440,6 +440,8 @@ fn bucket_delete_conflict_explains_how_to_recover_when_no_objects_are_visible() 
     assert_eq!(bucket.status, 200);
     assert_eq!(bucket.json_body()["object_count"], 0);
 
+    // Storage can refuse an apparently empty bucket with an unfinished
+    // multipart upload or retained history.
     h.api
         .ports
         .storage

@@ -42,6 +42,9 @@ pub fn check(confirmation: Option<Confirmation<'_>>, need: Need) -> Result<(), S
     }
 }
 
+/// The session cookie and the CSRF check are the console's: it must sign an
+/// assertion for a write only after both passed, because this API cannot
+/// see either.
 pub fn of(principal: &Principal) -> Option<Confirmation<'static>> {
     match principal.credential {
         Credential::Console { .. } => Some(Confirmation(Kind::Console)),

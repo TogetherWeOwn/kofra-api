@@ -167,6 +167,9 @@ fn assertion_tag(key: &[u8; 32], payload_b64: &str) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
+/// A console assertion for `workspace`, `user` and `session`, valid until
+/// `expires_secs` (Unix seconds). The console makes these; it is here so
+/// that both sides share one format, and for tests.
 pub fn console_assertion(
     key: &[u8; 32],
     workspace: &str,

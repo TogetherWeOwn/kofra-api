@@ -99,6 +99,8 @@ pub(super) async fn delete<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
                 b.object_count
             )));
         }
+        // Keys with a grant on the bucket: at most 20 active keys, so one
+        // page of 200 holds them all.
         let keys = storage.keys(tenant, None, 200).await?;
         let with_grant = keys
             .items

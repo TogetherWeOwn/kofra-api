@@ -19,6 +19,7 @@ pub(super) fn presign_problem(mut problem: Problem) -> Problem {
     problem
 }
 
+/// Longest `prefix`, in bytes (the contract's object key limit).
 const PREFIX_MAX: usize = 1024;
 
 pub(super) fn filters(q: &Query) -> Result<(Option<String>, Option<String>), Problem> {
@@ -68,6 +69,8 @@ pub(super) async fn list<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Proble
             limit,
         )
         .await?;
+    // Storage promises at most `limit` entries; an answer with more is a
+    // storage fault, never passed on.
     if got.objects.len() + got.prefixes.len() > limit {
         return Err(Problem::new("internal_error"));
     }
@@ -87,6 +90,8 @@ pub(super) async fn presign<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Pro
         return Err(Problem::new("internal_error"));
     };
     ctx.principal.check_bucket(body.bucket.as_str())?;
+    // The contract counts the 1024 in bytes; the generated type counts
+    // characters.
     if body.key.as_str().len() > PREFIX_MAX {
         return Err(Problem::new("validation_failed")
             .detail("The object key is longer than 1024 bytes.")

@@ -105,6 +105,7 @@ mod tests {
             t.len(),
             PREFIX.len() + ids::LEN + 1 + SECRET_LEN + CHECKSUM_LEN
         );
+        // The mock and secret scanners match this shape.
         assert!(
             t[PREFIX.len()..]
                 .bytes()
