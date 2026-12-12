@@ -3,8 +3,6 @@ description: Install the Rust toolchain from rust-toolchain.toml and fetch the w
 runs:
   using: composite
   steps:
-    # rust-toolchain.toml pins the version, rustfmt, clippy and the wasm32 target the
-    # Worker is built for, so CI installs exactly that instead of a moving channel.
     - name: Install Rust
       shell: bash
       run: rustup show active-toolchain || rustup toolchain install

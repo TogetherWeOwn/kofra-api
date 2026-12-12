@@ -1,8 +1,3 @@
-//! `usage.get`, `usage.days`, `usage.buckets`.
-//!
-//! Totals and the daily series name no bucket, so a token limited to some
-//! buckets reads them whole; the per-bucket list shows only its buckets.
-
 use super::{open_cursor, page_with, to_json};
 use crate::{
     pipeline::{Ctx, Reply, ReplyBody, UsageDayListBody},
@@ -19,7 +14,6 @@ pub(super) async fn get<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem
     Ok(Reply::json(200, to_json(&usage)?))
 }
 
-/// The `after` date of `usage.days`, validated (`YYYY-MM-DD`, a real date).
 pub fn after_day(q: &Query) -> Result<Option<String>, Problem> {
     let fmt = time::macros::format_description!("[year]-[month]-[day]");
     q.matching(
@@ -57,8 +51,6 @@ pub(super) async fn buckets<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Pro
     let mut after = open_cursor(ctx, "")?;
     let mut data = Vec::new();
     let mut next = None;
-    // A bucket limit can hide a whole storage page; read on (bounded) so a
-    // client is not handed an empty page that looks like the end.
     for _ in 0..super::SCAN_PAGES {
         let got = ctx
             .api

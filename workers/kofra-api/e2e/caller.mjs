@@ -1,8 +1,3 @@
-// LOCAL TESTS ONLY. Stands in for the console: forwards requests to the
-// API's `Console` entry point over a service binding, `/public/*` to its
-// default (public) entry point, and offers two test hooks on the shared
-// local database: the newest message in the mail outbox for an address,
-// and an invite insert (as the operator interface mints a customer invite).
 export default {
 	async fetch(request, env) {
 		const url = new URL(request.url);
@@ -15,8 +10,6 @@ export default {
 			return row ? Response.json({ text: row.text_body }) : new Response('none', { status: 404 });
 		}
 		if (url.pathname === '/__test/audit') {
-			// The operator's audit row for one record (no address in it). Clean-up
-			// leaves these rows: the audit trail outlives the records it names.
 			const row = await env.DB.prepare(
 				`SELECT workspace_id, actor_type, actor_id, credential_id, operation, outcome, status,
 				        request_id, ip, user_agent
@@ -51,10 +44,8 @@ export default {
 			return Response.json({ token });
 		}
 		if (url.pathname === '/__test/cleanup' && request.method === 'POST') {
-			// Removes what one run made, by the run's address suffix (`+<run>@example.com`).
 			const { run } = await request.json();
 			if (!/^[a-f0-9]{8}$/.test(run)) return new Response('bad run', { status: 400 });
-			// The run's people and its release smoke fixtures.
 			for (const like of [`%+${run}@example.com`, `%-${run}@fixtures.kofra.invalid`])
 				await cleanup(env, like);
 			return new Response(null, { status: 204 });
@@ -73,10 +64,8 @@ export default {
 	}
 };
 
-/** Removes every row made for the addresses `like` matches. */
 async function cleanup(env, like) {
 	const mine = 'SELECT id FROM account_users WHERE email_key LIKE ?1';
-	// The run's workspaces by ID, read first: members point at them.
 	const { results } = await env.DB.prepare(
 		`SELECT DISTINCT workspace_id AS id FROM api_members WHERE user_id IN (${mine})`
 	)

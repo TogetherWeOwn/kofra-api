@@ -1,27 +1,14 @@
-//! The account service's `Mailer` on the Worker.
-//!
-//! The port must not wait for delivery on the request path, so every
-//! message is handed to `waitUntil` and `send` returns at once: sending
-//! takes the same short time whoever the recipient is. Outcomes are logged
-//! as one line with the message kind, the mode and a short hash of the
-//! address; never the address, the subject's variable parts, or the body
-//! (it holds links that act as credentials).
-
 use std::rc::Rc;
 
 use hmac::{Hmac, Mac};
-use kofra_account::ports::{Mail, Mailer, PortResult};
+use kofra_account::ports::{Mail, Mailer};
 use kofra_store::{Db, Stmt, params};
 use sha2::Sha256;
-use worker::{Context, Env};
+use worker::{Context, Env, ScheduleContext};
 
 use crate::config::{MailMode, MailSettings};
 use crate::d1::D1Db;
 
-/// A short, stable label for an address in logs: the first 8 hex digits of
-/// its HMAC-SHA256 under a key of the Worker's own (`key`), so that someone
-/// reading the logs cannot test a guessed address against it. Enough to
-/// tell two recipients apart in one incident.
 pub fn address_tag(key: &[u8; 32], to: &str) -> String {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
     mac.update(to.trim().to_ascii_lowercase().as_bytes());
@@ -33,13 +20,10 @@ pub fn address_tag(key: &[u8; 32], to: &str) -> String {
         .collect()
 }
 
-/// The message kind for logs: its subject, which the account service
-/// writes from fixed text (no names, no addresses).
-pub fn kind(mail: &Mail) -> &str {
-    &mail.subject
+pub fn kind(mail: &Mail) -> &'static str {
+    mail.subject
 }
 
-/// The JSON a capture sink receives (local e2e only).
 pub fn capture_body(mail: &Mail) -> String {
     serde_json::json!({
         "to": mail.to,
@@ -60,25 +44,34 @@ fn add_footer(mail: &mut Mail, footer: &str) {
     mail.html.insert_str(end, &format!("<p>{escaped}</p>"));
 }
 
-/// Mail on the Worker: the `EMAIL` binding, the log, the outbox table, or
-/// a loopback capture sink, per recipient (`MailSettings::mode_for`).
+pub enum WaitUntil {
+    Fetch(Rc<Context>),
+    Scheduled(Rc<ScheduleContext>),
+}
+
+impl WaitUntil {
+    fn hand_off(&self, work: impl Future<Output = ()> + 'static) {
+        match self {
+            Self::Fetch(ctx) => ctx.wait_until(work),
+            Self::Scheduled(ctx) => ctx.wait_until(work),
+        }
+    }
+}
+
 pub struct WorkerMailer {
     settings: MailSettings,
     tag_key: [u8; 32],
     env: Env,
-    /// The request's context, whose `waitUntil` carries the delivery; none
-    /// in the cron, which delivers inline.
-    ctx: Option<Rc<Context>>,
+    ctx: WaitUntil,
     db: Rc<D1Db>,
 }
 
 impl WorkerMailer {
-    /// A mailer for one request (`ctx`) or for the cron (`None`).
     pub fn new(
         settings: MailSettings,
         tag_key: [u8; 32],
         env: Env,
-        ctx: Option<Rc<Context>>,
+        ctx: WaitUntil,
         db: Rc<D1Db>,
     ) -> Self {
         Self {
@@ -92,7 +85,7 @@ impl WorkerMailer {
 }
 
 impl Mailer for WorkerMailer {
-    async fn send(&self, mail: &Mail) -> PortResult<()> {
+    fn send(&self, mail: &Mail) {
         let mode = self.settings.mode_for(&mail.to).clone();
         let mail = mail.clone();
         let tag = address_tag(&self.tag_key, &mail.to);
@@ -102,7 +95,6 @@ impl Mailer for WorkerMailer {
         let work = async move {
             let outcome = deliver(&mode, &settings, &env, &db, &mail).await;
             let label = match &mode {
-                // `deliver` drops mail to release smoke fixtures.
                 _ if kofra_account::email::is_fixture(&mail.to) => "suppressed",
                 MailMode::Send => "send",
                 MailMode::Log => "log",
@@ -117,11 +109,7 @@ impl Mailer for WorkerMailer {
                 ),
             }
         };
-        match &self.ctx {
-            Some(ctx) => ctx.wait_until(work),
-            None => work.await,
-        }
-        Ok(())
+        self.ctx.hand_off(work);
     }
 }
 
@@ -141,8 +129,6 @@ async fn deliver(
     db: &D1Db,
     mail: &Mail,
 ) -> Result<(), &'static str> {
-    // Release smoke fixtures never receive mail, whatever the mode: not
-    // sent, not kept in the outbox, not captured.
     if kofra_account::email::is_fixture(&mail.to) {
         return Ok(());
     }
@@ -159,7 +145,7 @@ async fn deliver(
             let binding: SendEmail = env.get_binding("EMAIL").map_err(|_| "no EMAIL binding")?;
             let from = EmailAddress::new(&settings.from_name, &settings.from);
             let msg =
-                SendEmailBuilder::new_with_email_address_and_str(&from, &mail.to, &mail.subject);
+                SendEmailBuilder::new_with_email_address_and_str(&from, &mail.to, mail.subject);
             msg.set_text(&mail.text);
             msg.set_html(&mail.html);
             if let Some(r) = &settings.reply_to {
@@ -177,7 +163,7 @@ async fn deliver(
                  VALUES (?1, ?2, ?3, ?4)",
                 params![
                     mail.to.trim().to_ascii_lowercase(),
-                    &mail.subject,
+                    mail.subject,
                     &mail.text,
                     worker::Date::now().as_millis()
                 ],
@@ -220,7 +206,6 @@ mod tests {
         assert_eq!(tag.len(), 8);
         assert!(!tag.contains('@'));
         assert_ne!(tag, address_tag(&k, "other@example.com"));
-        // Keyed: the same address under another key gives another tag.
         assert_ne!(tag, address_tag(&[8; 32], "owner@example.com"));
     }
 
@@ -228,7 +213,7 @@ mod tests {
     fn the_capture_body_has_no_html() {
         let m = Mail {
             to: "a@example.com".into(),
-            subject: "Confirm your email address".into(),
+            subject: "Confirm your email address",
             text: "link".into(),
             html: "<p>link</p>".into(),
         };
@@ -241,7 +226,7 @@ mod tests {
     fn operator_footer_is_present_in_plain_text_and_escaped_in_html() {
         let mut mail = Mail {
             to: "a@example.com".into(),
-            subject: "Confirm your email address".into(),
+            subject: "Confirm your email address",
             text: "link".into(),
             html: "<p>link</p>".into(),
         };

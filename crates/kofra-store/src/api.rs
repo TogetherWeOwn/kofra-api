@@ -1,7 +1,3 @@
-//! The API's `Directory`, `IdempotencyStore`, `AuditStore` and
-//! `RateLimiter` on SQLite (D1), on the tables of `migrations/0001` and
-//! `0004`.
-
 use kofra_api_core::{
     audit::{ActorType, AuditFilter, AuditRecord, Outcome},
     cidr::IpRange,
@@ -17,7 +13,6 @@ use kofra_api_core::{
 
 use crate::{Db, DbError, Done, Row, Stmt, Value, params};
 
-/// Maps a database failure to the port's error.
 pub fn port_error(e: DbError) -> PortError {
     match e {
         DbError::Unavailable => PortError::Unavailable {
@@ -87,7 +82,6 @@ fn token(r: &Row) -> Result<TokenRecord, DbError> {
     })
 }
 
-/// [`TOKEN_COLS`] of `api_tokens AS t`, named as in the table, for joins.
 const JOINED_TOKEN_COLS: &str = "t.id AS id, t.workspace_id AS workspace_id, \
      t.user_id AS user_id, t.name AS name, t.secret_hash AS secret_hash, t.scopes AS scopes, \
      t.buckets AS buckets, t.allowed_ips AS allowed_ips, t.agent AS agent, \
@@ -95,8 +89,6 @@ const JOINED_TOKEN_COLS: &str = "t.id AS id, t.workspace_id AS workspace_id, \
      t.revoked_at AS revoked_at, t.idempotency_key AS idempotency_key, \
      t.idempotency_fingerprint AS idempotency_fingerprint";
 
-/// The columns [`membership`] reads, of `api_workspaces AS w` and
-/// `api_members AS m`.
 const MEMBERSHIP_COLS: &str = "w.id AS ws_id, w.tenant_id AS ws_tenant_id, \
      w.state AS ws_state, m.role AS member_role, m.status AS member_status";
 
@@ -127,8 +119,6 @@ fn member(
     })
 }
 
-/// The workspace and member of a row with [`MEMBERSHIP_COLS`] from a left
-/// join; the member's IDs are those the join matched on.
 fn membership(r: &Row, workspace_id: &str, user_id: &str) -> Result<Membership, DbError> {
     let workspace = match r.opt_text("ws_id")? {
         Some(id) => Some(WorkspaceRecord {
@@ -154,13 +144,11 @@ fn to_json<T: serde::Serialize>(v: &T) -> Value {
     Value::Text(serde_json::to_string(v).unwrap_or_else(|_| "[]".into()))
 }
 
-/// Workspaces, members, API tokens and deletion requests.
 pub struct SqlDirectory<D> {
     db: D,
 }
 
 impl<D: Db> SqlDirectory<D> {
-    /// A directory on `db`.
     pub fn new(db: D) -> Self {
         Self { db }
     }
@@ -283,10 +271,6 @@ impl<D: Db> Directory for SqlDirectory<D> {
             self.db.run(&insert).await.map_err(port_error)?;
             return Ok(None);
         };
-        // A token made by the same request (unrevoked, same fingerprint and
-        // member, less than 24 hours older) keeps the key and is the answer;
-        // any other holder loses the key; then the new token is stored only
-        // if nobody holds the key any more.
         let done = self
             .db
             .batch(&[
@@ -315,8 +299,6 @@ impl<D: Db> Directory for SqlDirectory<D> {
             ])
             .await
             .map_err(port_error)?;
-        // Stored by this call: no earlier token to answer with. Otherwise
-        // the key's holder is the earlier token of the same request.
         if done.get(1).is_some_and(|d| d.changes == 1) {
             return Ok(None);
         }
@@ -333,8 +315,6 @@ impl<D: Db> Directory for SqlDirectory<D> {
         after: Option<&After>,
         limit: usize,
     ) -> Res<Vec<TokenRecord>> {
-        // Only the conditions that apply, so SQLite seeks the index
-        // (workspace, [member,] created_at, id) to the cursor.
         let mut sql = format!(
             "SELECT {TOKEN_COLS} FROM api_tokens WHERE workspace_id = ?1 AND revoked_at IS NULL"
         );
@@ -470,13 +450,11 @@ impl<D: Db> Directory for SqlDirectory<D> {
     }
 }
 
-/// Idempotency records.
 pub struct SqlIdempotency<D> {
     db: D,
 }
 
 impl<D: Db> SqlIdempotency<D> {
-    /// Records on `db`.
     pub fn new(db: D) -> Self {
         Self { db }
     }
@@ -504,8 +482,6 @@ impl<D: Db> IdempotencyStore for SqlIdempotency<D> {
         lease_ms: u64,
         ttl_ms: u64,
     ) -> Res<Begin> {
-        // One conditional write claims a new key, an expired record, or a
-        // pending record of the same request whose lease ran out.
         let claim = || {
             Stmt::new(
                 "INSERT INTO api_idempotency (workspace_id, key, fingerprint, claimed_at, state) \
@@ -520,15 +496,12 @@ impl<D: Db> IdempotencyStore for SqlIdempotency<D> {
                 params![workspace, key, fingerprint, now_ms, lease_ms, ttl_ms],
             )
         };
-        // A new claim is one statement.
         let first = self.db.run(&claim()).await.map_err(port_error)?;
         if !first.rows.is_empty() {
             return Ok(Begin::Started {
                 claimed_at_ms: now_ms,
             });
         }
-        // Refused. The claim again, with the read in the same transaction, so
-        // a record that moved since is still classified from one state.
         let done = self
             .db
             .batch(&[
@@ -608,13 +581,11 @@ impl<D: Db> IdempotencyStore for SqlIdempotency<D> {
     }
 }
 
-/// The audit log.
 pub struct SqlAudit<D> {
     db: D,
 }
 
 impl<D: Db> SqlAudit<D> {
-    /// The log on `db`.
     pub fn new(db: D) -> Self {
         Self { db }
     }
@@ -713,8 +684,6 @@ impl<D: Db> AuditStore for SqlAudit<D> {
         after: Option<&After>,
         limit: usize,
     ) -> Res<Vec<AuditRecord>> {
-        // Only the conditions that apply, so SQLite picks the index of the
-        // filter (actor, credential, operation) and seeks it to the cursor.
         let mut sql = format!("SELECT {AUDIT_COLS} FROM api_audit WHERE workspace_id = ?1");
         let mut p: Vec<Value> = vec![workspace.into()];
         let cond = |p: &mut Vec<Value>, sql: &mut String, column: &str, op: &str, v: Value| {
@@ -756,13 +725,11 @@ impl<D: Db> AuditStore for SqlAudit<D> {
     }
 }
 
-/// GCRA rate limits (`api_rate_limits`), one row per key and policy.
 pub struct SqlRate<D> {
     db: D,
 }
 
 impl<D: Db> SqlRate<D> {
-    /// Limits on `db`.
     pub fn new(db: D) -> Self {
         Self { db }
     }
@@ -772,10 +739,6 @@ impl<D: Db> RateLimiter for SqlRate<D> {
     async fn take(&self, key: &str, policy: &Policy, now_ms: u64) -> Res<Decision> {
         let interval = policy.interval_ms();
         let burst = u64::from(policy.quota.max(1)) * interval;
-        // `gcra` in one conditional write: the new arrival time is
-        // max(tat, now) + interval, accepted while it is at most `burst`
-        // ahead of now. A refused take writes nothing and reads the time the
-        // refusal is computed from.
         let write = || {
             Stmt::new(
                 "INSERT INTO api_rate_limits (key, policy, tat) SELECT ?1, ?2, ?3 + ?4 WHERE ?4 <= ?5 \
@@ -784,8 +747,6 @@ impl<D: Db> RateLimiter for SqlRate<D> {
                 params![key, policy.name, now_ms, interval, burst],
             )
         };
-        // The decision for a write that stored `new_tat`: `gcra` for a stored
-        // time one interval before it.
         let allowed = |new_tat: u64| {
             let (decision, next) = gcra(Some(new_tat - interval), policy, now_ms);
             if decision.allowed && next == Some(new_tat) {
@@ -794,13 +755,10 @@ impl<D: Db> RateLimiter for SqlRate<D> {
                 Err(PortError::Internal)
             }
         };
-        // An allowed take is one statement: the write returns the new time.
         let first = self.db.run(&write()).await.map_err(port_error)?;
         if let Some(new_tat) = one(&first, |r| r.u64("tat"))? {
             return allowed(new_tat);
         }
-        // Refused. The write again, with the read in the same transaction: a
-        // time that moved since is still decided from one state.
         let done = self
             .db
             .batch(&[
@@ -819,8 +777,6 @@ impl<D: Db> RateLimiter for SqlRate<D> {
         let tat = one(done.get(1).ok_or(PortError::Internal)?, |r| r.u64("tat"))?;
         match gcra(tat, policy, now_ms) {
             (decision, _) if !decision.allowed => Ok(decision),
-            // The write refused what the same state now allows: impossible
-            // in one transaction.
             _ => Err(PortError::Internal),
         }
     }

@@ -1,22 +1,3 @@
-//! The account service's `Store` and `Throttle` on SQLite (D1).
-//!
-//! The epoch-guarded credential writes follow the recipe in
-//! `kofra_account::ports`, in one batch (one transaction):
-//! 1. the first statement marks the keep session: it moves it from epoch
-//!    `E` to the mark `-(E + 1)`, only while the user is still at `E` (and
-//!    whatever else the write requires holds);
-//! 2. every later statement requires the keep session at the mark and the
-//!    user at `E`. A stored epoch is never negative, so only the first
-//!    statement of this batch can have put the mark there, whatever state
-//!    the rows were in before;
-//! 3. the user's epoch is raised with `RETURNING`; no returned row means
-//!    nothing was written;
-//! 4. the last statement moves the keep session from the mark to `E + 1`.
-//!    Nobody else ever sees the mark: the batch is one transaction.
-//!
-//! Parameter numbering inside those batches: `?1` user ID, `?2` expected
-//! epoch, `?3` keep session ID, `?4` now; anything else follows.
-
 use std::cell::Cell;
 
 use hmac::{Hmac, Mac};
@@ -36,7 +17,6 @@ use sha2::Sha256;
 
 use crate::{Db, DbError, Done, Row, Stmt, Value, params, placeholders};
 
-/// Maps a database failure to the port's error.
 pub fn port_error(e: DbError) -> PortError {
     match e {
         DbError::Unavailable => PortError::Unavailable {
@@ -65,24 +45,16 @@ const PASSKEY_COLS: &str = "id, user_id, credential_id, public_key, alg, sign_co
 const WORKSPACE_COLS: &str = "w.id AS id, w.name AS name, w.tenant_id AS tenant_id, \
      w.state AS state, p.tried_at AS tried_at, w.created_at AS created_at";
 
-// `provision_due_at` in SQL. Bind the minimum (?3) and maximum (?4) wait.
 const PROVISION_DUE: &str = "CASE WHEN p.tried_at IS NULL THEN w.created_at \
      ELSE p.tried_at + max(?3, min(max(p.tried_at - w.created_at, 0) / 2, ?4)) END";
 
-/// The user `?1` is at the expected epoch `?2`.
 const USER_AT_E: &str = "EXISTS (SELECT 1 FROM account_users WHERE id = ?1 AND epoch = ?2)";
-/// The keep session `?3` of user `?1` is at epoch `?2`.
 const KEEP_AT_E: &str =
     "EXISTS (SELECT 1 FROM account_sessions WHERE id = ?3 AND user_id = ?1 AND epoch = ?2)";
-/// The keep session `?3` of user `?1` carries this batch's mark `-(?2 + 1)`.
 const KEEP_MOVED: &str =
     "EXISTS (SELECT 1 FROM account_sessions WHERE id = ?3 AND user_id = ?1 AND epoch = -(?2 + 1))";
-/// The last statement of a keep-session batch: the keep session leaves the
-/// mark for the new epoch.
 const KEEP_STAMP: &str = "UPDATE account_sessions SET epoch = ?2 + 1 WHERE id = ?3 AND user_id = ?1 AND epoch = -(?2 + 1)";
-/// The user `?1` has a passkey.
 const HAS_PASSKEY: &str = "EXISTS (SELECT 1 FROM account_passkeys WHERE user_id = ?1)";
-/// The user `?1` has an enabled authenticator app.
 const HAS_TOTP: &str =
     "EXISTS (SELECT 1 FROM account_totp_credentials WHERE user_id = ?1 AND enabled = 1)";
 
@@ -290,8 +262,6 @@ fn last(done: &[Done]) -> PortResult<&Done> {
     done.last().ok_or(PortError::Internal)
 }
 
-/// The answer of the user's epoch raise in a keep-session batch: the
-/// statement before the final stamp.
 fn raised(done: &[Done]) -> PortResult<&Done> {
     done.len()
         .checked_sub(2)
@@ -299,7 +269,6 @@ fn raised(done: &[Done]) -> PortResult<&Done> {
         .ok_or(PortError::Internal)
 }
 
-/// A `VALUES` list of `n` one-column rows, numbered from `first`.
 fn value_rows(first: usize, n: usize) -> String {
     (first..first + n)
         .map(|i| format!("(?{i})"))
@@ -307,18 +276,15 @@ fn value_rows(first: usize, n: usize) -> String {
         .join(", ")
 }
 
-/// The account database on SQLite (D1 `kofra-console`).
 pub struct SqlStore<D> {
     db: D,
 }
 
 impl<D: Db> SqlStore<D> {
-    /// A store on `db`.
     pub fn new(db: D) -> Self {
         Self { db }
     }
 
-    /// The database.
     pub fn db(&self) -> &D {
         &self.db
     }
@@ -334,7 +300,6 @@ impl<D: Db> SqlStore<D> {
         self.db.batch(stmts).await.map_err(port_error)
     }
 
-    /// Stores an invite (the operator's script writes the same row).
     pub async fn insert_invite(&self, invite: &InviteRecord) -> PortResult<()> {
         self.run(
             "INSERT INTO account_invites (id, token_hash, email_key, created_at, expires_at, used_at) \
@@ -392,8 +357,6 @@ impl<D: Db> Store for SqlStore<D> {
             u.created_at,
             u.updated_at
         ];
-        // Omit the new column for private invitations before legal publication. This
-        // keeps the existing signup flow compatible before the separate migration.
         let (extra_column, extra_value) = if let Some(version) = legal_version {
             p.push(version.into());
             (", legal_version", ", ?10")
@@ -413,11 +376,6 @@ impl<D: Db> Store for SqlStore<D> {
                 InsertUser::AddressTaken
             });
         };
-        // The user row is written only while the invite is usable, and the
-        // invite is spent only if this batch wrote that row (its ID, and its
-        // password hash, whose salt is new for every request): both or
-        // neither, in one transaction. The last statement classifies a
-        // refusal in the same transaction.
         let token_param = p.len() + 1;
         let expiry_param = token_param + 1;
         p.push(hash.into());
@@ -929,8 +887,6 @@ impl<D: Db> Store for SqlStore<D> {
         let none_unused = "NOT EXISTS (SELECT 1 FROM account_recovery_codes \
                            WHERE user_id = ?1 AND used_at IS NULL)";
         if hashes.is_empty() {
-            // As with a set: the used codes go, and the answer says whether
-            // the user had no unused code at the epoch.
             let done = self
                 .batch(&[
                     Stmt::new(
@@ -1068,10 +1024,6 @@ impl<D: Db> Store for SqlStore<D> {
         owner: &MemberRecord,
         max_owned: u32,
     ) -> PortResult<bool> {
-        // The workspace first (only under the cap, and only for an owner who
-        // still exists: an erased fixture's request already under way makes
-        // nothing); then, only for a workspace this batch just created (it
-        // has no member yet), its provisioning clock and its first member.
         let fresh = "EXISTS (SELECT 1 FROM api_workspaces WHERE id = ?1) \
                      AND NOT EXISTS (SELECT 1 FROM api_members WHERE workspace_id = ?1)";
         let mut stmts = vec![Stmt::new(
@@ -1251,8 +1203,6 @@ impl<D: Db> Store for SqlStore<D> {
         let result = self
             .db
             .batch(&[
-                // First, and never OR IGNORE: a duplicate credential ID fails
-                // the whole batch (a UNIQUE violation rolls it back).
                 Stmt::new(
                     format!(
                         "INSERT INTO account_passkeys ({PASSKEY_COLS}) \
@@ -1420,7 +1370,6 @@ impl<D: Db> Store for SqlStore<D> {
         })? {
             return Ok(DeletePasskey::Deleted { epoch, last_factor });
         }
-        // Nothing written: tell a missing passkey from a changed epoch.
         let d = self
             .run(
                 &format!(
@@ -1475,26 +1424,17 @@ impl<D: Db> Store for SqlStore<D> {
                 params![id],
             )
             .await?;
-        // Spent whatever its purpose or age, so a guess at the wrong
-        // endpoint spends it too.
         Ok(one(&d, challenge)?.filter(|c| c.purpose == purpose && c.expires_at > now_ms))
     }
 }
 
-/// Fixed-window counters (`account_throttle`). Keys name e-mail addresses
-/// and networks, which have few enough shapes to be guessed from a plain
-/// hash, so only their HMAC-SHA256 under a server-side key is stored: a
-/// database export does not tell which addresses or networks were throttled.
 pub struct SqlThrottle<D> {
     db: D,
     key: [u8; 32],
-    /// Hits counted, for tests.
     pub hits: Cell<u64>,
 }
 
 impl<D: Db> SqlThrottle<D> {
-    /// Throttles on `db`, with keys hashed under `key` (a key of its own,
-    /// derived from the service's secret; never stored).
     pub fn new(db: D, key: [u8; 32]) -> Self {
         Self {
             db,
@@ -1503,7 +1443,6 @@ impl<D: Db> SqlThrottle<D> {
         }
     }
 
-    /// The stored form of a throttle key.
     pub fn key_hash(&self, key: &str) -> [u8; 32] {
         let mut mac =
             <Hmac<Sha256> as Mac>::new_from_slice(&self.key).expect("HMAC takes any key length");
@@ -1563,8 +1502,6 @@ impl<D: Db> Throttle for SqlThrottle<D> {
             .await
             .map_err(port_error)?;
         self.hits.set(self.hits.get() + 1);
-        // A hit that arrives after a newer window began counts in that
-        // window: the stored window never moves back.
         let (hits, stored_start) = one(&d, |r| Ok((r.u64("hits")?, r.u64("window_start")?)))?
             .ok_or(PortError::Internal)?;
         if hits > u64::from(limit) {

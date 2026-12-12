@@ -33,7 +33,6 @@ async function collectDay(db, scope, token, day, refresh, fetcher) {
 						key === 'downloads' || key === 'streamedDownloads'
 							? await measureDownloads(scope, token, day, key, fetcher)
 							: await measure(datasets[key], scope, token, day, fetcher);
-					// With no body points we cannot distinguish an idle day from missing telemetry.
 					if (key === 'streamedDownloads' && usage.rowCount === 0) return;
 					await db
 						.prepare(UPSERT)

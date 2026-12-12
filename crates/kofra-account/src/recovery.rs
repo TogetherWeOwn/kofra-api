@@ -1,18 +1,8 @@
-//! Recovery codes: ten one-use codes made with the first second factor.
-//!
-//! Each code is 10 characters of Crockford base32 (50 bits), shown as
-//! `xxxxx-xxxxx`. Input is read the Crockford way: any case, hyphens and
-//! spaces ignored, `i` and `l` read as `1`, `o` as `0`. Only a MAC of each
-//! normalised code is stored (crypto::Keys::recovery_hash).
-
 use crate::codec::CROCKFORD;
 
-/// Codes in a set.
 pub const COUNT: usize = 10;
-/// Characters of a code, without the hyphen.
 pub const LEN: usize = 10;
 
-/// A code from 7 random bytes (the low 50 bits are used), as shown.
 pub fn make(random: [u8; 7]) -> String {
     let mut v: u64 = 0;
     for b in random {
@@ -30,7 +20,6 @@ pub fn make(random: [u8; 7]) -> String {
     )
 }
 
-/// The normal form of a typed code, or `None` if it cannot be one.
 pub fn normalise(input: &str) -> Option<String> {
     let mut out = String::with_capacity(LEN);
     for c in input.chars() {

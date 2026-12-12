@@ -1,19 +1,3 @@
-//! The plane's shapes as the public contract gives them.
-//!
-//! - Times: Unix ms to RFC 3339 (UTC, as the API writes every time).
-//! - Grants: `ro` and `rw` are the contract's `read` and `read_write`; a
-//!   grant whose bucket is gone (`bucket_name: null`) is left out.
-//! - Keys: only `active` S3 keys exist for the API. A revoked or disabled
-//!   key, or another kind, answers `key_not_found` on a read and is left
-//!   out of a list.
-//! - Events: the ID is `evt_<epoch>x<seq>`; type and data pass through.
-//! - Usage: a part the plane does not build yet (`null`) is used 0 with no
-//!   limit.
-//! - Deletions: the actor `customer` is the reason `customer`, `billing`
-//!   is `non_payment`, and `operator` is `other`.
-//! - Numbers: the plane's are at most 2^53 − 1, so they fit; a larger one is
-//!   held at the largest the API can write.
-
 use kofra_api_core::{
     ports::{Reach, StorageError, Tenant},
     timefmt,
@@ -21,20 +5,16 @@ use kofra_api_core::{
 use kofra_api_types as t;
 use mgmt_types::wire as w;
 
-/// A shape the API cannot represent: a fault of the plane.
 const BAD: StorageError = StorageError::Upstream;
 
-/// Unix ms as the API's timestamp.
 pub fn ts(ms: u64) -> t::Timestamp {
     t::Timestamp(timefmt::format(ms))
 }
 
-/// A count or size as the API writes it.
 pub fn int(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-/// The contract's access to the plane's.
 pub fn access_in(access: t::GrantInputAccess) -> w::Access {
     match access {
         t::GrantInputAccess::Read => w::Access::Ro,
@@ -49,8 +29,6 @@ fn access_out(access: w::Access) -> t::GrantAccess {
     }
 }
 
-/// Grants as the API shows them; those on a bucket that is gone are left
-/// out.
 pub fn grants(grants: &[w::Grant]) -> Result<Vec<t::Grant>, StorageError> {
     grants
         .iter()
@@ -65,7 +43,6 @@ pub fn grants(grants: &[w::Grant]) -> Result<Vec<t::Grant>, StorageError> {
         .collect()
 }
 
-/// A bucket.
 pub fn bucket(b: &w::Bucket) -> Result<t::Bucket, StorageError> {
     Ok(t::Bucket {
         name: b.name.parse().map_err(|_| BAD)?,
@@ -75,12 +52,10 @@ pub fn bucket(b: &w::Bucket) -> Result<t::Bucket, StorageError> {
     })
 }
 
-/// Whether the API shows this key: an active S3 key.
 pub fn shown(k: &w::Key) -> bool {
     k.kind == w::KeyKind::S3 && k.status == w::KeyStatus::Active
 }
 
-/// An access key, if the API shows it ([`shown`]).
 pub fn key(k: &w::Key) -> Result<Option<t::AccessKey>, StorageError> {
     if !shown(k) {
         return Ok(None);
@@ -123,8 +98,6 @@ pub fn key_created(
     })
 }
 
-/// A deletion as the account shows it, and the sequence number an undo
-/// names.
 pub fn deletion(d: &w::Deletion) -> t::Deletion {
     t::Deletion {
         status: t::DeletionStatus::Scheduled,
@@ -140,7 +113,6 @@ pub fn deletion(d: &w::Deletion) -> t::Deletion {
     }
 }
 
-/// The tenant.
 pub fn tenant(tn: &w::Tenant) -> Tenant {
     Tenant {
         state: match tn.state {
@@ -176,7 +148,6 @@ pub fn tenant(tn: &w::Tenant) -> Tenant {
     }
 }
 
-/// What a deletion of the tenant would reach.
 pub fn reach(r: &w::Reach) -> Reach {
     Reach {
         buckets: int(r.buckets),
@@ -186,8 +157,6 @@ pub fn reach(r: &w::Reach) -> Reach {
     }
 }
 
-/// Usage totals. Keep the legacy placeholders for unavailable counters and
-/// mark those sections as unmeasured.
 pub fn usage(u: &w::Usage) -> t::Usage {
     let upload = u.upload_24h.as_ref();
     let upload_limit = upload.and_then(|x| x.limit_bytes);
@@ -225,7 +194,6 @@ pub fn usage(u: &w::Usage) -> t::Usage {
     }
 }
 
-/// One day of usage.
 pub fn usage_day(d: &w::UsageDay) -> t::UsageDay {
     t::UsageDay {
         day: d.day.to_string(),
@@ -241,7 +209,6 @@ pub fn usage_day(d: &w::UsageDay) -> t::UsageDay {
     }
 }
 
-/// The usage of one bucket.
 pub fn bucket_usage(b: &w::BucketUsage) -> Result<t::BucketUsage, StorageError> {
     Ok(t::BucketUsage {
         bucket: b.bucket.parse().map_err(|_| BAD)?,
@@ -251,12 +218,10 @@ pub fn bucket_usage(b: &w::BucketUsage) -> Result<t::BucketUsage, StorageError> 
     })
 }
 
-/// The API's event ID of a plane event: `evt_<epoch>x<seq>`.
 pub fn event_id(epoch: u64, seq: u64) -> String {
     format!("evt_{epoch}x{seq}")
 }
 
-/// One event.
 pub fn event(e: &w::Event) -> Result<t::Event, StorageError> {
     Ok(t::Event {
         id: event_id(e.epoch, e.seq).parse().map_err(|_| BAD)?,
@@ -266,7 +231,6 @@ pub fn event(e: &w::Event) -> Result<t::Event, StorageError> {
     })
 }
 
-/// One object of a listing.
 pub fn object(o: &w::ObjectEntry) -> Result<t::ObjectSummary, StorageError> {
     Ok(t::ObjectSummary {
         key: t::ObjectSummaryKey::try_from(o.key.as_str()).map_err(|_| BAD)?,
@@ -275,7 +239,6 @@ pub fn object(o: &w::ObjectEntry) -> Result<t::ObjectSummary, StorageError> {
     })
 }
 
-/// A presigned download URL.
 pub fn presigned(p: &w::Presigned) -> t::PresignedUrl {
     t::PresignedUrl {
         method: t::PresignedUrlMethod::Get,

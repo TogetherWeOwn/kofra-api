@@ -45,3 +45,19 @@ test('a preview needs the label, a same-repository PR and the staging environmen
 	assert.equal(preview.jobs.deploy_preview.environment.name, 'staging');
 	assert.equal(preview.jobs.deploy_preview.concurrency['cancel-in-progress'], false);
 });
+
+test('every workflow builds the Worker through build.sh, which runs only pinned tools', () => {
+	for (const name of ['ci.yml', 'build-bundle.yml']) {
+		const text = readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), 'utf8');
+		assert.match(text, /^\s*(?:run: |)(?:\.\/|workers\/kofra-api\/)build\.sh$/m, name);
+		for (const line of text.split('\n').filter((line) => /worker-build/.test(line)))
+			assert.match(line, /cargo install --locked worker-build@/, `${name}: ${line.trim()}`);
+	}
+	const build = readFileSync(new URL('../workers/kofra-api/build.sh', import.meta.url), 'utf8');
+	assert.match(
+		build,
+		/^WASM_BINDGEN_BIN="\$bin" ESBUILD_BIN="\$esbuild" worker-build --release --no-opt$/m
+	);
+	assert.match(build, /\.\.\/\.\.\/Cargo\.lock/);
+	assert.match(build, /\[ "\$have" != "\$want" \]/);
+});

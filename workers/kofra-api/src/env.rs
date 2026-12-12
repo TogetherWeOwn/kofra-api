@@ -1,10 +1,6 @@
-//! The clock and the random source of both services on the Workers
-//! runtime: `Date.now()` and `crypto.getRandomValues`.
-
 use worker::js_sys::{Function, Reflect, Uint8Array};
 use worker::wasm_bindgen::{JsCast, JsValue};
 
-/// Clock and randomness.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WorkerEnv;
 
@@ -17,9 +13,6 @@ fn now_ms() -> u64 {
     ms
 }
 
-/// Fills `buf` from the platform's cryptographic random source. There is
-/// no fallback: if the source is missing, the request fails (a panic ends
-/// it) rather than draw a secret from anything weaker.
 fn fill(buf: &mut [u8]) {
     let global = worker::js_sys::global();
     let crypto = Reflect::get(&global, &JsValue::from_str("crypto"))

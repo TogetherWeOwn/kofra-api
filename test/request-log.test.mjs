@@ -58,7 +58,6 @@ test('request IDs have the Rust IDs’ shape and sort by time', () => {
 	const b = requestId(1_763_546_400_001, new Uint8Array(10));
 	assert.match(a, ID);
 	assert.ok(a < b);
-	// kofra_api_core::ids::make("req", 0, [0; 10]) and the same with 1 ms.
 	assert.equal(requestId(0, new Uint8Array(10)), `req_${'0'.repeat(26)}`);
 	assert.equal(requestId(1, new Uint8Array(10)), `req_${'0'.repeat(9)}1${'0'.repeat(16)}`);
 });
@@ -284,6 +283,9 @@ test('HTTP entry points scrub roots and use fixed route labels', async () => {
 					return nextResolve(
 						`data:text/javascript,${encodeURIComponent(`
 							export default class Api {
+								constructor(ctx, env) {
+									globalThis.apiEnvs?.push(env);
+								}
 								fetch(req) {
 									if (new URL(req.url).pathname === '/public/v1/plans') {
 										return new Response('{}', { headers: { 'Kofra-Operation': 'plans' } });
@@ -332,6 +334,7 @@ test('HTTP entry points scrub roots and use fixed route labels', async () => {
 			}
 		};
 	}
+	const apiEnvs = (globalThis.apiEnvs = []);
 	const { log: originalLog, warn: originalWarn } = console;
 	const warnings = [];
 	console.log = (line) => lines.push(line);
@@ -384,6 +387,21 @@ test('HTTP entry points scrub roots and use fixed route labels', async () => {
 	} finally {
 		console.log = originalLog;
 		console.warn = originalWarn;
+		delete globalThis.apiEnvs;
+	}
+	assert.deepEqual(
+		apiEnvs.map((view) => typeof view.KOFRA_CONSOLE_INGRESS),
+		['undefined', 'function', 'undefined', 'function', 'undefined'],
+		'only the Console entry point gets the console mark'
+	);
+	assert.deepEqual(
+		apiEnvs.map((view) => 'KOFRA_CONSOLE_INGRESS' in view),
+		[false, true, false, true, false]
+	);
+	assert.ok(apiEnvs.every((view) => typeof view.KOFRA_PRIVATE_FETCH === 'function'));
+	for (const view of apiEnvs) {
+		assert.equal(view.KOFRA_ENV, 'production');
+		assert.equal(view.PUBLIC_API_HOST, 'api.example.test');
 	}
 	assert.deepEqual(warnings, []);
 	assert.deepEqual(calls, ['default', 'Console', 'default', 'default', 'Console', 'CostTelemetry']);

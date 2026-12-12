@@ -1,11 +1,7 @@
-//! Passwords: the policy and Argon2id.
-//!
 //! The policy follows NIST SP 800-63B: a length floor, a ceiling high enough
 //! for passphrases, no composition rules, and a breached-password check
 //! (done by the service through a port). Hashing is Argon2id at OWASP's
-//! minimum (19 MiB, 2 passes, 1 lane), measured at about 61 ms per hash in
-//! WebAssembly. The parameters live in the PHC string, so they can be raised
-//! later.
+//! minimum (19 MiB, 2 passes, 1 lane).
 
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use unicode_normalization::UnicodeNormalization;
@@ -16,36 +12,23 @@ pub(crate) fn normal(password: &str) -> String {
     password.nfkc().collect()
 }
 
-/// Fewest characters.
 pub const MIN_CHARS: usize = 12;
-/// Most characters.
 pub const MAX_CHARS: usize = 256;
 
-/// Argon2id memory in KiB.
 pub const M_COST: u32 = 19_456;
-/// Argon2id passes.
 pub const T_COST: u32 = 2;
-/// Argon2id lanes.
 pub const P_COST: u32 = 1;
 
-/// A hash of a password nobody knows, with the current parameters. Checked
-/// when a sign-in names an unknown address, so that the answer takes as long
-/// as for a known one.
 pub const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$a29mcmEtZHVtbXktc2FsdA$GtwvS49pbAwiHHSy8HHKSUcmV+RaOW1oVZyPbAk5uDA";
 
-/// Why a password is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Weak {
-    /// Fewer than [`MIN_CHARS`].
     TooShort,
-    /// More than [`MAX_CHARS`].
     TooLong,
-    /// Contains the address's local part or the name.
     Personal,
 }
 
 impl Weak {
-    /// One sentence for the person.
     pub fn sentence(self) -> &'static str {
         match self {
             Self::TooShort => "Use at least 12 characters.",
@@ -55,7 +38,6 @@ impl Weak {
     }
 }
 
-/// Checks a new password against the policy.
 pub fn check(password: &str, email_key: &str, name: &str) -> Result<(), Weak> {
     let password = normal(password);
     let n = password.chars().count();
@@ -82,8 +64,6 @@ fn argon2() -> Option<Argon2<'static>> {
     Some(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
 }
 
-/// Hashes a password with a 16-byte salt. `None` only if the parameters are
-/// invalid, which a test rules out.
 pub fn hash(password: &str, salt: [u8; 16]) -> Option<String> {
     let h = argon2()?
         .hash_password_with_salt(normal(password).as_bytes(), &salt)
@@ -91,8 +71,6 @@ pub fn hash(password: &str, salt: [u8; 16]) -> Option<String> {
     Some(h.to_string())
 }
 
-/// Whether `password` matches the PHC string `stored`. A malformed stored
-/// value never matches.
 pub fn verify(password: &str, stored: &str) -> bool {
     let Ok(parsed) = PasswordHash::new(stored) else {
         return false;
@@ -104,8 +82,6 @@ pub fn verify(password: &str, stored: &str) -> bool {
         .is_ok()
 }
 
-/// Whether a stored hash uses weaker parameters than today's, so the next
-/// successful sign-in should replace it.
 pub fn needs_rehash(stored: &str) -> bool {
     let Ok(parsed) = PasswordHash::new(stored) else {
         return true;
@@ -181,5 +157,18 @@ mod tests {
             "$argon2id$v=19$m=4096,t=1,p=1$c29tZXNhbHQ$2lBNbJ+5BRfVWx2YKaWv5VK2LrlnC0wsvo+Zl14pXuQ";
         assert!(needs_rehash(weak));
         assert!(needs_rehash("garbage"));
+        let older = Argon2::new(
+            Algorithm::Argon2id,
+            Version::V0x13,
+            Params::new(4096, 1, 1, Some(32)).unwrap(),
+        )
+        .hash_password_with_salt(b"correct horse battery", &[3; 16])
+        .unwrap()
+        .to_string();
+        assert!(needs_rehash(&older));
+        assert!(
+            verify("correct horse battery", &older),
+            "a hash made under older parameters still signs in"
+        );
     }
 }

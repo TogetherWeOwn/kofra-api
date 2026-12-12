@@ -29,6 +29,10 @@ pub struct SqlTestStore {
     pub bump_epoch_before_passkey_insert: Cell<bool>,
     pub raise_epoch_before_next_write: Cell<bool>,
     pub restamp_before_next_session_update: Cell<bool>,
+    pub race_next_sign_up: Cell<bool>,
+    pub race_next_totp_advance: Cell<bool>,
+    pub race_next_passkey_use: Cell<bool>,
+    pub race_next_session_delete: Cell<bool>,
     pub fail: Cell<Option<PortError>>,
 }
 
@@ -171,6 +175,13 @@ impl Store for SqlTestStore {
         legal_version: Option<&str>,
     ) -> PortResult<InsertUser> {
         self.check()?;
+        if self.race_next_sign_up.replace(false) {
+            let other = UserRecord {
+                id: format!("{}x", user.id),
+                ..user.clone()
+            };
+            self.inner.insert_user(&other, None, now_ms, None).await?;
+        }
         self.inner
             .insert_user(user, invite, now_ms, legal_version)
             .await
@@ -259,6 +270,9 @@ impl Store for SqlTestStore {
 
     async fn delete_session(&self, user_id: &str, id: &str) -> PortResult<bool> {
         self.check()?;
+        if self.race_next_session_delete.replace(false) {
+            self.inner.delete_sessions(user_id, None).await?;
+        }
         self.inner.delete_session(user_id, id).await
     }
 
@@ -360,6 +374,9 @@ impl Store for SqlTestStore {
 
     async fn advance_totp(&self, user_id: &str, step: u64) -> PortResult<bool> {
         self.check()?;
+        if self.race_next_totp_advance.replace(false) {
+            self.inner.advance_totp(user_id, step).await?;
+        }
         self.inner.advance_totp(user_id, step).await
     }
 
@@ -520,6 +537,11 @@ impl Store for SqlTestStore {
         now_ms: u64,
     ) -> PortResult<bool> {
         self.check()?;
+        if self.race_next_passkey_use.replace(false) {
+            self.inner
+                .record_passkey_use(id, expected_count, sign_count, backed_up, now_ms)
+                .await?;
+        }
         self.inner
             .record_passkey_use(id, expected_count, sign_count, backed_up, now_ms)
             .await
@@ -588,6 +610,10 @@ impl TestPorts {
                 bump_epoch_before_passkey_insert: Cell::new(false),
                 raise_epoch_before_next_write: Cell::new(false),
                 restamp_before_next_session_update: Cell::new(false),
+                race_next_sign_up: Cell::new(false),
+                race_next_totp_advance: Cell::new(false),
+                race_next_passkey_use: Cell::new(false),
+                race_next_session_delete: Cell::new(false),
                 fail: Cell::new(None),
             },
             mailer: MemoryMailer::default(),

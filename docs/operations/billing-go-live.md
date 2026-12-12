@@ -21,9 +21,7 @@ Accounts, Products and Prices read access. For the provisioning and rollback run
 also supply `STRIPE_PREPAID_CATALOG_WRITE_KEY` with Accounts read and Products and
 Prices write access.
 Keep `SELF_SERVE_ENABLED` off. With `PREPAID_PLANS_ENABLED=true`, dispatch
-`deploy-production.yml` from `main` with `prepaid_catalog=provision`. The deploy reads back
-both products and all four prices before publishing and checks the public response afterwards.
-Every other deploy with publication enabled repeats the read-only verification.
+`deploy-production.yml` from `main` with `prepaid_catalog=provision`.
 
 For rollback, turn `PREPAID_PLANS_ENABLED` off and dispatch `deploy-production.yml`
 with `prepaid_catalog=archive`. It withdraws the list, verifies HTTP 404, and then
@@ -99,23 +97,6 @@ prices for EU and UK consumers. Verify that the billing address and displayed ta
 treatment agree before enabling purchases. Set subscription payment retries to a
 two-week window in Stripe Revenue Recovery. Verify the retry schedule in the
 isolated test account.
-
-## Staging Stripe sandbox journey
-
-On 2026-12-02, the staging console used a synthetic workspace, an isolated
-storage fixture, and Stripe test mode for a one-year prepaid plan.
-
-| Observed at (UTC) | Step                          | Result | Evidence                                                                                                                                       |
-| ----------------- | ----------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| 19:53:35          | Checkout before the fix       | Fail   | Stripe rejected the retired `payment_method_types` field.                                                                                      |
-| 19:56:16          | Console redirect before fix   | Fail   | Stripe created a session. The console returned HTTP 500 because the redirect lacked an explicit external origin.                               |
-| 20:00:40          | Hosted Checkout               | Pass   | The staging console returned HTTP 303 to Stripe Checkout in sandbox mode.                                                                      |
-| 20:03:12          | Payment and subscription      | Pass   | A Stripe test card completed Checkout and Stripe reported the subscription active and the invoice paid.                                        |
-| 20:03:42          | Signed webhook and invoice    | Pass   | Staging processed `checkout.session.completed` and `invoice.paid` and recorded verified payment.                                               |
-| 20:04:16          | Customer Portal               | Pass   | The Stripe-hosted Portal showed the test subscription and invoice history.                                                                     |
-| 20:05:50          | Declined subscription invoice | Pass   | A Stripe decline test card returned `card_declined` and Stripe emitted `invoice.payment_failed`.                                               |
-| 20:05:53          | Full refund                   | Pass   | Stripe reported a successful refund for the full paid invoice amount.                                                                          |
-| 20:09:14          | Signed failed invoice webhook | Pass   | After a Stripe resend, staging marked `invoice.payment_failed` processed, stored the failure timestamp, and queued the payment-failure notice. |
 
 ## Staging dunning notice probe
 
@@ -196,8 +177,7 @@ gh run list -R TogetherWeOwn/kofra-api --workflow billing-dunning-probe.yml --li
 --ref main -f target=staging`. Run it twice, one after the other: GitHub keeps one pending
    run per workflow and cancels an older pending one. The probe refuses to start while a
    preview deploy is running or queued, and it holds no preview lock, so a preview can start while
-   it runs. Do not label a PR `preview` during the window. Copy the step
-   summary rows into the evidence table below.
+   it runs. Do not label a PR `preview` during the window.
 5. Restore staging to billing off with the values noted in step 1, then delete the fixture
    once no release binds it. The sketch below assumes `BACKUP_PURGE_DAYS` was unset and
    `COST_TELEMETRY_ENABLED` was `true`; use the noted values instead if they differed:
@@ -237,11 +217,6 @@ access:
 - Events, Webhook Endpoints and Prices: read.
 
 Remove it after the runs.
-
-### Dunning probe evidence
-
-Record each run's step summary rows here, with UTC times, and the Stripe event counts
-from its summary line.
 
 ## Metered usage
 
@@ -334,14 +309,6 @@ window, candidate count, outcome counts by meter, and any pending follow-up in
 the rollout readback. Keep workspace and Stripe identifiers, bearer tokens, and
 raw responses out of shared evidence. The comparison only reads local billing
 records and Stripe summaries.
-
-## Production release with billing off
-
-Merging to `main` deploys with `BILLING_ENABLED=false`. The deploy snapshots D1 (Time
-Travel), applies every pending migration, including `0006_billing.sql` and
-`0010_funnel_first_put.sql`, verifies them, and then deploys both Workers. An already
-migrated database skips those files. For a code rollback, revert the change on `main`
-(the revert deploys itself) and retain the additive schema.
 
 ## Future live activation
 

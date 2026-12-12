@@ -1,7 +1,5 @@
 -- Abort the transaction via api_audit's ID CHECK if this workspace is no
 -- longer an eligible fixture or its billing state changed during cleanup.
--- ?1 is the workspace, ?2 the fixture pattern, ?3 the lease token (NULL
--- for a workspace without billing records), and ?4 the current time.
 INSERT INTO api_audit (id, workspace_id, created_at, actor_type, operation, dry_run, outcome, request_id)
 SELECT 'fixture_changed', '', 0, 'token', '', 0, 'refused', ''
 WHERE NOT EXISTS (SELECT 1 FROM api_workspaces WHERE id = ?1)

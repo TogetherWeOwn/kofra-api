@@ -152,7 +152,6 @@ test('request bodies refuse unknown fields', () => {
 });
 
 test('unbuilt storage features stay out of the contract', () => {
-	// Each of these is its own storage design; the field appears only once it exists.
 	const text = JSON.stringify(spec).toLowerCase();
 	for (const word of [
 		'versioning',
@@ -265,7 +264,6 @@ test('a stale file anywhere under generated/ fails the drift check', () => {
 	}
 });
 
-// The schema a body pointer names, or undefined; follows $ref, allOf and items.
 function schemaAt(schema, pointer) {
 	const deref = (s) => (s?.$ref ? spec.components.schemas[s.$ref.split('/').pop()] : s);
 	let node = deref(schema);

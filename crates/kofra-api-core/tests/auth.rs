@@ -1,5 +1,3 @@
-//! Authentication, client addresses, scopes and roles.
-
 mod common;
 
 use common::*;
@@ -7,6 +5,7 @@ use kofra_api_core::{
     http::{Ingress, Response},
     ports::{Directory, MemberStatus, WorkspaceState},
     scope::Role,
+    token,
 };
 use serde_json::json;
 
@@ -48,7 +47,6 @@ fn no_or_foreign_credentials_are_refused_with_the_right_challenge() {
 fn a_token_with_another_secret_is_refused() {
     let h = setup();
     let (good, id) = h.token(Tok::default());
-    // Same ID, other secret, valid checksum: minted for the same ID body.
     let body = id.trim_start_matches("tok_");
     let forged = kofra_api_core::token::mint(body, |b| b.fill(42));
     assert_ne!(forged, good);
@@ -67,13 +65,18 @@ fn revoked_expired_and_orphaned_tokens_are_refused() {
         "unauthenticated"
     );
 
-    let (tok, _) = h.token(Tok {
+    let (tok, id) = h.token(Tok {
         expires_in: 1000,
         ..Tok::default()
     });
     h.api.ports.env.advance(1000);
     let r = h.call("GET", "/v1/buckets", &tok, None);
     assert_eq!((r.status, code(&r).as_str()), (401, "token_expired"));
+    let guess = token::mint(id.trim_start_matches("tok_"), |buf| buf.fill(7));
+    assert_eq!(
+        code(&h.call("GET", "/v1/buckets", &guess, None)),
+        "unauthenticated"
+    );
 
     let tok = h.with_role("usr_member");
     h.api
@@ -99,7 +102,6 @@ fn revoked_expired_and_orphaned_tokens_are_refused() {
 #[test]
 fn console_assertions_work_only_on_the_console_binding() {
     let h = setup();
-    // On the console binding: a member acts with their role's permissions.
     let r = h.send(h.console_req("GET", "/v1/buckets", "usr_viewer"));
     assert_eq!(r.status, 200);
     let r = h.send(H::with_body(
@@ -113,16 +115,13 @@ fn console_assertions_work_only_on_the_console_binding() {
     ));
     assert_eq!(r.status, 201);
 
-    // On the public hostname an assertion is no credential.
     let r = h.call("GET", "/v1/buckets", &h.console("usr_owner", "ws_a"), None);
     assert_eq!(code(&r), "unauthenticated");
 
-    // An API token on the console binding is refused.
     let mut r = h.req("GET", "/v1/buckets", Some(&h.owner()));
     r.ingress = Ingress::Console;
     assert_eq!(code(&h.send(r)), "unauthenticated");
 
-    // A wrong key, a stranger, another workspace's member.
     let mut r = h.req(
         "GET",
         "/v1/buckets",
@@ -164,7 +163,6 @@ fn scopes_and_roles_limit_each_other() {
             .contains("buckets:write")
     );
 
-    // A viewer's token that carries buckets:write still cannot write.
     let viewer = h.with_role("usr_viewer");
     let r = h.call(
         "POST",
@@ -175,20 +173,17 @@ fn scopes_and_roles_limit_each_other() {
     assert_eq!((r.status, code(&r).as_str()), (403, "role_forbidden"));
     assert_eq!(h.call("GET", "/v1/buckets", &viewer, None).status, 200);
 
-    // Only the owner can delete the workspace.
     let admin = h.with_role("usr_admin");
     assert_eq!(
         code(&h.call("DELETE", "/v1/account", &admin, None)),
         "role_forbidden"
     );
-    // Billing has no bucket access at all.
     let billing = h.with_role("usr_billing");
     assert_eq!(
         code(&h.call("GET", "/v1/buckets", &billing, None)),
         "role_forbidden"
     );
 
-    // Refused writes are in the audit log; refused reads are not.
     let rows = h.api.ports.audit.rows();
     let refused: Vec<_> = rows
         .iter()
@@ -219,7 +214,6 @@ fn an_address_limit_is_checked_on_every_request() {
     let mut r = h.req("GET", "/v1/buckets", Some(&tok));
     r.client_ip = None;
     assert_eq!(code(&h.send(r)), "ip_not_allowed");
-    // An S3 key has no address limit, so such a token cannot make one.
     let r = h.call(
         "POST",
         "/v1/keys",
@@ -269,7 +263,6 @@ fn a_bucket_limit_hides_and_refuses_other_buckets() {
         Some(json!({ "name": "elsewhere" })),
     );
     assert_eq!(code(&r), "bucket_not_allowed");
-    // A key reaching another bucket is answered as if it did not exist.
     let owner = h.owner();
     let k = h.call(
         "POST",
@@ -287,7 +280,6 @@ fn a_bucket_limit_hides_and_refuses_other_buckets() {
         assert_eq!(code(&r), "key_not_found", "{m}{q}");
         assert!(!String::from_utf8_lossy(&r.body).contains("backups"));
     }
-    // Audit rows and workspace deletion are not for bucket-limited tokens.
     assert_eq!(
         code(&h.call("GET", "/v1/audit", &tok, None)),
         "insufficient_scope"
@@ -319,14 +311,11 @@ fn a_workspace_never_reaches_another_workspace() {
         code(&h.call("GET", "/v1/buckets/backups", &other, None)),
         "bucket_not_found"
     );
-    // A token of ws_a cannot be revoked from ws_b.
     let (_, id_a) = h.token(Tok::default());
     let r = h.call("DELETE", &format!("/v1/tokens/{id_a}"), &other, None);
     assert_eq!(code(&r), "token_not_found");
 }
 
-/// What a caller must be able to act on: the header and its form, or where to
-/// get a token.
 fn names_the_fix(detail: &str) -> bool {
     detail.contains("`Authorization: Bearer <token>`") || detail.contains("(Account, API tokens)")
 }
@@ -342,12 +331,10 @@ fn every_401_says_which_header_to_send_or_where_to_get_a_token() {
         }
         h.send(r)
     };
-    // A well-formed token whose last (checksum) character is changed.
     let mut sum_off = good.clone();
     let last = if sum_off.ends_with('a') { 'b' } else { 'a' };
     sum_off.pop();
     sum_off.push(last);
-    // Whether the answer says "a token was sent but cannot be used".
     const PLAIN: &str = r#"Bearer realm="kofra""#;
     const INVALID: &str = r#"Bearer realm="kofra", error="invalid_token""#;
     let cases: Vec<(&str, Response, &str, &str)> = vec![
@@ -432,10 +419,11 @@ fn every_401_says_which_header_to_send_or_where_to_get_a_token() {
         assert_eq!(r.header("WWW-Authenticate"), Some(challenge), "{what}");
         assert!(detail.contains(says), "{what}: {detail}");
         assert!(names_the_fix(detail), "{what}: {detail}");
-        assert!(!detail.contains(&good), "{what} echoed the token");
+        for sent in [id.trim_start_matches("tok_"), "not-a-token", "dXNlcjpwYXNz"] {
+            assert!(!detail.contains(sent), "{what} echoed what was sent");
+        }
     }
 
-    // A token that has expired says where to get a new one.
     let (old, _) = h.token(Tok {
         expires_in: 1000,
         ..Tok::default()
@@ -448,7 +436,6 @@ fn every_401_says_which_header_to_send_or_where_to_get_a_token() {
         r.json_body()["detail"].as_str().unwrap_or_default()
     ));
 
-    // Refused for a reason the caller must not learn: one answer for all.
     let answer = |r: Response| {
         let detail = r.json_body()["detail"]
             .as_str()
@@ -462,7 +449,6 @@ fn every_401_says_which_header_to_send_or_where_to_get_a_token() {
         )
     };
     let forged = kofra_api_core::token::mint(id.trim_start_matches("tok_"), |b| b.fill(42));
-    // The same shape as a real id, with one character changed: no such token.
     let mut other = id.trim_start_matches("tok_").to_owned();
     let last = if other.ends_with('a') { 'b' } else { 'a' };
     other.pop();
@@ -495,7 +481,6 @@ fn every_401_says_which_header_to_send_or_where_to_get_a_token() {
     assert!(answers[0].1.1.contains("not a valid Kofra API token"));
     assert_eq!(answers[0].1.2.as_deref(), Some(INVALID));
 
-    // Operations on a token need a token, not a console session.
     let r = h.send(h.console_req("GET", "/v1/tokens/verify", "usr_owner"));
     assert_eq!((r.status, code(&r).as_str()), (401, "unauthenticated"));
     assert!(names_the_fix(

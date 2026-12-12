@@ -1,8 +1,3 @@
-//! The storage plane's rules as the port states them, against the in-memory
-//! storage: which calls deduplicate by key and which are idempotent by state,
-//! the undo of a deletion bound to the deletion it undoes, and the "not now"
-//! answers the pipeline never stores.
-
 mod common;
 
 use common::*;
@@ -87,14 +82,11 @@ const ACT: Acting<'static> = Acting {
     confirmation: None,
 };
 
-/// A console request: confirmed, without a confirmation record.
 const CONSOLE: Acting<'static> = Acting {
     confirmation: Some(kofra_api_core::confirm::testing::CONSOLE),
     ..ACT
 };
 
-/// A request with the used confirmation record `id`: a tenant deletion
-/// and its undo need one. Its ID is the storage call's key.
 fn recorded(id: &'static str) -> Acting<'static> {
     Acting {
         confirmation: Some(kofra_api_core::confirm::testing::record(id)),
@@ -250,12 +242,12 @@ fn storage_in_use_is_released_with_retry_after_and_the_retry_reaches_storage() {
         .storage
         .fail_next
         .set(Some(StorageError::IdempotencyKeyInUse { retry_after: 30 }));
+    h.api.ports.storage.fail_skip.set(1);
     let r = send();
     assert_eq!(
         (r.status, code(&r).as_str(), r.header("Retry-After")),
         (409, "idempotency_key_in_use", Some("30"))
     );
-    // Not stored as the answer: the same request runs again.
     let r = send();
     assert_eq!(r.status, 201);
     assert!(
@@ -302,8 +294,6 @@ fn a_key_create_replayed_by_storage_has_no_secret() {
     let first = create();
     assert_eq!(first.status, 201);
     assert!(first.json_body()["secret_access_key"].is_string());
-    // The API lost its own record; storage answers the first key again,
-    // without its secret.
     h.api.ports.idempotency.forget("ws_a", "k-key");
     let replay = create();
     assert_eq!(replay.status, 201);
@@ -326,7 +316,6 @@ fn revoking_a_revoked_key_is_ok() {
         .json_body();
     let path = format!("/v1/keys/{}", key["id"].as_str().expect("id"));
     assert_eq!(h.call("DELETE", &path, &owner, None).status, 204);
-    // A retry finishes what the first request started.
     assert_eq!(h.call("DELETE", &path, &owner, None).status, 204);
     assert_eq!(
         code(&h.call("DELETE", "/v1/keys/KF00000000000000", &owner, None)),
@@ -340,20 +329,17 @@ fn a_tenant_deletion_is_idempotent_by_its_key() {
     let s = &m.storage;
     block_on(async {
         let first = s.delete_tenant(recorded("del-1")).await.unwrap();
-        // The request that set the deletion gets it again.
         let again = s.delete_tenant(recorded("del-1")).await.unwrap();
         assert_eq!(
             serde_json::to_value(&first).unwrap(),
             serde_json::to_value(&again).unwrap()
         );
-        // Any other request finds a deletion already in force.
         for other in [recorded("del-2"), recorded("del-4")] {
             assert_eq!(
                 s.delete_tenant(other).await.unwrap_err(),
                 StorageError::DeletionAlreadyRequested
             );
         }
-        // Undone, the deletion's key cannot delete the tenant again.
         let seq = s.tenant("t_a").await.unwrap().deletion_seq.unwrap();
         s.restore_tenant(recorded("undo-1"), seq).await.unwrap();
         assert_eq!(
@@ -361,14 +347,11 @@ fn a_tenant_deletion_is_idempotent_by_its_key() {
             StorageError::IdempotencyKeyReused
         );
         assert!(s.tenant("t_a").await.unwrap().deletion.is_none());
-        // A new request deletes it again, with a new sequence number.
         s.delete_tenant(recorded("del-3")).await.unwrap();
         let tenant = s.tenant("t_a").await.unwrap();
         assert!(tenant.deletion.is_some());
         let third = tenant.deletion_seq.unwrap();
         assert!(third > seq);
-        // Only the last undone deletion's key is kept: once a newer undo
-        // replaces it, the first key is a request like any other.
         s.restore_tenant(recorded("undo-1b"), third).await.unwrap();
         assert_eq!(
             s.delete_tenant(recorded("del-3")).await.unwrap_err(),
@@ -390,7 +373,6 @@ fn an_undo_names_the_deletion_it_undoes() {
         );
         s.delete_tenant(recorded("del-1")).await.unwrap();
         let first = s.tenant("t_a").await.unwrap().deletion_seq.unwrap();
-        // Another deletion's number undoes nothing.
         assert_eq!(
             s.restore_tenant(recorded("undo-3"), first + 7)
                 .await
@@ -398,12 +380,10 @@ fn an_undo_names_the_deletion_it_undoes() {
             StorageError::DeletionNotRequested
         );
         s.restore_tenant(recorded("undo-4"), first).await.unwrap();
-        // A repeat of the undo that succeeded answers `Ok`.
         s.restore_tenant(recorded("undo-5"), first).await.unwrap();
         let tenant = s.tenant("t_a").await.unwrap();
         assert_eq!(tenant.state, t::AccountState::Active);
         assert_eq!(tenant.deletion_seq, None);
-        // A late retry of the first undo never cancels a newer deletion.
         s.delete_tenant(recorded("del-2")).await.unwrap();
         assert_eq!(
             s.restore_tenant(recorded("undo-6"), first)
@@ -412,7 +392,6 @@ fn an_undo_names_the_deletion_it_undoes() {
             StorageError::DeletionNotRequested
         );
         assert!(s.tenant("t_a").await.unwrap().deletion.is_some());
-        // After the last cancellation time, the deletion is final.
         let second = s.tenant("t_a").await.unwrap().deletion_seq.unwrap();
         m.env.advance(31 * 24 * 3_600_000);
         assert_eq!(
@@ -432,14 +411,10 @@ fn a_deletion_the_customer_did_not_start_cannot_be_cancelled() {
         .unwrap()
         .deletion_seq
         .unwrap();
-    // Even with a confirmation record: it is not the customer's to undo.
     assert_eq!(
         block_on(m.storage.restore_tenant(recorded("undo-1"), seq)).unwrap_err(),
         StorageError::DeletionNotCancellable
     );
-    // Through the API it is answered so before any confirmation is asked
-    // for, from a token and from the console alike: no confirmation could
-    // make it cancellable.
     let h = setup();
     h.api.ports.storage.schedule_billing_deletion("t_a");
     let token = h.call("POST", "/v1/account/deletion/cancel", &h.owner(), None);
@@ -491,8 +466,6 @@ fn a_stale_undo_retry_never_cancels_a_newer_deletion() {
     };
     let storage = &h.api.ports.storage;
     block_on(storage.delete_tenant(recorded("del-1"))).unwrap();
-    // The first attempt already undid D1 at storage, but no API completion
-    // record survived. Simulate that state without enabling the deferred route.
     let first_seq = block_on(storage.tenant("t_a"))
         .unwrap()
         .deletion_seq
@@ -519,8 +492,6 @@ fn a_stale_undo_retry_never_cancels_a_newer_deletion() {
 
 #[test]
 fn a_pending_deletion_can_be_cancelled_without_a_confirmation_record() {
-    // A deletion request that storage never heard of is the API's own row:
-    // dropping it needs no confirmation.
     let h = setup();
     assert_eq!(
         h.call("DELETE", "/v1/account", &h.owner(), None).status,
@@ -549,8 +520,6 @@ fn a_rename_is_idempotent_by_state_and_a_widening_by_its_key() {
         let id = key.id.to_string();
         let events = || m.storage.events_of("t_a").len();
         let before = events();
-        // A change the key already has answers the key and writes nothing,
-        // whatever key it carries.
         let same = s
             .update_key(
                 keyed(CONSOLE, "u-1"),
@@ -562,8 +531,6 @@ fn a_rename_is_idempotent_by_state_and_a_widening_by_its_key() {
             .unwrap();
         assert_eq!(same.name.as_ref().map(|n| n.as_str()), Some("first"));
         assert_eq!(events(), before);
-        // A rename keeps no record of its key: another rename with the key
-        // is judged on its own.
         s.update_key(keyed(CONSOLE, "u-2"), &id, Some("second"), None)
             .await
             .unwrap();
@@ -572,8 +539,6 @@ fn a_rename_is_idempotent_by_state_and_a_widening_by_its_key() {
             .await
             .unwrap();
         assert_eq!(renamed.name.as_ref().map(|n| n.as_str()), Some("third"));
-        // A widening keeps one: the same request answers its first result
-        // without running again, another request with the key is refused.
         let wide = [grant("photos", t::GrantInputAccess::ReadWrite)];
         let widened = s
             .update_key(keyed(CONSOLE, "u-3"), &id, None, Some(&wide))
@@ -600,7 +565,6 @@ fn a_rename_is_idempotent_by_state_and_a_widening_by_its_key() {
             .unwrap_err(),
             StorageError::IdempotencyKeyReused
         );
-        // A revoked key is gone for reads and changes.
         s.revoke_key(CONSOLE, &id).await.unwrap();
         assert_eq!(
             s.key("t_a", &id).await.unwrap_err(),
@@ -623,8 +587,6 @@ fn a_bucket_delete_keeps_no_record_of_its_key() {
         s.delete_bucket(keyed(CONSOLE, "d-1"), "photos")
             .await
             .unwrap();
-        // The repeat finds no bucket; the key is not refused on another
-        // bucket.
         assert_eq!(
             s.delete_bucket(keyed(CONSOLE, "d-1"), "photos")
                 .await
@@ -737,10 +699,6 @@ fn a_workspace_has_at_most_its_bucket_limit() {
     );
 }
 
-/// The in-memory storage refuses every call that needs a confirmation the
-/// request does not carry, before it changes anything: the same rule as
-/// the storage plane's adapter, so tests against it describe the real
-/// plane.
 #[test]
 fn storage_refuses_an_unconfirmed_call_and_changes_nothing() {
     let m = memory();
@@ -767,12 +725,10 @@ fn storage_refuses_an_unconfirmed_call_and_changes_nothing() {
             s.update_key(ACT, &id, None, Some(&ro)).await.map(drop),
             refused
         );
-        // A tenant deletion and its undo: a console request is not enough.
         for a in [ACT, CONSOLE] {
             assert_eq!(s.restore_tenant(a, seq).await, refused);
             assert_eq!(s.delete_tenant(a).await.map(drop), refused);
         }
-        // Nothing changed.
         assert_eq!(s.events_of("t_a").len(), events);
         assert!(
             m.storage

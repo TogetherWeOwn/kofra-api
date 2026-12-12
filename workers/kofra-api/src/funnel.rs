@@ -1,32 +1,15 @@
-//! Self-serve funnel counts: one Analytics Engine data point per step in the
-//! `FUNNEL` dataset (`kofra_funnel_<target>`). The marketing site counts the
-//! first step (`pricing_view`); this Worker counts the rest.
-//!
-//! A point holds the step name, and the catalogue's plan ID where one
-//! applies, and nothing else: no workspace, user, address, IP, session or
-//! amount. The dataset holds no personal data, so a daily count is all it
-//! can answer. Without the binding a count is a no-op, and a failed write is
-//! dropped: a count is never worth failing the request it describes. Nothing
-//! is counted while `SELF_SERVE_ENABLED` is off.
-
 use worker::{AnalyticsEngineDataPointBuilder, Env};
 
-/// The binding of the funnel dataset.
 pub const BINDING: &str = "FUNNEL";
 
-/// A funnel step counted here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
-    /// A new Stripe Checkout session was created for a plan.
     CheckoutStart,
-    /// A checkout's subscription was paid and activated, once per checkout.
     Paid,
-    /// A paid workspace's first object was found stored, once per workspace.
     FirstPut,
 }
 
 impl Step {
-    /// The name the dataset stores (`blob1` and the index).
     pub const fn name(self) -> &'static str {
         match self {
             Self::CheckoutStart => "checkout_start",
@@ -36,7 +19,6 @@ impl Step {
     }
 }
 
-/// The plan ID a point may carry: a catalogue ID's shape, otherwise none.
 fn plan_blob(plan: Option<&str>) -> &str {
     match plan {
         Some(id)
@@ -51,9 +33,7 @@ fn plan_blob(plan: Option<&str>) -> &str {
     }
 }
 
-/// Counts one `step` (for `plan`, when it has one).
 pub fn count(env: &Env, step: Step, plan: Option<&str>) {
-    // Counted only while the self-serve path is on.
     if !crate::billing::self_serve(env) {
         return;
     }

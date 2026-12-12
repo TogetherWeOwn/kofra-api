@@ -1,11 +1,3 @@
-// End to end on the local Workers runtime: the built Worker, its D1
-// migrations on a fresh local database, and a stand-in console
-// (caller.mjs) that reaches it over the `Console` service binding.
-//
-// Run from workers/kofra-api after building:
-//   ./build.sh && node --test e2e/run.mjs
-// Keys are random per run and written to .dev.vars (git-ignored), never
-// printed.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
@@ -21,23 +13,15 @@ import { storageBindingVariables } from './tests/storage-tokens.mjs';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
 const PORT = Number(process.env.KOFRA_E2E_PORT ?? 18799);
-// KOFRA_E2E_URL: a stand-in console already running elsewhere (for example
-// with remote bindings to a deployed copy); its assertion key comes in
-// KOFRA_E2E_ASSERTION_KEY. Without it, this file starts the local runtime.
 const EXTERNAL = process.env.KOFRA_E2E_URL;
 const BASE = EXTERNAL ?? `http://127.0.0.1:${PORT}`;
-// Fresh addresses on every run, so a run can repeat on the same database.
 const RUN = randomBytes(4).toString('hex');
-// A fresh password per run: a deployed copy checks it against breach lists.
 const PW = `e2e ${randomBytes(12).toString('base64url')} password`;
 const at = (local) => `${local}+${RUN}${'@'}example.com`;
 const wrangler = path.join(root, 'node_modules', '.bin', 'wrangler');
 const apiConfig = path.join(root, `.e2e-${RUN}.toml`);
 
-// A release smoke fixture's address for this run, in the reserved domain.
 const fixtureAt = (local) => `${local}-${RUN}${'@'}fixtures.kofra.invalid`;
-// The operator's bearer token: random per local run; a deployed copy's comes
-// in KOFRA_E2E_OPERATOR_TOKEN (its operator tests skip without it).
 const OPERATOR_TOKEN = EXTERNAL
 	? process.env.KOFRA_E2E_OPERATOR_TOKEN
 	: randomBytes(32).toString('base64url');
@@ -45,15 +29,8 @@ const OPERATOR_TOKEN = EXTERNAL
 if (OPERATOR_TOKEN !== undefined && !/^[A-Za-z0-9._~+/=-]{1,512}$/.test(OPERATOR_TOKEN)) {
 	throw new Error('KOFRA_E2E_OPERATOR_TOKEN is malformed');
 }
-// Whether the Worker under test has the operator interface on: always for the
-// local runtime; for a deployed copy, as KOFRA_E2E_OPERATOR says (`on` or
-// `off`, default `on`), independent of whether this run holds the token.
 const OPERATOR_ON = !EXTERNAL || process.env.KOFRA_E2E_OPERATOR !== 'off';
-// Where operator requests go: the local public entry point, or for a
-// deployed copy its HTTPS API origin (KOFRA_E2E_API) directly, so the
-// operator's token never passes through the stand-in console.
 const OPERATOR_BASE = EXTERNAL ? process.env.KOFRA_E2E_API : `${BASE}/public`;
-// Only the staging API: this run mints invites and cannot clean up anywhere else.
 const STAGING_API = 'https://api-staging.kofra.app';
 if (EXTERNAL && (OPERATOR_TOKEN || OPERATOR_BASE) && OPERATOR_BASE !== STAGING_API) {
 	throw new Error(`KOFRA_E2E_API must be ${STAGING_API}`);
@@ -88,7 +65,6 @@ before(async () => {
 		Object.entries({ ...keys, ...storageBindingVariables })
 			.map(([k, v]) => `${k}=${v}`)
 			.join('\n') + '\n',
-		// A new file only (`wx`): a developer's own .dev.vars is never replaced.
 		{ mode: 0o600, flag: 'wx' }
 	);
 	wroteVars = true;
@@ -135,7 +111,6 @@ before(async () => {
 });
 
 after(async () => {
-	// What this run made goes, wherever it ran (a shared staging database included).
 	const cleaned = await fetch(`${BASE}/__test/cleanup`, {
 		method: 'POST',
 		body: JSON.stringify({ run: RUN })
@@ -143,11 +118,9 @@ after(async () => {
 	if (!EXTERNAL) {
 		server?.kill('SIGINT');
 		if (state) rmSync(state, { recursive: true, force: true });
-		// Only the file this run wrote: never one that was there before.
 		if (wroteVars) rmSync(path.join(root, '.dev.vars'), { force: true });
 		if (wroteConfig) rmSync(apiConfig, { force: true });
 	}
-	// A run that cannot remove what it made fails, so nothing is left unnoticed.
 	assert.equal(cleaned?.status, 204, 'the run removes the rows it made');
 });
 
@@ -161,7 +134,6 @@ async function neutralText(response) {
 	return text;
 }
 
-/** An operator request, straight to the API's public entry point. */
 async function operatorCall(method, { body, token, path = '/operator/v1/invites' } = {}) {
 	let answer;
 	try {
@@ -195,7 +167,6 @@ async function call(method, p, { session, body, token, base = BASE } = {}) {
 	return { status: r.status, json, headers: r.headers };
 }
 
-/** The newest link token mailed to `to` (mail is delivered after the answer). */
 function b32decode(s) {
 	const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 	let bits = '';
@@ -217,7 +188,6 @@ function totp(secret, step) {
 
 const b64url = (b) => Buffer.from(b).toString('base64url');
 
-/** A console session assertion, as the console mints it. */
 function assertion(workspace, user, session) {
 	const exp = Math.floor(Date.now() / 1000) + 50;
 	const payload = b64url(`v1|${workspace}|${user}|${session}|${exp}`);
@@ -319,7 +289,6 @@ test('billing flag off leaves both entry points dark with the base schema', asyn
 			assert.equal(status, 404);
 			assert.equal(json.code, 'not_found');
 		}
-		// The self-serve flag is off too: no public price list.
 		const plans = await call('GET', `${prefix}/public/v1/plans`);
 		assert.equal(plans.status, 404);
 		assert.equal(plans.json.code, 'not_found');
@@ -335,10 +304,8 @@ test('the account interface does not exist on the public entry point', async () 
 	}
 	const r = await call('GET', '/public/v1/account');
 	assert.equal(r.status, 401);
-	// A method the API does not serve is refused as such, not read as GET.
 	const propfind = await call('PROPFIND', '/v1/buckets');
 	assert.equal(propfind.status, 405);
-	// A console assertion is refused on the public entry point.
 	const forged = await call('GET', '/public/v1/account', {
 		token: assertion('ws_x', 'usr_x', 'ses_x')
 	});
@@ -349,8 +316,6 @@ test(
 	'the operator interface needs its token and exists only on the public entry point',
 	{ skip: !OPERATOR_BASE },
 	async () => {
-		// With the interface off every caller gets 404; with it on, every caller
-		// without the token gets 401.
 		const refused = OPERATOR_ON ? 401 : 404;
 		const none = await operatorCall('POST', { body: { smoke: true } });
 		assert.equal(none.status, refused);
@@ -360,16 +325,13 @@ test(
 			body: { smoke: true }
 		});
 		assert.equal(wrong.status, refused);
-		// A console session assertion is not the operator's token.
 		const forged = await operatorCall('POST', {
 			token: assertion('ws_x', 'usr_x', 'ses_x'),
 			body: { smoke: true }
 		});
 		assert.equal(forged.status, refused);
 		if (OPERATOR_ON) assert.equal(none.json.code, 'unauthenticated');
-		// The console binding has no operator interface at all.
 		const console = await call('POST', '/operator/v1/invites', {
-			// A synthetic token: the operator's own never goes to the console.
 			token: randomBytes(32).toString('base64url'),
 			body: { smoke: true }
 		});
@@ -441,8 +403,6 @@ test(
 			session = r.json.session.token;
 			me = (await call('POST', '/account/v1/session/resolve', { session })).json;
 			assert.equal(me.needs, 'workspace', 'verified: no address check is asked for');
-			// A deployed copy may provision a real storage tenant, which this
-			// run's clean-up cannot close: workspaces are made locally only.
 			if (EXTERNAL) return;
 			const ws = await call('POST', '/account/v1/workspaces', {
 				session,
@@ -456,7 +416,6 @@ test(
 		await t.test('the fixture gets no mail and no upload keys', async () => {
 			const forgot = await call('POST', '/account/v1/password/forgot', { body: { email } });
 			assert.equal(forgot.status, 202);
-			// Mail is delivered after the answer: give it the time it takes.
 			await new Promise((r) => setTimeout(r, 500));
 			const outbox = await fetch(`${BASE}/__test/outbox?to=${encodeURIComponent(email)}`);
 			assert.equal(outbox.status, 404, 'nothing kept for the fixture');
@@ -491,14 +450,12 @@ test(
 		assert.equal(ws.status, 201);
 		const me = (await call('POST', '/account/v1/session/resolve', { session })).json;
 		const cs = assertion(me.workspaces[0].id, me.user.id, me.session.id);
-		// Only a verified (test-mode) payment lets a journey fixture write.
 		const upload = await call('POST', '/v1/keys', {
 			token: cs,
 			body: { name: 'journey-write', grants: [{ bucket: 'photos', access: 'read_write' }] }
 		});
 		assert.equal(upload.status, 403);
 		assert.equal(upload.json.code, 'account_read_only');
-		// The journey teardown exists only with billing and self-serve on: dark here.
 		const teardown = await operatorCall('POST', {
 			path: '/operator/v1/fixtures/journey-teardown',
 			token: OPERATOR_TOKEN,
@@ -510,7 +467,6 @@ test(
 			token: OPERATOR_TOKEN,
 			body: { email }
 		});
-		// The erase starts (it drains, then finishes on a repeat): no billing refusal.
 		assert.ok([200, 202].includes(erase.status), String(erase.status));
 	}
 );
@@ -580,7 +536,6 @@ test(
 				assert.ok(first.json.retry_after >= 30, 'longer than a request can run');
 				const stopped = Object.fromEntries(first.json.tables.map((x) => [x.table, x.before]));
 				assert.ok(stopped.account_sessions >= 1);
-				// Stopped: its session and its workspace refuse at once.
 				const cs = assertion(me.workspaces[0].id, me.user.id, me.session.id);
 				assert.equal((await call('GET', '/v1/account', { token: cs })).status, 401);
 				const early = await erase('POST', { token: OPERATOR_TOKEN, body: { email } });
@@ -652,7 +607,6 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 			body: { invite, email, name: 'Owner', password: PW }
 		});
 		assert.equal(r.status, 202);
-		// The invite is spent.
 		const again = await call('POST', '/account/v1/signup', {
 			body: { invite, email: at('other'), name: 'Other', password: PW }
 		});
@@ -803,8 +757,6 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 			token: cs,
 			body: { name: 'ci', scopes: ['buckets:read', 'tokens:write'], expires_in_days: 30 }
 		});
-		// Messages carry codes only: an answer may hold a secret, and this file
-		// can run against a deployed copy.
 		assert.equal(tok.status, 201, tok.json?.code);
 		const bearer = tok.json.token;
 		assert.ok(
@@ -813,7 +765,6 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		);
 		const pub = await call('GET', '/public/v1/buckets', { token: bearer });
 		assert.equal(pub.status, 200);
-		// Read-only: a write is refused for its scope.
 		const write = await call('POST', '/public/v1/buckets', { token: bearer, body: { name: 'x' } });
 		assert.equal(write.status, 403);
 		const list = await call('GET', '/v1/tokens', { token: cs });
@@ -837,7 +788,6 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		assert.ok(
 			audit.json.data.some((r) => r.operation === 'tokens.create' && r.outcome === 'succeeded')
 		);
-		// The idempotency record answers a retry with the same token, without its secret.
 		const key = { 'Idempotency-Key': 'retry-1' };
 		const first = await fetch(`${BASE}/v1/tokens`, {
 			method: 'POST',
@@ -882,7 +832,6 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		const limited = await call('POST', '/account/v1/session/resolve', { session: second });
 		assert.equal(limited.json.needs, 'second_step');
 		assert.deepEqual(limited.json.workspaces, []);
-		// The code used to confirm the app is spent (replay guard).
 		const replay = await call('POST', '/account/v1/login/totp', {
 			session: second,
 			body: { code: totp(secret, stepAtConfirm) }

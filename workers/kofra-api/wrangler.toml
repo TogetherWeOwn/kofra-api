@@ -1,16 +1,8 @@
-# The Kofra API Worker: LOCAL DEVELOPMENT AND TESTS ONLY. Staging and
-# production configurations are kept privately and add the database ID,
-# secrets and the mail allow-list; none of them adds a route without the
-# operator's say-so (the console reaches the API over its service binding).
 name = "kofra-api"
 main = "entry.mjs"
 compatibility_date = "2026-11-19"
 workers_dev = false
 preview_urls = false
-
-# No [build] command: build first with `./build.sh` (README), so
-# that every run (wrangler dev here or from another repository's tests,
-# CI, a deploy) uses the build you made, never an implicit one.
 
 [[d1_databases]]
 binding = "DB"
@@ -18,8 +10,6 @@ database_name = "kofra-console-local"
 database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "../../migrations"
 
-# Every minute: outbox clean-up and workspace provisioning retries; hourly:
-# the rest of the clean-up.
 [triggers]
 crons = ["* * * * *"]
 
@@ -38,6 +28,3 @@ BILLING_ENABLED = "false"
 BILLING_METER_EVENTS_ENABLED = "false"
 BILLING_DATA_DELETE_ENABLED = "true"
 STRIPE_PRICE_DOWNLOAD_OVERAGE = "price_placeholder_download"
-# ACCOUNT_SECRET_KEY, ASSERTION_KEY and CURSOR_KEY (64 hex digits each) are
-# secrets: `.dev.vars` locally (never committed), `wrangler secret put`
-# (from stdin) when deployed.

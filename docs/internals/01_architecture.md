@@ -3,23 +3,23 @@
 ## The API core
 
 `crates/kofra-api-core` answers one request at a time: `Api::handle(Request) -> Response`. It reaches
-everything outside the process through the traits in `ports.rs` (its own database, the rate limiter, the
-storage management plane, the clock and the random source), so the same code runs in tests on the in-memory
-ports of `memory.rs` and in the Workers shell on real bindings.
-
-Every request runs one pipeline: request ID, route (from the contract's route table), authentication, client
-address, scopes and role, rate limits, validation, account state, idempotency, an audit row before any write,
-the handler, then the standard headers. The integration tests in `crates/kofra-api-core/tests` check every
-answer against the contract: the status and error code must be declared for the operation, and every success
-body must round-trip through the contract's Rust type.
+everything outside the process, the clock and the random source included, through the traits in
+`ports.rs`, so the same code runs in tests on the in-memory ports of `memory.rs` and in the Workers shell
+on real bindings.
 
 Credentials:
 
-- **API tokens** on the public hostname: `kofra_tok_<id>_<secret><checksum>`. Only the SHA-256 is stored; the
-  checksum lets scanners spot a leaked token and lets the API refuse a mistyped one without a lookup.
+- **API tokens** on the public hostname. Only the SHA-256 is stored; the checksum lets scanners spot a
+  leaked token and lets the API refuse a mistyped one without a lookup.
 - **Console session assertions** only on the console's private service binding: the console signs which member
   of which workspace is signed in, per request, for at most 60 seconds. The console then uses the same API, with
   the same SDK, as every other client.
+
+Only the console can confirm a write for a person (`crates/kofra-api-core/src/confirm.rs`): a bucket delete, a key
+that can write and a grant change need a console request, and a tenant deletion needs a one-use confirmation record
+that a console request made. The API cannot see the console's session cookie or CSRF check, so the console must sign
+an assertion for a write only after both pass. An API token or an agent never confirms, whatever header, flag or
+OAuth consent it sends.
 
 Effective permission is the credential's scopes limited by the member's role at every request:
 
@@ -31,36 +31,18 @@ Effective permission is the credential's scopes limited by the member's role at 
 | Member  | all reads except `audit:read`; `buckets:write`, `keys:write`, `tokens:write`   |
 | Viewer  | all reads except `audit:read`; `tokens:write` (for their own read-only tokens) |
 
-Owners and Admins see and revoke every API token of the workspace; other members only their own.
+## What a caller and a log must never learn
 
-The mock accepts any `Authorization: Bearer kofra_tok_<...>` token (a token ending in `_readonly` has only
-read scopes), validates requests against the contract, and answers with the contract's examples. Pick another
-answer with `Prefer: code=409` or `Prefer: example=bucket_not_empty`; `?dry_run=true` returns the plan.
-The selector is a mock-only control: only top-level `code` and `example` preferences count (a `;` parameter of
-another preference does not), and a selector the mock cannot honour gets a `text/plain` 400 with
-`Kofra-Mock-Error: prefer`, not an API problem. That is the one 4xx the mock generates that is not
-`application/problem+json`, so SDK tests that decode every 4xx as a problem must not send a bad selector.
+Account calls never reveal whether an address has an account. The account service's `Mailer` port is
+implemented in the Worker, which hands mail to `waitUntil` and never awaits or reports delivery, so a known address
+is no slower than an unknown one and never fails differently.
+
+Worker log lines hold request IDs, statuses, operation names, error classes and keyed address tags
+(`mail::address_tag`) only: never a token, body, path, address, secret or mail subject built from personal data.
+The Worker logs a mail's subject as its kind, so a subject must stay fixed text.
 
 ## The contract and the Rust implementation
 
 The contract is the source of truth, and the Rust code is generated from it rather than the other way round.
-`xtask` runs [typify](https://github.com/oxidecomputer/typify) over `components.schemas` and writes a route
-table of every operation (method, path, scopes, success status, dry-run). CI regenerates both and fails on any
-difference, and a test round-trips every example in the contract through the Rust types. Generating the spec
-from Rust annotations instead would make the Rust code the source, so a refactor could silently change the
-public contract that the SDKs, CLI and MCP server are built from.
-
-## Production facts
-
-Ground truth for measuring, optimizing or changing infra in this repo. Read this before any cost or performance work or deploy change. Each fact cites the file and line on `main` it comes from. If you change a cited config, update the fact in the same PR.
-
-- **Hosting/runtime:** One deployed API Worker runs Rust compiled to wasm (worker-build) behind a JS entry and uses a Dynamic Worker for private outbound requests. The release can attach an environment-specific public API domain to its default entry point. [`workers/kofra-api/wrangler.toml:6`] `main = "entry.mjs"` [`workers/kofra-api/wrangler.toml:8`] `workers_dev = false` [`tools/release/deploy.mjs:237`] `custom_domain: true`
-- **Config source:** checked-in wrangler.toml is local/test only; the deployed config is generated by tools/release/deploy.mjs. [`workers/kofra-api/wrangler.toml:1`] `LOCAL DEVELOPMENT AND TESTS ONLY` [`workers/kofra-api/e2e/caller.wrangler.toml:1`] `LOCAL TESTS ONLY`
-- **Database:** this API's production database really is Cloudflare D1 (SQLite) bound as DB; the API has no Postgres or Hyperdrive binding. Hyperdrive belongs to the storage management plane, and cost telemetry attributes its queries there. [`tools/release/deploy.mjs:232`] `binding: 'DB', database_name: dbName` [`crates/kofra-store/Cargo.toml`] !`postgres` [`tools/release/deploy.mjs`] !`hyperdrive` [`workers/kofra-api/cost-telemetry/analytics.mjs:254`] `role: (d, s) => storage(s.hyperdrive.includes(d.configId)),`
-- **Schema:** every deploy applies the pending D1 migrations (migrations/ and its pending/ directories) before it ships the Workers, after a D1 Time Travel snapshot in production. A migration may only expand the schema; the `Migrations` job in ci.yml fails a pull request that does not. [`tools/release/deploy.mjs:405`] `Request D1 Time Travel snapshot` [`tools/release/deploy.mjs:414`] `Apply D1 migrations` [`.github/scripts/check-migration-safety.cjs`] `rollback-safe`
-- **Bindings:** DB (D1), EMAIL (send_email), STORAGE_MGMT service binding to the storage management plane (production always), and PRIVATE_FETCH (Worker Loader) for isolated outbound HTTP. API_VERSION (Worker version metadata) scopes the loader cache to the deployed version; no KV/R2/queues/DO. [`tools/release/deploy.mjs:215`] `binding: 'STORAGE_MGMT'` [`tools/release/deploy.mjs:248`] `send_email: [{ name: 'EMAIL'` [`tools/release/deploy.mjs:246`] `worker_loaders: [{ binding: 'PRIVATE_FETCH' }]` [`tools/release/deploy.mjs:247`] `version_metadata: { binding: 'API_VERSION' }` [`tools/release/deploy.mjs`] !`r2_buckets`
-- **Console entrypoint:** the console Worker reaches this API only via service bindings ACCOUNT/API on the Console entrypoint. [`tools/release/deploy.mjs:306`] `entrypoint: 'Console'` [`workers/kofra-api/entry.mjs:158`] `export class Console extends WorkerEntrypoint`
-- **Costs:** per-minute cron (outbox clean-up, provisioning retries) plus D1 rows read/written. `WORKER_ERRORS` records errors in Analytics Engine independently of Logs and Traces; `FUNNEL` writes one Analytics Engine point per self-serve funnel step (no personal data). The API keeps its structured HTTP logs at full sampling when `WORKERS_OBSERVABILITY_ENABLED=true`, with invocation logs disabled. API Traces default off and require the protected `WORKERS_API_TRACES_ENABLED=true` opt-in. [`tools/release/deploy.mjs:241`] `...workerErrors('api'),` [`tools/release/deploy.mjs:243`] `binding: 'FUNNEL'` [`tools/release/deploy.mjs:249`] `triggers: { crons: ['* * * * *'] }` [`tools/release/deploy.mjs:273`] `logs: { enabled: true, invocation_logs: false, head_sampling_rate: 1 }` [`tools/release/deploy.mjs:275`] `traces: apiTracesEnabled ? { enabled: true, head_sampling_rate: 1 } : { enabled: false }`
-- **Cost telemetry:** the analytics collector and private report require `COST_TELEMETRY_ENABLED=true`. The deploy reads the environment flag and verifies the telemetry migration before enabling collection. [`workers/kofra-api/cost-telemetry/runtime.mjs:14`] `env.COST_TELEMETRY_ENABLED === 'true'` [`tools/release/deploy.mjs:436`] `await verifyTelemetrySchema()`
-- **Deploy path:** every push to main runs deploy-production.yml: build-bundle.yml builds the API and the kofra-web console (main) into one archive, then a 15-minute job applies migrations and deploys both Workers to production and sets the `deploy / production` commit status. A PR labeled `preview` deploys its head to the staging slot (deploy-preview.yml). [`.github/workflows/deploy-production.yml`] `branches:` [`.github/workflows/build-bundle.yml`] `repository: TogetherWeOwn/kofra-web` [`.github/workflows/ci.yml`] !`wrangler deploy`
-- **Environments:** GitHub environments production (main only) and staging (preview slot); KOFRA_ENV is the target name; production mail to others is log-only unless open sign-up is released. [`.github/workflows/deploy-production.yml`] `name: production` [`tools/release/deploy.mjs:260`] `MAIL_OTHERS: turnstile && production ? 'send' : production ? 'log' : 'outbox'`
+Generating the spec from Rust annotations instead would make the Rust code the source, so a refactor could
+silently change the public contract that the SDKs, CLI and MCP server are built from.

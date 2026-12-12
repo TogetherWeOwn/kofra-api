@@ -4,17 +4,13 @@ target/
 node_modules/
 crates/
 xtask/
-# Hand-wrapped prose and long examples read better unwrapped.
 openapi/openapi.src.yaml
 errors/catalogue.yaml
 registry/operations.yaml
-# Written by tools/sdk/generate.mjs; CI regenerates them and fails on drift.
 sdk/typescript/src/schema.ts
 sdk/typescript/src/operations.ts
 sdk/python/
 sdk/go/
-# Rendered from the repository blueprint (the t3code standard) in its own format.
-# Reformatting them here would make every blueprint update a full-file diff.
 .agents/
 .cursor/
 .macroscope/

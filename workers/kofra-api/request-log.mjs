@@ -1,24 +1,8 @@
-// One structured Workers Logs line for every HTTP request, and the answer of
-// last resort when the Rust build throws.
-//
-// Every answer leaves with a `Kofra-Request-Id`. The Rust handlers set it;
-// an answer made here gets one of the same shape. The line has that ID,
-// the edge's ray ID and the operation, so a member who quotes either one
-// can be found with a Workers Logs query on `requestId` or `cfRay`
-// (docs/operations/request-lookup.md).
-//
-// The application line uses allowlisted fields and is emitted over loopback
-// RPC so Cloudflare does not attach the incoming request URL.
-
 export const REQUEST_ID_HEADER = 'Kofra-Request-Id';
-// Set by the Rust handlers (src/route.rs and the problem renderers);
-// removed here before the answer leaves.
 export const OPERATION_HEADER = 'Kofra-Operation';
 export const PROBLEM_HEADER = 'Kofra-Problem';
 export const BODY_BYTES_HEADER = 'Kofra-Body-Bytes';
 
-// The `internal_error` problem from errors/catalogue.yaml
-// (test/request-log.test.mjs holds the two equal).
 export const INTERNAL_ERROR = Object.freeze({
 	type: 'https://kofra.app/docs/errors/internal_error',
 	title: 'Internal error',
@@ -38,7 +22,6 @@ const PROBLEM_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 const CONTENT_LENGTH = /^\d{1,15}$/;
 const METHOD = /^[A-Z]{1,16}$/;
 
-/** A request ID of the Rust IDs' shape (`kofra_api_core::ids::make`). */
 export function requestId(nowMs = Date.now(), random = crypto.getRandomValues(new Uint8Array(10))) {
 	let value = BigInt(nowMs) & 0xffffffffffffn;
 	for (const byte of random) value = (value << 8n) | BigInt(byte);
@@ -80,10 +63,6 @@ function stripLogHeaders(headers) {
 	headers.delete(BODY_BYTES_HEADER);
 }
 
-/**
- * Answers `request` with `handle()` and writes its line. A throw is answered
- * `500 internal_error`; the line says `thrown` and reads nothing of the error.
- */
 export async function served(
 	request,
 	entry,
@@ -124,8 +103,6 @@ export async function served(
 		headers = response.headers;
 		stripLogHeaders(headers);
 	}
-	// Keep an existing single ID. Multiple values are folded into one header,
-	// and the fallback response already carries its generated ID.
 	if (!thrown && (!existingId || existingId.includes(','))) {
 		headers.set(REQUEST_ID_HEADER, id);
 	}

@@ -24,7 +24,6 @@ import (
 	"github.com/TogetherWeOwn/kofra-api/sdk/go/kofra"
 )
 
-// command is one API operation as a CLI command; the table is generated.
 type command struct {
 	resource, name, operation, summary, method, path string
 	args, query                                      []string
@@ -52,7 +51,6 @@ func (e usageError) Error() string { return e.msg }
 
 func usagef(format string, a ...any) error { return usageError{fmt.Sprintf(format, a...)} }
 
-// invocation is the parsed command line.
 type invocation struct {
 	cmd      *command
 	resource string
@@ -214,7 +212,6 @@ func parse(argv []string) (*invocation, error) {
 	return inv, nil
 }
 
-// check applies the rules that need the command: arguments, flags, --yes.
 func (inv *invocation) check() error {
 	c := inv.cmd
 	if len(inv.args) != len(c.args) {
@@ -249,8 +246,6 @@ func (inv *invocation) check() error {
 	return nil
 }
 
-// readBodyCtx is readBody that gives up when ctx ends (Ctrl+C while the CLI
-// waits for --body - on a terminal).
 func readBodyCtx(ctx context.Context, spec string, stdin io.Reader) (json.RawMessage, error) {
 	type result struct {
 		body json.RawMessage
@@ -321,7 +316,6 @@ func reportError(err error, inv *invocation, stdout, stderr io.Writer) int {
 	return exitAPI
 }
 
-// render prints the answer: JSON with --json, otherwise a short text form.
 func render(out io.Writer, inv *invocation, body []byte) error {
 	w := &errWriter{w: out}
 	if err := renderTo(w, inv, body); err != nil {
@@ -330,8 +324,6 @@ func render(out io.Writer, inv *invocation, body []byte) error {
 	return w.err
 }
 
-// errWriter keeps the first write error, so a failed write to stdout (a
-// full disk, a closed pipe) ends the command with exit 1.
 type errWriter struct {
 	w   io.Writer
 	err error
@@ -375,8 +367,6 @@ func renderTo(w io.Writer, inv *invocation, body []byte) error {
 	}
 	if data, ok := obj.get("data"); ok {
 		if items, ok := data.([]any); ok {
-			// A listing with folders (objects list --delimiter /) also has
-			// `prefixes`; a page can hold only prefixes.
 			var prefixes []any
 			if p, ok := obj.get("prefixes"); ok {
 				prefixes, _ = p.([]any)
@@ -402,7 +392,6 @@ func renderTo(w io.Writer, inv *invocation, body []byte) error {
 	return tw.Flush()
 }
 
-// table prints a list with one row per item and a column per scalar field.
 func table(w io.Writer, items []any) error {
 	if len(items) == 0 {
 		_, err := fmt.Fprintln(w, "(none)")
@@ -489,10 +478,6 @@ func scalar(v any) string {
 	return string(b)
 }
 
-// printable escapes control characters (C0, DEL and C1) as \xNN or \uNNNN,
-// so a value from the account, such as an object key, cannot move the
-// cursor or send terminal escape sequences in text output. --json output
-// keeps the exact value.
 func printable(s string) string {
 	clean := true
 	for _, r := range s {
@@ -522,7 +507,6 @@ func isControl(r rune) bool {
 	return r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f)
 }
 
-// object is a JSON object that keeps its key order, so output follows the contract.
 type object struct {
 	keys   []string
 	values []any
@@ -586,8 +570,6 @@ func decodeValue(dec *json.Decoder) (any, error) {
 	}
 	return tok, nil
 }
-
-// ---------------------------------------------------------------- help
 
 func cliName(c *command) string { return "kofra " + c.resource + " " + c.name }
 

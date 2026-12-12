@@ -385,7 +385,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
 	try {
 		await main(process.argv.slice(2), process.env);
 	} catch (error) {
-		// Parser and provider errors can carry request data. Only print our own messages.
+		// Parser and provider errors can carry request data.
 		const message =
 			error.constructor === Error && !error.code ? error.message : 'Stripe provisioning failed.';
 		process.stderr.write(`${message}\n`);

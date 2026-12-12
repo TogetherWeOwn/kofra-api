@@ -1,11 +1,5 @@
 name: Deploy preview
 
-# Labeling a same-repository PR `preview` deploys the PR (its merge with main) to the staging environment
-# (one slot, newest run wins) and runs the staging checks against it. This job runs the
-# PR's own code with the staging credentials, which only people with write access to
-# the repository can request. Closing the PR ends the preview marker in
-# deploy-preview-cleanup.yml, which never runs PR code. There is no per-PR site: the
-# console and API Workers are bound to custom domains and one D1 database.
 on:
   pull_request:
     types: [labeled, synchronize, reopened]

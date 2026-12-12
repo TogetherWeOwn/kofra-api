@@ -1,14 +1,3 @@
-// Synthetic onboarding probe: how long a new customer takes from opening an invite link to their
-// first signed API response byte, through the real console and API. Each sample is a release smoke
-// fixture (operator invite, synthetic address, no mail, zero storage quota), erased afterwards.
-//
-//   node tools/release/onboard-probe.mjs --run      # ONBOARD_PROBE_SAMPLES samples (default 5)
-//   node tools/release/onboard-probe.mjs --erase    # erases this run's fixtures (and a recovered run's)
-//
-// Settings are the release fixture smoke's (PUBLIC_API_HOST, CONSOLE_ORIGIN, the Access client and
-// CONSOLE_SMOKE_OPERATOR_TOKEN, GITHUB_RUN_ID/ATTEMPT). ONBOARD_PROBE_BUDGET_MS (default 60000)
-// fails the run when the p95 of the total is above it or the run is incomplete. The report contains
-// timings, sample counts and fixed milestone names.
 import { createHash, randomBytes } from 'node:crypto';
 import { appendFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -29,10 +18,9 @@ import {
 	withRequestSignal
 } from './fixture-smoke.mjs';
 
-const MAX_SAMPLES = 8; // the API allows 10 sign-ups per client address an hour
+const MAX_SAMPLES = 8;
 const JOURNEY_TIMEOUT_MS = 180_000;
 const INLINE_ERASE_TIMEOUT_MS = 5 * 60_000;
-// Leave time in the job for the last journey and its erase drain. Cleanup also has its own job.
 const START_BUDGET_MS = 10 * 60_000;
 const ERASE_ATTEMPTS = 3;
 const releaseRun = /^[1-9][0-9]{0,18}:[1-9][0-9]{0,5}$/;
@@ -45,21 +33,12 @@ const STEPS = [
 	['first_api_byte', 'Read first bucket-list response byte']
 ];
 
-/**
- * The synthetic address of sample `i` of probe run `run`. It depends on nothing secret, so a later
- * run can derive it again after the operator token rotates. Knowing it grants nothing: sign-up in
- * the fixture domain needs an operator smoke invite, and erase needs the operator token.
- */
 export function probeAddress(run, i) {
 	assert(releaseRun.test(run) && Number.isSafeInteger(i) && i >= 0, 'Invalid probe sample');
 	const suffix = createHash('sha256').update(`onboard-probe:v1:${run}:${i}`).digest('hex');
 	return `probe-${suffix.slice(0, 24)}@fixtures.kofra.invalid`;
 }
 
-/**
- * Erases every address, retrying each a few times and going on past failures; throws once at the
- * end if any address could not be erased.
- */
 export async function eraseAll(settings, addresses, fetch, { pause = delay, signal } = {}) {
 	let failed = 0;
 	for (const email of addresses) {
@@ -69,8 +48,6 @@ export async function eraseAll(settings, addresses, fetch, { pause = delay, sign
 				break;
 			} catch (error) {
 				signal?.throwIfAborted();
-				// An erase the API answered as incomplete is final for this address; anything else
-				// (an outage, a busy drain) is tried again.
 				if (error instanceof ErasureIncomplete || attempt >= ERASE_ATTEMPTS) {
 					failed++;
 					break;
@@ -82,7 +59,6 @@ export async function eraseAll(settings, addresses, fetch, { pause = delay, sign
 	assert(failed === 0, `${failed} probe fixture(s) could not be erased; rerun with recover`);
 }
 
-/** Nearest-rank percentile of `values` (milliseconds). */
 export function percentile(values, p) {
 	assert(values.length > 0, 'No samples');
 	const sorted = [...values].sort((a, b) => a - b);
@@ -101,7 +77,6 @@ function budget(env) {
 	return ms;
 }
 
-/** Waits until Overview shows the workspace instead of the setting-up notice. */
 async function workspaceReady(client, signal) {
 	for (;;) {
 		const page = await client('/');
@@ -111,7 +86,6 @@ async function workspaceReady(client, signal) {
 	}
 }
 
-/** Creates a read-only API token and reads the first body byte of a signed request. */
 async function firstApiCall(client, settings, password, fetch, mark) {
 	const tokenForm = '/tokens/new';
 	if ((await client(tokenForm)).status === 303) {
@@ -155,7 +129,6 @@ async function firstApiCall(client, settings, password, fetch, mark) {
 	assert(false, 'First signed API response had no body bytes');
 }
 
-/** One sample: milliseconds from opening the invite link to the end of each step. */
 async function sample(env, settings, email, fetch, signal, completed) {
 	const password = `A9!${randomBytes(30).toString('base64url')}`;
 	const minted = expect(
@@ -201,7 +174,6 @@ function timingStats(values) {
 	return { p50: percentile(values, 50), p95: percentile(values, 95), max: Math.max(...values) };
 }
 
-/** Reports cumulative milestones and phase durations, each measured per sample. */
 export function report(results, budgetMs) {
 	const rows = STEPS.map(([step]) => ({ step, ...timingStats(results.map((r) => r[step])) }));
 	const phases = STEPS.map(([step, phase], index) => {
@@ -260,11 +232,8 @@ function markdown(r, target) {
 export async function runOnboardProbe(env, mode, fetch = globalThis.fetch) {
 	const settings = config(env);
 	if (mode === '--erase') {
-		// This run's fixtures are always erased, even when the recovery input is wrong.
 		const previous = env.ONBOARD_PROBE_RECOVER_RUN;
 		const recover = previous && releaseRun.test(previous) && previous !== settings.run;
-		// This attempt and the requested run first, then every earlier attempt of this run: a
-		// re-run of failed jobs has a new attempt number.
 		const [id, attempt] = settings.run.split(':');
 		const runs = [settings.run, ...(recover ? [previous] : [])];
 		for (let a = Number(attempt) - 1; a >= 1; a--) runs.push(`${id}:${a}`);
@@ -310,7 +279,6 @@ export async function runOnboardProbe(env, mode, fetch = globalThis.fetch) {
 					throw new FixtureSmokeError('The onboarding journey exceeded its three-minute deadline');
 				throw error;
 			} finally {
-				// Erase even when a request failed after reaching the server. Use fresh request signals.
 				const eraseDeadline = AbortSignal.timeout(INLINE_ERASE_TIMEOUT_MS);
 				await eraseAll(settings, [email], fetch, { signal: eraseDeadline }).catch((error) => {
 					stopped.cleanup_failed = true;

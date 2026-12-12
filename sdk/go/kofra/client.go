@@ -136,9 +136,6 @@ func New(opts ...Option) (*Client, error) {
 // BaseURL is the API address this client talks to.
 func (c *Client) BaseURL() string { return c.baseURL }
 
-// editRequest adds the token, the User-Agent and, on writes, an
-// Idempotency-Key unless the caller set one. It runs once per call, before
-// any retry, so every attempt carries the same key.
 func (c *Client) editRequest(_ context.Context, req *http.Request) error {
 	if err := checkPath(req.URL.Path); err != nil {
 		return err
@@ -229,8 +226,6 @@ func (e *Error) Error() string {
 	return msg
 }
 
-// checkResponse turns a non-2xx answer into an *Error carrying the RFC 9457
-// problem body, or a stand-in problem when the body is not one.
 func checkResponse(resp *http.Response, body []byte) error {
 	if resp == nil {
 		return errors.New("kofra: no response")
@@ -255,9 +250,6 @@ func checkResponse(resp *http.Response, body []byte) error {
 	return &Error{Status: resp.StatusCode, Problem: p}
 }
 
-// retryingDoer retries 429, 503 and network errors with the same request
-// (and so the same Idempotency-Key), waiting for Retry-After when the server
-// gives one, never longer than maxWait.
 type retryingDoer struct {
 	next       api.HttpRequestDoer
 	maxRetries int
@@ -283,7 +275,6 @@ func (d *retryingDoer) Do(req *http.Request) (*http.Response, error) {
 		}
 		resp, err := d.next.Do(try)
 		if err == nil && resp.Request != nil && resp.Request.URL.String() != try.URL.String() {
-			// A caller-supplied HTTP client followed a redirect.
 			_ = resp.Body.Close()
 			return nil, fmt.Errorf("kofra: the API redirected %s %s; redirects are not followed", try.Method, try.URL.Path)
 		}
@@ -310,7 +301,6 @@ func (d *retryingDoer) Do(req *http.Request) (*http.Response, error) {
 		}
 		delay, ok := d.delay(attempt, resp.Header.Get("Retry-After"))
 		if !ok {
-			// The server asks for longer than the caller is willing to wait.
 			return resp, nil
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
@@ -321,9 +311,6 @@ func (d *retryingDoer) Do(req *http.Request) (*http.Response, error) {
 	}
 }
 
-// retryable reports whether an answer may succeed when sent again: 429, 503,
-// and 409 with the problem code idempotency_key_in_use. A 409 body is read to
-// decide and then put back, so the caller still sees it.
 func retryable(resp *http.Response) (bool, error) {
 	switch resp.StatusCode {
 	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
@@ -343,8 +330,6 @@ func retryable(resp *http.Response) (bool, error) {
 	return false, nil
 }
 
-// delay is the wait before the next attempt. ok is false when Retry-After
-// asks for longer than maxWait: then the client stops retrying.
 func (d *retryingDoer) delay(attempt int, retryAfter string) (time.Duration, bool) {
 	retryAfter = strings.TrimSpace(retryAfter)
 	if s, err := strconv.Atoi(retryAfter); err == nil && s >= 0 {
@@ -388,8 +373,6 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// checkBaseURL allows https, and plain http only on a loopback host (a local
-// mock or proxy) unless the caller opted in with WithInsecureHTTP.
 func checkBaseURL(raw string, insecureHTTP bool) error {
 	u, err := url.Parse(raw)
 	if err == nil && u.Hostname() != "" {
@@ -411,8 +394,6 @@ func isLoopback(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// checkPath refuses an API path with an empty, "." or ".." part: such a
-// path argument would address another resource than the caller meant.
 func checkPath(path string) error {
 	for _, part := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
 		if part == "" || part == "." || part == ".." {
@@ -422,7 +403,6 @@ func checkPath(path string) error {
 	return nil
 }
 
-// newUUID returns a random (version 4) UUID.
 func newUUID() (string, error) {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {

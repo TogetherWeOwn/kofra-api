@@ -1,6 +1,4 @@
-//! The operator's statements on SQLite with the repository's migrations:
-//! a minted invite and its audit row are written together or not at all,
-//! and the fixture mark of a workspace follows its members' addresses.
+#![allow(clippy::unwrap_used)]
 
 #[path = "common/sqlite.rs"]
 mod sqlite;
@@ -54,6 +52,10 @@ fn a_minted_invite_and_its_audit_row_are_one_write() {
     );
     let r = &rows[0];
     assert_eq!(r.text("workspace_id").unwrap(), AUDIT_WORKSPACE);
+    assert!(
+        !kofra_account::codec::is_id(AUDIT_WORKSPACE, "ws"),
+        "the operator's audit scope is never a workspace's ID"
+    );
     assert_eq!(r.text("actor_type").unwrap(), "token");
     assert_eq!(r.opt_text("actor_id").unwrap(), None);
     assert_eq!(r.text("credential_id").unwrap(), "operator");
@@ -72,7 +74,6 @@ fn a_minted_invite_and_its_audit_row_are_one_write() {
     assert_eq!(inv[0].u64("expires_at").unwrap(), T0 + 3_600_000);
     assert_eq!(inv[0].opt_u64("used_at").unwrap(), None);
 
-    // A second invite with the same token hash fails, and leaves no audit row.
     let again = block_on(operator::mint_invite(
         &db,
         &invite("inv_two", &key),
@@ -122,7 +123,6 @@ fn a_workspace_is_marked_by_any_fixture_member() {
     assert!(!marked("ws_real"));
     assert!(!marked("ws_lookalike"));
     assert!(!marked("ws_unknown"));
-    // A fixture added to a real workspace marks it too: no upload keys.
     db.exec(
         "INSERT INTO api_members (workspace_id, user_id, role, status, created_at) \
          VALUES ('ws_real', 'usr_fixture', 'viewer', 'active', ?1)",
@@ -134,7 +134,6 @@ fn a_workspace_is_marked_by_any_fixture_member() {
     assert_eq!(kind("ws_lookalike"), operator::Fixture::None);
     assert_eq!(kind("ws_unknown"), operator::Fixture::None);
     assert_eq!(kind("ws_real"), operator::Fixture::Smoke);
-    // A journey fixture's workspace; one plain smoke member makes it Smoke.
     user("usr_journey", &at("journey-1", FIXTURE_DOMAIN));
     user("usr_journey_like", &at("journey-1", "example.com"));
     workspace("ws_journey", "usr_journey");
@@ -148,11 +147,9 @@ fn a_workspace_is_marked_by_any_fixture_member() {
         &[Value::from(T0)],
     );
     assert_eq!(kind("ws_journey"), operator::Fixture::Smoke);
-    // A bare prefix is not a journey fixture (as in `email::is_journey`).
     user("usr_bare", &at("journey-", FIXTURE_DOMAIN));
     workspace("ws_bare", "usr_bare");
     assert_eq!(kind("ws_bare"), operator::Fixture::Smoke);
-    // A real member next to a journey fixture: the stricter mark.
     user("usr_journey_2", &at("journey-2", FIXTURE_DOMAIN));
     workspace("ws_mixed", "usr_real");
     db.exec(

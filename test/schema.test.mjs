@@ -84,8 +84,8 @@ test('constraints refuse values the code never writes', () => {
 	const db = open();
 	seed(db);
 	const bad = [
-		"INSERT INTO api_workspaces (id, state, created_at) VALUES ('ws_b', 'active', 1)", // active needs a tenant
-		"INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES ('ws_c', 't1', 'active', 1)", // tenant reused
+		"INSERT INTO api_workspaces (id, state, created_at) VALUES ('ws_b', 'active', 1)",
+		"INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES ('ws_c', 't1', 'active', 1)",
 		"INSERT INTO api_workspaces (id, state, created_at) VALUES ('x_b', 'setting_up', 1)",
 		"INSERT INTO api_members (workspace_id, user_id, role, status, created_at) VALUES ('ws_a', 'usr_b', 'root', 'active', 1)",
 		"INSERT INTO api_audit (id, workspace_id, created_at, actor_type, operation, dry_run, outcome, request_id) VALUES ('aud_1', 'ws_a', 1, 'robot', 'x.y', 0, 'pending', 'req_1')",
@@ -184,7 +184,6 @@ test('the account tables sit on the API tables and keep secrets out', () => {
 	db.prepare(
 		"INSERT INTO account_users (id, email, email_key, name, password_hash, created_at, updated_at) VALUES ('usr_a', 'A@example.com', 'a@example.com', 'A', '$argon2id$x', 1, 1)"
 	).run();
-	// One account per normalised address.
 	assert.throws(() =>
 		db
 			.prepare(
@@ -192,7 +191,6 @@ test('the account tables sit on the API tables and keep secrets out', () => {
 			)
 			.run()
 	);
-	// Sessions belong to a user and carry an epoch and a stage.
 	assert.throws(() =>
 		db
 			.prepare(
@@ -207,7 +205,6 @@ test('the account tables sit on the API tables and keep secrets out', () => {
 			)
 			.run(hash)
 	);
-	// The provisioning clock names an existing workspace.
 	db.prepare("INSERT INTO account_provisioning (workspace_id, tried_at) VALUES ('ws_a', 5)").run();
 	assert.throws(() =>
 		db

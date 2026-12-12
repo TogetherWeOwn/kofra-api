@@ -1,8 +1,6 @@
-// The TypeScript SDK against the contract's mock server.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
-// @ts-expect-error: the mock is plain JavaScript without type declarations.
 import { start } from '../../../tools/mock/server.mjs';
 import { Kofra, KofraError, paginate } from '../src/index.ts';
 
@@ -108,7 +106,6 @@ test('busy answers are retried with the same Idempotency-Key, then surface as re
 			const headers = new Headers(init?.headers);
 			headers.set('prefer', 'code=503');
 			const res = await fetch(input, { ...init, headers });
-			// The mock asks for Retry-After: 1; answer 0 to keep the test fast.
 			const out = new Headers(res.headers);
 			out.set('retry-after', '0');
 			return new Response(await res.text(), { status: res.status, headers: out });
@@ -159,7 +156,6 @@ test('paginate refuses a non-empty page that repeats its cursor, and still ends 
 	const all: string[] = [];
 	for await (const x of paginate(feed.list)) all.push(x);
 	assert.deepEqual(all, ['a']);
-	// An empty page with a new cursor (a bucket limit hid it) is read past.
 	const hidden = pages([
 		{ data: [], next_cursor: 'c1' },
 		{ data: ['b'], next_cursor: null }
@@ -167,7 +163,6 @@ test('paginate refuses a non-empty page that repeats its cursor, and still ends 
 	const seen: string[] = [];
 	for await (const x of paginate(hidden.list)) seen.push(x);
 	assert.deepEqual(seen, ['b']);
-	// A page with no data but a new cursor (only folder prefixes) is read past.
 	const folders = pages([
 		{ data: ['a'], next_cursor: 'c1' },
 		{ data: [], next_cursor: 'c2' },

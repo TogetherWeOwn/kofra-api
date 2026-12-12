@@ -1,32 +1,5 @@
-//! The confirmed token is read in one module only, behind the confirmation
-//! checks (tenancy design §6.4: "A CI grep keeps it there"). The compiler
-//! holds most of it: a `Confirmation` is opaque and made only from a
-//! console credential, which only authentication can make, and a `Pass`
-//! for the confirmed token is made only in `tokens.rs`. This test is the
-//! grep for the rest, over every source file of the repository:
-//!
-//! 1. The confirmed token's secret name, or anything ending in
-//!    `_CONFIRMED`, appears in code only where the Worker reads its
-//!    settings (`workers/kofra-api/src/config.rs`), which puts it straight
-//!    into `Tokens`. Release tooling and its fixture may name the secret
-//!    to install it without using it to authenticate requests.
-//! 2. Only `tokens.rs` names the confirmed class or makes a pass, and the
-//!    sign-up pass is asked for exactly once, by the tenancy port. The
-//!    separate smoke erase constructor has one operator adapter caller.
-//! 3. Only `ports.rs` and `confirm.rs` name what a confirmation is, only
-//!    authentication makes a console credential's proof, and the test-only
-//!    confirmations are reached from tests only: the `test-support`
-//!    feature is enabled from `[dev-dependencies]` only.
-//!
-//! 4. Only the Worker's settings reader reads its environment.
-//!
-//! Comments and a file's top-level `#[cfg(test)] mod tests` are not code
-//! for these rules, nor are test directories. The Worker's wasm32 build
-//! also refuses to compile with the test-only confirmations.
-
 use std::{fs, path::Path};
 
-/// Built at run time, so this file does not name it.
 fn secret_name() -> String {
     ["STORAGE", "MGMT", "TOKEN", "CONFIRMED"].join("_")
 }
@@ -87,10 +60,6 @@ fn repository() -> Vec<(String, String)> {
     files
 }
 
-/// The code lines of a non-test Rust source: no comments, nothing from
-/// `#[cfg(test)] mod tests` on. `None` for test files and the contract
-/// copy. Any other `#[cfg(test)]` item fails the test, so none can hide
-/// the code after it.
 fn code_lines(path: &str, text: &str) -> Option<Vec<(usize, String)>> {
     let is_src = path.ends_with(".rs") && path.contains("/src/");
     if !is_src || path.contains("/tests/") || path.starts_with("crates/mgmt-types/") {
@@ -99,8 +68,6 @@ fn code_lines(path: &str, text: &str) -> Option<Vec<(usize, String)>> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     for (i, l) in lines.iter().enumerate() {
-        // Only a top-level test module ends the code; an indented one is
-        // scanned like any other line.
         if *l == "#[cfg(test)]" {
             let next = lines[i + 1..]
                 .iter()
@@ -156,7 +123,6 @@ fn the_confirmed_tokens_secret_is_read_only_by_the_settings() {
         [
             ".github/workflows/deploy-preview.yml",
             ".github/workflows/deploy-production.yml",
-            // The temporary storage test site's operator script sets the staging secret.
             "test/dunning-storage.test.mjs",
             "test/release.test.mjs",
             "tools/release/deploy.mjs",
@@ -166,9 +132,6 @@ fn the_confirmed_tokens_secret_is_read_only_by_the_settings() {
     );
 }
 
-/// The Worker reads its variables and secrets in one place, which hands
-/// them to the settings: no other code can read the confirmed token under
-/// another spelling of its name.
 #[test]
 fn only_the_settings_reader_reads_the_workers_environment() {
     let files = repository();
@@ -195,7 +158,6 @@ fn only_the_tokens_module_reaches_the_confirmed_token() {
             "signup_pass",
         ],
     );
-    // The tenancy port asks for the sign-up pass, once; nothing else does.
     let tenancy = "crates/kofra-storage-mgmt/src/tenancy.rs:";
     let (signup, other): (Vec<String>, Vec<String>) = found
         .into_iter()
@@ -237,8 +199,6 @@ fn only_confirm_decides_that_a_request_is_confirmed() {
         &["ConsoleProof("],
     );
     assert!(proof.is_empty(), "{proof:#?}");
-    // The pipeline takes the confirmation from `confirm::of`, and only it
-    // and `confirm` call that.
     let of = hits(
         &files,
         &[
@@ -256,9 +216,6 @@ fn only_confirm_decides_that_a_request_is_confirmed() {
     assert!(pipeline.contains("confirmation: crate::confirm::of(&self.principal)"));
 }
 
-/// The test-only confirmations are compiled in only for tests: every
-/// manifest line that names the `test-support` feature is the feature's
-/// own definition or a `[dev-dependencies]` entry.
 #[test]
 fn test_confirmations_are_enabled_from_dev_dependencies_only() {
     let mut seen = 0;

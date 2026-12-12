@@ -1,25 +1,3 @@
-//! The plane's two service tokens, and the only module that hands out the
-//! confirmed one (tenancy design §6.4).
-//!
-//! A call gets a [`Pass`] here and the token of that pass, nothing else:
-//!
-//! - [`Tokens::pass`] checks the request's confirmation against what the
-//!   call needs ([`kofra_api_core::confirm`]): a call that needs nothing
-//!   takes the standard token; one that needs a confirmation takes the
-//!   confirmed token only when the request carries one, and is refused with
-//!   `confirmation_required` otherwise, before the plane is called.
-//! - [`Tokens::signup_pass`]: sign-up and its retry cron, which the person
-//!   signing up confirmed, take the confirmed token. Only the tenancy port
-//!   calls it.
-//! - [`Tokens::smoke_erase_request`] authenticates a fixed operator erase
-//!   request for a validated smoke reference and never hands out a pass.
-//!
-//! A [`Pass`] can only be made in this module, the token values never leave
-//! it except into the `Authorization` header of a request, and neither is
-//! ever logged. A CI test (`tests/confirmed_token.rs`) keeps the confirmed
-//! token's secret name, the confirmed class and the sign-up pass out of
-//! every other source file.
-
 use std::fmt;
 
 use kofra_api_core::{
@@ -31,49 +9,34 @@ use mgmt_types::{headers, ids::valid_smoke_tenant_ref, paths, wire::SmokeTenantE
 
 use crate::transport::{Method, Request};
 
-/// The service tokens the adapter holds.
 #[derive(Clone)]
 pub struct Tokens {
     standard: String,
     confirmed: String,
 }
 
-/// Which token a call takes, as decided by [`Tokens`]. It cannot be made
-/// outside this module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pass(TokenClass);
 
 impl Pass {
-    /// The standard token: every read, and every write that needs no
-    /// confirmation.
     pub(crate) const STANDARD: Pass = Pass(TokenClass::Standard);
 
-    /// The token class, for the request fingerprint and the tests.
     pub fn class(self) -> TokenClass {
         self.0
     }
 }
 
-/// Which token [`Tokens::new`] refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadToken {
-    /// The standard token is not 16 to 4,096 visible ASCII characters.
     Standard,
-    /// The confirmed token is not 16 to 4,096 visible ASCII characters, or
-    /// equals the standard one.
     Confirmed,
 }
 
-/// A service token as a header carries it: 16 to 4,096 visible ASCII
-/// characters.
 pub fn well_formed(v: &str) -> bool {
     (16..=4096).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_graphic())
 }
 
 impl Tokens {
-    /// The standard and the confirmed token, as the Worker's secrets hold
-    /// them. Each must be well formed, and they must differ: a deployment
-    /// with one token in both places would make every call confirmed.
     pub fn new(
         standard: impl Into<String>,
         confirmed: impl Into<String>,
@@ -91,8 +54,6 @@ impl Tokens {
         })
     }
 
-    /// The pass of a call that needs `need`, for a request confirmed as
-    /// `confirmation` says; `ConfirmationRequired` when that is not enough.
     pub(crate) fn pass(
         &self,
         confirmation: Option<Confirmation<'_>>,
@@ -105,13 +66,10 @@ impl Tokens {
         })
     }
 
-    /// The pass of sign-up and its retry cron (the tenancy port only).
     pub(crate) fn signup_pass(&self) -> Pass {
         Pass(TokenClass::Confirmed)
     }
 
-    /// Constructs the only operator erase request that can use this token.
-    /// The caller cannot supply a path, method, or ordinary tenant ID.
     pub(crate) fn smoke_erase_request(&self, reference: String) -> Result<Request, StorageError> {
         if !valid_smoke_tenant_ref(&reference) {
             return Err(StorageError::Upstream);
@@ -132,7 +90,6 @@ impl Tokens {
         })
     }
 
-    /// The token of `pass`, for the `Authorization` header only.
     pub(crate) fn token(&self, pass: Pass) -> &str {
         match pass.0 {
             TokenClass::Standard => &self.standard,

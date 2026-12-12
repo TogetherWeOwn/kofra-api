@@ -12,29 +12,24 @@ How Kofra API is versioned. Production is deployed by every merge to `main` (see
 
 Set the repository variable `PAUSE_NIGHTLY=true` to stop scheduled nightlies. Manual runs still work.
 
-Anyone with write access may start a manual `nightly`, `stable` or `preview` run of `release.yml`; it needs no separate approval and deploys nothing. The scheduled nightly keeps its `17 9 * * *` (UTC) schedule.
+Anyone with write access may start a manual `nightly`, `stable` or `preview` run of `release.yml`; it needs no separate approval and deploys nothing.
 
 ## How a version is decided
 
-The version comes from the tag and is stamped into the build in memory. Nothing is committed before the release. After a stable release, the `finalize` job commits `chore(release): prepare vX.Y.Z` to `main` as the Release App, retrying a rebase up to five times, because `main` moves while the job runs.
-
-This project lists no version files, so there is no finalize job: the tag is the version.
+The version comes from the tag and is stamped into the build in memory. Nothing is committed before or after the release: the tag is the version.
 
 ## One-time setup
 
-1. Create a GitHub App with contents write on this repository. Store `RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY` as secrets.
-2. Create an environment named `production` that admits only `main`, with no reviewers or wait timer. The production deploy uses it.
-3. Register the trusted publisher (OIDC, no stored token) for the registry this project uses, naming workflow `release.yml` and environment `production`.
-4. Optional: add `DISCORD_RELEASE_WEBHOOK_URL` for announcements.
+1. Create an environment named `production` that admits only `main`, with no reviewers or wait timer. The production deploy uses it.
+2. Optional: add `DISCORD_RELEASE_WEBHOOK_URL` for announcements.
 
 ## Cutting a stable release
 
 1. Confirm the latest nightly is healthy.
 2. Run the workflow with channel `stable` (or push the tag).
-3. Watch `release` and `finalize`.
+3. Watch the `release` job.
 
 ## Recovering
 
 - A failed publisher is never cancelled by a newer run. Fix the cause and re-run the failed jobs.
 - A release stuck as a draft holds no tag. Delete it and start again.
-- If the finalize push fails five times, make the version bump by hand with `node .github/scripts/set-release-version.cjs X.Y.Z`.

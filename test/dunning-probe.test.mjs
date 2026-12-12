@@ -101,11 +101,6 @@ const currentSql = readFileSync(
 	'utf8'
 );
 
-/**
- * A fake Stripe sandbox and staging Worker. Stripe keeps a test clock, invoices and events; the
- * Worker handles each event with the real dedup SQL and delivers notices at the top of the hour
- * the way src/billing/notices.rs does. `eventTime` picks the time Stripe stamps on clock events.
- */
 function world({ start, eventTime = 'simulated', naive = false, retryDays = 3 } = {}) {
 	const db = database();
 	let wall = start;
@@ -247,7 +242,6 @@ function world({ start, eventTime = 'simulated', naive = false, retryDays = 3 } 
 		);
 	}
 
-	// notices.rs `deliver`, at the hourly run.
 	function hourly(atMs) {
 		const clock = Math.floor(atMs / 1000) + 5;
 		const rows = db
@@ -461,7 +455,6 @@ function world({ start, eventTime = 'simulated', naive = false, retryDays = 3 } 
 			pass(ms);
 		},
 		async fetch(input, init = {}) {
-			// Each request takes a second of wall time, so wall-clock events have distinct times.
 			pass(1_000);
 			const url = new URL(input);
 			const method = init.method ?? 'GET';
@@ -515,7 +508,6 @@ test('the probe subscribes to a plain prepaid plan with the Worker snapshot shap
 	assert.equal(base, 'price_vault12');
 	assert.equal(overage, 'price_overage');
 	assert.equal(months, 12);
-	// Every field of src/billing/catalog.rs Plan, as serde writes it.
 	assert.deepEqual(snapshot, {
 		id: 'vault-12m',
 		label: 'Vault block',
@@ -609,7 +601,6 @@ for (const eventTime of ['simulated', 'wall']) {
 			summary.event_time,
 			eventTime === 'simulated' ? 'simulated test-clock time' : 'wall-clock time'
 		);
-		// One automatic retry in the advance, one manual retry.
 		assert.deepEqual(summary.episode_1, {
 			payment_failed_events: 3,
 			stripe_retry_events: 1,
@@ -625,7 +616,6 @@ for (const eventTime of ['simulated', 'wall']) {
 			new_notices: 1
 		});
 		assert.deepEqual(summary.hourly_run, { notified: 1, outbox: 1, retired_undelivered: 1 });
-		// The episodes waited for the hour after 23:00 and finished before midnight.
 		assert.equal(summary.tick_at, '2026-12-06T00:00:00Z');
 		assert.ok(steps.some((row) => row.step === 'Wait for a full hour'));
 		const ids = probeIds('4242:1');
@@ -695,7 +685,6 @@ test('the probe starts at once when the hour leaves room for the episodes', asyn
 	});
 	assert.equal(summary.tick_at, '2026-12-05T23:00:00Z');
 	assert.ok(!steps.some((row) => row.step === 'Wait for a full hour'));
-	// No automatic retry in this account: manual retries make up the count.
 	assert.equal(summary.episode_1.stripe_retry_events, 0);
 	assert.equal(summary.episode_1.manual_retry_events, 2);
 });
@@ -703,7 +692,6 @@ test('the probe starts at once when the hour leaves room for the episodes', asyn
 test('cleanup erases a recovered run and an empty current run', async () => {
 	const fake = world({ start: Date.UTC(2026, 11, 5, 22, 5) });
 	const failing = async (input, init) => {
-		// Interrupt the first run after the subscription exists.
 		if (String(input).includes('/invoices/')) throw new Error('interrupted');
 		return fake.fetch(input, init);
 	};
@@ -746,7 +734,6 @@ test('cleanup at a later attempt erases what an earlier attempt left', async () 
 	);
 	const ids = probeIds('779:1');
 	assert.ok(remaining(fake.db, ids) > 0);
-	// "Re-run failed jobs" starts the cleanup as attempt 2 with no recover input.
 	const summary = await cleanupDunningProbe(
 		environment({ GITHUB_RUN_ID: '779', GITHUB_RUN_ATTEMPT: '2' }),
 		{ fetch: fake.fetch, sleep: fake.sleep, log: () => {} }

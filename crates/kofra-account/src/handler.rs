@@ -1,9 +1,3 @@
-//! The account interface over HTTP-shaped values (`WIRE.md`).
-//!
-//! The Workers shell converts its request to [`Request`], sets
-//! `from_console` from the entry point that received it (never from the
-//! request), calls [`handle`], and converts the [`Response`] back.
-
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -15,24 +9,16 @@ use crate::{
     service::{Accounts, Client, Issued, Resolved, UserView, Verified},
 };
 
-/// Path prefix of the interface.
 pub const PREFIX: &str = "/account/v1/";
 
-/// Largest request body accepted.
 pub const MAX_BODY: usize = 16 * 1024;
 
-/// One request.
 #[derive(Debug, Clone, Default)]
 pub struct Request {
-    /// Method in capitals.
     pub method: String,
-    /// Path without the query.
     pub path: String,
-    /// Headers; names in any case.
     pub headers: Vec<(String, String)>,
-    /// Body.
     pub body: Vec<u8>,
-    /// True only when the request arrived on the console's private binding.
     pub from_console: bool,
 }
 
@@ -44,7 +30,6 @@ impl Request {
             .filter(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str());
         let first = it.next()?;
-        // A repeated header is treated as absent rather than guessed.
         if it.next().is_some() {
             return None;
         }
@@ -52,14 +37,10 @@ impl Request {
     }
 }
 
-/// One response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
-    /// Status.
     pub status: u16,
-    /// Headers.
     pub headers: Vec<(String, String)>,
-    /// Body.
     pub body: Vec<u8>,
 }
 
@@ -83,7 +64,6 @@ impl Response {
         }
     }
 
-    /// A problem answer.
     pub fn problem(e: &AccountError) -> Self {
         let code = e.code;
         let mut body = json!({
@@ -98,7 +78,6 @@ impl Response {
         let mut headers = vec![
             ("Content-Type".into(), "application/problem+json".into()),
             ("Cache-Control".into(), "no-store".into()),
-            // For the Worker's request log line; `entry.mjs` removes it.
             ("Kofra-Problem".into(), code.as_str().into()),
         ];
         if let Some(r) = e.retry_after {
@@ -162,7 +141,6 @@ fn no_body(req: &Request) -> Result<(), AccountError> {
 struct Signup {
     invite: Option<String>,
     legal_version: Option<String>,
-    /// The browser's Turnstile token, for open sign-up without an invite.
     turnstile: Option<String>,
     email: String,
     name: String,
@@ -305,7 +283,6 @@ fn resolved(r: &Resolved) -> Value {
     })
 }
 
-/// Answers one request of the account interface.
 pub async fn handle<P: Ports>(acc: &Accounts<P>, req: &Request) -> Response {
     match route(acc, req).await {
         Ok(r) => r,
@@ -314,8 +291,6 @@ pub async fn handle<P: Ports>(acc: &Accounts<P>, req: &Request) -> Response {
 }
 
 async fn route<P: Ports>(acc: &Accounts<P>, req: &Request) -> Result<Response, AccountError> {
-    // Defence in depth: the shell routes this interface only from the
-    // console's binding, and the handler refuses anything else as unknown.
     if !req.from_console {
         return Err(Code::NotFound.into());
     }

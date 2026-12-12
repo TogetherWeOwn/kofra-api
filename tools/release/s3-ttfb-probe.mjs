@@ -113,7 +113,6 @@ export async function runS3Probe(env, mode, fetch = globalThis.fetch) {
 	};
 
 	await send('HEAD', bucketUrl, 200);
-	// Recover an interrupted run before reusing the one reserved key.
 	await removeSample();
 	if (mode === '--cleanup') return { target, cleanup: 'verified' };
 

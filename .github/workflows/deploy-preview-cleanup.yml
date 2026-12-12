@@ -1,16 +1,5 @@
 name: Clean up preview
 
-# Ends a preview when the PR closes, and retries for closed
-# labeled PRs on a schedule. A label stays on a PR only while its teardown is
-# outstanding, so the scheduled retry lists exactly the failures.
-#
-# The preview is the single staging slot (see deploy-preview.yml): the next preview
-# replaces what it holds, and staging keeps the last previewed build until then, so
-# there is no per-PR site to destroy and nothing here needs credentials. This only
-# clears the label marker.
-#
-# This runs under pull_request_target, so the workflow comes from the default branch.
-# No PR code runs here.
 on:
   pull_request_target:
     types: [closed]

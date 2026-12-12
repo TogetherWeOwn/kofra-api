@@ -1,9 +1,3 @@
-//! Time per request through the whole pipeline on in-memory ports (native
-//! code, not wasm; ports answer at once). Run with
-//! `cargo test --release -p kofra-api-core --test timing -- --ignored --nocapture`.
-//! The design asks for the CPU per call to be measured in this phase; the
-//! number on Workers comes with the shell, this one bounds the core's own work.
-
 mod common;
 
 use common::*;

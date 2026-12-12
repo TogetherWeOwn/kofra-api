@@ -1,11 +1,3 @@
-//! RFC 9457 problem details built from the error catalogue.
-//!
-//! Every error answer is made here, from a code in `generated/errors.json`.
-//! A code that is not in the catalogue is a bug: it is answered as
-//! `internal_error`, so no text that the catalogue does not hold can reach a
-//! client. Upstream errors become a catalogue code before they reach this
-//! module ([`crate::ports::StorageError`]).
-
 use std::{borrow::Cow, collections::HashMap, sync::OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -13,13 +5,8 @@ use serde_json::Value;
 
 use crate::http::Response;
 
-/// Internal response header with the problem's catalogue code, for the
-/// Worker's request log line. The Worker's `entry.mjs` removes it before
-/// the answer leaves, so it is not part of the contract.
 pub const PROBLEM_HEADER: &str = "Kofra-Problem";
 
-/// The catalogue code of a stored problem answer (an idempotent replay),
-/// for [`PROBLEM_HEADER`]; `None` unless the body names a catalogue code.
 pub fn stored_code(status: u16, body: &[u8]) -> Option<&'static str> {
     if status < 400 {
         return None;
@@ -29,23 +16,15 @@ pub fn stored_code(status: u16, body: &[u8]) -> Option<&'static str> {
     catalogue().get(code).map(|e| e.code.as_str())
 }
 
-/// One entry of the error catalogue.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Entry {
-    /// The stable machine name.
     pub code: String,
-    /// HTTP status.
     pub status: u16,
-    /// Short title.
     pub title: String,
-    /// Whether the same request may be sent again.
     pub retryable: bool,
-    /// What to do next, in one sentence.
     pub hint: String,
-    /// The `type` URI.
     #[serde(rename = "type")]
     pub type_uri: String,
-    /// The Markdown documentation page.
     pub docs_url: String,
 }
 
@@ -54,7 +33,6 @@ struct Catalogue {
     errors: Vec<Entry>,
 }
 
-/// The error catalogue, by code.
 pub fn catalogue() -> &'static HashMap<String, Entry> {
     static CAT: OnceLock<HashMap<String, Entry>> = OnceLock::new();
     CAT.get_or_init(|| {
@@ -67,19 +45,14 @@ pub fn catalogue() -> &'static HashMap<String, Entry> {
     })
 }
 
-/// One field-level error (`errors[]` in the problem body).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FieldError {
-    /// Machine name of the field error.
     pub code: String,
-    /// One sentence for people.
     pub detail: String,
-    /// JSON pointer, or `#query/<name>`, `#path/<name>`, `#header/<name>`.
     pub pointer: String,
 }
 
 impl FieldError {
-    /// A field error.
     pub fn new(pointer: impl Into<String>, code: &str, detail: impl Into<String>) -> Self {
         Self {
             pointer: pointer.into(),
@@ -89,7 +62,6 @@ impl FieldError {
     }
 }
 
-// Keep the field order of the previous JSON object, including in FieldError.
 #[derive(Serialize)]
 struct ProblemBody<'a> {
     code: &'a str,
@@ -106,18 +78,12 @@ struct ProblemBody<'a> {
     type_uri: &'a str,
 }
 
-/// An error answer, before it is rendered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
-    /// A code of the error catalogue.
     pub code: &'static str,
-    /// The `detail` sentence; the catalogue title when `None`.
     pub detail: Option<String>,
-    /// Field errors.
     pub errors: Vec<FieldError>,
-    /// Seconds for `Retry-After` (retryable codes only; 1 when not given).
     pub retry_after: Option<u32>,
-    /// Extra headers (`Allow` on 405).
     pub headers: Vec<(String, String)>,
     /// On a 401: a token was sent but cannot be used (RFC 6750
     /// `error="invalid_token"`), as opposed to no bearer token at all.
@@ -125,7 +91,6 @@ pub struct Problem {
 }
 
 impl Problem {
-    /// The problem `code` with the catalogue's title as detail.
     pub fn new(code: &'static str) -> Self {
         Self {
             code,
@@ -137,53 +102,43 @@ impl Problem {
         }
     }
 
-    /// Marks a 401 as "a token was sent but cannot be used".
     #[must_use]
     pub fn invalid_token(mut self) -> Self {
         self.invalid_token = true;
         self
     }
 
-    /// Sets the detail sentence.
     #[must_use]
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
         self
     }
 
-    /// Adds field errors.
     #[must_use]
     pub fn errors(mut self, errors: Vec<FieldError>) -> Self {
         self.errors = errors;
         self
     }
 
-    /// Sets `Retry-After`.
     #[must_use]
     pub fn retry_after(mut self, seconds: u32) -> Self {
         self.retry_after = Some(seconds.max(1));
         self
     }
 
-    /// Adds a header.
     #[must_use]
     pub fn header(mut self, name: &str, value: impl Into<String>) -> Self {
         self.headers.push((name.to_owned(), value.into()));
         self
     }
 
-    /// The HTTP status of this problem.
     pub fn status(&self) -> u16 {
         catalogue().get(self.code).map_or(500, |e| e.status)
     }
 
-    /// The problem as a response carrying `request_id`, with its code in
-    /// [`PROBLEM_HEADER`].
     pub fn render(&self, request_id: &str) -> Response {
         let cat = catalogue();
         let Some(entry) = cat.get(self.code).or_else(|| cat.get("internal_error")) else {
-            // The catalogue is compiled in; this is unreachable unless
-            // the build is broken. Answer without any body text.
             return Response::empty(500);
         };
         let known_code = entry.code == self.code;
@@ -205,7 +160,6 @@ impl Problem {
         };
         let mut resp = Response::json(entry.status, &body);
         resp.set_header("Content-Type", "application/problem+json");
-        // For the request log line only: `entry.mjs` reads and removes it.
         resp.set_header(PROBLEM_HEADER, entry.code.as_str());
         if entry.retryable {
             resp.set_header("Retry-After", self.retry_after.unwrap_or(1).to_string());
@@ -259,7 +213,6 @@ mod tests {
         assert!(!String::from_utf8_lossy(&r.body).contains("raw upstream text"));
         assert!(body.get("errors").is_none());
         assert_eq!(r.header("X-Extra"), None);
-        // The log line's error class is the code the client got.
         assert_eq!(r.header(PROBLEM_HEADER), Some("internal_error"));
         let r = Problem::new("not_found").render("req_x");
         assert_eq!(r.header(PROBLEM_HEADER), Some("not_found"));

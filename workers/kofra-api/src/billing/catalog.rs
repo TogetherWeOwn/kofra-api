@@ -1,5 +1,3 @@
-//! Catalog entries are supplied separately from the approved legal terms.
-//! A Checkout attempt keeps an immutable quote for reconciliation and renewals.
 use std::collections::BTreeSet;
 
 use kofra_store::Row;
@@ -166,9 +164,6 @@ impl Product {
             })
         } else {
             let minimum = self.minimum_monthly_cents.unwrap_or_default();
-            // Below the crossover the minimum is fixed while cost grows. Above it the
-            // flat Stripe fee per TB only decreases, so the crossover is the worst point.
-            // The release validator evaluates these sums in the same order.
             let crossover = minimum as f64 / self.monthly_cents as f64;
             costs.meets(minimum, crossover * unit + crossover * ingest, true)
                 && costs.meets(self.monthly_cents, unit + ingest, false)
@@ -289,7 +284,6 @@ mod tests {
         let policy = super::super::tests::test_policy();
         let plan = Plan::find(&policy, "vault-36m").unwrap();
         assert_eq!(plan.interval_count(), 3);
-        // Fixture: $10/month, 20% off the term, 10% Founders, 25% off the first term.
         assert_eq!(plan.cents, 25_920);
         assert_eq!(plan.first_term.as_ref().unwrap().cents, 19_440);
         let raw = plan.snapshot().unwrap();

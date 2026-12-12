@@ -1,6 +1,3 @@
-//! Test helpers: a deterministic environment, a scripted transport that
-//! checks each request against an expected one, and the tokens.
-
 #![allow(dead_code)]
 
 pub mod fake;
@@ -14,7 +11,6 @@ use kofra_storage_mgmt::{
 };
 use serde_json::Value;
 
-/// The standard and the confirmed test token.
 pub const STANDARD: &str = "test-standard-token";
 pub const CONFIRMED: &str = "test-confirmed-token";
 pub const S3: &str = "https://s3.kofra.io";
@@ -23,7 +19,6 @@ pub fn tokens() -> Tokens {
     Tokens::new(STANDARD, CONFIRMED).expect("test tokens")
 }
 
-/// A clock that stands still and a counter as the random source.
 #[derive(Default)]
 pub struct TestEnv {
     counter: Cell<u8>,
@@ -40,7 +35,6 @@ impl Env for TestEnv {
     }
 }
 
-/// The class a request's `Authorization` names.
 pub fn class(req: &Request) -> Option<TokenClass> {
     match req.header("Authorization")? {
         v if v == format!("Bearer {STANDARD}") => Some(TokenClass::Standard),
@@ -49,7 +43,6 @@ pub fn class(req: &Request) -> Option<TokenClass> {
     }
 }
 
-/// What a scripted step expects of the request.
 #[derive(Debug, Clone)]
 pub struct Expect {
     pub method: &'static str,
@@ -60,15 +53,12 @@ pub struct Expect {
     pub body: Option<Value>,
 }
 
-/// One step: the expected request and the answer.
 pub struct Step {
     pub expect: Expect,
     pub status: u16,
     pub answer: Option<String>,
 }
 
-/// Answers each request with the next step, after checking that the
-/// request is the one the step expects.
 #[derive(Default)]
 pub struct Script {
     pub steps: RefCell<VecDeque<Step>>,
@@ -128,12 +118,10 @@ impl Transport for Script {
     }
 }
 
-/// The adapter over `transport`.
 pub fn adapter<T: Transport>(transport: T) -> MgmtStorage<T, TestEnv> {
     MgmtStorage::new(transport, TestEnv::default(), tokens(), S3)
 }
 
-/// An `Acting` for tenant `t` by `owner_ref`.
 pub fn acting<'a>(
     t: &'a str,
     owner_ref: &'a str,

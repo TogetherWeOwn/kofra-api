@@ -1,5 +1,3 @@
-//! API tokens: no escalation, visibility, revocation, one-time secrets.
-
 mod common;
 
 use common::*;
@@ -119,12 +117,10 @@ fn a_new_token_works_for_its_scopes_only_and_its_secret_is_shown_once() {
         "insufficient_scope"
     );
 
-    // Only the hash is stored.
     let stored = h.api.ports.directory.tokens();
     let rec = stored.iter().find(|t| t.id == body["id"]).expect("stored");
     assert_eq!(rec.secret_hash, kofra_api_core::token::hash(&secret));
 
-    // Listing never shows a secret.
     let list = h.call("GET", "/v1/tokens", &owner, None).json_body();
     assert!(
         list["data"]
@@ -191,7 +187,6 @@ fn a_token_cannot_make_a_wider_token() {
         let r = create(&h, &narrow, body.clone());
         assert_eq!(code(&r), want, "{body}");
     }
-    // Inside every limit: allowed, and the default expiry is cut to the creator's.
     let r = create(&h, &narrow, base.clone());
     assert_eq!(r.status, 201, "{}", r.json_body());
     assert_eq!(r.json_body()["expires_at"], "2026-11-29T10:00:00Z");
@@ -235,7 +230,6 @@ fn agent_tokens_cannot_manage_tokens() {
         json!({ "name": "a", "scopes": ["buckets:read"] }),
     );
     assert_eq!(code(&r), "insufficient_scope");
-    // Its writes are in the audit log as an agent.
     let r = h.call(
         "POST",
         "/v1/buckets",
@@ -378,8 +372,6 @@ fn a_token_name_starting_with_a_nul_is_refused() {
     assert_eq!(r.status, 400);
     assert_eq!(code(&r), "validation_failed");
     assert_eq!(r.json_body()["errors"][0]["pointer"], "/name");
-    // Every other name, control characters and later NULs included, is
-    // accepted as before.
     for name in ["ci – build", "c\ti", "ci\u{7f}", "c\u{0}i", "ci\u{0}"] {
         let r = create(
             &h,

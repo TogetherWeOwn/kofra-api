@@ -59,7 +59,6 @@ impl<'a, D: Db> Lease<'a, D> {
         })
     }
 
-    /// [`Self::acquire`], only while the workspace is active (checkout).
     pub async fn acquire_active(db: &'a D, workspace: &'a str) -> BillingResult<Self> {
         let token = super::nonce();
         let now = super::now();
@@ -86,7 +85,6 @@ impl<'a, D: Db> Lease<'a, D> {
         })
     }
 
-    /// Every workspace write is fenced, including a write from a stalled Worker.
     pub async fn update(&self, set: &str, args: Vec<Value>) -> BillingResult<()> {
         let sql = format!(
             "UPDATE billing_accounts SET {set}
@@ -99,15 +97,11 @@ impl<'a, D: Db> Lease<'a, D> {
         }
     }
 
-    /// Marks `session` as counted for the funnel's `checkout_start`: true only
-    /// the first time, so a retried or recovered session counts once.
     pub async fn mark_checkout_counted(&self, session: &str) -> BillingResult<bool> {
         self.fenced(include_str!("mark-checkout.sql"), vec![session.into()])
             .await
     }
 
-    /// Marks the current subscription as counted for the funnel's `paid`:
-    /// `Some(plan)` only the first time it is active with a verified payment.
     pub async fn mark_paid_counted(&self) -> BillingResult<Option<Option<String>>> {
         let done = run(
             self.db,
@@ -121,18 +115,17 @@ impl<'a, D: Db> Lease<'a, D> {
         .await?;
         match done.rows.first() {
             Some(row) => Ok(Some(row.opt_text("plan")?)),
-            // Nothing to count, or the lease was lost: a lost lease fails the
-            // delivery, so Stripe retries it instead of the count being lost.
-            None => self
-                .update("lease_until = lease_until", vec![])
-                .await
-                .map(|()| None),
+            None => self.ensure_held().await.map(|()| None),
         }
     }
 
     pub async fn reserve_checkout(&self, args: Vec<Value>) -> BillingResult<bool> {
         self.fenced(include_str!("reserve-checkout.sql"), args)
             .await
+    }
+
+    async fn ensure_held(&self) -> BillingResult<()> {
+        self.update("lease_until = lease_until", vec![]).await
     }
 
     async fn fenced(&self, sql: &str, args: Vec<Value>) -> BillingResult<bool> {
@@ -250,8 +243,7 @@ impl<'a, D: Db> Lease<'a, D> {
             )
             .await?;
         if !queued {
-            // An existing notice is success. A lost lease must fail the webhook so Stripe retries.
-            self.update("lease_until = lease_until", vec![]).await?;
+            self.ensure_held().await?;
         }
         Ok(())
     }
@@ -277,4 +269,54 @@ pub(super) struct Period<'a> {
     pub plan_snapshot: &'a str,
     pub download_meter: &'a str,
     pub storage_meter: Option<&'a str>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use kofra_store::DbError;
+    use pollster::block_on;
+
+    use super::*;
+
+    struct Changes(RefCell<Vec<u64>>);
+
+    impl Db for Changes {
+        async fn run(&self, _: &Stmt) -> Result<Done, DbError> {
+            Ok(Done {
+                rows: Vec::new(),
+                changes: self.0.borrow_mut().remove(0),
+            })
+        }
+
+        async fn batch(&self, _: &[Stmt]) -> Result<Vec<Done>, DbError> {
+            Err(DbError::Other)
+        }
+    }
+
+    fn lease(db: &Changes) -> Lease<'_, Changes> {
+        Lease {
+            db,
+            workspace: "ws_1",
+            token: "lease_1".into(),
+        }
+    }
+
+    #[test]
+    fn a_write_with_nothing_to_do_fails_once_the_lease_is_lost_so_stripe_retries() {
+        for held in [1, 0] {
+            let db = Changes(RefCell::new(vec![0, held]));
+            let paid = block_on(lease(&db).mark_paid_counted());
+            let db = Changes(RefCell::new(vec![0, held]));
+            let notice = block_on(lease(&db).queue_payment_failure_notice("sub_1", 1));
+            if held == 1 {
+                assert!(matches!(paid, Ok(None)), "{paid:?}");
+                assert!(notice.is_ok(), "{notice:?}");
+            } else {
+                assert!(matches!(paid, Err(Fault::Unavailable)), "{paid:?}");
+                assert!(matches!(notice, Err(Fault::Unavailable)), "{notice:?}");
+            }
+        }
+    }
 }

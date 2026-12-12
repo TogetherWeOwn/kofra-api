@@ -1,5 +1,3 @@
-//! `objects.list` through the whole pipeline, on the in-memory ports.
-
 use kofra_api_core::{
     http::Request,
     ids,
@@ -53,7 +51,6 @@ impl Fixture {
         Self { api }
     }
 
-    /// A token for a new member with `role`, `scopes` and an optional bucket limit.
     fn token(&self, user: &str, role: Role, scopes: &[Scope], buckets: Option<&[&str]>) -> String {
         let memory = &self.api.ports;
         memory
@@ -153,7 +150,6 @@ fn one_folder_level_has_objects_and_prefixes_in_the_contract_shape() {
             .expect("time")
             .ends_with('Z')
     );
-    // The answer deserializes into the contract type.
     let _: kofra_api_types::ObjectList = serde_json::from_value(body).expect("ObjectList");
 }
 
@@ -214,13 +210,11 @@ fn a_cursor_is_bound_to_its_prefix_even_when_the_prefix_looks_like_a_query() {
     let (status, body, _) = f.get(&t, "/v1/buckets/backups/objects?limit=1");
     assert_eq!(status, 200, "{body}");
     let c = body["next_cursor"].as_str().expect("more").to_owned();
-    // The same cursor under another filter is refused.
     let (status, body, _) = f.get(
         &t,
         &format!("/v1/buckets/backups/objects?limit=1&prefix=a%26delimiter%3D%2F&cursor={c}"),
     );
     assert_eq!(status, 400, "{body}");
-    // A prefix holding & and = is read as one value.
     let (status, body, _) = f.get(&t, "/v1/buckets/backups/objects?prefix=a%26delimiter%3D%2F");
     assert_eq!(status, 200, "{body}");
     assert_eq!(keys(&body), ["a&delimiter=/x"]);
@@ -357,7 +351,6 @@ fn a_cursor_of_one_bucket_is_refused_on_another() {
 fn a_key_over_1024_bytes_is_never_stored() {
     let f = Fixture::new();
     let t = reader(&f);
-    // 700 two-byte characters: 1401 bytes, under 1024 characters.
     let wide = format!("a{}", "\u{e9}".repeat(700));
     f.api.ports.storage.add_object(TENANT, "photos", &wide, 1);
     f.api.ports.storage.add_object(TENANT, "photos", "zzz", 1);
@@ -371,8 +364,6 @@ fn keys_and_prefixes_of_1024_bytes_page_without_error() {
     let f = Fixture::new();
     let t = reader(&f);
     let long_key = |c: char| c.to_string().repeat(1024);
-    // Three 1024-byte keys, and three 1024-byte keys in folders whose prefix
-    // is 1020 bytes.
     for c in ['p', 'q', 'r'] {
         f.api
             .ports
@@ -422,7 +413,6 @@ fn a_folder_marker_key_is_rolled_up_with_its_folder() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(prefixes(&body), ["trips/"]);
     assert!(keys(&body).is_empty());
-    // Inside the folder, the marker itself is an object.
     let (_, body, _) = f.get(&t, "/v1/buckets/photos/objects?delimiter=/&prefix=trips/");
     assert_eq!(keys(&body), ["trips/", "trips/a.jpg"]);
 }

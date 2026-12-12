@@ -1,10 +1,3 @@
-//! Passkey flows: register, sign in (alone, or as the second step), a fresh
-//! step for a signed-in user, list, rename and remove.
-//!
-//! The checks themselves are in [`crate::webauthn`]. This module owns the
-//! state around them: one-use challenges (5 minutes), the credential store,
-//! the user handle, and the counter rule.
-
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -18,22 +11,16 @@ use crate::{
     webauthn::{self, Rp},
 };
 
-/// Life of a WebAuthn challenge.
 pub const CHALLENGE_TTL_MS: u64 = 5 * 60_000;
-/// Passkeys one user may register.
 pub const MAX_PASSKEYS: usize = 20;
-/// Timeout the browser is given, in ms.
 const TIMEOUT_MS: u64 = 300_000;
 
-/// The `response` part of a registration credential (WebAuthn JSON form).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AttestationResponse {
     #[serde(rename = "clientDataJSON")]
     client_data_json: String,
     attestation_object: String,
-    // The fields below are present in browser JSON; their values are read
-    // from the attestation object instead, so they are accepted and unused.
     #[serde(default)]
     #[allow(dead_code)]
     transports: Option<Vec<String>>,
@@ -48,7 +35,6 @@ struct AttestationResponse {
     public_key_algorithm: Option<i64>,
 }
 
-/// A registration credential, as `PublicKeyCredential.toJSON()` gives it.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegistrationCredential {
@@ -65,7 +51,6 @@ pub struct RegistrationCredential {
     client_extension_results: Option<Value>,
 }
 
-/// The `response` part of an authentication credential.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AssertionResponse {
@@ -77,7 +62,6 @@ struct AssertionResponse {
     user_handle: Option<String>,
 }
 
-/// An authentication credential, as `PublicKeyCredential.toJSON()` gives it.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthenticationCredential {
@@ -102,7 +86,6 @@ fn decode(s: &str) -> Result<Vec<u8>> {
     codec::b64url_decode(s.trim_end_matches('=')).ok_or_else(refused)
 }
 
-/// The credential ID of a credential, checking that `id` and `rawId` agree.
 fn credential_id(id: &str, raw_id: &str, kind: &str) -> Result<Vec<u8>> {
     if kind != "public-key" {
         return Err(refused());
@@ -118,7 +101,6 @@ fn descriptor(p: &PasskeyRecord) -> Value {
     json!({ "type": "public-key", "id": codec::b64url(&p.credential_id) })
 }
 
-/// A passkey as the console sees it.
 pub fn view(p: &PasskeyRecord) -> Value {
     json!({
         "id": p.id,
@@ -160,8 +142,6 @@ impl<P: Ports> Accounts<P> {
         user_id: Option<&str>,
     ) -> Result<ChallengeRecord> {
         let now = self.now();
-        // Expired challenges go here, so anonymous begins cannot grow the
-        // table without bound.
         self.ports.store().delete_expired_challenges(now).await?;
         let c = ChallengeRecord {
             id: self.id("chl"),
@@ -196,7 +176,6 @@ impl<P: Ports> Accounts<P> {
         })
     }
 
-    /// `POST /passkeys/register/begin`: creation options for the browser.
     pub async fn passkey_register_begin(&self, token: Option<&str>) -> Result<(String, Value)> {
         let (_, user) = self.fresh(token).await?;
         self.limit(&format!("passkey-begin:{}", user.id), 30, 15 * 60_000)
@@ -233,8 +212,6 @@ impl<P: Ports> Accounts<P> {
         Ok((c.id, options))
     }
 
-    /// `POST /passkeys/register/finish`. Returns the passkey and, when it is
-    /// the user's first second factor, new recovery codes.
     pub async fn passkey_register_finish(
         &self,
         token: Option<&str>,
@@ -246,8 +223,6 @@ impl<P: Ports> Accounts<P> {
     ) -> Result<(PasskeyRecord, Option<Vec<String>>)> {
         let (session, user) = self.fresh(token).await?;
         let name = clean_name(name)?;
-        // The first second factor needs the current password (see
-        // `totp_confirm`): a stolen session must not bind a factor.
         self.check_first_factor_password(&session, &user, password, client)
             .await?;
         let c = self.take(challenge_id, ChallengePurpose::Register).await?;
@@ -290,19 +265,15 @@ impl<P: Ports> Accounts<P> {
                 return Err(AccountError::new(Code::InvalidRequest)
                     .detail("This passkey is already registered."));
             }
-            // A credential changed while this request ran (a reset, say).
             InsertPasskey::Stale => return Err(Code::SessionInvalid.into()),
         };
-        // One conditional write at the epoch the insert returned: concurrent
-        // first enrolments never both hand out a set, and a set cannot
-        // outlive the passkey being removed meanwhile.
         let codes = if first_factor {
             self.first_recovery_codes(&user.id, epoch, client).await?
         } else {
             None
         };
-        self.event(&user.id, EventKind::PasskeyAdded, client)
-            .await?;
+        self.log_event_best_effort(&user.id, EventKind::PasskeyAdded, client)
+            .await;
         self.send(mail::notice(
             &user.email,
             &user.name,
@@ -315,9 +286,6 @@ impl<P: Ports> Accounts<P> {
         Ok((record, codes))
     }
 
-    /// `POST /passkeys/login/begin`. With a second-step session, only that
-    /// user's passkeys are offered; without one, any passkey of this site
-    /// (discoverable credentials).
     pub async fn passkey_login_begin(
         &self,
         token: Option<&str>,
@@ -341,7 +309,6 @@ impl<P: Ports> Accounts<P> {
         Ok((c.id.clone(), self.request_options(&c, &allow)))
     }
 
-    /// Verifies an assertion for `c`; returns the passkey's user.
     async fn assert(
         &self,
         c: &ChallengeRecord,
@@ -380,8 +347,8 @@ impl<P: Ports> Accounts<P> {
             return Err(refused());
         }
         if !webauthn::counter_ok(pk.sign_count, got.sign_count) {
-            self.event(&pk.user_id, EventKind::PasskeyCounterRefused, client)
-                .await?;
+            self.log_event_best_effort(&pk.user_id, EventKind::PasskeyCounterRefused, client)
+                .await;
             return Err(refused());
         }
         if !store
@@ -399,7 +366,6 @@ impl<P: Ports> Accounts<P> {
         Ok(pk.user_id)
     }
 
-    /// `POST /passkeys/login/finish`: signs in with two factors.
     pub async fn passkey_login_finish(
         &self,
         token: Option<&str>,
@@ -407,8 +373,6 @@ impl<P: Ports> Accounts<P> {
         credential: &AuthenticationCredential,
         client: &Client,
     ) -> Result<Issued> {
-        // Its own bucket, so a ceremony begun on the last begin of a window
-        // can still finish.
         self.limit(&Self::ip_key("passkey-finish", client), 60, 15 * 60_000)
             .await?;
         let half = self.half_session(token).await?.map(|(s, _)| s);
@@ -422,25 +386,24 @@ impl<P: Ports> Accounts<P> {
             Ok(u) => u,
             Err(e) => {
                 if let Some(h) = &half {
-                    self.event(&h.user_id, EventKind::SecondStepFailed, client)
-                        .await?;
+                    self.log_event_best_effort(&h.user_id, EventKind::SecondStepFailed, client)
+                        .await;
                 }
                 return Err(e);
             }
         };
         let store = self.ports.store();
         let user = store.user(&user_id).await?.ok_or_else(refused)?;
-        // Revoked meanwhile (a reset ended every session): no sign-in.
         if let Some(h) = half
             && !store.delete_session(&h.user_id, &h.id).await?
         {
             return Err(Code::SessionInvalid.into());
         }
-        self.event(&user.id, EventKind::SignIn, client).await?;
+        self.log_event_best_effort(&user.id, EventKind::SignIn, client)
+            .await;
         self.issue(&user, Stage::Full, 2, None, client).await
     }
 
-    /// `POST /reauth/passkey/begin`: a fresh step with a passkey.
     pub async fn passkey_reauth_begin(&self, token: Option<&str>) -> Result<(String, Value)> {
         let (_, user) = self.session(token, Want::Full).await?;
         self.limit(&format!("passkey-begin:{}", user.id), 30, 15 * 60_000)
@@ -455,7 +418,6 @@ impl<P: Ports> Accounts<P> {
         Ok((c.id.clone(), self.request_options(&c, &allow)))
     }
 
-    /// `POST /reauth/passkey/finish`: returns the new `step_at`.
     pub async fn passkey_reauth_finish(
         &self,
         token: Option<&str>,
@@ -469,27 +431,24 @@ impl<P: Ports> Accounts<P> {
             return Err(refused());
         }
         if let Err(e) = self.assert(&c, credential, client).await {
-            self.event(&user.id, EventKind::SecondStepFailed, client)
-                .await?;
+            self.log_event_best_effort(&user.id, EventKind::SecondStepFailed, client)
+                .await;
             return Err(e);
         }
         s.level = 2;
         s.step_at = self.now();
         s.last_seen_at = s.step_at;
-        // A factor change that re-stamped this session meanwhile wins.
         if !self.ports.store().update_session(&s).await? {
             return Err(Code::SessionInvalid.into());
         }
         Ok(s.step_at)
     }
 
-    /// `GET /passkeys`.
     pub async fn passkey_list(&self, token: Option<&str>) -> Result<Vec<PasskeyRecord>> {
         let (_, user) = self.session(token, Want::Full).await?;
         Ok(self.ports.store().passkeys(&user.id).await?)
     }
 
-    /// `PATCH /passkeys/{id}`.
     pub async fn passkey_rename(
         &self,
         token: Option<&str>,
@@ -510,8 +469,6 @@ impl<P: Ports> Accounts<P> {
             .ok_or_else(|| Code::NotFound.into())
     }
 
-    /// `DELETE /passkeys/{id}`. Signs out other devices and voids recovery
-    /// codes if this was the last second factor.
     pub async fn passkey_delete(
         &self,
         token: Option<&str>,
@@ -532,8 +489,8 @@ impl<P: Ports> Accounts<P> {
             .void_email_tokens(&user.id, &crate::model::Purpose::ALL, self.now())
             .await?;
         store.delete_sessions(&user.id, Some(&s.id)).await?;
-        self.event(&user.id, EventKind::PasskeyRemoved, client)
-            .await?;
+        self.log_event_best_effort(&user.id, EventKind::PasskeyRemoved, client)
+            .await;
         self.send(mail::notice(
             &user.email,
             &user.name,

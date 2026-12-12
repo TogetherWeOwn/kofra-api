@@ -1,26 +1,11 @@
-//! The operator's actions on the console's database, outside any customer
-//! workspace: invites minted through the Worker's operator interface, and
-//! the test mark of release smoke fixtures
-//! ([`kofra_account::email::FIXTURE_DOMAIN`]).
-//!
-//! An operator action's audit row uses the workspace ID [`AUDIT_WORKSPACE`],
-//! which is never a workspace's (`ws_...`), so a customer's audit log never
-//! lists it. The row names no address: its target is the record's ID.
-
 use kofra_account::model::InviteRecord;
 
 use crate::{Db, DbError, Stmt, params};
 
-/// The `api_audit.workspace_id` of operator actions.
 pub const AUDIT_WORKSPACE: &str = "_operator";
-/// The `api_audit.credential_id` of operator actions.
 pub const AUDIT_CREDENTIAL: &str = "operator";
-/// The operation an invite mint records.
 pub const MINT_INVITE: &str = "operator.invites.create";
 
-/// Stores `invite` and its audit row as one transaction: an invite without
-/// its audit row never exists. `audit_id` is an `aud_...` ID, and
-/// `request_id` the operator request's `req_...` ID.
 pub async fn mint_invite<D: Db>(
     db: &D,
     invite: &InviteRecord,
@@ -56,28 +41,16 @@ pub async fn mint_invite<D: Db>(
     db.batch(&[audit, insert]).await.map(drop)
 }
 
-/// The test mark of a workspace's members.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fixture {
-    /// No member is a fixture: a customer workspace.
     None,
-    /// A release smoke fixture: zero bytes, never billed.
     Smoke,
-    /// Every member is a journey fixture
-    /// ([`kofra_account::email::is_journey`]): it may pay in Stripe test
-    /// mode and store the journey's test object.
     Journey,
 }
 
-/// The test mark of `workspace` ([`Fixture`]). The workspace is a journey
-/// fixture only when every member is one; one member that is a plain smoke
-/// fixture, or one that is not a fixture at all next to a fixture, makes it
-/// [`Fixture::Smoke`], the stricter mark.
 pub async fn fixture_kind<D: Db>(db: &D, workspace: &str) -> Result<Fixture, DbError> {
     let domain = kofra_account::email::FIXTURE_DOMAIN;
     let any = format!("%@{domain}");
-    // `_%`: at least one character after the prefix, as
-    // [`kofra_account::email::is_journey`] requires.
     let journey = format!("{}_%@{domain}", kofra_account::email::JOURNEY_PREFIX);
     let done = db
         .run(&Stmt::new(

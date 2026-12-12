@@ -1,6 +1,3 @@
-//! The request and response the pipeline works on. The runtime shell converts
-//! its own types to and from these.
-
 use std::net::IpAddr;
 
 /// Where a request entered the API. The shell sets it from the entry point
@@ -14,10 +11,6 @@ pub enum Ingress {
     Console,
 }
 
-/// Every request header the pipeline reads. The runtime shell copies only
-/// these into [`Request::headers`] (the others only cost time to copy), so a
-/// header read anywhere else must be added here first: a debug build refuses
-/// the read ([`Request::header_values`]), and the pipeline's tests run in one.
 pub const READ_HEADERS: [&str; 4] = [
     "Authorization",
     crate::idempotency::HEADER,
@@ -25,7 +18,6 @@ pub const READ_HEADERS: [&str; 4] = [
     "Content-Type",
 ];
 
-/// One HTTP request.
 #[derive(Debug, Clone)]
 pub struct Request {
     /// Method in capitals.
@@ -36,17 +28,14 @@ pub struct Request {
     pub query: String,
     /// Header names in any case; repeated headers appear more than once.
     pub headers: Vec<(String, String)>,
-    /// The body bytes.
     pub body: Vec<u8>,
     /// The client address as the platform reports it (never from a header
     /// the client controls).
     pub client_ip: Option<IpAddr>,
-    /// Where the request entered.
     pub ingress: Ingress,
 }
 
 impl Request {
-    /// A request with no headers, query or body, from the public hostname.
     pub fn new(method: &str, path: &str) -> Self {
         Self {
             method: method.to_owned(),
@@ -59,7 +48,6 @@ impl Request {
         }
     }
 
-    /// Every value of the header `name` (any case).
     pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
         debug_assert!(
             READ_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name)),
@@ -71,7 +59,6 @@ impl Request {
             .map(|(_, v)| v.as_str())
     }
 
-    /// The header `name` when it appears exactly once.
     pub fn header<'a>(&'a self, name: &'a str) -> Result<Option<&'a str>, Repeated> {
         let mut values = self.header_values(name);
         let first = values.next();
@@ -82,23 +69,17 @@ impl Request {
     }
 }
 
-/// A header that may appear only once appeared more than once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Repeated;
 
-/// One HTTP response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
-    /// Status code.
     pub status: u16,
-    /// Headers in the order they are sent.
     pub headers: Vec<(String, String)>,
-    /// The body bytes.
     pub body: Vec<u8>,
 }
 
 impl Response {
-    /// A response with a JSON body.
     pub fn json(status: u16, value: &impl serde::Serialize) -> Self {
         Self {
             status,
@@ -107,7 +88,6 @@ impl Response {
         }
     }
 
-    /// A response without a body.
     pub fn empty(status: u16) -> Self {
         Self {
             status,
@@ -116,7 +96,6 @@ impl Response {
         }
     }
 
-    /// The first value of the header `name` (any case).
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -124,13 +103,11 @@ impl Response {
             .map(|(_, v)| v.as_str())
     }
 
-    /// Sets the header `name`, replacing any value it had.
     pub fn set_header(&mut self, name: &str, value: impl Into<String>) {
         self.headers.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
         self.headers.push((name.to_owned(), value.into()));
     }
 
-    /// The body parsed as JSON, or `Null` when it is empty or not JSON.
     pub fn json_body(&self) -> serde_json::Value {
         serde_json::from_slice(&self.body).unwrap_or(serde_json::Value::Null)
     }

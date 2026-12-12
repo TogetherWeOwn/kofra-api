@@ -1,30 +1,14 @@
-//! The API token format.
-//!
-//! `kofra_tok_<id>_<secret><checksum>`: `<id>` is the 26-character body of the
-//! token's `tok_` ID, `<secret>` is 40 base62 characters (238 bits from the
-//! random source), and `<checksum>` is the CRC-32 of everything before it in
-//! 6 base62 characters. The fixed prefix and the checksum let secret scanners
-//! recognise a leaked token without a lookup, and let the API refuse a
-//! mistyped one without a database read.
-//!
-//! Only the SHA-256 of the whole token is stored. A presented token is found
-//! by its ID and its hash compared in constant time.
-
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::ids;
 
-/// The token prefix.
 pub const PREFIX: &str = "kofra_tok_";
-/// Characters of the secret.
 pub const SECRET_LEN: usize = 40;
-/// Characters of the checksum.
 pub const CHECKSUM_LEN: usize = 6;
 
 const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
-/// CRC-32 (IEEE 802.3).
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
@@ -47,15 +31,11 @@ fn checksum(data: &str) -> String {
     out.iter().map(|b| char::from(*b)).collect()
 }
 
-/// A new token for the ID `tok_<id_body>`, with a secret drawn from
-/// `random` (called until enough unbiased bytes have been drawn).
 pub fn mint(id_body: &str, mut random: impl FnMut(&mut [u8])) -> String {
     let mut secret = String::with_capacity(SECRET_LEN);
     let mut buf = [0u8; 64];
     while secret.len() < SECRET_LEN {
         random(&mut buf);
-        // Rejection sampling: 248 = 4 * 62, so every kept byte is uniform
-        // over the alphabet.
         for b in buf.iter().filter(|b| **b < 248) {
             if secret.len() == SECRET_LEN {
                 break;
@@ -68,16 +48,12 @@ pub fn mint(id_body: &str, mut random: impl FnMut(&mut [u8])) -> String {
     format!("{head}{sum}")
 }
 
-/// A presented token that has the right shape and checksum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Presented<'a> {
-    /// The token's ID, `tok_...`.
     pub id: String,
-    /// The whole token.
     pub token: &'a str,
 }
 
-/// The token in `s`, if it has the token shape and a correct checksum.
 pub fn parse(s: &str) -> Option<Presented<'_>> {
     let rest = s.strip_prefix(PREFIX)?;
     let (body, tail) = rest.split_at_checked(ids::LEN)?;
@@ -98,12 +74,10 @@ pub fn parse(s: &str) -> Option<Presented<'_>> {
     })
 }
 
-/// The stored hash of a token.
 pub fn hash(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-/// Whether `token` hashes to `stored`, in constant time.
 pub fn matches(token: &str, stored: &[u8; 32]) -> bool {
     hash(token).ct_eq(stored).unwrap_u8() == 1
 }
@@ -140,6 +114,8 @@ mod tests {
         let p = parse(&t).expect("parses");
         assert_eq!(p.id, format!("tok_{body}"));
         assert!(matches(&t, &hash(&t)));
+        let whole: [u8; 32] = Sha256::digest(t.as_bytes()).into();
+        assert_eq!(hash(&t), whole);
     }
 
     #[test]
@@ -159,5 +135,22 @@ mod tests {
     #[test]
     fn crc32_matches_the_standard_check_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn bytes_that_would_bias_the_secret_are_skipped() {
+        let mut calls = 0;
+        let t = mint(&ids::body(1, [1; 10]), |buf: &mut [u8]| {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = if calls == 0 {
+                    248 + (i % 8) as u8
+                } else {
+                    i as u8
+                };
+            }
+            calls += 1;
+        });
+        let secret = &t[PREFIX.len() + ids::LEN + 1..t.len() - CHECKSUM_LEN];
+        assert_eq!(secret, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcd");
     }
 }

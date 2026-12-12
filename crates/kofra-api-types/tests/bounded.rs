@@ -1,6 +1,3 @@
-//! Bounded request integers enforce the contract's `minimum` and `maximum`
-//! when a request is deserialized, and apply the contract's default.
-
 use kofra_api_types::{
     AccessKeyCreate, PresignRequest,
     bounded::{AccessKeyUpdate, Grants, PresignLifetime},

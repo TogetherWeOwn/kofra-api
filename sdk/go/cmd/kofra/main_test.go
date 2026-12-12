@@ -234,7 +234,6 @@ func TestTokenIsNeverPrinted(t *testing.T) {
 	}
 
 	const secret = "kofra_tok_never_printed_1"
-	// A network error: nothing listens on the port.
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -248,7 +247,6 @@ func TestTokenIsNeverPrinted(t *testing.T) {
 	if strings.Contains(r.stdout+r.stderr, secret) {
 		t.Fatal("the token was printed on a network error")
 	}
-	// A base URL that is refused before any request.
 	r = cli(t, map[string]string{"KOFRA_API_TOKEN": secret, "KOFRA_API_URL": "http://api.example.test"}, "", "buckets", "list")
 	if r.code != exitUsage || !strings.Contains(r.stderr, "https") {
 		t.Fatalf("bad base URL: exit %d, stderr %q", r.code, r.stderr)
@@ -321,7 +319,7 @@ func TestOutputWriteErrorsExit1(t *testing.T) {
 
 func TestInterruptStopsABodyRead(t *testing.T) {
 	env := map[string]string{"KOFRA_API_TOKEN": "kofra_tok_test_1", "KOFRA_API_URL": "http://127.0.0.1:9"}
-	stdin, w := io.Pipe() // nothing is ever written
+	stdin, w := io.Pipe()
 	defer w.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan int, 1)

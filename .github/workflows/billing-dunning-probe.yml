@@ -1,9 +1,5 @@
 name: Billing dunning probe
 
-# Stripe test-mode proof that one subscription dunning episode gives one payment-failure notice
-# on staging, whatever Stripe retries or replays. Staging only, by hand, with billing enabled
-# there first (docs/operations/billing-go-live.md). The cleanup job erases the run's Stripe objects and
-# database rows even when the probe fails, times out or is cancelled.
 on:
   workflow_dispatch:
     inputs:
@@ -19,8 +15,6 @@ on:
 permissions:
   contents: read
 
-# One probe at a time. It does not share the preview group: a probe can run for two hours and
-# must never delay or cancel a preview. The probe refuses to start while a preview deploy is running.
 concurrency:
   group: billing-dunning-probe
   cancel-in-progress: false
@@ -30,12 +24,10 @@ jobs:
     name: Probe staging dunning notices
     if: github.ref == 'refs/heads/main' && inputs.target == 'staging' && inputs.recover == ''
     runs-on: ubuntu-latest
-    # Up to 32 minutes waiting for a full hour, the episodes, the next hourly notice run and
-    # 11 minutes reading its result.
     timeout-minutes: 105
     permissions:
       contents: read
-      actions: read # Read whether a preview deploy is running.
+      actions: read
     environment:
       name: staging
       deployment: false
@@ -77,8 +69,6 @@ jobs:
           D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
         run: node tools/release/dunning-probe.mjs --run
 
-  # A separate job with its own time limit, so cleanup runs after a failed, timed-out or cancelled
-  # probe, and a requested recovery runs without a new probe.
   cleanup:
     name: Erase probe records
     needs: probe

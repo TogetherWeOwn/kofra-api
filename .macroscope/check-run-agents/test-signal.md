@@ -24,19 +24,9 @@ conclusion: neutral
 
 # Test signal review
 
-Review only the tests this pull request adds or grows. Tests it moves, renames, or deletes are not findings. Read `docs/internals/15_testing.md` (`## What to test`) first and hold new tests to it.
+Review only the tests this pull request adds or grows. Tests it moves, renames, or deletes are not findings. Read `docs/internals/15_testing.md` (`## What to test`) first. Flag each new test that misses its keep bar and ask to delete, trim, fold, or move it down a layer.
 
-A new test earns permanent CI cost only when **both** hold:
-
-1. It catches a realistic regression that the compiler, clippy, the contract drift checks, the F7 deny-list, and existing tests miss.
-2. Normal users would hit it and we would drop work to hotfix it — **or** it guards a high-consequence area (security/permissions/secrets, data loss/corruption, protocol correctness, migrations, or a documented perf/budget guard) or a new module's core behavior.
-
-Flag and ask to delete, trim, fold, or move down a layer:
-
-- **Contract conformance**: a handler answers a status or error code the contract does not declare for the operation, or a body that does not round-trip through the contract's Rust type.
-- **Permission edges**: a change to scopes, roles, token delegation or the console entry point without a test that a weaker credential is refused.
-
-Leave `All clear` when nothing above applies.
+Also flag **permission edges**: a change to scopes, roles, token delegation or the console entry point without a test that a weaker credential is refused.
 
 Leave each finding as a brief inline comment on the new test with one concrete fix. Ask only for fewer or smaller tests, never for more coverage.
 

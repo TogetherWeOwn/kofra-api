@@ -1,18 +1,3 @@
-//! The Kofra API, independent of the runtime it runs on.
-//!
-//! [`Api::handle`] takes one [`http::Request`] and answers one
-//! [`http::Response`]. Everything outside the process is reached through the
-//! traits in [`ports`]: the API's own database (members, API tokens, audit
-//! rows, idempotency records), the rate limiter, the storage management
-//! plane, the clock and the random source. [`memory`] implements every port
-//! in memory, for tests and local development; the Workers shell implements
-//! them on its bindings.
-//!
-//! Every request runs the same pipeline ([`pipeline`]): request ID, route,
-//! authentication, client address, scopes and role, rate limits, request
-//! validation, account state, idempotency, audit, the handler, and the
-//! standard response headers.
-
 pub mod audit;
 pub mod auth;
 pub mod cidr;

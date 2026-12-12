@@ -1,39 +1,17 @@
-//! Which service answers a request, by entry point and path. Pure, so the
-//! rules are tested natively.
-//!
-//! - The public hostname (the default entry point) serves the API, `/v1/*`,
-//!   with API tokens. It also has one Stripe-signed webhook route.
-//! - The console's private service binding (the `Console` named entry point,
-//!   which has no route) serves the API with console session assertions and
-//!   the account interface, `/account/v1/*`. The account interface does not
-//!   exist anywhere else: on the public entry point it is `404`, the same
-//!   answer as any unknown path.
-
 use kofra_api_core::http::Ingress;
 
-/// The service for a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
-    /// `kofra_api_core::Api::handle`
     Api,
-    /// `kofra_account::handler::handle`
     Account,
-    /// Billing interface, gated by the shell before configuration or body reads.
     Billing,
-    /// The operator interface (`crate::operator`), gated by the shell before
-    /// configuration or body reads.
     Operator,
-    /// The public price list ([`PLANS`]), on both entry points, gated by the
-    /// shell on the self-serve flag.
     Plans,
-    /// `404`
     NotFound,
 }
 
-/// The public price list: no credentials, nothing about any workspace.
 pub const PLANS: &str = "/public/v1/plans";
 
-/// The service for `path` (percent-encoded, without the query) on `ingress`.
 pub fn target(ingress: Ingress, path: &str) -> Target {
     if path == "/v1" || path.starts_with("/v1/") {
         return Target::Api;
@@ -56,17 +34,10 @@ pub fn target(ingress: Ingress, path: &str) -> Target {
     Target::NotFound
 }
 
-/// Response header that carries [`operation`] to `entry.mjs`, which writes
-/// it on the request's log line and removes it before the answer leaves.
 pub const OPERATION_HEADER: &str = "Kofra-Operation";
 
-/// Serialized response bytes, read and removed by the request logger.
 pub const BODY_BYTES_HEADER: &str = "Kofra-Body-Bytes";
 
-/// The name a request's log line gives its operation: the contract's
-/// operation ID for the API (`buckets.list`), the service for the console's
-/// private interfaces, `unrouted` for anything else. A fixed name, never
-/// path data (paths hold bucket names and IDs).
 pub fn operation(target: Target, method: &str, path: &str) -> &'static str {
     match target {
         Target::Api => kofra_api_core::router::route(method, path).map_or("unrouted", |m| m.op.id),
@@ -78,17 +49,28 @@ pub fn operation(target: Target, method: &str, path: &str) -> &'static str {
     }
 }
 
-/// Largest request body read. The API and the account interface each
-/// refuse smaller bodies themselves; this only stops a large one from
-/// being read into memory.
 pub const MAX_BODY: u64 = 1024 * 1024;
 
-/// Whether a declared `Content-Length` may be read.
 pub fn body_allowed(content_length: Option<&str>) -> bool {
     match content_length {
         None => true,
         Some(v) => v.trim().parse::<u64>().is_ok_and(|n| n <= MAX_BODY),
     }
+}
+
+pub fn extend_within_limit(body: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    body.extend_from_slice(chunk);
+    body.len() as u64 <= MAX_BODY
+}
+
+pub fn client_ip<E>(
+    ingress: Ingress,
+    edge: impl FnOnce() -> Result<Option<String>, E>,
+) -> Result<Option<std::net::IpAddr>, E> {
+    Ok(match ingress {
+        Ingress::Public => edge()?.and_then(|v| v.trim().parse().ok()),
+        Ingress::Console => None,
+    })
 }
 
 #[cfg(test)]
@@ -195,8 +177,6 @@ mod tests {
 
     #[test]
     fn a_path_outside_v1_gets_the_api_hint_only_when_v1_would_reach_an_operation() {
-        // The router never sees these paths, so the shell asks it for the
-        // answer to `Target::NotFound`.
         let detail = |ingress, method, path: &str| {
             assert_eq!(target(ingress, path), Target::NotFound, "{path}");
             kofra_api_core::router::not_found(method, path).detail
@@ -209,7 +189,6 @@ mod tests {
             detail(Ingress::Public, "GET", "/objects/presign").as_deref(),
             Some("No such endpoint. Paths in this API start with `/v1`. That path takes POST.")
         );
-        // The private interfaces and the closed routes are not mentioned.
         for path in [
             "/account/v1/",
             "/account/v1/workspaces",
@@ -229,5 +208,28 @@ mod tests {
         assert!(!body_allowed(Some("1048577")));
         assert!(!body_allowed(Some("-1")));
         assert!(!body_allowed(Some("lots")));
+    }
+
+    #[test]
+    fn a_streamed_body_is_cut_at_the_limit() {
+        let mut body = Vec::new();
+        assert!(extend_within_limit(&mut body, &vec![0; MAX_BODY as usize]));
+        assert!(!extend_within_limit(&mut body, &[0]));
+    }
+
+    #[test]
+    fn the_client_address_is_the_edges_on_the_public_entry_point_only() {
+        let edge = |v: &'static str| move || Ok::<_, ()>(Some(v.to_owned()));
+        assert_eq!(
+            client_ip(Ingress::Public, edge(" 203.0.113.9 ")),
+            Ok(Some("203.0.113.9".parse().unwrap()))
+        );
+        assert_eq!(client_ip(Ingress::Public, edge("not an address")), Ok(None));
+        assert_eq!(
+            client_ip(Ingress::Console, || -> Result<_, ()> {
+                panic!("a console request must not read CF-Connecting-IP")
+            }),
+            Ok(None)
+        );
     }
 }

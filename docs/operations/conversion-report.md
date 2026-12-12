@@ -37,6 +37,6 @@ divide the payment total by the Checkout session total. Leave the rate unavailab
 when the Checkout session total is zero. Payments can arrive after the Checkout
 window, so a period's ratio describes event volumes and may exceed 100%. The
 dataset has no sign-up event or customer identifier. It cannot measure sign-up-to-paid
-conversion, join the same customer's steps, or report revenue. Use the staging
-[Stripe sandbox journey](billing-go-live.md#staging-stripe-sandbox-journey) to verify
-checkout and payment if the production signal is absent.
+conversion, join the same customer's steps, or report revenue. Use the staging checkout in the
+[billing release evidence](billing-go-live.md#release-evidence) to verify checkout and payment if the
+production signal is absent.

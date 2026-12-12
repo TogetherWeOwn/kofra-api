@@ -6,9 +6,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { scanText, scanFiles } from '../tools/f7/check.mjs';
 
-// The real terms are never written in this repository. Canary terms with the
-// same treatment prove each class works. They are assembled at run time so this
-// file itself stays clean under the check it tests.
 const S = ['kofra', 'canary', 'term'].join('');
 const SHORT = ['zq', 'xj'].join('');
 const W = ['canary', 'word'].join('');
@@ -171,7 +168,6 @@ test('the root home matches only as a whole path segment', () => {
 		assert.deepEqual(classes('a.sh', t), ['path'], t);
 	for (const t of [`${r}-ca.pem`, `${r}fs`, `${r}.txt`, `cp ${r}_old y`])
 		assert.deepEqual(classes('a.sh', t), [], t);
-	// A sentence-ending period is a boundary in prose; a dotted filename is not.
 	for (const t of [`The working directory is ${r}.`, `It is ${r}. Then more.`, `(${r}.)`])
 		assert.deepEqual(classes('guide.md', t), ['path'], t);
 	for (const t of [`See ${r}.md for details.`, `Open ${r}.txt.`])

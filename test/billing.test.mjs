@@ -234,7 +234,6 @@ test('notice delivery suppresses stale and duplicate dunning jobs already in the
 	assert.equal(eligible(90), false);
 	assert.equal(eligible(100), true);
 	assert.equal(eligible(110), false);
-	// An older build could have already delivered the retry ahead of the first job.
 	db.exec('UPDATE billing_lifecycle_jobs SET notified_at = 120 WHERE due_at = 110');
 	assert.equal(eligible(100), false);
 	db.exec("UPDATE billing_accounts SET status = 'active', payment_failed_at = NULL");
@@ -269,14 +268,12 @@ test('self-serve is off by default and needs billing on', () => {
 test('the funnel marks count each step once, fenced to the lease', () => {
 	const db = database();
 	const sql = (name) => readFileSync(`workers/kofra-api/src/billing/${name}.sql`, 'utf8');
-	// The statements src/billing/db.rs and mod.rs run.
 	const firstPut = db.prepare(sql('mark-first-put'));
 	const paid = db.prepare(sql('mark-paid'));
 	const checkout = db.prepare(sql('mark-checkout'));
 	db.exec(`UPDATE billing_accounts SET lease_token = 'lease', lease_until = 100, plan = 'storage',
 		base_price_id = 'price_a', overage_price_id = 'price_b', plan_snapshot = '{}'
 		WHERE workspace_id = 'ws_one'`);
-	// first_put: only with a verified payment, once.
 	assert.equal(firstPut.all('ws_one', 10).length, 0, 'not paid: nothing to count');
 	db.exec("UPDATE billing_accounts SET subscription_id = 'sub_one' WHERE workspace_id = 'ws_one'");
 	assert.equal(firstPut.all('ws_one', 10).length, 0, 'linked but unpaid: nothing to count');
@@ -286,7 +283,6 @@ test('the funnel marks count each step once, fenced to the lease', () => {
 		['storage']
 	);
 	assert.equal(firstPut.all('ws_one', 12).length, 0, 'counted once');
-	// paid: active with a verified payment, under the lease, once per subscription.
 	assert.equal(paid.all('ws_one', 'lease', 50).length, 0, 'not active yet');
 	db.exec("UPDATE billing_accounts SET status = 'active' WHERE workspace_id = 'ws_one'");
 	assert.equal(paid.all('ws_one', 'other', 50).length, 0, 'another lease token');
@@ -298,12 +294,87 @@ test('the funnel marks count each step once, fenced to the lease', () => {
 	assert.equal(paid.all('ws_one', 'lease', 50).length, 0, 'counted once');
 	db.exec("UPDATE billing_accounts SET subscription_id = 'sub_two' WHERE workspace_id = 'ws_one'");
 	assert.equal(paid.all('ws_one', 'lease', 50).length, 1, 'a new subscription counts again');
-	// checkout_start: once per session, under the lease.
 	assert.equal(checkout.run('ws_one', 'other', 50, 'cs_test_a').changes, 0, 'another lease token');
 	assert.equal(checkout.run('ws_one', 'lease', 100, 'cs_test_a').changes, 0, 'an expired lease');
 	assert.equal(checkout.run('ws_one', 'lease', 50, 'cs_test_a').changes, 1);
 	assert.equal(checkout.run('ws_one', 'lease', 50, 'cs_test_a').changes, 0, 'recovered: once');
 	assert.equal(checkout.run('ws_one', 'lease', 50, 'cs_test_b').changes, 1);
+});
+
+test('every billing write is fenced to the lease, and only for the linked subscription', () => {
+	const db = database();
+	db.exec(`UPDATE billing_accounts SET lease_token = 'lease', lease_until = 100,
+		subscription_id = 'sub_one' WHERE workspace_id = 'ws_one'`);
+	const statement = (needle, args) => {
+		const stmt = db.prepare(rustSql('db.rs', needle).replace('{set}', 'status = ?4'));
+		return (token, now, ...rest) => stmt.run('ws_one', token, now, ...(rest.length ? rest : args));
+	};
+	const writes = {
+		update: statement('SET {set}', ['active']),
+		period: statement('INSERT INTO billing_usage_periods', [
+			0,
+			86400,
+			'cus_fixture',
+			'sub_one',
+			'payg',
+			'mtr_a',
+			'mtr_b',
+			'{}'
+		]),
+		action: statement('INSERT INTO billing_customer_actions', ['sub_one', 'usr_x', 'cancel']),
+		job: statement(
+			'INSERT OR IGNORE INTO billing_lifecycle_jobs (workspace_id, subscription_id, kind, due_at)',
+			['sub_one', 'end_subscription', 10]
+		),
+		notice: statement('kind, due_at, message)', ['sub_one', 'notice', 10, 'Fixture notice'])
+	};
+	for (const [name, write] of Object.entries(writes)) {
+		assert.equal(write('other', 50).changes, 0, `${name}: another lease token`);
+		assert.equal(write('lease', 100).changes, 0, `${name}: an expired lease`);
+	}
+	for (const name of ['action', 'job', 'notice']) {
+		const args = {
+			action: ['sub_other', 'usr_x', 'cancel'],
+			job: ['sub_other', 'end_subscription', 10],
+			notice: ['sub_other', 'notice', 10, 'Fixture notice']
+		}[name];
+		assert.equal(writes[name]('lease', 50, ...args).changes, 0, `${name}: another subscription`);
+	}
+	for (const [name, write] of Object.entries(writes))
+		assert.equal(write('lease', 50).changes, 1, `${name}: the lease holder`);
+	assert.equal(writes.period('lease', 50).changes, 1, 'a repeated period is accepted');
+	assert.equal(
+		writes.period('lease', 50, 0, 90000, 'cus_fixture', 'sub_one', 'payg', 'mtr_a', 'mtr_b', '{}')
+			.changes,
+		0,
+		'a recorded period end is immutable'
+	);
+	assert.equal(writes.action('lease', 50).changes, 1, 'a repeated instruction is accepted');
+	assert.equal(db.prepare('SELECT count(*) AS n FROM billing_customer_actions').get().n, 1);
+});
+
+test('a closed workspace gets no billing account or lease, and lifecycle work needs a paid invoice', () => {
+	const db = database();
+	const create = db.prepare(
+		rustSql('sessions.rs', 'INSERT OR IGNORE INTO billing_accounts (workspace_id)')
+	);
+	const claim = db.prepare(rustSql('db.rs', 'AND EXISTS (SELECT 1 FROM api_workspaces'));
+	const due = db.prepare(
+		rustSql('lifecycle.rs', 'FROM billing_accounts WHERE next_lifecycle_at <= ?1')
+	);
+	db.exec("UPDATE api_workspaces SET state = 'closed'");
+	assert.equal(create.run('ws_two').changes, 0, 'no account for a closed workspace');
+	assert.equal(claim.run('lease', 100, 'ws_one', 50).changes, 0, 'no lease on a closed workspace');
+	db.exec("UPDATE api_workspaces SET state = 'active'");
+	assert.equal(create.run('ws_two').changes, 1);
+	assert.equal(claim.run('lease', 100, 'ws_one', 50).changes, 1);
+
+	db.exec(
+		"UPDATE billing_accounts SET next_lifecycle_at = 10, subscription_id = 'sub_one' WHERE workspace_id = 'ws_one'"
+	);
+	assert.equal(due.all(50).length, 0, 'a subscription that never paid');
+	db.exec("UPDATE billing_accounts SET ever_billed = 1 WHERE workspace_id = 'ws_one'");
+	assert.equal(due.all(50).length, 1);
 });
 
 test('journey teardown closes and clears workspaces only if every fixture and lease still matches', () => {
@@ -329,14 +400,12 @@ test('journey teardown closes and clears workspaces only if every fixture and le
 			INSERT INTO billing_meter_delivery VALUES ('mr_${ws}', 1, 1, NULL);
 			INSERT INTO billing_customer_actions VALUES ('${ws}', 'sub_x', 'usr_j', 'cancel', 1);
 		`);
-	// A member with no account row (api_members has no foreign key to it) is not a journey fixture.
 	db.exec(`
 		INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES ('ws_three', 'tenant_three', 'active', 1);
 		INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
 		VALUES ('ws_three', 'usr_j', 'owner', 'active', 1), ('ws_three', 'usr_gone', 'viewer', 'active', 1);
 		INSERT INTO billing_accounts (workspace_id, customer_id) VALUES ('ws_three', 'cus_three');
 	`);
-	// The statements of src/billing/journey-teardown.sql, split as teardown.rs splits them.
 	const deletes = readFileSync('workers/kofra-api/src/billing/journey-teardown.sql', 'utf8')
 		.split(';\n')
 		.map((part) =>
@@ -428,7 +497,7 @@ test('the 51st Founders purchase waits until an active subscription ends', () =>
 	const accounts = db.prepare(
 		"INSERT INTO billing_accounts (workspace_id, lease_token, lease_until) VALUES (?, 'lease', 300)"
 	);
-	const reserve = (id) =>
+	const reserve = (id, snapshot = '{"id":"vault-36m"}', founders = 1) =>
 		hold.run(
 			id,
 			'lease',
@@ -438,17 +507,23 @@ test('the 51st Founders purchase waits until an active subscription ends', () =>
 			'price_overage',
 			id,
 			200,
-			1,
+			founders,
 			50,
 			null,
-			'vault',
-			'{"id":"vault-36m"}'
+			founders ? 'vault' : null,
+			snapshot
 		).changes;
 	for (const id of ids) {
 		workspaces.run(id, id);
 		accounts.run(id);
 	}
 	for (const id of ids.slice(0, 50)) assert.equal(reserve(id), 1);
+	assert.equal(reserve(ids[0], '{"id":"requoted"}', 0), 0, 'a standing attempt keeps its quote');
+	assert.equal(
+		db.prepare('SELECT plan_snapshot FROM billing_accounts WHERE workspace_id = ?').get(ids[0])
+			.plan_snapshot,
+		'{"id":"vault-36m"}'
+	);
 	const active = db.prepare(
 		readFileSync('workers/kofra-api/src/billing/founders-count.sql', 'utf8')
 	);
@@ -508,12 +583,17 @@ test('requires an approved catalog and accepts custom metered and fixed-term pro
 	);
 });
 
-// The reporter's SQL, read from the Worker source so the test runs the shipped
-// statements against the real schema.
 function reporterQuery(marker, end = '",') {
 	const source = readFileSync('workers/kofra-api/src/billing/usage.rs', 'utf8');
 	const open = source.indexOf('"', source.indexOf(marker));
 	return source.slice(open + 1, source.indexOf(end, open));
+}
+
+function rustSql(file, needle) {
+	const source = readFileSync(`workers/kofra-api/src/billing/${file}`, 'utf8');
+	const at = source.indexOf(needle);
+	assert.notEqual(at, -1, needle);
+	return source.slice(source.lastIndexOf('"', at) + 1, source.indexOf('"', at));
 }
 
 test('a cycle reset never bills a day twice, whatever order its webhook arrives in', () => {
@@ -536,7 +616,6 @@ test('a cycle reset never bills a day twice, whatever order its webhook arrives 
 		{ ...bounds.get('ws_one', 'sub_a', start) },
 		{ first: 1, next: null, billed: null }
 	);
-	// The stale period was reported through the reset day before the reset arrived.
 	db.prepare(
 		`INSERT INTO billing_meter_reports VALUES ('kofra-a', 'ws_one', ?, 'download', 'e', 1, ?, 'cus_fixture')`
 	).run(start, midnight + 31 * day);
@@ -549,7 +628,6 @@ test('a cycle reset never bills a day twice, whatever order its webhook arrives 
 		{ ...bounds.get('ws_one', 'sub_a', reset) },
 		{ first: 0, next: null, billed: midnight + 31 * day }
 	);
-	// An event dated before the reset belongs to a period that closed at the reset.
 	db.prepare(`UPDATE billing_meter_reports SET event_at = ? WHERE identifier = 'kofra-a'`).run(
 		midnight + 14 * day
 	);
@@ -560,8 +638,6 @@ test('a cycle reset never bills a day twice, whatever order its webhook arrives 
 	assert.equal(row.live, 1);
 	db.exec(`UPDATE billing_accounts SET subscription_id = 'sub_b' WHERE workspace_id = 'ws_one'`);
 	assert.equal(pending.all(0, 0, now)[0].live, 0);
-	// A run that read its bounds before the stale report committed can't
-	// insert a report over the same days.
 	const guard = reporterQuery('const CAN_ENQUEUE', '";');
 	const insert = db.prepare(
 		`INSERT INTO billing_meter_reports
@@ -582,6 +658,19 @@ test('a cycle reset never bills a day twice, whatever order its webhook arrives 
 		reporterQuery('"UPDATE billing_usage_periods SET next_check_at = ?3')
 	);
 	assert.equal(schedule.run('ws_one', reset, -1).changes, 0);
+	const watermark = db.prepare(
+		rustSql('usage.rs', 'UPDATE billing_usage_periods SET next_check_at = ?1').replace(
+			'{CAN_ENQUEUE}',
+			guard
+		)
+	);
+	const mark = (period, from, to) =>
+		watermark.run({ 1: to, 2: 'ws_one', 3: period, 9: from, 10: to }).changes;
+	assert.equal(mark(reset, midnight + 14 * day, midnight + 45 * day), 0, 'days already billed');
+	assert.equal(mark(start, midnight, midnight + 31 * day), 0, 'a period that has its report');
+	const later = midnight + 46 * day + 3600;
+	period.run(later, later + 31 * day);
+	assert.equal(mark(later, midnight + 45 * day, midnight + 75 * day), 1);
 });
 
 test('meter retries preserve the timestamp used by the acknowledged attempt', () => {
@@ -677,7 +766,6 @@ test('a duplicate meter event leaves the queue without confirming delivery', () 
 		{ ...delivery.get('kofra-download') },
 		{ first_attempt_at: cutoff, last_attempt_at: now, accepted_at: null }
 	);
-	// Either order of the two in-flight responses keeps a real acknowledgment.
 	assert.equal(acknowledge.run('kofra-download', now + 1, now).changes, 1);
 	assert.equal(acknowledge.run('kofra-storage', now + 1, now).changes, 1);
 	assert.equal(retire.run('kofra-storage', cutoff).changes, 0);

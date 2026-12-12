@@ -1,5 +1,3 @@
-//! `kofra_store::Db` on the D1 binding.
-//!
 //! Every statement runs with `all()`, which answers `{results, meta}` for
 //! reads, writes and `RETURNING` alike; a batch is D1's `batch()`, one
 //! transaction. Values:
@@ -9,10 +7,6 @@
 //!   error, never rounded.
 //! - `Blob` -> `ArrayBuffer`; a returned BLOB may be an array of byte
 //!   numbers, an `ArrayBuffer` or a `Uint8Array`.
-//!
-//! Errors carry a class only: never SQL, parameters or stored values. A
-//! constraint failure keeps SQLite's own description of the constraint
-//! (table and column names), which the store matches on.
 
 use kofra_store::{Db, DbError, Done, Row, Stmt, Value};
 use worker::D1Database;
@@ -40,13 +34,11 @@ extern "C" {
 /// D1 refuses statements with more bound values than this.
 pub const MAX_PARAMS: usize = 100;
 
-/// The database binding.
 pub struct D1Db {
     db: D1Sys,
 }
 
 impl D1Db {
-    /// Wraps the binding.
     pub fn new(db: D1Database) -> Self {
         let raw: &JsValue = db.as_ref();
         Self {
@@ -96,7 +88,6 @@ async fn settle(call: Result<Promise, JsValue>) -> Result<JsValue, DbError> {
         .map_err(classify)
 }
 
-/// A D1 failure as a class. The message is read only to classify it.
 fn classify(e: JsValue) -> DbError {
     let message = Reflect::get(&e, &JsValue::from_str("message"))
         .ok()
@@ -106,7 +97,6 @@ fn classify(e: JsValue) -> DbError {
     classify_message(&message)
 }
 
-/// The class of a D1 error message.
 pub fn classify_message(message: &str) -> DbError {
     if let Some(i) = message.find("constraint failed") {
         // "D1_ERROR: UNIQUE constraint failed: t.c: SQLITE_CONSTRAINT":
@@ -152,8 +142,6 @@ fn done(result: &JsValue) -> Result<Done, DbError> {
     let mut rows = Vec::new();
     if !results.is_undefined() && !results.is_null() {
         let results = results.dyn_into::<Array>().map_err(|_| DbError::Other)?;
-        // Several rows share their column names; for one row or none the
-        // extra call costs more than it saves.
         let count = results.length();
         if count > 1
             && let Some(flat) = flatten_rows(&results)
@@ -177,8 +165,6 @@ fn done(result: &JsValue) -> Result<Done, DbError> {
     Ok(Done { rows, changes })
 }
 
-/// Rows from `flattenRows`: the column names, then every row's values in
-/// column order.
 fn flat_rows(count: u32, flat: &Array) -> Result<Vec<Row>, DbError> {
     let names = flat
         .get(0)

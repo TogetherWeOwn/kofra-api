@@ -1,23 +1,14 @@
-//! Matches a request to an operation of the contract.
-//!
-//! The route table is `kofra_api_types::routes::OPERATIONS`, generated from
-//! the contract, so a path the contract does not have cannot be served.
-
 use kofra_api_types::routes::{OPERATIONS, Operation};
 
 use crate::problem::{FieldError, Problem};
 
-/// A matched operation and its decoded path parameters.
 #[derive(Debug, Clone)]
 pub struct Matched {
-    /// The operation.
     pub op: &'static Operation,
-    /// Path parameters in template order: (name, decoded value).
     pub params: Vec<(&'static str, String)>,
 }
 
 impl Matched {
-    /// The path parameter `name`.
     pub fn param(&self, name: &str) -> Option<&str> {
         self.params
             .iter()
@@ -26,7 +17,6 @@ impl Matched {
     }
 }
 
-/// Decodes `%XX` escapes; `None` for a bad escape or bytes that are not UTF-8.
 pub fn percent_decode(s: &str, plus_is_space: bool) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -59,7 +49,6 @@ fn match_template<'p>(
     let Some(parameter) = template.find("/{") else {
         return (template == path).then(Vec::new);
     };
-    // Match the literal prefix, including the slash before the parameter.
     let (prefix, suffix) = template.split_at(parameter + 1);
     let mut t = suffix.split('/');
     let mut p = path.strip_prefix(prefix)?.split('/');
@@ -119,7 +108,6 @@ pub fn route(method: &str, path: &str) -> Result<Matched, Problem> {
         .header("Allow", allowed.join(", ")))
 }
 
-/// "GET", "GET or POST", "GET, POST or PUT".
 fn join_or(list: &[&str]) -> String {
     match list {
         [] => String::new(),
@@ -128,7 +116,6 @@ fn join_or(list: &[&str]) -> String {
     }
 }
 
-/// The methods the contract gives `path`.
 fn methods(path: &str) -> Vec<&'static str> {
     OPERATIONS
         .iter()
@@ -137,7 +124,6 @@ fn methods(path: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// The slip, and the methods of the operation the corrected path reaches.
 fn near_miss(path: &str) -> Option<(&'static str, Vec<&'static str>)> {
     if let Some(trimmed) = path.strip_suffix('/') {
         let takes = methods(trimmed);
@@ -154,14 +140,6 @@ fn near_miss(path: &str) -> Option<(&'static str, Vec<&'static str>)> {
     None
 }
 
-/// The refusal for a path that names no operation. Two slips are common
-/// enough to name: a trailing slash and a missing `/v1`. Each is named only
-/// when the corrected path is an operation of the contract, with the methods
-/// to use when `method` is not one of them. The answer never repeats the
-/// request's path.
-///
-/// The Worker answers paths outside `/v1` without calling [`route`], so it
-/// uses this for the paths it leaves unrouted.
 pub fn not_found(method: &str, path: &str) -> Problem {
     let problem = Problem::new("not_found");
     let Some((advice, takes)) = near_miss(path) else {
@@ -262,7 +240,6 @@ mod tests {
         assert_eq!(detail("/v1/buckets/backups/objects/"), slash);
         assert_eq!(detail("/buckets"), version);
         assert_eq!(detail("/buckets/backups/objects"), version);
-        // A method the corrected path does not take is named too.
         assert_eq!(
             detail("/v1/objects/presign/").as_deref(),
             Some("No such endpoint. Remove the trailing slash. That path takes POST.")
@@ -275,7 +252,6 @@ mod tests {
             other("GET", "/objects/presign").as_deref(),
             Some("No such endpoint. Paths in this API start with `/v1`. That path takes POST.")
         );
-        // Nothing to suggest: neither slip would reach an operation.
         for path in [
             "/",
             "/v1",

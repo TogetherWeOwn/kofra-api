@@ -1,11 +1,3 @@
-//! `account.get`, `account.delete`, `account.cancel_deletion`.
-//!
-//! A deletion request through the API waits for an Owner's confirmation in
-//! the console (`confirm_url`); until then it is a row in the API's own
-//! database and storage knows nothing of it. Storage schedules the deletion
-//! only after the confirmation (the console's confirmation page, a later
-//! phase).
-
 use serde_json::{Value, json};
 
 use super::{plan, to_json};
@@ -16,8 +8,6 @@ use crate::{
     timefmt,
 };
 
-/// How long an Owner has to confirm a deletion request: 15 minutes, as the
-/// contract's example shows (`requested_at` 10:00, `confirm_by` 10:15).
 pub const CONFIRM_WINDOW_MS: u64 = 15 * 60 * 1000;
 
 fn pending_json<P: Ports>(ctx: &Ctx<'_, P>, d: &DeletionRequest) -> Value {
@@ -114,8 +104,6 @@ pub(super) async fn cancel_deletion<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Re
     let dir = ctx.api.ports.directory();
     let t = tenant(ctx)?;
     if !dir.drop_deletion_request(&ws, ctx.now_ms).await? {
-        // Storage restore is not served in the initial rollout. A retry
-        // must not select a newer deletion from this attempt's snapshot.
         return Err(Problem::new(if t.deletion.is_some() {
             "deletion_not_cancellable"
         } else {

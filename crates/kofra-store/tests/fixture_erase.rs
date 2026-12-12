@@ -1,7 +1,4 @@
-//! The release smoke fixture erase: it acts on fixture addresses only,
-//! removes every row that names the fixture, leaves every other account's
-//! rows as they were, and rolls back whole when the fixture changed after
-//! the lookup.
+#![allow(clippy::unwrap_used)]
 
 #[path = "common/sqlite.rs"]
 mod sqlite;
@@ -15,7 +12,6 @@ use pollster::block_on;
 use sqlite::SqliteDb;
 
 const T0: i64 = 1_763_546_400_000;
-/// `local` at `domain`, written so no address appears in the source.
 fn at(local: &str, domain: &str) -> String {
     format!("{local}{}{domain}", '@')
 }
@@ -28,15 +24,12 @@ fn person_address() -> String {
     at("person", "example.com")
 }
 
-/// Every table of the schema with rows the test writes, for whole-table
-/// counts.
 const ALL: [&str; 18] = TABLES;
 
 fn t(s: &str) -> Value {
     Value::Text(s.to_owned())
 }
 
-/// One account with a workspace and a row in every table the erase covers.
 fn account(db: &SqliteDb, n: u8, email: &str) -> (String, String) {
     let usr = format!("usr_{n:026}");
     let ws = format!("ws_{n:026}");
@@ -200,7 +193,6 @@ fn only_fixture_addresses_are_looked_up() {
     account(&db, 1, &person_address());
     let before = whole(&db);
     assert_eq!(found(&db, &person_address()), Found::NotFixture);
-    // Lookalikes of the domain are not it.
     for key in [
         at("a", "fixtures.kofra.invalid.example.com"),
         at("a", "xfixtures.kofra.invalid"),
@@ -240,8 +232,6 @@ fn the_erase_removes_every_fixture_row_and_nothing_else() {
 
     let after = block_on(fixture::counts(&db, &f)).unwrap();
     assert!(after.iter().all(|(_, n)| *n == 0), "{after:?}");
-    // Every table is back where it was before the fixture, except for the
-    // operator's own audit row of the erase.
     let mut now = whole(&db);
     for (table, n) in &mut now {
         if table == "api_audit" {
@@ -249,7 +239,6 @@ fn the_erase_removes_every_fixture_row_and_nothing_else() {
         }
     }
     assert_eq!(now, empty);
-    // The other account is untouched.
     let rows = db.rows(
         "SELECT (SELECT COUNT(*) FROM account_users WHERE id = ?1) AS u, \
            (SELECT COUNT(*) FROM api_workspaces WHERE id = ?2) AS w",
@@ -259,7 +248,6 @@ fn the_erase_removes_every_fixture_row_and_nothing_else() {
     assert_eq!(rows[0].u64("w").unwrap(), 1);
     assert_eq!(found(&db, &fixture_address()), Found::Missing);
 
-    // The record of the erase: the operator scope, no address, no client.
     let a = &db.rows(
         "SELECT workspace_id, actor_type, actor_id, credential_id, operation, target, \
            outcome, status, ip, user_agent FROM api_audit WHERE id = 'aud_erase'",
@@ -282,7 +270,6 @@ fn a_fixture_without_a_workspace_is_erased() {
     let db = SqliteDb::new();
     let empty = whole(&db);
     account(&db, 2, &fixture_address());
-    // Signed up, never got a workspace.
     for sql in [
         "DELETE FROM api_rate_limits",
         "DELETE FROM api_tokens",
@@ -361,7 +348,6 @@ fn a_workspace_made_after_the_lookup_stops_the_erase_until_a_repeat() {
     assert!(block_on(fixture::reserve(&db, &f, 1, None)).is_err());
     assert!(block_on(fixture::erase(&db, &f, &audit(None))).is_err());
     assert_eq!(whole(&db), before);
-    // The repeat finds both workspaces, and finishes.
     let again = the_fixture(&db);
     assert_eq!(again.workspaces.len(), 2);
     block_on(fixture::reserve(&db, &again, 1, None)).unwrap();
@@ -425,7 +411,6 @@ fn reserving_stops_the_fixture_and_nothing_else() {
     assert_eq!(r.u64("ps").unwrap(), 1);
     assert_eq!(r.opt_u64("pt").unwrap(), None);
     assert_eq!(r.text("pw").unwrap(), "active");
-    // Repeatable.
     block_on(fixture::reserve(&db, &f, 8, None)).unwrap();
 }
 
@@ -461,14 +446,12 @@ fn a_workspace_with_billing_records_rolls_the_whole_erase_back() {
     assert!(block_on(fixture::reserve(&db, &f, 1, None)).is_err());
     assert!(block_on(fixture::erase(&db, &f, &audit(None))).is_err());
     assert_eq!(whole(&db), before);
-    // Without billing records, the same schema erases.
     db.exec("DELETE FROM billing_accounts", &[]);
     block_on(fixture::reserve(&db, &f, 1, None)).unwrap();
     block_on(fixture::erase(&db, &f, &audit(None))).unwrap();
 }
 
 mod operator_request {
-    //! `run`: the whole request, on the SQL store and in-memory storage.
 
     use kofra_api_core::{
         memory::Memory,
@@ -486,8 +469,6 @@ mod operator_request {
         block_on(run(db, Some(&m.storage), &*m.env, "req_test", &body))
     }
 
-    /// Both requests of an erase, the drain apart; or the first answer when
-    /// it is not `202`.
     fn erase(db: &SqliteDb, m: &Memory, email: &str) -> Reply {
         let first = call(db, m, email);
         if first.status != 202 {
@@ -574,7 +555,6 @@ mod operator_request {
     #[test]
     fn an_invite_whose_sign_up_never_happened_is_erased() {
         let (db, m) = setup();
-        // A person's invite for another address stays.
         account(&db, 1, &person_address());
         for (n, key) in [(1, fixture_address()), (2, fixture_address())] {
             db.exec(
@@ -605,14 +585,11 @@ mod operator_request {
         }
         assert_eq!(now, before, "only the fixture's invites went");
         assert_eq!(audit_codes(&db), vec![("succeeded".to_owned(), None)]);
-        // Nothing is left: a repeat is not found.
         assert_eq!(call(&db, &m, &fixture_address()).status, 404);
     }
 
     #[test]
     fn an_invite_is_kept_and_the_refusal_recorded_once_its_account_exists() {
-        // The account was made after the request's lookup found none: the
-        // transaction sees it, keeps the invite and records a refusal.
         let db = SqliteDb::new();
         account(&db, 2, &fixture_address());
         let a = audit(None);
@@ -655,7 +632,6 @@ mod operator_request {
         a.id = "aud_second".into();
         let second = block_on(fixture::erase_invites(&db, &fixture_address(), &a)).unwrap();
         assert_eq!(second, fixture::InviteErase::None);
-        // Only the first wrote an audit row.
         let n = db.rows("SELECT COUNT(*) AS n FROM api_audit", &[])[0]
             .u64("n")
             .unwrap();
@@ -666,7 +642,6 @@ mod operator_request {
     fn the_answer_counts_every_table_before_and_after() {
         let (db, m) = setup();
         let (usr, ws) = account(&db, 2, &fixture_address());
-        // Any case of the address finds the fixture.
         let email = at("Smoke-1", "Fixtures.Kofra.Invalid");
         let first = call(&db, &m, &email);
         assert_eq!(first.status, 202, "{}", first.body);
@@ -675,7 +650,6 @@ mod operator_request {
             first.body["retry_after"],
             json!(fixture::DRAIN_MS.div_ceil(1000))
         );
-        // The counts before anything was stopped.
         for (row, name) in first.body["tables"].as_array().unwrap().iter().zip(TABLES) {
             assert_eq!(row["table"], json!(name));
             assert!(row["before"].as_u64().unwrap() >= 1, "{row}");
@@ -694,7 +668,6 @@ mod operator_request {
         assert_eq!(tables.len(), TABLES.len());
         for (row, name) in tables.iter().zip(TABLES) {
             assert_eq!(row["table"], json!(name));
-            // Sessions ended when the fixture was stopped.
             if name != "account_sessions" {
                 assert!(row["before"].as_u64().unwrap() >= 1, "{row}");
             }
@@ -707,7 +680,6 @@ mod operator_request {
                 ("succeeded".to_owned(), None)
             ]
         );
-        // A repeat finds nothing.
         assert_eq!(call(&db, &m, &fixture_address()).status, 404);
     }
 
@@ -767,7 +739,6 @@ mod operator_request {
             idempotency_key: None,
             confirmation: None,
         };
-        // A key whose revoke the customer started: storage lists it no more.
         let half = block_on(m.storage.create_key(acting, Some("half"), &[]))
             .unwrap()
             .id
@@ -790,7 +761,6 @@ mod operator_request {
         }
         let r = erase(&db, &m, &fixture_address());
         assert_eq!(r.status, 200, "{}", r.body);
-        // All are sent again; the unknown ones need nothing more.
         assert_eq!(r.body["storage"]["keys_revoked"], json!(3));
     }
 
@@ -818,7 +788,6 @@ mod operator_request {
             }
         }
         assert_eq!(now, stopped);
-        // A fixture that never got a tenant needs no storage.
         db.exec(
             "UPDATE api_workspaces SET tenant_id = NULL WHERE id = ?1",
             &[t(&ws)],
@@ -845,12 +814,10 @@ mod operator_request {
                 ],
             );
         };
-        // A credential's refused or dry-run requests name any key it likes.
         for n in 0..300 {
             log(n, "refused", 0);
             log(n, "succeeded", 1);
         }
-        // Keys that may have changed storage: more than one page.
         for n in 0..150 {
             log(n, "failed", 0);
         }
@@ -890,7 +857,6 @@ mod operator_request {
         block_on(m.storage.create_key(acting, Some("a"), &[])).unwrap();
         assert_eq!(call(&db, &m, &fixture_address()).status, 202);
         m.env.advance(fixture::DRAIN_MS);
-        // The listing (buckets, keys) answers; the first revoke fails.
         m.storage.fail_skip.set(2);
         m.storage
             .fail_next
@@ -904,6 +870,30 @@ mod operator_request {
                 .items
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_key_still_listed_after_its_revocation_erases_nothing() {
+        let (db, m) = setup();
+        let (usr, _) = account(&db, 2, &fixture_address());
+        let acting = Acting {
+            tenant: TENANT,
+            principal: &usr,
+            idempotency_key: None,
+            confirmation: None,
+        };
+        block_on(m.storage.create_key(acting, Some("a"), &[])).unwrap();
+        assert_eq!(call(&db, &m, &fixture_address()).status, 202);
+        m.env.advance(fixture::DRAIN_MS);
+        m.storage.fail_skip.set(2);
+        m.storage.fail_next.set(Some(StorageError::KeyNotFound));
+        let r = call(&db, &m, &fixture_address());
+        assert_eq!(
+            (r.status, &r.body),
+            (409, &json!({ "error": "fixture_erase_incomplete" })),
+            "nothing is erased while storage still holds a key"
+        );
+        assert_ne!(found(&db, &fixture_address()), Found::Missing);
     }
 
     #[test]
@@ -989,7 +979,6 @@ mod operator_request {
     fn storage_that_cannot_answer_leaves_every_row() {
         let (db, m) = setup();
         account(&db, 2, &fixture_address());
-        // The first request reads no storage.
         assert_eq!(call(&db, &m, &fixture_address()).status, 202);
         m.env.advance(fixture::DRAIN_MS);
         let stopped = whole(&db);
@@ -1000,7 +989,6 @@ mod operator_request {
         assert_eq!(r.status, 503);
         assert_eq!(r.body, json!({ "error": "service_unavailable" }));
         assert_eq!(whole(&db), stopped);
-        // The repeat, with storage back, erases.
         assert_eq!(call(&db, &m, &fixture_address()).status, 200);
     }
 
@@ -1075,18 +1063,14 @@ fn a_revocation_recorded_by_an_earlier_attempt_is_found_again() {
     row.status = None;
     let first = block_on(fixture::pending_keys(&db, &f, &[row])).unwrap();
     assert_eq!(first, vec![(ws.clone(), "key-1".to_owned())]);
-    // The next attempt lists nothing (storage hides a revoked key) and
-    // still finds the key to finish.
     let again = block_on(fixture::pending_keys(&db, &f, &[])).unwrap();
     assert_eq!(again, first);
-    // An acknowledged revocation is not sent again.
     block_on(fixture::revoked(&db, &ws, "key-1")).unwrap();
     assert!(
         block_on(fixture::pending_keys(&db, &f, &[]))
             .unwrap()
             .is_empty()
     );
-    // A fixture that changed since its lookup gets no record.
     db.exec(
         "UPDATE account_users SET email_key = 'moved' WHERE id = ?1",
         &[t(&f.user_id)],
@@ -1100,7 +1084,6 @@ fn a_revocation_recorded_by_an_earlier_attempt_is_found_again() {
         "UPDATE account_users SET email_key = ?2 WHERE id = ?1",
         &[t(&f.user_id), t(&f.email_key)],
     );
-    // The erase removes the records with the workspace's log.
     block_on(fixture::reserve(&db, &f, 1, None)).unwrap();
     block_on(fixture::erase(&db, &f, &audit(None))).unwrap();
     let left = db.rows(
@@ -1110,7 +1093,6 @@ fn a_revocation_recorded_by_an_earlier_attempt_is_found_again() {
     .u64("n")
     .unwrap();
     assert_eq!(left, 0);
-    // And no record is written for an erased fixture.
     assert!(block_on(fixture::pending_keys(&db, &f, &[])).is_err());
 }
 
@@ -1131,7 +1113,6 @@ fn a_token_made_after_the_lookup_stops_the_erase_until_a_repeat() {
     let before = whole(&db);
     assert!(block_on(fixture::erase(&db, &f, &audit(None))).is_err());
     assert_eq!(whole(&db), before);
-    // The repeat sees the token, and its rate-limit rows go with it.
     let again = the_fixture(&db);
     assert_eq!(again.tokens.len(), 2);
     block_on(fixture::reserve(&db, &again, 1, None)).unwrap();

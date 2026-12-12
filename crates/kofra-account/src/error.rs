@@ -1,54 +1,30 @@
-//! Errors of the account interface, as problem codes.
-
 use crate::ports::PortError;
 
-/// A stable error code of the account interface (`WIRE.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Code {
-    /// Malformed request.
     InvalidRequest,
-    /// Not an e-mail address.
     InvalidEmail,
-    /// The password breaks the policy.
     WeakPassword,
-    /// The password is in a public breach list.
     BreachedPassword,
-    /// E-mail and password do not match.
     InvalidCredentials,
-    /// Wrong, reused or expired one-time code.
     CodeInvalid,
-    /// No usable session for this call.
     SessionInvalid,
-    /// The passkey could not be used.
     PasskeyInvalid,
-    /// The action needs a recent sign-in step.
     StepRequired,
-    /// Sign-up is closed.
     SignupClosed,
-    /// The invite cannot be used.
     InviteInvalid,
-    /// The sign-up challenge (Turnstile) was missing or not passed.
     CaptchaFailed,
-    /// An e-mail link token cannot be used.
     TokenInvalid,
-    /// The e-mail address is not confirmed yet.
     EmailUnverified,
-    /// Already set up.
     AlreadyEnabled,
-    /// No such thing.
     NotFound,
-    /// The user owns as many workspaces as allowed.
     WorkspaceLimitReached,
-    /// Too many requests.
     RateLimited,
-    /// A dependency is down.
     ServiceUnavailable,
-    /// Anything else.
     Internal,
 }
 
 impl Code {
-    /// The code string.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::InvalidRequest => "invalid_request",
@@ -74,7 +50,6 @@ impl Code {
         }
     }
 
-    /// The HTTP status.
     pub fn status(self) -> u16 {
         match self {
             Self::InvalidRequest | Self::TokenInvalid | Self::CaptchaFailed => 400,
@@ -95,7 +70,6 @@ impl Code {
         }
     }
 
-    /// A short title.
     pub fn title(self) -> &'static str {
         match self {
             Self::InvalidRequest => "Invalid request",
@@ -122,19 +96,14 @@ impl Code {
     }
 }
 
-/// An error answer: a code, an optional detail and an optional wait.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountError {
-    /// The code.
     pub code: Code,
-    /// One sentence for the person, when the code alone is not enough.
     pub detail: Option<String>,
-    /// Seconds to wait, for `429` and `503`.
     pub retry_after: Option<u32>,
 }
 
 impl AccountError {
-    /// An error with only a code.
     pub fn new(code: Code) -> Self {
         Self {
             code,
@@ -143,13 +112,11 @@ impl AccountError {
         }
     }
 
-    /// With a detail sentence.
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
         self
     }
 
-    /// `rate_limited` with `Retry-After`.
     pub fn rate_limited(retry_after: u32) -> Self {
         Self {
             code: Code::RateLimited,
@@ -178,5 +145,81 @@ impl From<PortError> for AccountError {
     }
 }
 
-/// Result of an account operation.
 pub type Result<T> = std::result::Result<T, AccountError>;
+
+#[cfg(test)]
+mod tests {
+    use super::Code;
+
+    // The match makes a new `Code` variant a compile error until it is listed here.
+    macro_rules! every_code {
+        ($($variant:ident),+ $(,)?) => {{
+            let _exhaustive = |code: Code| match code {
+                $(Code::$variant)|+ => (),
+            };
+            [$(Code::$variant),+]
+        }};
+    }
+
+    #[test]
+    fn wire_md_lists_every_code_with_its_status() {
+        let codes = every_code!(
+            InvalidRequest,
+            InvalidEmail,
+            WeakPassword,
+            BreachedPassword,
+            InvalidCredentials,
+            CodeInvalid,
+            SessionInvalid,
+            PasskeyInvalid,
+            StepRequired,
+            SignupClosed,
+            InviteInvalid,
+            CaptchaFailed,
+            TokenInvalid,
+            EmailUnverified,
+            AlreadyEnabled,
+            NotFound,
+            WorkspaceLimitReached,
+            RateLimited,
+            ServiceUnavailable,
+            Internal,
+        );
+        let rows: Vec<(&str, &str)> = include_str!("../WIRE.md")
+            .split("\n## ")
+            .find(|section| section.starts_with("Errors\n"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let mut cells = line.strip_prefix("| `")?.split('|');
+                Some((
+                    cells.next()?.trim().trim_end_matches('`'),
+                    cells.next()?.trim(),
+                ))
+            })
+            .collect();
+        let mut problems = Vec::new();
+        for code in codes {
+            if !rows.iter().any(|(name, _)| *name == code.as_str()) {
+                problems.push(format!(
+                    "WIRE.md has no row for `{}`, which Code answers with {} (crates/kofra-account/src/error.rs). Add the row.",
+                    code.as_str(),
+                    code.status()
+                ));
+            }
+        }
+        for (name, status) in &rows {
+            match codes.iter().find(|code| code.as_str() == *name) {
+                None => problems.push(format!(
+                    "WIRE.md lists `{name}`, which Code never answers (crates/kofra-account/src/error.rs). Delete the row."
+                )),
+                Some(code) if code.status().to_string() != *status => problems.push(format!(
+                    "WIRE.md lists `{name}` as {status}, but Code answers {} (crates/kofra-account/src/error.rs). Fix the row.",
+                    code.status()
+                )),
+                Some(_) => {}
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+}

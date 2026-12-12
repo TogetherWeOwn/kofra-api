@@ -1,21 +1,3 @@
-# One name everywhere. Each API operation has exactly one row, and each row names the
-# operation in every surface. test/registry.test.mjs fails when an operation in the
-# contract has no row, a row has no operation, a column is empty, or a name breaks
-# the naming rules:
-#   sdk.typescript  client.<resource>.<method>()          (camelCase method)
-#   sdk.python      client.<resource>.<method>()          (snake_case method)
-#   sdk.go          client.<Resource>.<Method>(ctx, ...)  (PascalCase)
-#   cli             kofra <resource> <command>            (kebab-case command)
-#   mcp.tool        <resource>_<method> (the operationId with "." replaced by "_"),
-#                   or another tool of the design that covers this operation (with a note),
-#                   or null with a reason when the operation is kept out of MCP.
-#   mcp.secret      console_only on every tool whose operation answers a secret: the
-#                   tool result never holds it; a console page shows it once.
-#   destructive     true on every operation that deletes or revokes (each DELETE and
-#                   each dry-run operation): the CLI requires --yes for it. The SDK
-#                   generator fails when such an operation lacks it.
-#   console         the label of the console action.
-
 operations:
   - operation_id: account.get
     sdk: { typescript: client.account.get(), python: client.account.get(), go: 'client.Account.Get(ctx)' }

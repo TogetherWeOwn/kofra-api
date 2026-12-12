@@ -1,5 +1,3 @@
-// The TypeScript SDK's core against scripted answers: retries, Retry-After,
-// base URL rules and path arguments.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Kofra, KofraError } from '../src/index.ts';
@@ -163,7 +161,6 @@ test('an abort during a retry wait stops at once', async () => {
 		token: 'kofra_tok_test_1',
 		baseUrl: 'https://api.example.test',
 		fetch: async () => {
-			// The caller aborts while the busy answer is being handled.
 			controller.abort(new Error('stopped by the caller'));
 			return new Response('', { status: 503, headers: { 'retry-after': '3' } });
 		}
@@ -176,7 +173,6 @@ test('an abort during a retry wait stops at once', async () => {
 	assert.ok(Date.now() - started < 1000, 'waited out the backoff');
 });
 
-/** A response whose body errors after the headers arrived. */
 function brokenBody(status: number, headers: Record<string, string> = {}): () => Response {
 	return () =>
 		new Response(
@@ -212,7 +208,6 @@ test('a broken body on a non-busy answer, or on the last attempt, surfaces the r
 
 test('trailing slashes on the base URL are trimmed in linear time', async () => {
 	const seen: string[] = [];
-	// The clock starts before the constructor: it is the constructor that trims.
 	const t = performance.now();
 	const kofra = new Kofra({
 		token: 'kofra_tok_test_1',
@@ -228,7 +223,6 @@ test('trailing slashes on the base URL are trimmed in linear time', async () => 
 });
 
 test('a base URL with a long run of slashes before the end is handled in linear time', async () => {
-	// The worst case for a /\/+$/ regex: every start position scans the run, then fails.
 	const seen: string[] = [];
 	const t = performance.now();
 	const kofra = new Kofra({

@@ -1,6 +1,3 @@
-// The operator's fixture erase script: the token travels in the
-// Authorization header from the environment or an owner-only file, never
-// argv; only a fixture address is sent; success needs every after count zero.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -88,6 +85,9 @@ test('the token can come from an owner-only file only', async () => {
 				const open = await run(['--api', api, '--email', FIXTURE, '--token-file', file]);
 				assert.equal(open.code, 2);
 				assert.equal(seen.length, 1, 'nothing sent with a readable token file');
+				const argv = await run(['--api', api, '--email', FIXTURE, '--token', TOKEN]);
+				assert.equal(argv.code, 2);
+				assert.equal(seen.length, 1, 'a token on the command line is not used');
 			}
 		);
 	} finally {
@@ -171,15 +171,24 @@ test('a fixture still waiting after the bounded attempts fails the run', async (
 	);
 });
 
-test('a 200 that still shows a row fails the run', async () => {
-	await withApi(
-		() => [200, { ...erased(1), complete: true }],
-		async (api) => {
-			const r = await run(['--api', api, '--email', FIXTURE], { KOFRA_OPERATOR_TOKEN: TOKEN });
-			assert.equal(r.code, 1);
-			assert.match(r.stdout, /clean false/);
-		}
-	);
+test('only a 200 with every count zero passes the run', async () => {
+	const storage = { keys_revoked: 0, keys_left: 0, buckets: 0, tenants_retained: 1 };
+	const answers = [
+		[200, { ...erased(1), complete: true }],
+		[200, { ...erased(0), complete: false }],
+		[200, { ...erased(0), storage: { ...storage, keys_left: 1 } }],
+		[200, { ...erased(0), storage: { ...storage, buckets: 1 } }],
+		[409, erased(0)]
+	];
+	for (const answer of answers)
+		await withApi(
+			() => answer,
+			async (api) => {
+				const r = await run(['--api', api, '--email', FIXTURE], { KOFRA_OPERATOR_TOKEN: TOKEN });
+				assert.equal(r.code, 1, r.stdout);
+				assert.match(r.stdout, /clean false/);
+			}
+		);
 });
 
 test('a long revocation queue is followed to the end', async () => {

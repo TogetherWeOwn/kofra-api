@@ -26,4 +26,4 @@ S3 object downloads and console-bound requests have separate telemetry.
 Use client probes for end-to-end timing and Cloudflare edge and invocation
 analytics for failures that bypass the API's response logger. The report
 returns aggregates only. See [Looking up a request](request-lookup.md) for
-the fields on an individual response log.
+an individual response log.

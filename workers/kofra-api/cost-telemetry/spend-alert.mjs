@@ -32,8 +32,6 @@ export function parseSpendAlertRevenue(raw) {
 }
 
 export function excessSpend(report, revenue, limit) {
-	// If the backend fee is unknown, the covered infrastructure subtotal still
-	// establishes a lower bound on spend.
 	const cost = report.listUsd?.infrastructureWithStorageBackend ?? report.listUsd?.infrastructure;
 	if (
 		typeof cost !== 'number' ||

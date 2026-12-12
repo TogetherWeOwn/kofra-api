@@ -77,7 +77,6 @@ export function fixedCostForQuote({ fixedMonthly, portfolioTb }, { size, months,
 			? null
 			: fixedMonthly * Math.min(size / portfolioTb, 1) * months;
 	const contribution = price / 100 - cost.known;
-	// Extrapolate the quote's monthly contribution per TB to the full portfolio.
 	const breakEvenTb =
 		fixedMonthly === null || cost.missing.length
 			? null
@@ -92,7 +91,6 @@ const downloadPerGb = (costs) =>
 
 const stripePercentCost = (costs, price) => (price * (costs.COST_STRIPE_FEE_PCT ?? 0)) / 10_000;
 
-// The Worker gate evaluates these sums in the same order, so both agree at the floor.
 function quoteCost(costs, downloadMultiple, size, months, ingest, price) {
 	const runningPerTb =
 		(costs.COST_VAR_PER_TB_MONTH_USD ?? 0) + 1000 * downloadMultiple * downloadPerGb(costs);
@@ -163,8 +161,6 @@ export function validateMargins(catalog, costs) {
 		throw new Error(
 			`Billing margin cannot be met for ${rejected.id}, ${rejected.months} month(s), ${rejected.phase}.`
 		);
-	// The per-payment fee is charged at the PAYG crossover. The marginal rate
-	// checks the incremental cost of each TB, including the percentage fee.
 	for (const plan of catalog.PLANS.filter((plan) => plan.capacity_tb === undefined)) {
 		const { known } = quoteCost(
 			{ ...costs, COST_STRIPE_FEE_PER_PAYMENT_USD: 0 },

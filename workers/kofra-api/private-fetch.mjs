@@ -49,8 +49,6 @@ export default class extends WorkerEntrypoint {
 
 export async function privateFetch(env, request) {
 	if (!env.PRIVATE_FETCH) {
-		// Local Worker configs have Traces off and use the local bindings.
-		// A protected release never makes a direct request if isolation fails.
 		if (env.KOFRA_ENV !== 'local') throw new Error('Private outbound binding unavailable');
 		return new URL(request.url).origin === 'https://storage-mgmt.internal'
 			? env.STORAGE_MGMT.fetch(request, { redirect: 'manual' })

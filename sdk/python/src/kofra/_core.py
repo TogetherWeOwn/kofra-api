@@ -1,8 +1,3 @@
-"""Hand-written core of the Python SDK: authentication, base URL, retries,
-idempotency keys and errors. The models and request functions under
-`_generated` and the per-operation layer in `_operations.py` are generated
-from the contract."""
-
 from __future__ import annotations
 
 import enum
@@ -85,8 +80,6 @@ def _is_loopback(host: str) -> bool:
 
 
 def _check_base_url(url: str, allow_insecure_http: bool) -> None:
-    """https only, except a loopback host (a local mock or proxy), unless the
-    caller opts in to plain http explicitly."""
     parts = urlsplit(url)
     if parts.scheme == "https" and parts.hostname:
         return
@@ -99,9 +92,6 @@ def _check_base_url(url: str, allow_insecure_http: bool) -> None:
 
 
 def _coerce_enum_kwargs(module: Any, kwargs: dict[str, Any]) -> None:
-    """Accepts a plain string for a query parameter typed as an enum, as in
-    `client.objects.list("backups", delimiter="/")`. A value the enum does
-    not hold raises ValueError before any request is sent."""
     hints = typing.get_type_hints(module._get_kwargs)
     for name, value in kwargs.items():
         if name == "body" or not isinstance(value, str):
@@ -121,7 +111,6 @@ def _check_path_args(args: tuple[Any, ...]) -> None:
 
 
 def _retry_after_seconds(value: str | None) -> float | None:
-    """Seconds from a Retry-After header: delta-seconds or an HTTP date."""
     if not value:
         return None
     value = value.strip()
@@ -149,9 +138,6 @@ def _is_retryable(response: httpx2.Response) -> bool:
 
 
 class Core:
-    """Shared by every resource of one client. The token lives only in the
-    private HTTP client's headers and never appears in a repr."""
-
     def __init__(
         self,
         token: str | None = None,
@@ -176,23 +162,18 @@ class Core:
             timeout=httpx2.Timeout(timeout),
             transport=transport,
         )
-        # Used only to parse 2xx answers; it carries no token.
         self._parse_client = Client(base_url=url, raise_on_unexpected_status=False)
 
     def __repr__(self) -> str:
         return f"Core(base_url={self.base_url!r}, token=<redacted>)"
 
     def _backoff(self, attempt: int, retry_after: str | None) -> float | None:
-        """Seconds to wait before the next attempt, or None to stop retrying
-        because the server asks for longer than max_retry_wait."""
         asked = _retry_after_seconds(retry_after)
         if asked is not None:
             return asked if asked <= self.max_retry_wait else None
         return min(0.5 * 2**attempt, self.max_retry_wait)
 
     def call(self, module: Any, *args: Any, **kwargs: Any) -> Any:
-        """Runs one generated operation: builds the request with the module's
-        `_get_kwargs`, sends it with retries, and parses only 2xx answers."""
         _check_path_args(args)
         params = inspect.signature(module._get_kwargs).parameters
         if "idempotency_key" in params and kwargs.get("idempotency_key") is None:

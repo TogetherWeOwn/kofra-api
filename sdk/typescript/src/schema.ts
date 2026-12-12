@@ -938,7 +938,7 @@ export interface components {
              */
             method: "GET";
             /** @default 900 */
-            expires_in_seconds: components["schemas"]["PresignLifetime"];
+            expires_in_seconds?: components["schemas"]["PresignLifetime"];
         };
         /**
          * @description How long the URL stays valid, in seconds, 1 to 900 (15 minutes). Default 900.
@@ -968,7 +968,7 @@ export interface components {
             upload_id?: string;
             part_number?: components["schemas"]["PartNumber"];
             /** @default 900 */
-            expires_in_seconds: components["schemas"]["PresignLifetime"];
+            expires_in_seconds?: components["schemas"]["PresignLifetime"];
         };
         /** @description The number of the part to upload, 1 to 10000. */
         PartNumber: number;
@@ -1053,7 +1053,7 @@ export interface components {
              * @description Mark the token as used by an AI agent.
              * @default false
              */
-            agent: boolean;
+            agent?: boolean;
         };
         ApiTokenList: {
             data: components["schemas"]["ApiToken"][];

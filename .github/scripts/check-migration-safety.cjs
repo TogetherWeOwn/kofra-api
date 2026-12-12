@@ -1,29 +1,10 @@
 #!/usr/bin/env node
 "use strict";
 
-// Fails a pull request whose SQL migration is not rollback-safe.
-//
-// Every merge to main deploys production, and a database change cannot be taken back
-// by redeploying the previous commit. So a migration may only expand the schema
-// (expand/contract): the release that stops using a table or column is never the
-// release that drops or renames it, and a new column cannot be NOT NULL without a
-// default, because the previous version keeps writing rows without it.
-//
-//   node .github/scripts/check-migration-safety.cjs <base-sha> [migration-dir ...]
-//
-// It reads the .sql files that the change adds or edits under the given directories
-// (default: migrations/) and flags:
-//   - DROP TABLE, DROP COLUMN, RENAME TABLE, RENAME COLUMN
-//       allowed only when no code outside migrations and docs still names the table
-//       or column, at the base commit (the live release) or at this change;
-//   - ADD COLUMN ... NOT NULL with no DEFAULT, and ALTER COLUMN ... SET NOT NULL.
-// A statement preceded by `-- rollback-safe: <reason>` is accepted as written; the
-// reason is the review record (for example a table rebuild that keeps its name).
-
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
+const path = require("node:path");
 
-/** Splits SQL into statements, dropping comments, and notes `-- rollback-safe:` markers. */
 function parseStatements(sql) {
   const statements = [];
   let text = "";
@@ -66,17 +47,13 @@ function parseStatements(sql) {
 
 const IDENT = String.raw`("[^"]+"|` + "`[^`]+`" + String.raw`|\[[^\]]+\]|[\w$.]+)`;
 
-/** The last dotted segment of an identifier, without quoting. */
 function bare(identifier) {
   const unquoted = identifier.replace(/^["`[]|["`\]]$/g, "");
   return unquoted.split(".").pop().replace(/^["`[]|["`\]]$/g, "");
 }
 
-/** Findings for one migration file: { kind, name, message }. */
 function inspect(sql) {
   const statements = parseStatements(sql);
-  // A table this file creates is new, so dropping or renaming it later in the same
-  // file is not a change to anything live. A table created AFTER its drop is a rebuild.
   const createdAt = new Map();
   statements.forEach(({ text }, index) => {
     const match = new RegExp(`^create\\s+(?:temp\\w*\\s+)?table\\s+(?:if\\s+not\\s+exists\\s+)?${IDENT}`, "i").exec(text);
@@ -119,7 +96,6 @@ function inspect(sql) {
   return findings;
 }
 
-/** The column definition with quoted text, and the parentheses of CHECK and DEFAULT (...), blanked out. */
 function columnClauses(part) {
   let out = "";
   let depth = 0;
@@ -143,7 +119,6 @@ function columnClauses(part) {
   return out.replace(/\bcheck\s*\(\s*\)/gi, " ");
 }
 
-/** Splits a comma-separated ALTER action list, ignoring commas inside parentheses and quotes. */
 function splitTopLevel(text) {
   const parts = [];
   let depth = 0;
@@ -172,7 +147,6 @@ const EXCLUDED = [
   ":(exclude,glob)**/pnpm-lock.yaml",
 ];
 
-/** True when tracked code at `rev`, outside migrations and docs, names the identifier. */
 function referencedAt(rev, name) {
   try {
     execFileSync("git", ["grep", "-q", "-I", "-i", "-w", "-F", "-e", name, rev, "--", ".", ...EXCLUDED], { stdio: "ignore" });
@@ -183,13 +157,34 @@ function referencedAt(rev, name) {
   }
 }
 
+// D1 records each applied migration by file name, so a shipped file may only move between migration
+// directories unchanged.
+function shippedChanges(nameStatus) {
+  const changes = [];
+  for (const line of nameStatus.split("\n")) {
+    const [status, file, to] = line.split("\t");
+    if (!status || status === "A" || !file.endsWith(".sql")) continue;
+    const moved = to !== undefined && path.basename(file) === path.basename(to);
+    if (moved && status === "R100") continue;
+    const change = status === "D" ? "deletes it" : to !== undefined && !moved ? `renames it to ${to}` : "edits it";
+    changes.push({ file, change });
+  }
+  return changes;
+}
+
 function run(base, dirs) {
+  const shipped = shippedChanges(
+    execFileSync("git", ["diff", "--name-status", "-M", `${base}...HEAD`, "--", ...dirs], { encoding: "utf8" }),
+  );
+  for (const { file, change } of shipped) {
+    console.log(`::error file=${file}::${file} already shipped and D1 never re-runs it, but this change ${change}. Put the change in a new migration file.`);
+  }
   const changed = execFileSync("git", ["diff", "--name-only", "--diff-filter=AMR", `${base}...HEAD`, "--", ...dirs], {
     encoding: "utf8",
   })
     .split("\n")
     .filter((file) => file.endsWith(".sql"));
-  let failed = false;
+  let failed = shipped.length > 0;
   for (const file of changed) {
     for (const finding of inspect(fs.readFileSync(file, "utf8"))) {
       let reason = "";
@@ -206,11 +201,11 @@ function run(base, dirs) {
       }
     }
   }
-  console.log(failed ? "Not rollback-safe." : `Checked ${changed.length} migration file(s): rollback-safe.`);
+  console.log(failed ? "Migrations are not safe to deploy." : `Checked ${changed.length} migration file(s): rollback-safe.`);
   return failed ? 1 : 0;
 }
 
-module.exports = { parseStatements, inspect };
+module.exports = { parseStatements, inspect, shippedChanges };
 
 if (require.main === module) {
   const [base, ...dirs] = process.argv.slice(2);

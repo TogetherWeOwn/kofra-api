@@ -107,8 +107,6 @@ async function main() {
 	}
 	const canary = tokenCanary(process.env.TOKEN_CANARY_CONFIG, apiHost);
 	const smokeWorkspace = process.env.CONSOLE_SMOKE_WORKSPACE;
-	// The operator interface (`/operator/v1/*`) exists only with this hash of
-	// the operator's bearer token. The token itself never reaches the release.
 	const operatorTokenHash = process.env.OPERATOR_TOKEN_SHA256;
 	if (operatorTokenHash && !/^[0-9a-f]{64}$/.test(operatorTokenHash)) {
 		throw new ReleaseError('Invalid setting OPERATOR_TOKEN_SHA256');
@@ -137,8 +135,6 @@ async function main() {
 	}
 	if (production && billing.enabled && !apiHost)
 		throw new ReleaseError('Billing requires the public API hostname for Stripe webhooks');
-	// The self-serve purchase path: the public price list, the console's
-	// onboarding page and the first-upload check. Sign-up stays as configured.
 	let selfServe;
 	try {
 		selfServe = selfServeConfig(target, process.env, billing);
@@ -239,7 +235,6 @@ async function main() {
 		d1_databases: [{ ...database, migrations_dir: migrations }],
 		analytics_engine_datasets: [
 			...workerErrors('api'),
-			// Step counts only (`src/funnel.rs`): no personal data.
 			{ binding: 'FUNNEL', dataset: `kofra_funnel_${target}` }
 		],
 		services,
@@ -269,9 +264,7 @@ async function main() {
 			? {
 					enabled: true,
 					redact_query_string: true,
-					// The API already emits one compact, redacted log for every HTTP request.
 					logs: { enabled: true, invocation_logs: false, head_sampling_rate: 1 },
-					// Activate only after testing retained spans from the merged artifact.
 					traces: apiTracesEnabled ? { enabled: true, head_sampling_rate: 1 } : { enabled: false }
 				}
 			: observabilityOff
@@ -331,7 +324,6 @@ async function main() {
 	};
 	function run(label, config, args, input) {
 		// Wrangler may print environment-specific binding values even on success.
-		// The public workflow records only the result of each named operation.
 		const command = [wrangler, ...args, '--config', config];
 		// Use a POSIX pipe for Wrangler's /dev/stdin reader. Node's spawn input
 		// is a socket, which cannot be reopened as a file on Linux.
@@ -400,7 +392,6 @@ async function main() {
 	const verifyTelemetrySchema = async () => {
 		if (!(await appliedMigrations()).has(telemetryMigration))
 			throw new ReleaseError('The cost telemetry migration must be applied before enablement');
-		// Prepare bounded reads against every migrated table and the sampler index.
 		await query(`SELECT
 			EXISTS(SELECT 1 FROM cost_analytics_days LIMIT 1),
 			EXISTS(SELECT 1 FROM cost_workspace_days LIMIT 1),
@@ -408,9 +399,6 @@ async function main() {
 			EXISTS(SELECT 1 FROM api_workspaces INDEXED BY api_workspaces_cost_sampling
 			       WHERE state = 'active' AND tenant_id IS NOT NULL LIMIT 1)`);
 	};
-	// Every deploy applies all pending migrations before it ships the Workers. A migration
-	// is only expansive (checked on the pull request), so the previous version keeps
-	// working on the new schema if this deploy has to be redone from the previous commit.
 	if (production) {
 		const snapshot = run('Request D1 Time Travel snapshot', apiConfig, [
 			'd1',
@@ -497,7 +485,6 @@ async function main() {
 		throw new ReleaseError('Too little time remains in the token canary window');
 	}
 	const uploadSecrets = {
-		// Publish the live key, webhook secret and allow-list with the billing flags.
 		...billing.secrets,
 		...seller,
 		...telemetrySecrets,
@@ -531,8 +518,6 @@ async function main() {
 		apiSecrets.ASSERTION_KEY
 	);
 	if (canary) {
-		// Give the scheduled Worker time to finish. Read the one durable result
-		// once, with enough time left in the workflow for failure reporting.
 		const waitMs = Math.max(0, Math.min(canaryReadAt, canary.until_ms) - Date.now());
 		if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
 		const rows = await query(
@@ -563,7 +548,6 @@ function writeConfig(file, config) {
 try {
 	await main();
 } catch (error) {
-	// Only our own messages are safe for the public workflow.
 	console.error(
 		error instanceof ReleaseError
 			? error.message

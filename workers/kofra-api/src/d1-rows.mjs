@@ -1,6 +1,3 @@
-// Flatten D1 result rows so the Worker reads each column name once per result
-// instead of once per row. Rows from one statement share their columns; any
-// other shape returns undefined and the Worker reads the rows one by one.
 export function flattenRows(rows) {
 	const count = rows.length;
 	if (count === 0) return [[], []];

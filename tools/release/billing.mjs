@@ -317,7 +317,7 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 		throw new Error('Invalid billing release environment.');
 	if (!env.STORAGE_SERVICE) throw new Error('Billing requires STORAGE_SERVICE.');
 	// Stripe bills a meter event only while its period is open, so delivery is proven
-	// in the staging sandbox first. Production metering waits for reconciliation.
+	// in the staging sandbox first.
 	if (meter && target === 'production')
 		throw new Error('Production meter delivery requires usage reconciliation.');
 	stripeStatementDescriptor(secrets);
@@ -408,10 +408,6 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 	return { enabled, api, console, secrets };
 }
 
-/**
- * The self-serve purchase path (`SELF_SERVE_ENABLED`): the public price list, the console's
- * onboarding and the funnel counts. It needs billing on: without it there is nothing to buy.
- */
 export function selfServeConfig(target, env, billing) {
 	const value = env.SELF_SERVE_ENABLED ?? '';
 	if (!/^(?:true|false)?$/.test(value)) throw new Error('Invalid setting SELF_SERVE_ENABLED');

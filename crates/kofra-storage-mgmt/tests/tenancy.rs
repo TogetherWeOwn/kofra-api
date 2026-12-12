@@ -1,7 +1,4 @@
-//! The tenancy adapter: the crate's examples for its two calls, and the
-//! account service's provisioning against the fake plane (a retry finds
-//! the same tenant and principal; a retired reference closes the
-//! workspace).
+#![allow(clippy::unwrap_used)]
 
 mod common;
 
@@ -13,7 +10,7 @@ use kofra_account::{
     Accounts, Config,
     memory::{MemoryBreach, MemoryMailer, MemoryStore, MemoryThrottle, TestEnv as AccountEnv},
     model::{MemberRecord, Role, UserRecord, WorkspaceRecord, WorkspaceState},
-    ports::{CreatePrincipal, CreateTenant, Ports, Store, Tenancy, TenancyError},
+    ports::{CreateTenant, Ports, Store, Tenancy, TenancyError},
     service::{PROVISION_RETRY_MS, Provisioned},
 };
 use kofra_storage_mgmt::{MgmtTenancy, Pager, Response};
@@ -54,7 +51,6 @@ fn create_tenant_sends_the_example() {
     let script = Script::new(vec![step("Tenancy::create_tenant")]);
     let pages = Pages::default();
     let t = MgmtTenancy::new(&script, tokens(), &pages);
-    // The workspace ID of the crate's example.
     let workspace = example("Tenancy::create_tenant")
         .idempotency_key
         .expect("example key");
@@ -68,34 +64,6 @@ fn create_tenant_sends_the_example() {
     .unwrap();
     assert_eq!(id, "t_1a2b3c4d5e6f7a8b");
     assert!(script.finished() && pages.0.borrow().is_empty());
-}
-
-#[test]
-fn create_principal_sends_the_example_with_no_role_and_no_acting_member() {
-    let script = Script::new(vec![step("Tenancy::create_principal")]);
-    let pages = Pages::default();
-    let t = MgmtTenancy::new(&script, tokens(), &pages);
-    block_on(t.create_principal(&CreatePrincipal {
-        tenant_id: "t_1a2b3c4d5e6f7a8b".into(),
-        owner_ref: "usr_01JD2Q9A7M".into(),
-        role: Role::Owner,
-        idempotency_key: "ws_01JD2Q8V5X/usr_01JD2Q9A7M".into(),
-    }))
-    .unwrap();
-    assert!(script.finished());
-}
-
-#[test]
-fn every_role_gets_no_grant_at_sign_up() {
-    for role in [
-        Role::Owner,
-        Role::Admin,
-        Role::Billing,
-        Role::Member,
-        Role::Viewer,
-    ] {
-        assert!(kofra_storage_mgmt::tenancy::signup_grants(role).is_empty());
-    }
 }
 
 fn coded(code: &str, status: u16) -> Response {
@@ -187,15 +155,8 @@ fn sign_up_takes_the_confirmed_token() {
     let pages = Pages::default();
     let t = MgmtTenancy::new(&fake, tokens(), &pages);
     create(&t).unwrap();
-    let p = CreatePrincipal {
-        tenant_id: TENANT.into(),
-        owner_ref: "usr_a".into(),
-        role: Role::Owner,
-        idempotency_key: "ws_a/usr_a".into(),
-    };
-    block_on(t.create_principal(&p)).unwrap();
     let sent = fake.requests();
-    assert_eq!(sent.len(), 2);
+    assert_eq!(sent.len(), 1);
     for r in &sent {
         assert_eq!(
             r.header("Authorization"),
@@ -204,7 +165,6 @@ fn sign_up_takes_the_confirmed_token() {
     }
 }
 
-/// The account service's ports with the tenancy adapter over the fake.
 struct AccountPorts<'a> {
     store: MemoryStore,
     mailer: MemoryMailer,
@@ -361,9 +321,6 @@ impl kofra_storage_mgmt::Transport for Down {
     }
 }
 
-/// A plane that does not answer is a "not now": a silent retry. A local
-/// fault (a header the runtime refuses, an answer over the size limit) is
-/// not, so it pages.
 #[test]
 fn a_plane_that_does_not_answer_is_retried_without_a_page_and_a_local_fault_pages() {
     use kofra_storage_mgmt::TransportError::{Local, Unreachable};
@@ -378,18 +335,8 @@ fn a_plane_that_does_not_answer_is_retried_without_a_page_and_a_local_fault_page
             jurisdiction: "us".into(),
         };
         assert_eq!(block_on(t.create_tenant(&req)), Err(TenancyError::Retry));
-        let p = CreatePrincipal {
-            tenant_id: TENANT.into(),
-            owner_ref: "usr_a".into(),
-            role: Role::Owner,
-            idempotency_key: "ws_a/usr_a".into(),
-        };
-        assert_eq!(block_on(t.create_principal(&p)), Err(TenancyError::Retry));
         let want: &[(&str, String)] = if paged {
-            &[
-                ("create_tenant", "transport_fault".to_owned()),
-                ("create_principal", "transport_fault".to_owned()),
-            ]
+            &[("create_tenant", "transport_fault".to_owned())]
         } else {
             &[]
         };
@@ -398,11 +345,11 @@ fn a_plane_that_does_not_answer_is_retried_without_a_page_and_a_local_fault_page
 }
 
 #[test]
-fn an_answer_for_another_tenant_or_member_is_never_taken() {
+fn an_answer_for_another_tenant_is_never_taken() {
     let fake = Fake::new();
     let pages = Pages::default();
     let t = MgmtTenancy::new(&fake, tokens(), &pages);
-    let mut bad = serde_json::to_value(mgmt_types::wire::Tenant {
+    let bad = serde_json::to_value(mgmt_types::wire::Tenant {
         id: "t_0000000000000000".into(),
         state: mgmt_types::wire::TenantState::Active,
         access: mgmt_types::wire::TenantAccess::Full,
@@ -423,33 +370,12 @@ fn an_answer_for_another_tenant_or_member_is_never_taken() {
         body: serde_json::to_vec(&bad).unwrap(),
     });
     assert_eq!(create(&t), Err(TenancyError::Retry));
-    bad = serde_json::json!({ "id": "p_1", "owner_ref": "usr_someone_else", "status": "active", "grants": [] });
-    fake.answer_next(Response {
-        status: 201,
-        retry_after: None,
-        body: serde_json::to_vec(&bad).unwrap(),
-    });
-    let p = CreatePrincipal {
-        tenant_id: TENANT.into(),
-        owner_ref: "usr_a".into(),
-        role: Role::Owner,
-        idempotency_key: "ws_a/usr_a".into(),
-    };
-    assert_eq!(block_on(t.create_principal(&p)), Err(TenancyError::Retry));
     assert_eq!(
         pages.0.borrow().as_slice(),
-        [
-            ("create_tenant", "bad_tenant_id".to_owned()),
-            ("create_principal", "other_principal".to_owned())
-        ]
+        [("create_tenant", "bad_tenant_id".to_owned())]
     );
 }
 
-/// The tenant create body, byte for byte: the workspace ID and nothing
-/// else. No `jurisdiction` (the plane refuses every value it does not
-/// serve, and that refusal would page on every sign-up), no `rate_class`
-/// (none is defined) and no `limits` (the free allowance), whatever the
-/// workspace's own region setting says.
 #[test]
 fn the_tenant_create_body_is_the_workspace_id_only() {
     const GOLDEN: &[u8] = br#"{"external_ref":"ws_a"}"#;
@@ -474,13 +400,29 @@ fn the_tenant_create_body_is_the_workspace_id_only() {
         assert_eq!(sent[0].body.as_deref(), Some(GOLDEN), "{region}");
         assert!(pages.0.borrow().is_empty(), "{region}");
     }
+    for (external_ref, key) in [("ws_a", "ws_b"), ("ws a", "ws a")] {
+        let fake = Fake::new();
+        let pages = Pages::default();
+        let t = MgmtTenancy::new(&fake, tokens(), &pages);
+        assert_eq!(
+            block_on(t.create_tenant(&CreateTenant {
+                external_ref: external_ref.into(),
+                idempotency_key: key.into(),
+                smoke_fixture: false,
+                plan: "free".into(),
+                jurisdiction: "us".into(),
+            })),
+            Err(TenancyError::Retry),
+            "{external_ref} {key}"
+        );
+        assert!(fake.requests().is_empty(), "{external_ref} {key}");
+        assert_eq!(
+            pages.0.borrow().as_slice(),
+            [("create_tenant", "bad_external_ref".to_owned())]
+        );
+    }
 }
 
-/// Every code of the contract, sent to sign-up: only a "not now" retries
-/// in silence, the retired reference closes the workspace, and every other
-/// code pages, `internal_error` and the codes of a fault of this service
-/// included. The silent ones are written out here, independently of the
-/// adapter and of the contract crate's own table.
 #[test]
 fn every_code_pages_on_sign_up_unless_it_is_a_not_now() {
     use mgmt_types::codes::Code;
@@ -516,22 +458,21 @@ fn every_code_pages_on_sign_up_unless_it_is_a_not_now() {
     }
 }
 
-/// `internal_error` from the plane pages, and so do the refusals of a
-/// tenant create that this service must never cause, and the absolute
-/// limits.
 #[test]
 fn upstream_faults_page() {
-    for code in [
-        "internal_error",
-        "jurisdiction_not_served",
-        "rate_class_not_served",
-        "bad_request",
-        "unauthenticated",
-        "limits_not_served",
-        // Absolute limits: never a "not now" at sign-up.
-        "bucket_limit_reached",
-        "upload_limit_reached",
-        "key_limit_reached",
+    let long = "a".repeat(65);
+    for (code, paged_as) in [
+        ("internal_error", "internal_error"),
+        ("jurisdiction_not_served", "jurisdiction_not_served"),
+        ("rate_class_not_served", "rate_class_not_served"),
+        ("bad_request", "bad_request"),
+        ("unauthenticated", "unauthenticated"),
+        ("limits_not_served", "limits_not_served"),
+        ("bucket_limit_reached", "bucket_limit_reached"),
+        ("upload_limit_reached", "upload_limit_reached"),
+        ("key_limit_reached", "key_limit_reached"),
+        ("Unknown tenant ws_a", "no_code"),
+        (long.as_str(), "no_code"),
     ] {
         let fake = Fake::new();
         let pages = Pages::default();
@@ -540,44 +481,10 @@ fn upstream_faults_page() {
         assert_eq!(create(&t), Err(TenancyError::Retry), "{code}");
         assert_eq!(
             pages.0.borrow().as_slice(),
-            [("create_tenant", code.to_owned())],
+            [("create_tenant", paged_as.to_owned())],
             "{code}"
         );
     }
-}
-
-/// A principal create that races another for the same member answers
-/// `503` with `Retry-After: 30` while no principal exists yet. That is a
-/// "not now": no page, and the retry, with the same key, finds or makes
-/// the principal.
-#[test]
-fn a_racing_principal_create_retries_in_silence_and_then_succeeds() {
-    let fake = Fake::new();
-    let pages = Pages::default();
-    let t = MgmtTenancy::new(&fake, tokens(), &pages);
-    let p = CreatePrincipal {
-        tenant_id: TENANT.into(),
-        owner_ref: "usr_racer".into(),
-        role: Role::Owner,
-        idempotency_key: "ws_a/usr_racer".into(),
-    };
-    fake.answer_next(Response {
-        status: 503,
-        retry_after: Some("30".into()),
-        body: serde_json::to_vec(&serde_json::json!({ "code": "service_unavailable" })).unwrap(),
-    });
-    assert_eq!(block_on(t.create_principal(&p)), Err(TenancyError::Retry));
-    assert!(pages.0.borrow().is_empty());
-    assert!(fake.state.borrow().created_principals.is_empty());
-    block_on(t.create_principal(&p)).unwrap();
-    assert_eq!(fake.state.borrow().created_principals, ["usr_racer"]);
-    let sent = fake.requests();
-    assert_eq!(sent.len(), 2);
-    for r in &sent {
-        assert_eq!(r.header("Idempotency-Key"), Some("ws_a/usr_racer"));
-    }
-    assert_eq!(sent[0].body, sent[1].body);
-    assert!(pages.0.borrow().is_empty());
 }
 
 #[test]
@@ -600,15 +507,12 @@ fn smoke_tenant_create_requires_the_exact_isolated_tenant_and_limits() {
     let t = MgmtTenancy::new(&fake, tokens(), &pages);
     let response: String = example("Tenancy::create_tenant").answer.unwrap().into();
 
-    // A deployed older storage plane rejects the explicit limit. The
-    // adapter must never retry with ordinary provisioning parameters.
     fake.answer_next(coded("limits_not_served", 400));
     assert_eq!(
         block_on(t.create_tenant(&request)),
         Err(TenancyError::Retry)
     );
     assert_eq!(fake.requests().len(), 1);
-    // Even a successful HTTP response cannot adopt a default-quota tenant.
     fake.answer_next(Response {
         status: 201,
         retry_after: None,
@@ -623,6 +527,31 @@ fn smoke_tenant_create_requires_the_exact_isolated_tenant_and_limits() {
     answer["id"] = json!(smoke_id);
     answer["access"] = json!("read_only");
     answer["limits"] = json!(SMOKE_TENANT_LIMITS);
+    let ordinary = mgmt_types::wire::LimitsIn {
+        storage_bytes: None,
+        upload_24h_bytes: None,
+        download_allowance_bytes: None,
+        active_keys: 20,
+    };
+    for (field, value) in [
+        ("id", json!("t_1a2b3c4d5e6f7a8b")),
+        ("state", json!("suspended")),
+        ("access", json!("full")),
+        ("limits", json!(ordinary)),
+    ] {
+        let mut adopted = answer.clone();
+        adopted[field] = value;
+        fake.answer_next(Response {
+            status: 201,
+            retry_after: None,
+            body: serde_json::to_vec(&adopted).unwrap(),
+        });
+        assert_eq!(
+            block_on(t.create_tenant(&request)),
+            Err(TenancyError::Retry),
+            "{field}"
+        );
+    }
     fake.answer_next(Response {
         status: 201,
         retry_after: None,

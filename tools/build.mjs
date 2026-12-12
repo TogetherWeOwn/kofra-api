@@ -1,7 +1,4 @@
 #!/usr/bin/env node
-// Expands openapi/openapi.src.yaml and errors/catalogue.yaml into the published
-// artefacts under generated/. `--check` builds in memory and fails if any
-// committed artefact differs (CI drift check).
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,12 +18,8 @@ const COMMON_ERRORS = [
 	'internal_error',
 	'service_unavailable'
 ];
-// Every operation refuses undeclared query parameters (unknown_field); one
-// that takes parameters or a body can also answer validation_failed.
 const REQUEST_ERRORS = ['unknown_field'];
 const BODY_ERRORS = ['unsupported_media_type', 'payload_too_large'];
-// A blocked account, or one being deleted, can only read itself and cancel the
-// deletion; every other operation can answer account_unavailable.
 const ACCOUNT_UNAVAILABLE = 'account_unavailable';
 export const ACCOUNT_UNAVAILABLE_EXEMPT = [
 	'account.get',
@@ -145,15 +138,12 @@ function widenIntegers(node) {
 	Object.values(node).forEach(widenIntegers);
 }
 
-// The parameters of an operation, $refs resolved.
 function operationParams(op, item, doc) {
 	return [...(item.parameters ?? []), ...(op.parameters ?? [])].map((p) =>
 		p.$ref ? doc.components.parameters[p.$ref.split('/').pop()] : p
 	);
 }
 
-// The `detail` and `errors` of a 400 example, fitted to what the operation
-// accepts: body fields when it has a body, otherwise its parameters.
 function fieldErrorExample(code, op, item, doc) {
 	if (code === 'unknown_field') {
 		return op.requestBody
@@ -167,7 +157,6 @@ function fieldErrorExample(code, op, item, doc) {
 				};
 	}
 	if (op.requestBody) {
-		// The first required field of this operation's own body (or its first field).
 		let schema = op.requestBody.content['application/json'].schema;
 		if (schema.$ref) schema = doc.components.schemas[schema.$ref.split('/').pop()];
 		const field = schema.required?.[0] ?? Object.keys(schema.properties ?? {})[0];
@@ -177,7 +166,6 @@ function fieldErrorExample(code, op, item, doc) {
 	}
 	const params = operationParams(op, item, doc);
 	const p = ['query', 'path', 'header'].map((w) => params.find((x) => x.in === w)).find(Boolean);
-	// validation_failed is only declared where there is something to validate.
 	if (!p) throw new Error(`${op.operationId}: validation_failed without parameters or a body`);
 	return {
 		detail: `The parameter "${p.name}" is not valid.`,
@@ -224,13 +212,11 @@ export function buildContract() {
 				params.push({ $ref: '#/components/parameters/IdempotencyKey' });
 			if (params.length) op.parameters = params;
 
-			// Success responses get the standard headers.
 			for (const [status, resp] of Object.entries(op.responses)) {
 				resp.headers = { ...STD_HEADERS, ...(resp.headers ?? {}) };
 				if (op['x-kofra-paginated'] && status === '200') resp.headers.Link = header('Link');
 			}
 
-			// Error responses from the catalogue.
 			if ((op['x-kofra-errors'] ?? []).includes(ACCOUNT_UNAVAILABLE))
 				throw new Error(`${id}: ${ACCOUNT_UNAVAILABLE} is added by the build; do not list it`);
 			const codes = new Set([...(op['x-kofra-errors'] ?? []), ...COMMON_ERRORS, ...REQUEST_ERRORS]);
@@ -401,7 +387,6 @@ export function artefacts() {
 	return files;
 }
 
-/** Files under `dir`/generated that the build does not produce, at any depth. */
 export function staleFiles(dir, files) {
 	const out = [];
 	const walk = (rel) => {

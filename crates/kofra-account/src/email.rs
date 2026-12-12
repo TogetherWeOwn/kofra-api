@@ -1,37 +1,19 @@
-//! E-mail addresses: a deliberately plain check and one normal form.
-//!
-//! Launch accepts ASCII addresses only (internationalised addresses are rare
-//! and need their own work on sending). The normal form trims, and lowercases
-//! the whole address: local parts are case-insensitive at every mailbox
-//! provider customers use, and treating `A@x` and `a@x` as two accounts would
-//! be worse than the rare provider that differs. Dots and `+tags` are kept:
-//! folding them is wrong for many providers.
+//! The normal form trims, and lowercases the whole address: local parts are
+//! case-insensitive at every mailbox provider customers use, and treating
+//! `A@x` and `a@x` as two accounts would be worse than the rare provider that
+//! differs. Dots and `+tags` are kept: folding them is wrong for many
+//! providers.
 
 /// The longest address accepted (RFC 5321 path limit).
 pub const MAX_LEN: usize = 254;
 
-/// The domain of release smoke fixtures: synthetic accounts that exist only
-/// for a release check and are erased right after it. `.invalid` (RFC 2606)
-/// never resolves, so no mailbox exists there. The domain is the account's
-/// test mark: only a smoke invite minted by the operator can create an
-/// account here, no address can be changed into it, and no mail is ever
-/// sent to it.
+/// `.invalid` (RFC 2606) never resolves, so no mailbox exists there.
 pub const FIXTURE_DOMAIN: &str = "fixtures.kofra.invalid";
 
-/// The ID prefix of an invite the operator minted for a smoke fixture
-/// (`inv_smoke_<time ID body>`). Sign-up in the fixture domain accepts only
-/// such an invite, so an invite made any other way never creates a marked
-/// account.
 pub const SMOKE_INVITE_PREFIX: &str = "inv_smoke_";
 
-/// The ID prefix of a customer invite the operator interface minted for
-/// delivery to its address only (`inv_conf_<time ID body>`). Sign-up with
-/// such an invite for exactly its address confirms the address. Invites made
-/// before this prefix existed, or any other way, still need the mailed link.
 pub const CONFIRMING_INVITE_PREFIX: &str = "inv_conf_";
 
-/// Whether an address (a lookup key, or as typed) is a smoke fixture's:
-/// the part after its last `@` is exactly [`FIXTURE_DOMAIN`], ignoring case.
 pub fn is_fixture(address: &str) -> bool {
     address
         .trim()
@@ -41,15 +23,8 @@ pub fn is_fixture(address: &str) -> bool {
         })
 }
 
-/// The local-part prefix of a journey fixture: a smoke fixture that runs the
-/// self-serve purchase journey end to end, so it may pay in Stripe test mode
-/// and store the journey's one test object. It is still a smoke fixture in
-/// every other way (operator invite, no mail, erased after the run).
 pub const JOURNEY_PREFIX: &str = "journey-";
 
-/// Whether an address is a journey fixture's: a smoke fixture address
-/// ([`is_fixture`]) whose local part starts with [`JOURNEY_PREFIX`],
-/// ignoring case.
 pub fn is_journey(address: &str) -> bool {
     is_fixture(address)
         && address.trim().rsplit_once('@').is_some_and(|(local, _)| {
@@ -59,16 +34,12 @@ pub fn is_journey(address: &str) -> bool {
         })
 }
 
-/// A checked address: as typed (trimmed) and its lookup key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Email {
-    /// As the user typed it, trimmed.
     pub display: String,
-    /// The lookup key.
     pub key: String,
 }
 
-/// Checks and normalises an address. `None` if it is not one.
 pub fn parse(input: &str) -> Option<Email> {
     let s = input.trim();
     if s.is_empty() || s.len() > MAX_LEN || !s.is_ascii() {
@@ -126,8 +97,6 @@ mod tests {
         assert!(parse(&at("o'brien", "mail.example.org")).is_some());
     }
 
-    /// Builds `local@domain` at run time, so that the repository's address
-    /// scanner does not read test inputs as real addresses.
     fn at(local: &str, domain: &str) -> String {
         format!("{local}{}{domain}", '@')
     }

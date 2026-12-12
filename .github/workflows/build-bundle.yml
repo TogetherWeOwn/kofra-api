@@ -1,10 +1,5 @@
 name: Build console and API
 
-# Called by deploy-production.yml and deploy-preview.yml. Builds the API Worker from the
-# commit that triggered the caller (a push to main, or a pull request's merge commit
-# for a preview) and the console Worker from kofra-web main into one archive. It holds
-# no deploy credentials: the deploy job downloads the archive, and the artifact digest
-# is checked by the download.
 on:
   workflow_call:
 

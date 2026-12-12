@@ -1,17 +1,4 @@
-# Kofra API error catalogue: the single source for every error code.
-#
-# Rules (enforced by test/catalogue.test.mjs):
-# - `code` is the stable machine name. It never changes inside /v1.
-# - `title` and `detail_example` may be reworded at any time.
-# - `hint` is one sentence that tells a reader of this response alone what to do next.
-# - `retryable: true` only for answers a client may repeat unchanged (with Retry-After when given).
-# - Busy answers are always 429 or 503; a 500 is never the answer for a temporary condition.
-# - Every code gets a documentation page (generated/docs/errors/<code>.md).
-#
-# Fields: code, status, title, retryable, meaning (docs page text), hint, detail_example.
-
 errors:
-  # 400
   - code: validation_failed
     status: 400
     title: Request is not valid
@@ -41,7 +28,6 @@ errors:
     hint: Start again without `cursor`, then pass only the `next_cursor` values the API returns.
     detail_example: 'The cursor is not valid for this list.'
 
-  # 401
   - code: unauthenticated
     status: 401
     title: Authentication required
@@ -57,7 +43,6 @@ errors:
     hint: Create a new API token in the console and use it in place of the expired one.
     detail_example: 'The API token expired at 2026-11-01T00:00:00Z. Create a new one in the console (Account, API tokens).'
 
-  # 403
   - code: insufficient_scope
     status: 403
     title: Token lacks a required scope
@@ -108,7 +93,6 @@ errors:
     hint: Open Account in the console to see the reason; contact support with the `request_id` if the deletion is wrong.
     detail_example: 'The account is being deleted.'
 
-  # 404
   - code: not_found
     status: 404
     title: No such endpoint
@@ -131,7 +115,6 @@ errors:
     hint: List your access keys with GET /v1/keys and use one of the returned IDs.
     detail_example: 'There is no active access key with this ID.'
 
-  # 405, 413, 415
   - code: token_not_found
     status: 404
     title: API token not found
@@ -161,7 +144,6 @@ errors:
     hint: 'Send the body as JSON with the header `Content-Type: application/json`.'
     detail_example: 'The body was sent as text/plain.'
 
-  # 409
   - code: bucket_already_exists
     status: 409
     title: Bucket already exists
@@ -254,7 +236,6 @@ errors:
     hint: Wait for the number of seconds in `Retry-After`, then send the identical request again with the same key.
     detail_example: 'A request with this Idempotency-Key is still in progress.'
 
-  # 422
   - code: idempotency_key_reused
     status: 422
     title: Idempotency key used with another request
@@ -263,7 +244,6 @@ errors:
     hint: Use a new Idempotency-Key for a different request; reuse a key only to repeat the identical request.
     detail_example: 'This Idempotency-Key was first used with a different body.'
 
-  # 429
   - code: rate_limited
     status: 429
     title: Too many requests
@@ -272,7 +252,6 @@ errors:
     hint: Wait for the number of seconds in `Retry-After`, then retry; spread requests out to stay under the limit.
     detail_example: 'Write requests are limited to 2 per second.'
 
-  # 500, 503
   - code: internal_error
     status: 500
     title: Internal error
