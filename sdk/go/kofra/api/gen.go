@@ -1802,6 +1802,10 @@ type ClientInterface interface {
 	// A workspace that cannot add data (`account_read_only`) gets no link to
 	// upload; links to delete objects and to abort an upload still work.
 	//
+	// Unlike other writes, a retry with the same `Idempotency-Key` does not
+	// return the first answer: it signs again and returns a new `url` and
+	// `expires_at`.
+	//
 	// Scopes: `objects:write`.
 	//
 	// Takes any type of body and a specified content type.
@@ -1830,6 +1834,10 @@ type ClientInterface interface {
 	//
 	// A workspace that cannot add data (`account_read_only`) gets no link to
 	// upload; links to delete objects and to abort an upload still work.
+	//
+	// Unlike other writes, a retry with the same `Idempotency-Key` does not
+	// return the first answer: it signs again and returns a new `url` and
+	// `expires_at`.
 	//
 	// Scopes: `objects:write`.
 	//
@@ -2484,6 +2492,10 @@ func (c *Client) ObjectsPresign(ctx context.Context, params *ObjectsPresignParam
 // A workspace that cannot add data (`account_read_only`) gets no link to
 // upload; links to delete objects and to abort an upload still work.
 //
+// Unlike other writes, a retry with the same `Idempotency-Key` does not
+// return the first answer: it signs again and returns a new `url` and
+// `expires_at`.
+//
 // Scopes: `objects:write`.
 //
 // Takes any type of body and a specified content type.
@@ -2522,6 +2534,10 @@ func (c *Client) ObjectsPresignWriteWithBody(ctx context.Context, params *Object
 //
 // A workspace that cannot add data (`account_read_only`) gets no link to
 // upload; links to delete objects and to abort an upload still work.
+//
+// Unlike other writes, a retry with the same `Idempotency-Key` does not
+// return the first answer: it signs again and returns a new `url` and
+// `expires_at`.
 //
 // Scopes: `objects:write`.
 //
@@ -4651,6 +4667,10 @@ type ClientWithResponsesInterface interface {
 	// A workspace that cannot add data (`account_read_only`) gets no link to
 	// upload; links to delete objects and to abort an upload still work.
 	//
+	// Unlike other writes, a retry with the same `Idempotency-Key` does not
+	// return the first answer: it signs again and returns a new `url` and
+	// `expires_at`.
+	//
 	// Scopes: `objects:write`.
 	//
 	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
@@ -4679,6 +4699,10 @@ type ClientWithResponsesInterface interface {
 	//
 	// A workspace that cannot add data (`account_read_only`) gets no link to
 	// upload; links to delete objects and to abort an upload still work.
+	//
+	// Unlike other writes, a retry with the same `Idempotency-Key` does not
+	// return the first answer: it signs again and returns a new `url` and
+	// `expires_at`.
 	//
 	// Scopes: `objects:write`.
 	//
@@ -9880,6 +9904,10 @@ func (c *ClientWithResponses) ObjectsPresignWithResponse(ctx context.Context, pa
 // A workspace that cannot add data (`account_read_only`) gets no link to
 // upload; links to delete objects and to abort an upload still work.
 //
+// Unlike other writes, a retry with the same `Idempotency-Key` does not
+// return the first answer: it signs again and returns a new `url` and
+// `expires_at`.
+//
 // Scopes: `objects:write`.
 //
 // Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
@@ -9914,6 +9942,10 @@ func (c *ClientWithResponses) ObjectsPresignWriteWithBodyWithResponse(ctx contex
 //
 // A workspace that cannot add data (`account_read_only`) gets no link to
 // upload; links to delete objects and to abort an upload still work.
+//
+// Unlike other writes, a retry with the same `Idempotency-Key` does not
+// return the first answer: it signs again and returns a new `url` and
+// `expires_at`.
 //
 // Scopes: `objects:write`.
 //

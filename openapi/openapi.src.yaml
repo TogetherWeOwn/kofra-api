@@ -1016,6 +1016,10 @@ paths:
 
         A workspace that cannot add data (`account_read_only`) gets no link to
         upload; links to delete objects and to abort an upload still work.
+
+        Unlike other writes, a retry with the same `Idempotency-Key` does not
+        return the first answer: it signs again and returns a new `url` and
+        `expires_at`.
       x-kofra-scopes: [objects:write]
       x-kofra-errors: [bucket_not_found, account_read_only, confirmation_required, role_forbidden, bucket_not_allowed]
       x-kofra-success: 200

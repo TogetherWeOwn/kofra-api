@@ -175,6 +175,10 @@ def sync_detailed(
     A workspace that cannot add data (`account_read_only`) gets no link to
     upload; links to delete objects and to abort an upload still work.
 
+    Unlike other writes, a retry with the same `Idempotency-Key` does not
+    return the first answer: it signs again and returns a new `url` and
+    `expires_at`.
+
     Scopes: `objects:write`.
 
     Args:
@@ -231,6 +235,10 @@ def sync(
     A workspace that cannot add data (`account_read_only`) gets no link to
     upload; links to delete objects and to abort an upload still work.
 
+    Unlike other writes, a retry with the same `Idempotency-Key` does not
+    return the first answer: it signs again and returns a new `url` and
+    `expires_at`.
+
     Scopes: `objects:write`.
 
     Args:
@@ -281,6 +289,10 @@ async def asyncio_detailed(
 
     A workspace that cannot add data (`account_read_only`) gets no link to
     upload; links to delete objects and to abort an upload still work.
+
+    Unlike other writes, a retry with the same `Idempotency-Key` does not
+    return the first answer: it signs again and returns a new `url` and
+    `expires_at`.
 
     Scopes: `objects:write`.
 
@@ -337,6 +349,10 @@ async def asyncio(
 
     A workspace that cannot add data (`account_read_only`) gets no link to
     upload; links to delete objects and to abort an upload still work.
+
+    Unlike other writes, a retry with the same `Idempotency-Key` does not
+    return the first answer: it signs again and returns a new `url` and
+    `expires_at`.
 
     Scopes: `objects:write`.
 
