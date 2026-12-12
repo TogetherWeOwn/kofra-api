@@ -47,8 +47,12 @@ from .plan_effect_resource import PlanEffectResource
 from .plan_totals import PlanTotals
 from .presign_request import PresignRequest
 from .presign_request_method import PresignRequestMethod
+from .presign_write_request import PresignWriteRequest
+from .presign_write_request_op import PresignWriteRequestOp
 from .presigned_url import PresignedUrl
 from .presigned_url_method import PresignedUrlMethod
+from .presigned_write_url import PresignedWriteUrl
+from .presigned_write_url_method import PresignedWriteUrlMethod
 from .problem import Problem
 from .scope import Scope
 from .suspension import Suspension
@@ -108,8 +112,12 @@ __all__ = (
     "PlanTotals",
     "PresignedUrl",
     "PresignedUrlMethod",
+    "PresignedWriteUrl",
+    "PresignedWriteUrlMethod",
     "PresignRequest",
     "PresignRequestMethod",
+    "PresignWriteRequest",
+    "PresignWriteRequestOp",
     "Problem",
     "Scope",
     "Suspension",

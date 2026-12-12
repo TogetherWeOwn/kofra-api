@@ -11,6 +11,7 @@ class Scope(StrEnum):
     KEYSREAD = "keys:read"
     KEYSWRITE = "keys:write"
     OBJECTSREAD = "objects:read"
+    OBJECTSWRITE = "objects:write"
     TOKENSREAD = "tokens:read"
     TOKENSWRITE = "tokens:write"
     USAGEREAD = "usage:read"

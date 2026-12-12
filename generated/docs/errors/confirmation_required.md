@@ -4,7 +4,7 @@ Code: `confirmation_required`
 HTTP status: 403
 Retryable: no, not without a change
 
-The action cannot be undone or lets a credential do more (deleting a bucket, creating an access key that can write, adding or widening a grant, cancelling a scheduled account deletion), so a signed-in member must confirm it in the console. A request with an API token, an agent's included, cannot confirm it, whatever its scopes. Cancelling a scheduled account deletion also needs the console's confirmation page.
+The action cannot be undone or lets a credential do more (deleting a bucket, creating an access key that can write, adding or widening a grant, cancelling a scheduled account deletion, a link to upload or delete objects), so a signed-in member must confirm it in the console. A request with an API token, an agent's included, cannot confirm it, whatever its scopes. Cancelling a scheduled account deletion also needs the console's confirmation page.
 
 ## What to do
 

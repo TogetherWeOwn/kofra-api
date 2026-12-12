@@ -43,4 +43,5 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { id: "tokens.roll", method: "POST", path: "/v1/tokens/{token_id}/roll", scopes: &["tokens:write"], success: 201, dry_run: false },
     Operation { id: "audit.list", method: "GET", path: "/v1/audit", scopes: &["audit:read"], success: 200, dry_run: false },
     Operation { id: "objects.presign", method: "POST", path: "/v1/objects/presign", scopes: &["objects:read"], success: 200, dry_run: false },
+    Operation { id: "objects.presign_write", method: "POST", path: "/v1/objects/presign-write", scopes: &["objects:write"], success: 200, dry_run: false },
 ];

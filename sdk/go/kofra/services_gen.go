@@ -98,6 +98,15 @@ func (s *ObjectsService) Presign(ctx context.Context, params *api.ObjectsPresign
 	return resp, checkResponse(resp.HTTPResponse, resp.Body)
 }
 
+// PresignWrite: Create a presigned URL to change objects. Operation `objects.presign_write`.
+func (s *ObjectsService) PresignWrite(ctx context.Context, params *api.ObjectsPresignWriteParams, body api.ObjectsPresignWriteJSONRequestBody) (*api.ObjectsPresignWriteResponse, error) {
+	resp, err := s.c.raw.ObjectsPresignWriteWithResponse(ctx, params, body)
+	if err != nil {
+		return nil, err
+	}
+	return resp, checkResponse(resp.HTTPResponse, resp.Body)
+}
+
 // KeysService holds the `keys` operations.
 type KeysService struct{ c *Client }
 

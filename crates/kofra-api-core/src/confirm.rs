@@ -13,6 +13,7 @@ pub enum Need {
 }
 
 pub const DELETE_BUCKET: Need = Need::Confirmation;
+pub const WRITE_OBJECTS: Need = Need::Confirmation;
 pub const DELETE_TENANT: Need = Need::Record;
 pub const RESTORE_TENANT: Need = Need::Record;
 

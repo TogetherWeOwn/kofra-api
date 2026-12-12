@@ -29,6 +29,7 @@ pub enum Input {
     KeyCreate(t::AccessKeyCreate),
     KeyUpdate(t::AccessKeyUpdate),
     Presign(t::PresignRequest),
+    PresignWrite(t::PresignWriteRequest),
     TokenCreate(t::ApiTokenCreate),
 }
 
@@ -83,6 +84,7 @@ pub fn decode_input(op_id: &str, req: &Request) -> Result<Input, Problem> {
         "objects.presign" => {
             Input::Presign(validate::json_body(req).map_err(objects::presign_problem)?)
         }
+        "objects.presign_write" => Input::PresignWrite(validate::json_body(req)?),
         "tokens.create" => Input::TokenCreate(validate::json_body(req)?),
         _ => Input::None,
     })
@@ -177,6 +179,10 @@ pub fn input_target(input: &Input) -> Option<String> {
     match input {
         Input::BucketCreate(b) => Some(b.name.to_string()),
         Input::Presign(p) => Some(format!("{}/{}", p.bucket.as_str(), p.key.as_str())),
+        Input::PresignWrite(p) => Some(match &p.key {
+            Some(key) => format!("{}/{}", p.bucket.as_str(), key.as_str()),
+            None => p.bucket.to_string(),
+        }),
         _ => None,
     }
 }
@@ -208,6 +214,7 @@ pub async fn dispatch<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> 
         "events.list" => events::list(ctx).await,
         "objects.list" => objects::list(ctx).await,
         "objects.presign" => objects::presign(ctx).await,
+        "objects.presign_write" => objects::presign_write(ctx).await,
         "tokens.list" => tokens::list(ctx).await,
         "tokens.create" => tokens::create(ctx).await,
         "tokens.revoke" => tokens::revoke(ctx).await,

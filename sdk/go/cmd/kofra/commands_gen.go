@@ -28,4 +28,5 @@ var commands = []command{
 	{resource: "tokens", name: "roll", operation: "tokens.roll", summary: "Roll an API token", method: "POST", path: "/v1/tokens/{token_id}/roll", args: []string{"token_id"}, query: []string{}, body: false, dryRun: false, destructive: true},
 	{resource: "audit", name: "list", operation: "audit.list", summary: "Read the audit log", method: "GET", path: "/v1/audit", args: []string{}, query: []string{"actor", "operation", "since", "until", "limit", "cursor"}, body: false, dryRun: false, destructive: false},
 	{resource: "objects", name: "presign", operation: "objects.presign", summary: "Create a presigned URL", method: "POST", path: "/v1/objects/presign", args: []string{}, query: []string{}, body: true, dryRun: false, destructive: false},
+	{resource: "objects", name: "presign-write", operation: "objects.presign_write", summary: "Create a presigned URL to change objects", method: "POST", path: "/v1/objects/presign-write", args: []string{}, query: []string{}, body: true, dryRun: false, destructive: false},
 }

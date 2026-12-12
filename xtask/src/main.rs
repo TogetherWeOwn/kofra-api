@@ -13,6 +13,7 @@ const BOUNDED: &[(&str, &str)] = &[
     ("TokenBuckets", "crate::bounded::TokenBuckets"),
     ("AllowedIps", "crate::bounded::AllowedIps"),
     ("TokenLifetimeDays", "crate::bounded::TokenLifetimeDays"),
+    ("PartNumber", "crate::bounded::PartNumber"),
 ];
 
 const LIMITS: &[(&str, &str, &str)] = &[
@@ -31,6 +32,8 @@ const LIMITS: &[(&str, &str, &str)] = &[
     ("TokenLifetimeDays", "minimum", "MIN"),
     ("TokenLifetimeDays", "maximum", "MAX"),
     ("TokenLifetimeDays", "default", "DEFAULT_DAYS"),
+    ("PartNumber", "minimum", "MIN"),
+    ("PartNumber", "maximum", "MAX"),
 ];
 
 const BOUNDED_RS: &str = "crates/kofra-api-types/src/bounded.rs";
@@ -76,6 +79,11 @@ const SHAPES: &[(&str, &str, &[&str])] = &[
         "",
         &["type", "minimum", "maximum", "default", "description"],
     ),
+    (
+        "PartNumber",
+        "",
+        &["type", "minimum", "maximum", "description"],
+    ),
 ];
 
 const LIST_SHAPE: &[&str] = &[
@@ -117,6 +125,7 @@ const FIXED: &[(&str, &str, &str)] = &[
         r##""#/components/schemas/IpRange""##,
     ),
     ("TokenLifetimeDays", "/type", r#""integer""#),
+    ("PartNumber", "/type", r#""integer""#),
     ("AccessKeyUpdate", "/type", r#""object""#),
     ("AccessKeyUpdate", "/additionalProperties", "false"),
     (

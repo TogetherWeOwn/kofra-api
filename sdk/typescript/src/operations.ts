@@ -70,6 +70,11 @@ export class ObjectsApi {
 	presign(args: { body: operations['objects.presign']['requestBody']['content']['application/json'] }, options?: CallOptions): Promise<Json<operations['objects.presign']['responses'][200]>> {
 		return this.core.call('POST', '/v1/objects/presign', args, [], [], options) as Promise<Json<operations['objects.presign']['responses'][200]>>;
 	}
+
+	/** Create a presigned URL to change objects. `objects.presign_write`. */
+	presignWrite(args: { body: operations['objects.presign_write']['requestBody']['content']['application/json'] }, options?: CallOptions): Promise<Json<operations['objects.presign_write']['responses'][200]>> {
+		return this.core.call('POST', '/v1/objects/presign-write', args, [], [], options) as Promise<Json<operations['objects.presign_write']['responses'][200]>>;
+	}
 }
 
 export class KeysApi {

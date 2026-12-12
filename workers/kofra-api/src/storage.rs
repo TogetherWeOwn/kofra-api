@@ -297,6 +297,14 @@ impl Storage for StoragePlane {
     ) -> Result<t::PresignedUrl, StorageError> {
         plane!(self, p => p.presign(acting, request).await)
     }
+
+    async fn presign_write(
+        &self,
+        acting: Acting<'_>,
+        request: &t::PresignWriteRequest,
+    ) -> Result<t::PresignedWriteUrl, StorageError> {
+        plane!(self, p => p.presign_write(acting, request).await)
+    }
 }
 
 impl Storage for StubStorage {
@@ -434,6 +442,14 @@ impl Storage for StubStorage {
         _acting: Acting<'_>,
         _request: &t::PresignRequest,
     ) -> Result<t::PresignedUrl, StorageError> {
+        not_yet()
+    }
+
+    async fn presign_write(
+        &self,
+        _acting: Acting<'_>,
+        _request: &t::PresignWriteRequest,
+    ) -> Result<t::PresignedWriteUrl, StorageError> {
         not_yet()
     }
 }

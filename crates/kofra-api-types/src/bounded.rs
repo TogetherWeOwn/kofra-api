@@ -284,7 +284,7 @@ distinct_list!(TokenScopes, crate::Scope);
 
 impl TokenScopes {
     pub const MIN: usize = 1;
-    pub const MAX: usize = 13;
+    pub const MAX: usize = 14;
 }
 
 distinct_list!(TokenBuckets, crate::BucketName);
@@ -299,6 +299,44 @@ distinct_list!(AllowedIps, crate::IpRange);
 impl AllowedIps {
     pub const MIN: usize = 1;
     pub const MAX: usize = 32;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct PartNumber(u16);
+
+impl PartNumber {
+    pub const MIN: u16 = 1;
+    pub const MAX: u16 = 10_000;
+
+    pub fn new(number: u64) -> Result<Self, OutOfBounds> {
+        match u16::try_from(number) {
+            Ok(n) if (Self::MIN..=Self::MAX).contains(&n) => Ok(Self(n)),
+            _ => Err(OutOfBounds {
+                value: number,
+                min: Self::MIN.into(),
+                max: Self::MAX.into(),
+            }),
+        }
+    }
+
+    pub fn get(self) -> u16 {
+        self.0
+    }
+}
+
+impl TryFrom<u64> for PartNumber {
+    type Error = OutOfBounds;
+
+    fn try_from(number: u64) -> Result<Self, Self::Error> {
+        Self::new(number)
+    }
+}
+
+impl<'de> Deserialize<'de> for PartNumber {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(u64::deserialize(deserializer)?).map_err(de::Error::custom)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]

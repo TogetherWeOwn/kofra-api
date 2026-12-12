@@ -79,7 +79,7 @@ export function operations(spec, registry) {
 const resources = (ops) => [...new Set(ops.map((o) => o.resource))];
 
 async function typescript(ops) {
-	const ast = await openapiTS(spec);
+	const ast = await openapiTS(spec, { defaultNonNullable: false });
 	writeFileSync(join(root, 'sdk/typescript/src/schema.ts'), `// ${HEADER}\n\n${astToString(ast)}`);
 
 	const lines = [
