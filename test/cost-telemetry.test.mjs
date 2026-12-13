@@ -280,6 +280,40 @@ test('retries missing days without duplicating totals or erasing previous snapsh
 	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 39);
 });
 
+test('a failed source names its stage without bodies or secrets', async (t) => {
+	const sources = [...Object.keys(datasets), 'downloads', 'streamedDownloads'];
+	const cases = {
+		request: () => async () => {
+			throw new Error('Private outbound request failed');
+		},
+		http_403: () => async () =>
+			Response.json({ errors: [{ message: 'synthetic-body-secret' }] }, { status: 403 }),
+		rejected: () => async () =>
+			Response.json({ data: null, errors: [{ message: 'synthetic-body-secret' }] }),
+		write: (env, sql) => {
+			sql.exec(`CREATE TRIGGER refuse BEFORE INSERT ON cost_analytics_days
+				BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END`);
+			return cloudflare(env);
+		}
+	};
+	for (const [stage, fetcher] of Object.entries(cases)) {
+		await t.test(stage, async (t) => {
+			const { sql, env } = setup(t);
+			const error = t.mock.method(console, 'error', () => {});
+			await collect(now + 3_600_000, env, fetcher(env, sql));
+			const lines = error.mock.calls.map(({ arguments: line }) => line);
+			assert.deepEqual(
+				lines.toSorted(),
+				sources
+					.flatMap((key) => Array(3).fill(['cost telemetry: dataset unavailable', key, stage]))
+					.toSorted()
+			);
+			assert.doesNotMatch(JSON.stringify(lines), /synthetic-body-secret|fixture-token/);
+			assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 0);
+		});
+	}
+});
+
 test('the deployed spend-alert off setting skips the report during the daily refresh', async (t) => {
 	const { sql, env } = setup(t);
 	const batch = t.mock.method(env.DB, 'batch');

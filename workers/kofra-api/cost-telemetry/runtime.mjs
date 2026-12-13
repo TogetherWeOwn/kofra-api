@@ -28,18 +28,26 @@ async function collectDay(db, scope, token, day, refresh, fetcher) {
 	for (let start = 0; start < pending.length; start += 3) {
 		await Promise.all(
 			pending.slice(start, start + 3).map(async (key) => {
+				// request: no response; http_<status>: refused; rejected: unusable body; write: D1.
+				let stage = 'request';
+				const answered = async (url, init) => {
+					const response = await fetcher(url, init);
+					stage = response.ok ? 'rejected' : 'http_' + response.status;
+					return response;
+				};
 				try {
 					const usage =
 						key === 'downloads' || key === 'streamedDownloads'
-							? await measureDownloads(scope, token, day, key, fetcher)
-							: await measure(datasets[key], scope, token, day, fetcher);
+							? await measureDownloads(scope, token, day, key, answered)
+							: await measure(datasets[key], scope, token, day, answered);
 					if (key === 'streamedDownloads' && usage.rowCount === 0) return;
+					stage = 'write';
 					await db
 						.prepare(UPSERT)
 						.bind(day, key, observedAt, usage.rowCount, JSON.stringify(usage))
 						.run();
 				} catch {
-					console.error('cost telemetry: dataset unavailable', key);
+					console.error('cost telemetry: dataset unavailable', key, stage);
 				}
 			})
 		);
