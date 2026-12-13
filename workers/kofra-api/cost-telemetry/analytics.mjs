@@ -316,8 +316,7 @@ export async function measure(dataset, scope, token, day, fetcher = fetch) {
 		method: 'POST',
 		headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
 		body: JSON.stringify({ query, variables: { account: scope.accountId, day } }),
-		redirect: 'manual',
-		signal: AbortSignal.timeout(15_000)
+		redirect: 'manual'
 	});
 	if (!response.ok) throw new Error('analytics HTTP');
 	return normalize(await response.json(), dataset, scope);
@@ -350,8 +349,7 @@ export async function measureDownloads(scope, token, day, dataset, fetcher = fet
 			method: 'POST',
 			headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'text/plain' },
 			body: query,
-			redirect: 'manual',
-			signal: AbortSignal.timeout(15_000)
+			redirect: 'manual'
 		}
 	);
 	if (!response.ok) throw new Error('analytics HTTP');

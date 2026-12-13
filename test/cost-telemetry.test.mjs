@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import {
 	datasets,
 	measure,
@@ -278,6 +280,134 @@ test('retries missing days without duplicating totals or erasing previous snapsh
 		original
 	);
 	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 39);
+});
+
+test('the collector reaches both analytics interfaces through the private bridge', async (t) => {
+	// Node cannot tell which requests survive the Worker Loader RPC; workerd can.
+	const worker = createRequire(new URL('../workers/kofra-api/package.json', import.meta.url));
+	const { Miniflare } = await import(
+		pathToFileURL(createRequire(worker.resolve('wrangler')).resolve('miniflare'))
+	);
+	const env = setup(t).env;
+	const answer = cloudflare(env);
+	const outbound = [];
+	const source = (path) =>
+		readFileSync(new URL(`../workers/kofra-api/${path}`, import.meta.url), 'utf8');
+	const modules = {
+		'main.mjs': {
+			type: 'esm',
+			// The scheduled handler in entry.mjs, without the Rust build.
+			contents: `import { collect } from './cost-telemetry/runtime.mjs';
+				import { privateFetch } from './private-fetch.mjs';
+				export default { async fetch(request, env) {
+					const at = Number(new URL(request.url).searchParams.get('at'));
+					await collect(at, env, (url, init) => privateFetch(env, new Request(url, init)));
+					return new Response(null, { status: 204 });
+				} };`
+		},
+		'private-fetch.mjs': { type: 'esm', contents: source('private-fetch.mjs') },
+		'cost-telemetry/prices.json': { type: 'json', contents: source('cost-telemetry/prices.json') }
+	};
+	for (const file of readdirSync(new URL('../workers/kofra-api/cost-telemetry', import.meta.url)))
+		if (file.endsWith('.mjs'))
+			modules[`cost-telemetry/${file}`] = {
+				type: 'esm',
+				contents: source(`cost-telemetry/${file}`)
+			};
+	const mf = new Miniflare({
+		workers: [
+			{
+				config: {
+					name: 'collector',
+					compatibilityDate: /compatibility_date: '(.+)'/.exec(
+						readFileSync('tools/release/deploy.mjs', 'utf8')
+					)[1],
+					manifest: { mainModule: 'main.mjs', modulesRoot: '/', modules },
+					env: {
+						DB: { type: 'd1', id: 'DB' },
+						PRIVATE_FETCH: { type: 'worker-loader' },
+						API_VERSION: { type: 'version-metadata' },
+						...Object.fromEntries(
+							[
+								'COST_TELEMETRY_ENABLED',
+								'COST_TELEMETRY_SCOPE',
+								'COST_TELEMETRY_ANALYTICS_TOKEN'
+							].map((name) => [name, { type: 'text', value: env[name] }])
+						),
+						KOFRA_ENV: { type: 'text', value: 'production' }
+					}
+				},
+				dev: {
+					outboundService: {
+						type: 'fetcher',
+						handler: async (request) => {
+							outbound.push(new URL(request.url).hostname);
+							return answer(request.url, {
+								redirect: 'manual',
+								headers: { Authorization: request.headers.get('Authorization') },
+								body: await request.text()
+							});
+						}
+					}
+				}
+			}
+		],
+		logRequests: false
+	});
+	t.after(() => mf.dispose());
+	const db = await mf.getD1Database('DB');
+	await db
+		.prepare(
+			readFileSync('migrations/pending/cost-telemetry/0007_cost_telemetry.sql', 'utf8').split(
+				';'
+			)[0]
+		)
+		.run();
+	const response = await mf.dispatchFetch(`http://collector/?at=${now + 3_600_000}`);
+	assert.equal(response.status, 204);
+	const { results } = await db
+		.prepare('SELECT day, COUNT(*) AS sources FROM cost_analytics_days GROUP BY day ORDER BY day')
+		.all();
+	assert.deepEqual(results, [
+		{ day: '2026-10-31', sources: 13 },
+		{ day: first, sources: 13 },
+		{ day: second, sources: 13 }
+	]);
+	assert.deepEqual(outbound, Array(39).fill('api.cloudflare.com'));
+});
+
+test('a failed source names its stage without bodies or secrets', async (t) => {
+	const sources = [...Object.keys(datasets), 'downloads', 'streamedDownloads'];
+	const cases = {
+		request: () => async () => {
+			throw new Error('Private outbound request failed');
+		},
+		http_403: () => async () =>
+			Response.json({ errors: [{ message: 'synthetic-body-secret' }] }, { status: 403 }),
+		rejected: () => async () =>
+			Response.json({ data: null, errors: [{ message: 'synthetic-body-secret' }] }),
+		write: (env, sql) => {
+			sql.exec(`CREATE TRIGGER refuse BEFORE INSERT ON cost_analytics_days
+				BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END`);
+			return cloudflare(env);
+		}
+	};
+	for (const [stage, fetcher] of Object.entries(cases)) {
+		await t.test(stage, async (t) => {
+			const { sql, env } = setup(t);
+			const error = t.mock.method(console, 'error', () => {});
+			await collect(now + 3_600_000, env, fetcher(env, sql));
+			const lines = error.mock.calls.map(({ arguments: line }) => line);
+			assert.deepEqual(
+				lines.toSorted(),
+				sources
+					.flatMap((key) => Array(3).fill(['cost telemetry: dataset unavailable', key, stage]))
+					.toSorted()
+			);
+			assert.doesNotMatch(JSON.stringify(lines), /synthetic-body-secret|fixture-token/);
+			assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 0);
+		});
+	}
 });
 
 test('the deployed spend-alert off setting skips the report during the daily refresh', async (t) => {
