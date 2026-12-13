@@ -3,7 +3,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { privateFetch } from '../workers/kofra-api/private-fetch.mjs';
 
-function loader(fetch) {
+function loader(fetch, signals = AbortSignal) {
 	return {
 		get(id, configure) {
 			assert.equal(id, 'kofra-api-outbound:fixture-version');
@@ -18,7 +18,7 @@ function loader(fetch) {
 								.replace('export default class', '(class');
 							const Worker = runInNewContext(`${source})`, {
 								URL,
-								AbortSignal,
+								AbortSignal: signals,
 								fetch,
 								WorkerEntrypoint: class {
 									env = env;
@@ -139,4 +139,38 @@ test('private storage requests return redirects without resending the credential
 		assert.equal(response.status, 307);
 	}
 	assert.deepEqual(via, ['manual', 'manual']);
+});
+
+test('private analytics requests are cut off after 15 seconds without a response', async () => {
+	const timers = [];
+	const env = {
+		API_VERSION: { id: 'fixture-version' },
+		PRIVATE_FETCH: loader(
+			(request, { signal }) =>
+				new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))),
+			{
+				timeout(ms) {
+					const timer = new AbortController();
+					timers.push({ ms, timer });
+					return timer.signal;
+				}
+			}
+		)
+	};
+	for (const url of [
+		'https://api.cloudflare.com/client/v4/graphql',
+		`https://api.cloudflare.com/client/v4/accounts/${'a'.repeat(32)}/analytics_engine/sql`
+	]) {
+		const pending = privateFetch(env, new Request(url, { method: 'POST', body: 'synthetic' }));
+		await new Promise(setImmediate);
+		const { ms, timer } = timers.at(-1);
+		assert.equal(ms, 15_000);
+		timer.abort(new DOMException('synthetic timeout', 'TimeoutError'));
+		await assert.rejects(pending, (error) => {
+			assert.equal(error.message, 'Private outbound request failed');
+			assert.equal(error.cause, undefined);
+			return true;
+		});
+	}
+	assert.equal(timers.length, 2);
 });
