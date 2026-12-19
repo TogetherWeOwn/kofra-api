@@ -135,6 +135,25 @@ impl MemoryStore {
     }
 }
 
+fn link_is_live(tokens: &[EmailToken], link: &EmailToken, purpose: Purpose, now_ms: u64) -> bool {
+    tokens.iter().any(|t| {
+        t.token_hash == link.token_hash
+            && t.user_id == link.user_id
+            && t.epoch == link.epoch
+            && t.purpose == purpose
+            && t.used_at.is_none()
+            && t.expires_at > now_ms
+    })
+}
+
+fn void_links(tokens: &mut [EmailToken], user_id: &str, purposes: &[Purpose], now_ms: u64) {
+    for t in tokens {
+        if t.user_id == user_id && purposes.contains(&t.purpose) && t.used_at.is_none() {
+            t.used_at = Some(now_ms);
+        }
+    }
+}
+
 impl Store for MemoryStore {
     async fn user(&self, id: &str) -> PortResult<Option<UserRecord>> {
         self.check()?;
@@ -256,29 +275,58 @@ impl Store for MemoryStore {
         Ok(true)
     }
 
-    async fn set_email(
-        &self,
-        user_id: &str,
-        display: &str,
-        key: &str,
-        expected_epoch: u64,
-        now_ms: u64,
-    ) -> PortResult<bool> {
+    async fn confirm_email(&self, link: &EmailToken, now_ms: u64) -> PortResult<bool> {
+        self.race_credential_write(&link.user_id, now_ms);
         self.check()?;
         let mut users = self.users.borrow_mut();
-        if users.iter().any(|u| u.id != user_id && u.email_key == key)
-            || !users
-                .iter()
-                .any(|u| u.id == user_id && u.epoch == expected_epoch)
+        let mut tokens = self.email_tokens.borrow_mut();
+        let Some(u) = users.iter_mut().find(|u| {
+            u.id == link.user_id && u.epoch == link.epoch && u.email_verified_at.is_none()
+        }) else {
+            return Ok(false);
+        };
+        if !link_is_live(&tokens, link, Purpose::Verify, now_ms) {
+            return Ok(false);
+        }
+        u.email_verified_at = Some(now_ms);
+        u.epoch += 1;
+        u.updated_at = now_ms;
+        void_links(&mut tokens, &link.user_id, &[Purpose::Verify], now_ms);
+        self.sessions
+            .borrow_mut()
+            .retain(|s| s.user_id != link.user_id);
+        Ok(true)
+    }
+
+    async fn change_email(
+        &self,
+        link: &EmailToken,
+        display: &str,
+        key: &str,
+        now_ms: u64,
+    ) -> PortResult<bool> {
+        self.race_credential_write(&link.user_id, now_ms);
+        self.check()?;
+        let mut users = self.users.borrow_mut();
+        let mut tokens = self.email_tokens.borrow_mut();
+        if users
+            .iter()
+            .any(|u| u.id != link.user_id && u.email_key == key)
+            || !link_is_live(&tokens, link, Purpose::EmailChange, now_ms)
         {
             return Ok(false);
         }
-        if let Some(u) = users.iter_mut().find(|u| u.id == user_id) {
-            display.clone_into(&mut u.email);
-            key.clone_into(&mut u.email_key);
-            u.email_verified_at = Some(now_ms);
-            u.updated_at = now_ms;
-        }
+        let Some(u) = users
+            .iter_mut()
+            .find(|u| u.id == link.user_id && u.epoch == link.epoch)
+        else {
+            return Ok(false);
+        };
+        display.clone_into(&mut u.email);
+        key.clone_into(&mut u.email_key);
+        u.email_verified_at = Some(now_ms);
+        u.updated_at = now_ms;
+        void_links(&mut tokens, &link.user_id, &Purpose::ALL, now_ms);
         Ok(true)
     }
 
@@ -397,11 +445,12 @@ impl Store for MemoryStore {
         now_ms: u64,
     ) -> PortResult<()> {
         self.check()?;
-        for t in self.email_tokens.borrow_mut().iter_mut() {
-            if t.user_id == user_id && purposes.contains(&t.purpose) && t.used_at.is_none() {
-                t.used_at = Some(now_ms);
-            }
-        }
+        void_links(
+            &mut self.email_tokens.borrow_mut(),
+            user_id,
+            purposes,
+            now_ms,
+        );
         Ok(())
     }
 

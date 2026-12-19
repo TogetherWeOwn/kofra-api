@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use kofra_account::{
     model::{
-        InviteRecord, MemberRecord, PasskeyRecord, Role, SessionRecord, Stage, TotpRecord,
-        UserRecord, WorkspaceRecord, WorkspaceState,
+        EmailToken, InviteRecord, MemberRecord, PasskeyRecord, Purpose, Role, SessionRecord, Stage,
+        TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
     },
     ports::{DeletePasskey, InsertPasskey, InsertUser, Store, UserSecuritySummary},
     service::{PROVISION_RETRY_MAX_MS, PROVISION_RETRY_MS, provision_backoff_ms},
@@ -624,37 +624,132 @@ fn a_keep_session_ahead_of_its_user_never_lets_a_batch_through() {
     );
 }
 
+fn link(hash: u8, user: &str, purpose: Purpose, epoch: u64) -> EmailToken {
+    EmailToken {
+        token_hash: [hash; 32],
+        purpose,
+        user_id: user.into(),
+        email: "c@example.com".into(),
+        epoch,
+        created_at: T0,
+        expires_at: T0 + 10,
+        used_at: None,
+    }
+}
+
+impl S {
+    fn add_links(&self, links: &[EmailToken]) {
+        for l in links {
+            block_on(self.store.insert_email_token(l)).unwrap();
+        }
+    }
+    fn unused_links(&self) -> Vec<u8> {
+        self.db
+            .rows(
+                "SELECT token_hash FROM account_email_tokens WHERE used_at IS NULL ORDER BY 1",
+                &[],
+            )
+            .iter()
+            .map(|r| r.hash("token_hash").unwrap()[0])
+            .collect()
+    }
+}
+
 #[test]
-fn address_changes_refuse_a_taken_address_and_a_stale_epoch() {
+fn an_address_change_spends_every_link_or_writes_nothing() {
     let s = setup();
-    assert!(!s.unchanged(|| {
+    let good = link(1, "usr_a", Purpose::EmailChange, 3);
+    s.add_links(&[
+        good.clone(),
+        link(2, "usr_a", Purpose::EmailChange, 3),
+        link(3, "usr_a", Purpose::Reset, 3),
+        link(4, "usr_a", Purpose::EmailChange, 2),
+        link(5, "usr_b", Purpose::EmailChange, 3),
+    ]);
+    let change = |l: &EmailToken, display: &str, at: u64| {
         block_on(
             s.store
-                .set_email("usr_a", "B@example.com", "b@example.com", 3, T0),
+                .change_email(l, display, &display.to_lowercase(), at),
         )
         .unwrap()
-    }));
-    assert!(!s.unchanged(|| {
-        block_on(
-            s.store
-                .set_email("usr_a", "c@example.com", "c@example.com", 2, T0),
-        )
-        .unwrap()
-    }));
-    assert!(
-        block_on(
-            s.store
-                .set_email("usr_a", "C@example.com", "c@example.com", 3, T0 + 1)
-        )
-        .unwrap()
-    );
+    };
+    for (why, l, to, at) in [
+        ("taken address", good.clone(), "B@example.com", T0),
+        ("expired", good.clone(), "C@example.com", T0 + 10),
+        (
+            "stale epoch",
+            link(4, "usr_a", Purpose::EmailChange, 2),
+            "C@example.com",
+            T0,
+        ),
+        (
+            "other purpose",
+            link(3, "usr_a", Purpose::Reset, 3),
+            "C@example.com",
+            T0,
+        ),
+        (
+            "other user",
+            link(1, "usr_b", Purpose::EmailChange, 3),
+            "C@example.com",
+            T0,
+        ),
+        (
+            "unknown",
+            link(9, "usr_a", Purpose::EmailChange, 3),
+            "C@example.com",
+            T0,
+        ),
+    ] {
+        assert!(!s.unchanged(|| change(&l, to, at)), "{why}");
+    }
+
+    assert!(change(&good, "C@example.com", T0 + 1));
     let u = block_on(s.store.user("usr_a")).unwrap().unwrap();
     assert_eq!(
         (u.email.as_str(), u.email_key.as_str()),
         ("C@example.com", "c@example.com")
     );
-    assert_eq!(u.email_verified_at, Some(T0 + 1));
-    assert_eq!(u.epoch, 3);
+    assert_eq!((u.email_verified_at, u.epoch), (Some(T0 + 1), 3));
+    assert_eq!(s.unused_links(), [5], "only the other user's link is left");
+    for l in [&good, &link(2, "usr_a", Purpose::EmailChange, 3)] {
+        assert!(!s.unchanged(|| change(l, "d@example.com", T0 + 1)));
+    }
+}
+
+#[test]
+fn a_confirmation_applies_once_or_writes_nothing() {
+    let s = setup();
+    s.db.exec("UPDATE account_users SET email_verified_at = NULL", &[]);
+    let good = link(1, "usr_a", Purpose::Verify, 3);
+    s.add_links(&[
+        good.clone(),
+        link(2, "usr_a", Purpose::Verify, 3),
+        link(3, "usr_a", Purpose::Reset, 3),
+        link(4, "usr_a", Purpose::Verify, 2),
+        link(5, "usr_b", Purpose::Verify, 3),
+    ]);
+    let confirm = |l: &EmailToken, at: u64| block_on(s.store.confirm_email(l, at)).unwrap();
+    for (why, l, at) in [
+        ("expired", good.clone(), T0 + 10),
+        ("stale epoch", link(4, "usr_a", Purpose::Verify, 2), T0),
+        ("other purpose", link(3, "usr_a", Purpose::Reset, 3), T0),
+        ("other user", link(1, "usr_b", Purpose::Verify, 3), T0),
+        ("unknown", link(9, "usr_a", Purpose::Verify, 3), T0),
+    ] {
+        assert!(!s.unchanged(|| confirm(&l, at)), "{why}");
+    }
+
+    assert!(confirm(&good, T0 + 1));
+    let u = block_on(s.store.user("usr_a")).unwrap().unwrap();
+    assert_eq!((u.email_verified_at, u.epoch), (Some(T0 + 1), 4));
+    assert_eq!(s.unused_links(), [3, 5]);
+    let left = s.db.rows("SELECT id FROM account_sessions", &[]);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].text("id").unwrap(), "ses_b");
+    for l in [&good, &link(2, "usr_a", Purpose::Verify, 3)] {
+        assert!(!s.unchanged(|| confirm(l, T0 + 1)));
+    }
 }
 
 fn add_setting_up(s: &S, id: &str, at: u64) {

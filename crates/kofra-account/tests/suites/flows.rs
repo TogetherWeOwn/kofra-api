@@ -1491,6 +1491,52 @@ fn changing_the_address_is_all_or_nothing_in_an_outage() {
 }
 
 #[test]
+fn a_refused_email_link_changes_nothing() {
+    let h = Harness::new(SignupMode::Open);
+    let (old, new) = (addr("ada"), addr("taken"));
+    let verify = |body: Value| h.call("POST", "email/verify", None, Some(body));
+    let user = |email: &str| {
+        pollster::block_on(h.ports().store.user_by_email(email))
+            .unwrap()
+            .unwrap()
+    };
+    let signup = |email: &str| {
+        let body = json!({"email": email, "name": "Ada", "password": PW});
+        assert_eq!(h.call("POST", "signup", None, Some(body)).status, 202);
+    };
+    let link = |purpose, token: &str| {
+        pollster::block_on(h.ports().store.email_token(
+            &crypto::token_hash(token),
+            purpose,
+            T0,
+        ))
+        .unwrap()
+    };
+
+    signup(&old);
+    let stale = h.mailed_token(&old);
+    h.ports().store.raise_epoch_before_next_write.set(true);
+    let lost = verify(json!({"token": stale, "password": PW}));
+    assert_eq!(lost.code(), "token_invalid");
+    assert_eq!(user(&old).email_verified_at, None);
+    assert!(link(Purpose::Verify, &stale).is_some());
+
+    h.call("POST", "email/resend", None, Some(json!({"email": old})));
+    let fresh = json!({"token": h.mailed_token(&old), "password": PW});
+    assert_eq!(verify(fresh).status, 200);
+
+    let s = h.login(&old);
+    h.call("POST", "email/change", Some(&s), Some(json!({"email": new})));
+    let change = h.mailed_token(&new);
+    signup(&new);
+    let before = (user(&old), user(&new));
+    let taken = verify(json!({"token": change}));
+    assert_eq!(taken.code(), "token_invalid");
+    assert_eq!((user(&old), user(&new)), before);
+    assert!(link(Purpose::EmailChange, &change).is_some());
+}
+
+#[test]
 fn sessions_list_revoke_and_logout() {
     let h = Harness::new(SignupMode::Invite);
     let s = h.signed_up("ada");

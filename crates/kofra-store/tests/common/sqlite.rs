@@ -143,7 +143,10 @@ fn assert_epoch_guarded(stmts: &[Stmt]) {
     let mark = sql
         .iter()
         .position(|s| s.starts_with("UPDATE account_sessions SET epoch = -(?2 + 1)"));
-    if factor {
+    let ends_every_session = sql
+        .iter()
+        .any(|s| s.starts_with("DELETE FROM account_sessions WHERE user_id = ?1 AND"));
+    if factor && !ends_every_session {
         assert!(
             mark.is_some()
                 && stmts
@@ -154,7 +157,7 @@ fn assert_epoch_guarded(stmts: &[Stmt]) {
                     .is_some_and(|s| s.starts_with("UPDATE account_sessions SET epoch = ?2 + 1")),
             "a batch that changes a second factor or raises the epoch marks the keep session \
              (SET epoch = -(?2 + 1)), raises the user's epoch with RETURNING epoch, and ends by \
-             stamping the keep session at ?2 + 1:\n{sql:#?}"
+             stamping the keep session at ?2 + 1, or ends every session of the user:\n{sql:#?}"
         );
     }
     for (i, s) in sql.iter().enumerate() {

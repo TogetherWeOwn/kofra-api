@@ -49,12 +49,19 @@ pub trait Store {
         now_ms: u64,
     ) -> PortResult<Option<u64>>;
     async fn mark_email_verified(&self, user_id: &str, now_ms: u64) -> PortResult<bool>;
-    async fn set_email(
+    /// Spends `link` and confirms its user's address in one transaction, which
+    /// also ends the user's sessions and voids the other confirmation links.
+    /// `false` writes nothing: the link is spent, expired or from an older
+    /// epoch, or the address is already confirmed.
+    async fn confirm_email(&self, link: &EmailToken, now_ms: u64) -> PortResult<bool>;
+    /// Spends `link` and moves its user to the new address in one transaction,
+    /// which also voids the user's other links. `false` writes nothing: the
+    /// link is spent, expired or from an older epoch, or the address is taken.
+    async fn change_email(
         &self,
-        user_id: &str,
+        link: &EmailToken,
         display: &str,
         key: &str,
-        expected_epoch: u64,
         now_ms: u64,
     ) -> PortResult<bool>;
 
