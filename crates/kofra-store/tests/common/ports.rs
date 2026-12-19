@@ -135,6 +135,10 @@ impl SqlTestStore {
             })
     }
 
+    pub fn set_outage_after(&self, steps: Option<u32>) {
+        self.db.outage_after.set(steps);
+    }
+
     fn check(&self) -> PortResult<()> {
         match self.fail.get() {
             Some(error) => Err(error),

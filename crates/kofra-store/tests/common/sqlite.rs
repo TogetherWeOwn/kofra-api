@@ -1,13 +1,15 @@
 //! `Db` on an in-process SQLite with the repository's migrations applied,
-//! foreign keys on, as D1 runs them. A batch is one transaction.
+//! foreign keys on, as D1 runs them. A batch is one transaction. An outage can
+//! start before any statement, or after a commit whose answer is then lost.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use kofra_store::{Db, DbError, Done, Row, Stmt, Value};
 use rusqlite::{Connection, ErrorCode, types::ValueRef};
 
 pub struct SqliteDb {
     pub conn: RefCell<Connection>,
+    pub outage_after: Cell<Option<u32>>,
 }
 
 impl SqliteDb {
@@ -27,6 +29,18 @@ impl SqliteDb {
         }
         Self {
             conn: RefCell::new(conn),
+            outage_after: Cell::new(None),
+        }
+    }
+
+    fn step(&self) -> Result<(), DbError> {
+        match self.outage_after.get() {
+            Some(0) => Err(DbError::Unavailable),
+            Some(left) => {
+                self.outage_after.set(Some(left - 1));
+                Ok(())
+            }
+            None => Ok(()),
         }
     }
 
@@ -159,8 +173,10 @@ fn assert_epoch_guarded(stmts: &[Stmt]) {
 
 impl Db for SqliteDb {
     async fn run(&self, stmt: &Stmt) -> Result<Done, DbError> {
-        let conn = self.conn.borrow();
-        one(&conn, stmt)
+        self.step()?;
+        let done = one(&self.conn.borrow(), stmt)?;
+        self.step()?;
+        Ok(done)
     }
 
     async fn batch(&self, stmts: &[Stmt]) -> Result<Vec<Done>, DbError> {
@@ -169,9 +185,12 @@ impl Db for SqliteDb {
         let tx = conn.transaction().map_err(error)?;
         let mut out = Vec::with_capacity(stmts.len());
         for s in stmts {
+            self.step()?;
             out.push(one(&tx, s)?);
         }
+        self.step()?;
         tx.commit().map_err(error)?;
+        self.step()?;
         Ok(out)
     }
 }

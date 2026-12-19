@@ -34,6 +34,7 @@ pub struct MemoryStore {
     passkeys: RefCell<Vec<PasskeyRecord>>,
     challenges: RefCell<Vec<ChallengeRecord>>,
     pub fail: Cell<Option<PortError>>,
+    outage_after: Cell<Option<u32>>,
     pub equalised: Cell<u32>,
     pub expire_next_take: Cell<bool>,
     pub bump_epoch_before_passkey_insert: Cell<bool>,
@@ -50,9 +51,20 @@ impl MemoryStore {
         self.legal_versions.borrow().get(user_id).cloned()
     }
 
+    pub fn set_outage_after(&self, calls: Option<u32>) {
+        self.outage_after.set(calls);
+    }
+
     fn check(&self) -> PortResult<()> {
-        match self.fail.get() {
-            Some(e) => Err(e),
+        if let Some(e) = self.fail.get() {
+            return Err(e);
+        }
+        match self.outage_after.get() {
+            Some(0) => Err(PortError::Unavailable { retry_after: 1 }),
+            Some(left) => {
+                self.outage_after.set(Some(left - 1));
+                Ok(())
+            }
             None => Ok(()),
         }
     }
