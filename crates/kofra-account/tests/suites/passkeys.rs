@@ -527,6 +527,77 @@ fn register_then_sign_in_without_a_password() {
     assert!(list.body["data"][0]["last_used_at"].is_string());
 }
 
+fn registration_survives_outages(unused: &[[u8; 32]]) {
+    for steps in 0.. {
+        let h = Harness::new();
+        let s = h.signed_up("ada");
+        let session = h.stored_session(&s);
+        let user_id = &session.user_id;
+        let store = &h.acc.ports().store;
+        pollster::block_on(store.replace_recovery_codes(user_id, unused, session.epoch, T0))
+            .unwrap();
+        let mut a = Authenticator::es256(11);
+        let begin = h.call("POST", "passkeys/register/begin", Some(&s), None);
+        let finish = json!({
+            "challenge_id": begin.body["challenge_id"],
+            "name": "Laptop",
+            "credential": a.registration_json(&begin.body["options"]),
+            "password": PW,
+        });
+        let codes_left = || pollster::block_on(store.recovery_codes_left(user_id)).unwrap();
+        let state = || {
+            let user = pollster::block_on(store.user(user_id)).unwrap();
+            let passkeys = pollster::block_on(store.passkeys(user_id)).unwrap();
+            (user, store.all_sessions(), passkeys, codes_left())
+        };
+        let shown = |a: &Answer| a.body["recovery_codes"].as_array().map_or(0, Vec::len);
+        let (new, left) = if unused.is_empty() {
+            (10, 10)
+        } else {
+            (0, u32::try_from(unused.len()).unwrap())
+        };
+
+        let before = state();
+        store.set_outage_after(Some(steps));
+        let first = h.call("POST", "passkeys/register/finish", Some(&s), Some(finish));
+        store.set_outage_after(None);
+        if first.status == 201 {
+            assert_eq!(shown(&first), new);
+        } else {
+            assert_eq!(first.code(), "service_unavailable", "outage after {steps}");
+        }
+        if state().2.is_empty() {
+            assert_eq!(state(), before, "outage after {steps}");
+            let retry = h.register(&s, &mut a);
+            assert_eq!((retry.status, shown(&retry)), (201, new), "{}", retry.body);
+        }
+        assert_eq!(codes_left(), left, "outage after {steps}");
+
+        let saved = state();
+        assert_eq!(h.register(&s, &mut a).code(), "invalid_request");
+        assert_eq!(state(), saved, "the passkey is saved once");
+        for hash in unused {
+            assert!(pollster::block_on(store.take_recovery_code(user_id, hash, T0)).unwrap());
+        }
+        let again = h.call("POST", "recovery-codes", Some(&s), None);
+        assert_eq!(shown(&again), 10, "a lost answer is replaced: {}", again.body);
+        if first.status == 201 {
+            assert!(steps > 0, "the outage never reached the store");
+            return;
+        }
+    }
+}
+
+#[test]
+fn the_first_passkey_saves_its_recovery_codes_or_nothing_in_an_outage() {
+    registration_survives_outages(&[]);
+}
+
+#[test]
+fn the_first_passkey_keeps_unused_codes_in_an_outage() {
+    registration_survives_outages(&[[1; 32], [2; 32]]);
+}
+
 #[test]
 fn a_passkey_completes_the_second_step_after_a_password() {
     let h = Harness::new();

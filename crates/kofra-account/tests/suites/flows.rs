@@ -2440,33 +2440,73 @@ fn bodies_over_the_limit_are_refused_on_every_route() {
     assert_eq!(res.status, 400);
 }
 
+fn totp_confirm_survives_outages(unused: &[[u8; 32]]) {
+    for steps in 0.. {
+        let h = Harness::new(SignupMode::Invite);
+        let s = h.signed_up("ada");
+        let session = h.stored_session(&s);
+        let user_id = &session.user_id;
+        let store = &h.ports().store;
+        pollster::block_on(store.replace_recovery_codes(user_id, unused, session.epoch, T0))
+            .unwrap();
+        let begin = h.call("POST", "totp/begin", Some(&s), None);
+        let code = h.totp_code(begin.body["secret"].as_str().unwrap(), 0);
+        let confirm = || {
+            let body = json!({"code": code, "password": PW});
+            h.call("POST", "totp/confirm", Some(&s), Some(body))
+        };
+        let codes_left = || pollster::block_on(store.recovery_codes_left(user_id)).unwrap();
+        let state = || {
+            let user = pollster::block_on(store.user(user_id)).unwrap();
+            let totp = store.totp_row(user_id).unwrap();
+            (user, store.all_sessions(), totp, codes_left())
+        };
+        let shown = |a: &Answer| a.body["recovery_codes"].as_array().map_or(0, Vec::len);
+        let (new, left) = if unused.is_empty() {
+            (10, 10)
+        } else {
+            (0, u32::try_from(unused.len()).unwrap())
+        };
+
+        let before = state();
+        store.set_outage_after(Some(steps));
+        let first = confirm();
+        store.set_outage_after(None);
+        if first.status == 200 {
+            assert_eq!(shown(&first), new);
+        } else {
+            assert_eq!(first.code(), "service_unavailable", "outage after {steps}");
+        }
+        if !store.totp_row(user_id).unwrap().enabled {
+            assert_eq!(state(), before, "outage after {steps}");
+            let retry = confirm();
+            assert_eq!((retry.status, shown(&retry)), (200, new), "{}", retry.body);
+        }
+        assert_eq!(codes_left(), left, "outage after {steps}");
+
+        let saved = state();
+        assert_eq!(confirm().code(), "not_found", "the setup is saved once");
+        assert_eq!(state(), saved);
+        for hash in unused {
+            assert!(pollster::block_on(store.take_recovery_code(user_id, hash, T0)).unwrap());
+        }
+        let again = h.call("POST", "recovery-codes", Some(&s), None);
+        assert_eq!(shown(&again), 10, "a lost answer is replaced: {}", again.body);
+        if first.status == 200 {
+            assert!(steps > 0, "the outage never reached the store");
+            return;
+        }
+    }
+}
+
 #[test]
-fn a_second_first_set_of_recovery_codes_keeps_the_first() {
-    let h = Harness::new(SignupMode::Invite);
-    let s = h.signed_up("ada");
-    let me = h.call("POST", "session/resolve", Some(&s), None);
-    let user_id = me.body["user"]["id"].as_str().unwrap().to_owned();
-    let store = &h.ports().store;
-    let first = [[1u8; 32], [2u8; 32]];
-    let second = [[3u8; 32], [4u8; 32]];
-    let epoch = pollster::block_on(store.user(&user_id))
-        .unwrap()
-        .unwrap()
-        .epoch;
-    assert!(pollster::block_on(store.init_recovery_codes(&user_id, &first, epoch, T0)).unwrap());
-    assert!(!pollster::block_on(store.init_recovery_codes(&user_id, &second, epoch, T0)).unwrap());
-    assert_eq!(
-        pollster::block_on(store.recovery_codes_left(&user_id)).unwrap(),
-        2
-    );
-    assert!(!pollster::block_on(store.take_recovery_code(&user_id, &second[0], T0)).unwrap());
-    assert!(pollster::block_on(store.take_recovery_code(&user_id, &first[0], T0)).unwrap());
-    assert!(!pollster::block_on(store.init_recovery_codes(&user_id, &second, epoch, T0)).unwrap());
-    assert!(pollster::block_on(store.take_recovery_code(&user_id, &first[1], T0)).unwrap());
-    assert_eq!(
-        pollster::block_on(store.recovery_codes_left(&user_id)).unwrap(),
-        0
-    );
+fn turning_on_totp_saves_its_first_codes_or_nothing_in_an_outage() {
+    totp_confirm_survives_outages(&[]);
+}
+
+#[test]
+fn turning_on_totp_keeps_unused_codes_in_an_outage() {
+    totp_confirm_survives_outages(&[[1; 32], [2; 32]]);
 }
 
 #[test]
