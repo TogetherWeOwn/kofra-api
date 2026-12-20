@@ -2,8 +2,11 @@ use kofra_account::{
     Accounts, Config, SignupMode, crypto,
     handler::{Request, handle},
     memory::StubTenancy,
-    model::{FactorCode, InviteRecord, Purpose, SecurityEvent, SessionRecord, WorkspaceState},
+    model::{
+        EventKind, FactorCode, InviteRecord, Purpose, SecurityEvent, SessionRecord, WorkspaceState,
+    },
     ports::{StepUp, Store, Throttle},
+    recovery,
     service::ProvisioningRetries,
     totp,
 };
@@ -2798,38 +2801,158 @@ fn bodies_over_the_limit_are_refused_on_every_route() {
     assert_eq!(res.status, 400);
 }
 
+/// Spends a recovery code the way the user's own session would.
+fn use_code(store: &impl Store, user_id: &str, hash: &[u8; 32]) -> bool {
+    pollster::block_on(async {
+        let session = store.sessions(user_id, T0).await.unwrap().remove(0);
+        let code = FactorCode::Recovery { hash: *hash };
+        store.step_up(&session, &session, &code, T0).await.unwrap() == StepUp::Done
+    })
+}
+
+fn totp_confirm_survives_outages(unused: &[[u8; 32]]) {
+    for steps in 0.. {
+        let h = Harness::new(SignupMode::Invite);
+        let s = h.signed_up("ada");
+        let session = h.stored_session(&s);
+        let user_id = &session.user_id;
+        let store = &h.ports().store;
+        pollster::block_on(store.replace_recovery_codes(user_id, unused, session.epoch, T0))
+            .unwrap();
+        let begin = h.call("POST", "totp/begin", Some(&s), None);
+        let code = h.totp_code(begin.body["secret"].as_str().unwrap(), 0);
+        let confirm = || {
+            let body = json!({"code": code, "password": PW});
+            h.call("POST", "totp/confirm", Some(&s), Some(body))
+        };
+        let codes_left = || pollster::block_on(store.recovery_codes_left(user_id)).unwrap();
+        let state = || {
+            let user = pollster::block_on(store.user(user_id)).unwrap();
+            let totp = store.totp_row(user_id).unwrap();
+            (user, store.all_sessions(), totp, codes_left())
+        };
+        let shown = |a: &Answer| a.body["recovery_codes"].as_array().map_or(0, Vec::len);
+        let (new, left) = if unused.is_empty() {
+            (10, 10)
+        } else {
+            (0, u32::try_from(unused.len()).unwrap())
+        };
+
+        let before = state();
+        store.set_outage_after(Some(steps));
+        let first = confirm();
+        store.set_outage_after(None);
+        if first.status == 200 {
+            assert_eq!(shown(&first), new);
+        } else {
+            assert_eq!(first.code(), "service_unavailable", "outage after {steps}");
+        }
+        if !store.totp_row(user_id).unwrap().enabled {
+            assert_eq!(state(), before, "outage after {steps}");
+            let retry = confirm();
+            assert_eq!((retry.status, shown(&retry)), (200, new), "{}", retry.body);
+        }
+        assert_eq!(codes_left(), left, "outage after {steps}");
+
+        let saved = state();
+        assert_eq!(confirm().code(), "not_found", "the setup is saved once");
+        assert_eq!(state(), saved);
+        for hash in unused {
+            assert!(use_code(store, user_id, hash));
+        }
+        let again = h.call("POST", "recovery-codes", Some(&s), None);
+        assert_eq!(
+            shown(&again),
+            10,
+            "a lost answer is replaced: {}",
+            again.body
+        );
+        if first.status == 200 {
+            assert!(steps > 0, "the outage never reached the store");
+            return;
+        }
+    }
+}
+
 #[test]
-fn a_second_first_set_of_recovery_codes_keeps_the_first() {
-    let h = Harness::new(SignupMode::Invite);
-    let s = h.signed_up("ada");
-    let me = h.call("POST", "session/resolve", Some(&s), None);
-    let user_id = me.body["user"]["id"].as_str().unwrap().to_owned();
-    let store = &h.ports().store;
-    let first = [[1u8; 32], [2u8; 32]];
-    let second = [[3u8; 32], [4u8; 32]];
-    let epoch = pollster::block_on(store.user(&user_id))
-        .unwrap()
-        .unwrap()
-        .epoch;
-    assert!(pollster::block_on(store.init_recovery_codes(&user_id, &first, epoch, T0)).unwrap());
-    assert!(!pollster::block_on(store.init_recovery_codes(&user_id, &second, epoch, T0)).unwrap());
-    assert_eq!(
-        pollster::block_on(store.recovery_codes_left(&user_id)).unwrap(),
-        2
-    );
-    let session = h.stored_session(&s);
-    let use_code = |hash| {
-        let code = FactorCode::Recovery { hash };
-        pollster::block_on(store.step_up(&session, &session, &code, T0)).unwrap()
+fn turning_on_totp_saves_its_first_codes_or_nothing_in_an_outage() {
+    totp_confirm_survives_outages(&[]);
+}
+
+#[test]
+fn turning_on_totp_keeps_unused_codes_in_an_outage() {
+    totp_confirm_survives_outages(&[[1; 32], [2; 32]]);
+}
+
+#[test]
+fn totp_setup_shows_and_logs_only_codes_it_saved() {
+    let setup = |old: &[([u8; 32], bool)]| {
+        let h = Harness::new(SignupMode::Invite);
+        let s = h.signed_up("ada");
+        let session = h.stored_session(&s);
+        let id = session.user_id;
+        let store = &h.ports().store;
+        let hashes: Vec<[u8; 32]> = old.iter().map(|(c, _)| *c).collect();
+        pollster::block_on(store.replace_recovery_codes(&id, &hashes, session.epoch, T0)).unwrap();
+        for (code, _) in old.iter().filter(|(_, used)| *used) {
+            assert!(use_code(store, &id, code));
+        }
+        let begin = h.call("POST", "totp/begin", Some(&s), None);
+        let code = h.totp_code(begin.body["secret"].as_str().unwrap(), 0);
+        let body = json!({"code": code, "password": PW});
+        let answer = h.call("POST", "totp/confirm", Some(&s), Some(body));
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        (h, id, answer)
     };
-    assert_eq!(use_code(second[0]), StepUp::CodeRefused);
-    assert_eq!(use_code(first[0]), StepUp::Done);
-    assert!(!pollster::block_on(store.init_recovery_codes(&user_id, &second, epoch, T0)).unwrap());
-    assert_eq!(use_code(first[1]), StepUp::Done);
-    assert_eq!(
-        pollster::block_on(store.recovery_codes_left(&user_id)).unwrap(),
-        0
-    );
+    let (_, user_id, plain) = setup(&[]);
+    let proposed: Vec<[u8; 32]> = plain.body["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| recovery::normalise(c.as_str().unwrap()).unwrap())
+        .map(|c| crypto::Keys::derive(&[42; 32]).recovery_hash(&user_id, &c))
+        .collect();
+    let (same, other) = (proposed[0], [1; 32]);
+    let cases = [
+        ("no old code", vec![]),
+        ("disjoint", vec![(other, false)]),
+        (
+            "overlap with an unused code",
+            vec![(same, false), (other, false)],
+        ),
+        (
+            "overlap with a used code",
+            vec![(same, true), (other, false)],
+        ),
+        ("all used", vec![(other, true)]),
+        ("all used, overlap", vec![(same, true), (other, true)]),
+    ];
+    for (case, old) in cases {
+        let (h, id, answer) = setup(&old);
+        assert_eq!(id, user_id);
+        let unused: Vec<[u8; 32]> = old.iter().filter(|(_, u)| !u).map(|(c, _)| *c).collect();
+        let saves = unused.is_empty();
+        let (shown, stored) = if saves {
+            (&plain.body["recovery_codes"], &proposed)
+        } else {
+            (&Value::Null, &unused)
+        };
+        assert_eq!(&answer.body["recovery_codes"], shown, "{case}");
+        let store = &h.ports().store;
+        let events = pollster::block_on(store.events(&id, 50)).unwrap();
+        let count = |kind| events.iter().filter(|e| e.kind == kind).count();
+        assert_eq!(
+            count(EventKind::RecoveryCodesCreated),
+            usize::from(saves),
+            "{case}"
+        );
+        assert_eq!(count(EventKind::TotpEnabled), 1, "{case}");
+        let left = || pollster::block_on(store.recovery_codes_left(&id)).unwrap() as usize;
+        assert_eq!(left(), stored.len(), "{case}");
+        for code in stored {
+            assert!(use_code(store, &id, code), "{case}");
+        }
+    }
 }
 
 #[test]
@@ -2986,7 +3109,7 @@ fn credential_writes_reject_stale_foreign_and_missing_keep_sessions() {
         let hash = [1; 32];
         assert!(
             store
-                .init_recovery_codes(&old.user_id, &[hash], epoch, T0)
+                .replace_recovery_codes(&old.user_id, &[hash], epoch, T0)
                 .await
                 .unwrap()
         );
@@ -3003,14 +3126,7 @@ fn credential_writes_reject_stale_foreign_and_missing_keep_sessions() {
             );
             assert_eq!(
                 store
-                    .enable_totp(
-                        &old.user_id,
-                        &pending.sealed,
-                        totp::step(T0),
-                        epoch,
-                        keep,
-                        T0 + 1
-                    )
+                    .enable_totp(&pending, totp::step(T0), &[[2; 32]], epoch, keep, T0 + 1)
                     .await
                     .unwrap(),
                 None,
@@ -3191,31 +3307,6 @@ fn a_late_close_leaves_an_active_workspace_alone() {
 }
 
 #[test]
-fn a_first_code_set_is_refused_once_a_credential_changed() {
-    let h = Harness::new(SignupMode::Invite);
-    let s = h.signed_up("ada");
-    let session = h.stored_session(&s);
-    let store = &h.ports().store;
-    pollster::block_on(async {
-        store
-            .bump_epoch(&session.user_id, session.epoch, None, T0)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            !store
-                .init_recovery_codes(&session.user_id, &[[9; 32]], session.epoch, T0)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            store.recovery_codes_left(&session.user_id).await.unwrap(),
-            0
-        );
-    });
-}
-
-#[test]
 fn only_the_checked_pending_secret_is_enabled() {
     let h = Harness::new(SignupMode::Invite);
     let s = h.signed_up("ada");
@@ -3229,9 +3320,9 @@ fn only_the_checked_pending_secret_is_enabled() {
     store.set_totp_row(other.clone());
     assert_eq!(
         pollster::block_on(store.enable_totp(
-            &session.user_id,
-            &pending.sealed,
+            &pending,
             totp::step(T0),
+            &[[1; 32]],
             session.epoch,
             &session.id,
             T0,

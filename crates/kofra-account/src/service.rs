@@ -551,7 +551,7 @@ impl<P: Ports> Accounts<P> {
         matches!(user, Ok(Some(u)) if u.password_hash == hash)
     }
 
-    fn make_recovery_codes(&self, user_id: &str) -> (Vec<String>, Vec<[u8; 32]>) {
+    pub(crate) fn make_recovery_codes(&self, user_id: &str) -> (Vec<String>, Vec<[u8; 32]>) {
         let codes: Vec<String> = (0..recovery::COUNT)
             .map(|_| recovery::make(self.random()))
             .collect();
@@ -561,26 +561,6 @@ impl<P: Ports> Accounts<P> {
             .map(|n| self.keys.recovery_hash(user_id, &n))
             .collect();
         (codes, hashes)
-    }
-
-    pub(crate) async fn first_recovery_codes(
-        &self,
-        user_id: &str,
-        epoch: u64,
-        client: &Client,
-    ) -> Result<Option<Vec<String>>> {
-        let (codes, hashes) = self.make_recovery_codes(user_id);
-        if !self
-            .ports
-            .store()
-            .init_recovery_codes(user_id, &hashes, epoch, self.now())
-            .await?
-        {
-            return Ok(None);
-        }
-        self.log_event_best_effort(user_id, EventKind::RecoveryCodesCreated, client)
-            .await;
-        Ok(Some(codes))
     }
 
     async fn send_link(&self, user: &UserRecord, purpose: Purpose, to: &str) -> Result<()> {
@@ -1333,11 +1313,15 @@ impl<P: Ports> Accounts<P> {
         let step = totp::parse_code(code)
             .and_then(|c| totp::verify(&secret, c, self.now(), 0))
             .ok_or(Code::CodeInvalid)?;
-        let epoch = store
-            .enable_totp(&user.id, &rec.sealed, step, s.epoch, &s.id, self.now())
+        let (codes, hashes) = self.make_recovery_codes(&user.id);
+        let (_, codes_saved) = store
+            .enable_totp(&rec, step, &hashes, s.epoch, &s.id, self.now())
             .await?
             .ok_or(Code::SessionInvalid)?;
-        let codes = self.first_recovery_codes(&user.id, epoch, client).await?;
+        if codes_saved {
+            self.log_event_best_effort(&user.id, EventKind::RecoveryCodesCreated, client)
+                .await;
+        }
         self.log_event_best_effort(&user.id, EventKind::TotpEnabled, client)
             .await;
         self.send(mail::notice(
@@ -1346,7 +1330,7 @@ impl<P: Ports> Accounts<P> {
             "Two-step verification with an authenticator app was turned on for your account.",
         ))
         .await;
-        Ok(codes)
+        Ok(codes_saved.then_some(codes))
     }
 
     pub async fn totp_disable(&self, token: Option<&str>, client: &Client) -> Result<()> {
