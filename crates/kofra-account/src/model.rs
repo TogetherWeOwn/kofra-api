@@ -93,6 +93,14 @@ pub struct TotpRecord {
     pub created_at: u64,
 }
 
+/// A second-factor code that was read but not spent. The store spends it in
+/// the transaction that saves what the code allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactorCode {
+    Totp { step: u64 },
+    Recovery { hash: [u8; 32] },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceState {
     SettingUp,

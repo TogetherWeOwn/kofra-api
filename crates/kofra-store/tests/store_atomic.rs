@@ -7,10 +7,13 @@ use std::rc::Rc;
 
 use kofra_account::{
     model::{
-        EmailToken, InviteRecord, MemberRecord, PasskeyRecord, Purpose, Role, SessionRecord, Stage,
-        TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
+        ChallengePurpose, ChallengeRecord, EmailToken, FactorCode, InviteRecord, MemberRecord,
+        PasskeyRecord, Purpose, Role, SessionRecord, Stage, TotpRecord, UserRecord,
+        WorkspaceRecord, WorkspaceState,
     },
-    ports::{DeletePasskey, InsertPasskey, InsertUser, Store, UserSecuritySummary},
+    ports::{
+        DeletePasskey, InsertPasskey, InsertUser, ResetPassword, StepUp, Store, UserSecuritySummary,
+    },
     service::{PROVISION_RETRY_MAX_MS, PROVISION_RETRY_MS, provision_backoff_ms},
 };
 use kofra_store::account::SqlStore;
@@ -154,6 +157,13 @@ impl S {
             .unwrap()
         );
     }
+    fn use_code(&self, user: &str, hash: [u8; 32]) {
+        let used = self.db.exec(
+            "UPDATE account_recovery_codes SET used_at = 1 WHERE user_id = ?1 AND code_hash = ?2",
+            &[user.into(), (&hash).into()],
+        );
+        assert_eq!(used, 1);
+    }
     fn enable_totp(
         &self,
         sealed: &[u8],
@@ -196,7 +206,7 @@ fn user_security_summary_counts_only_the_requested_users_current_factors() {
         )
         .unwrap()
     );
-    assert!(block_on(s.store.take_recovery_code("usr_a", &[1; 32], T0)).unwrap());
+    s.use_code("usr_a", [1; 32]);
 
     assert_eq!(
         block_on(s.store.user_security_summary("usr_a")).unwrap(),
@@ -473,7 +483,7 @@ fn a_new_factor_saves_first_codes_unless_one_is_unused() {
                 assert!(block_on(s.store.replace_recovery_codes(user, &rows, 3, T0)).unwrap());
             }
             for (id, _) in old.iter().filter(|(_, used)| *used) {
-                assert!(block_on(s.store.take_recovery_code("usr_a", &[*id; 32], T0)).unwrap());
+                s.use_code("usr_a", [*id; 32]);
             }
             let codes = |user: &str| -> Vec<(u8, bool)> {
                 s.db.rows(
@@ -806,6 +816,113 @@ fn a_confirmation_applies_once_or_writes_nothing() {
     for l in [&good, &link(2, "usr_a", Purpose::Verify, 3)] {
         assert!(!s.unchanged(|| confirm(l, T0 + 1)));
     }
+}
+
+#[test]
+fn a_code_or_password_write_stays_with_its_user_and_a_refused_one_writes_nothing() {
+    let code = FactorCode::Recovery { hash: [1; 32] };
+    let from = session("ses_a", "usr_a", 3, 1);
+    let reset = link(1, "usr_a", Purpose::Reset, 3);
+    let setup = || {
+        let s = setup();
+        for (user, first) in [("usr_a", 1), ("usr_b", 11)] {
+            let set = [[1; 32], [2; 32]];
+            assert!(block_on(s.store.replace_recovery_codes(user, &set, 3, T0)).unwrap());
+            s.add_links(&[
+                link(first, user, Purpose::Reset, 3),
+                link(first + 1, user, Purpose::Verify, 3),
+            ]);
+        }
+        s
+    };
+    let theirs = |s: &S| -> Vec<String> {
+        let rows = snapshot(&s.db).into_iter();
+        rows.filter(|r| r.contains("usr_b")).collect()
+    };
+    let stale = |epoch| SessionRecord {
+        epoch,
+        ..from.clone()
+    };
+    let receipt = |id: &str| ChallengeRecord {
+        id: id.into(),
+        purpose: ChallengePurpose::Reauth,
+        user_id: Some("usr_a".into()),
+        challenge: [7; 32],
+        created_at: T0,
+        expires_at: T0 + 1,
+    };
+
+    let s = setup();
+    let before = theirs(&s);
+    let refused = |from: &SessionRecord| {
+        let step = || block_on(s.store.step_up(from, from, &code, &receipt("chl_1"))).unwrap();
+        assert_eq!(s.unchanged(step), StepUp::SessionEnded);
+        let change = || block_on(s.store.change_password(from, from, "new", T0)).unwrap();
+        assert!(!s.unchanged(change));
+    };
+    for from in [stale(2), stale(4), session("ses_b", "usr_a", 3, 1)] {
+        refused(&from);
+    }
+    let epoch = |n| format!("UPDATE account_users SET epoch = {n} WHERE id = 'usr_a'");
+    s.db.exec(&epoch(4), &[]);
+    refused(&from);
+    s.db.exec(&epoch(3), &[]);
+    let full = SessionRecord {
+        level: 2,
+        ..session("ses_new", "usr_a", 3, 2)
+    };
+    let step = |from, to, id| block_on(s.store.step_up(from, to, &code, &receipt(id))).unwrap();
+    let saved = |id| {
+        let reauth = ChallengePurpose::Reauth;
+        block_on(s.store.take_challenge(id, reauth, T0)).unwrap()
+    };
+    assert_eq!(step(&from, &full, "chl_1"), StepUp::Done);
+    assert_eq!(s.session("ses_new"), (3, 2));
+    assert_eq!(block_on(s.store.recovery_codes_left("usr_a")).unwrap(), 1);
+    let other = session("ses_a2", "usr_a", 3, 1);
+    assert_eq!(
+        s.unchanged(|| step(&other, &other, "chl_2")),
+        StepUp::CodeRefused
+    );
+    assert_eq!(saved("chl_2"), None);
+    assert_eq!(
+        saved("chl_1"),
+        Some(receipt("chl_1")),
+        "only the save left a receipt"
+    );
+    assert_eq!(theirs(&s), before);
+
+    let s = setup();
+    let next = session("ses_new", "usr_a", 4, 1);
+    assert!(block_on(s.store.change_password(&from, &next, "new", T0 + 1)).unwrap());
+    let mine = block_on(s.store.sessions("usr_a", T0)).unwrap();
+    assert_eq!(mine, [next]);
+    assert_eq!(s.epoch("usr_a"), 4);
+    assert_eq!(theirs(&s), before);
+
+    let s = setup();
+    let write = |link: &EmailToken, code| {
+        block_on(s.store.reset_password(link, Some(code), "new", T0 + 1)).unwrap()
+    };
+    for bad in [
+        link(1, "usr_a", Purpose::Reset, 2),
+        link(1, "usr_b", Purpose::Reset, 3),
+        link(2, "usr_a", Purpose::Reset, 3),
+        link(9, "usr_a", Purpose::Reset, 3),
+    ] {
+        assert_eq!(
+            s.unchanged(|| write(&bad, &code)),
+            ResetPassword::LinkUnusable
+        );
+    }
+    assert_eq!(write(&reset, &code), ResetPassword::Saved);
+    assert!(block_on(s.store.sessions("usr_a", T0)).unwrap().is_empty());
+    assert_eq!(s.epoch("usr_a"), 4);
+    assert_eq!(theirs(&s), before);
+    assert_eq!(
+        s.unchanged(|| write(&reset, &code)),
+        ResetPassword::LinkUnusable
+    );
 }
 
 fn add_setting_up(s: &S, id: &str, at: u64) {

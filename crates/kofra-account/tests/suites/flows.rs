@@ -2,8 +2,11 @@ use kofra_account::{
     Accounts, Config, SignupMode, crypto,
     handler::{Request, handle},
     memory::StubTenancy,
-    model::{EventKind, InviteRecord, Purpose, SessionRecord, WorkspaceState},
-    ports::{Store, Throttle},
+    model::{
+        ChallengePurpose, ChallengeRecord, EventKind, FactorCode, InviteRecord, Purpose,
+        SecurityEvent, SessionRecord, WorkspaceState,
+    },
+    ports::{StepUp, Store, Throttle},
     recovery,
     service::ProvisioningRetries,
     totp,
@@ -1098,7 +1101,7 @@ fn totp_setup_second_step_and_replay_guard() {
     );
     assert_eq!(replay.code(), "code_invalid");
     h.advance(30_000);
-    h.ports().store.race_next_totp_advance.set(true);
+    h.ports().store.race_next_code_use.set(true);
     let raced = h.call(
         "POST",
         "login/totp",
@@ -1489,6 +1492,406 @@ fn changing_the_address_is_all_or_nothing_in_an_outage() {
             h.login(&new);
         },
     );
+}
+
+const NEW_PW: &str = "a brand new pass phrase";
+
+/// Everything of `ada` that a sign-in or a password write can change, the
+/// security log and the mails sent included.
+fn account_state(h: &Harness) -> impl PartialEq + std::fmt::Debug + use<> {
+    let store = &h.ports().store;
+    pollster::block_on(async {
+        let user = store.user_by_email(&addr("ada")).await.unwrap().unwrap();
+        (
+            store.recovery_codes_left(&user.id).await.unwrap(),
+            store.totp_row(&user.id),
+            user,
+            security_log(h),
+            store.all_sessions(),
+            h.ports().mailer.sent.borrow().clone(),
+        )
+    })
+}
+
+fn security_log(h: &Harness) -> Vec<SecurityEvent> {
+    pollster::block_on(async {
+        let store = &h.ports().store;
+        let user = store.user_by_email(&addr("ada")).await.unwrap().unwrap();
+        store.events(&user.id, 100).await.unwrap()
+    })
+}
+
+/// Sends `act` while the store fails at each of its steps in turn, for good
+/// or for that step only, until a save goes through. A save that fails must
+/// leave the account as it was, so the next try is the caller's retry of the
+/// same request. `check` then sees the whole save, also when only its answer
+/// was lost. `events` and `notices` are what one save records and mails.
+fn saves_survive_outages<T>(
+    prepare: impl Fn() -> (Harness, T),
+    act: impl Fn(&Harness, &T) -> Answer,
+    events: &[&str],
+    notices: &[&str],
+    check: impl Fn(&Harness, &T, &Answer),
+) {
+    for once in [false, true] {
+        let mut steps = 0;
+        loop {
+            let (h, input) = prepare();
+            let store = &h.ports().store;
+            let mailed = h.ports().mailer.sent.borrow().len();
+            let before = account_state(&h);
+            let old_events = security_log(&h);
+            let answer = loop {
+                if once {
+                    store.fail_once_after(steps);
+                } else {
+                    store.set_outage_after(Some(steps));
+                }
+                let answer = act(&h, &input);
+                store.set_outage_after(None);
+                steps += 1;
+                if account_state(&h) != before {
+                    break answer;
+                }
+                assert_eq!(answer.code(), "service_unavailable", "step {steps}");
+                h.ports().reset_throttles();
+            };
+            let at = format!("failed once: {once}, step {steps}");
+            assert!(steps > 1, "the outage never reached the store");
+
+            let mut log = security_log(&h);
+            log.retain(|e| !old_events.contains(e));
+            let logged = |kind: &&&str| log.iter().filter(|e| e.kind.as_str() == **kind).count();
+            let sent: Vec<String> = h.ports().mailer.sent.borrow()[mailed..]
+                .iter()
+                .map(|m| m.text.clone())
+                .collect();
+            let mailed = |text: &&&str| sent.iter().filter(|m| m.contains(**text)).count();
+            if answer.status == 200 || once {
+                assert_eq!(answer.status, 200, "{at}: {}", answer.body);
+                assert!(notices.iter().all(|n| mailed(&n) == 1), "{at}: {sent:?}");
+                // The log is best effort: a lasting outage also refuses it.
+                let expected = usize::from(once);
+                assert!(events.iter().all(|k| logged(&k) == expected), "{at}");
+            }
+            assert!(sent.len() <= notices.len(), "{at}: {sent:?}");
+            check(&h, &input, &answer);
+            if answer.status == 200 {
+                break;
+            }
+        }
+    }
+}
+
+fn codes_left(h: &Harness) -> u32 {
+    pollster::block_on(async {
+        let store = &h.ports().store;
+        let user = store.user_by_email(&addr("ada")).await.unwrap().unwrap();
+        store.recovery_codes_left(&user.id).await.unwrap()
+    })
+}
+
+fn start_sign_in(h: &Harness, password: &str) -> Answer {
+    let body = json!({"email": addr("ada"), "password": password});
+    h.call("POST", "login/password", None, Some(body))
+}
+
+fn reset_link(h: &Harness) -> String {
+    let body = json!({"email": addr("ada")});
+    h.call("POST", "password/forgot", None, Some(body));
+    h.mailed_token(&addr("ada"))
+}
+
+fn reset(h: &Harness, link: &str, code: Option<&str>) -> Answer {
+    let body = json!({"token": link, "password": NEW_PW, "code": code});
+    h.call("POST", "password/reset", None, Some(body))
+}
+
+#[test]
+fn signing_in_with_a_code_is_all_or_nothing_in_an_outage() {
+    struct SignIn {
+        path: &'static str,
+        half: String,
+        code: String,
+        spare: String,
+    }
+    let act = |h: &Harness, i: &SignIn| {
+        h.call("POST", i.path, Some(&i.half), Some(json!({"code": i.code})))
+    };
+    for recovery in [true, false] {
+        let events: &[&str] = if recovery {
+            &["recovery_code_used", "sign_in"]
+        } else {
+            &["sign_in"]
+        };
+        let notices: &[&str] = if recovery { &["A recovery code was used"] } else { &[] };
+        saves_survive_outages(
+            || {
+                let h = Harness::new(SignupMode::Invite);
+                let s = h.signed_up("ada");
+                let (secret, codes) = h.enable_totp(&s);
+                h.call("POST", "logout", Some(&s), None);
+                h.advance(30_000);
+                let (path, code) = if recovery {
+                    ("login/recovery", codes[0].clone())
+                } else {
+                    ("login/totp", h.totp_code(&secret, 0))
+                };
+                let half = start_sign_in(&h, PW).token();
+                let spare = codes[1].clone();
+                (h, SignIn { path, half, code, spare })
+            },
+            act,
+            events,
+            notices,
+            |h, i, answer| {
+                let sessions = h.ports().store.all_sessions();
+                assert_eq!(sessions.len(), 1, "the second step became the sign-in");
+                assert_eq!((sessions[0].stage.as_str(), sessions[0].level), ("full", 2));
+                assert_eq!(codes_left(h), if recovery { 9 } else { 10 });
+                if answer.status == 200 {
+                    assert_eq!(h.stored_session(&answer.token()), sessions[0]);
+                }
+                assert_eq!(act(h, i).code(), "session_invalid");
+                let half = start_sign_in(h, PW).token();
+                let again = h.call("POST", i.path, Some(&half), Some(json!({"code": i.code})));
+                assert_eq!(again.code(), "code_invalid", "a code works once");
+                let spare = json!({"code": i.spare});
+                let ok = h.call("POST", "login/recovery", Some(&half), Some(spare));
+                assert_eq!(ok.status, 200, "{}", ok.body);
+            },
+        );
+    }
+}
+
+fn confirm(h: &Harness, s: &str, code: &str) -> Answer {
+    let body = json!({"password": PW, "code": code});
+    h.call("POST", "reauth", Some(s), Some(body))
+}
+
+#[test]
+fn confirming_identity_with_a_code_is_all_or_nothing_in_an_outage() {
+    // Another confirmation at the same time leaves the session this one asks for.
+    for same_time in [false, true] {
+        saves_survive_outages(
+            || {
+                let h = Harness::new(SignupMode::Invite);
+                let s = h.signed_up("ada");
+                let (_, mut codes) = h.enable_totp(&s);
+                h.advance(11 * MINUTE);
+                if same_time {
+                    assert_eq!(confirm(&h, &s, &codes[1]).status, 200);
+                }
+                (h, (s, codes.remove(0)))
+            },
+            |h, (s, code)| confirm(h, s, code),
+            &["recovery_code_used"],
+            &["A recovery code was used"],
+            |h, (s, code), _| {
+                assert_eq!(codes_left(h), if same_time { 8 } else { 9 });
+                assert_eq!(h.stored_session(s).step_at, h.ports().env.now.get());
+                assert_eq!(confirm(h, s, code).code(), "code_invalid");
+                assert_eq!(h.call("DELETE", "totp", Some(s), None).status, 204);
+            },
+        );
+    }
+}
+
+#[test]
+fn a_failed_confirmation_never_claims_another_requests_save() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    let (secret, codes) = h.enable_totp(&s);
+    let store = &h.ports().store;
+    h.advance(11 * MINUTE);
+    assert_eq!(confirm(&h, &s, &codes[0]).status, 200);
+    let outcome = || {
+        let used = security_log(&h)
+            .iter()
+            .filter(|e| e.kind.as_str() == "recovery_code_used")
+            .count();
+        (codes_left(&h), used, h.ports().mailer.sent.borrow().len())
+    };
+    let (_, used, mailed) = outcome();
+
+    let before = account_state(&h);
+    store.fail_next_step_up.set(true);
+    assert_eq!(confirm(&h, &s, &codes[1]).code(), "service_unavailable");
+    assert!(account_state(&h) == before, "nothing was saved");
+    assert_eq!(confirm(&h, &s, &codes[1]).status, 200);
+    assert_eq!(outcome(), (8, used + 1, mailed + 1));
+
+    // A twin request with the same code saves first, so the session and the
+    // code both look as this failed one wanted them.
+    for (code, left) in [(codes[2].clone(), 7), (h.totp_code(&secret, 0), 7)] {
+        store.race_next_code_use.set(true);
+        store.fail_next_step_up.set(true);
+        assert_eq!(confirm(&h, &s, &code).code(), "service_unavailable");
+        assert_eq!(confirm(&h, &s, &code).code(), "code_invalid");
+        assert_eq!(outcome(), (left, used + 1, mailed + 1));
+    }
+}
+
+#[test]
+fn a_password_reset_is_all_or_nothing_in_an_outage() {
+    for factor in [true, false] {
+        let events: &[&str] = if factor {
+            &["recovery_code_used", "password_reset"]
+        } else {
+            &["password_reset"]
+        };
+        let notices: &[&str] = if factor {
+            &["A recovery code was used", "Your password was reset"]
+        } else {
+            &["Your password was reset"]
+        };
+        saves_survive_outages(
+            || {
+                let h = Harness::new(SignupMode::Open);
+                if !factor {
+                    // Nobody opened the mailed link: the reset confirms the address.
+                    let body = json!({"email": addr("ada"), "name": "Ada", "password": PW});
+                    h.call("POST", "signup", None, Some(body));
+                    let verify = h.mailed_token(&addr("ada"));
+                    let link = reset_link(&h);
+                    return (h, (link, None, verify, Purpose::Verify));
+                }
+                let s = h.signed_up_by_link("ada");
+                let (_, mut codes) = h.enable_totp(&s);
+                let body = json!({"email": addr("ada.new")});
+                h.call("POST", "email/change", Some(&s), Some(body));
+                let change = h.mailed_token(&addr("ada.new"));
+                let input = (reset_link(&h), Some(codes.remove(0)), change, Purpose::EmailChange);
+                (h, input)
+            },
+            |h, (link, code, ..)| reset(h, link, code.as_deref()),
+            events,
+            notices,
+            |h, (link, code, other, purpose), _| {
+                let store = &h.ports().store;
+                assert!(store.all_sessions().is_empty());
+                assert_eq!(codes_left(h), if factor { 9 } else { 0 });
+                assert_eq!(reset(h, link, code.as_deref()).code(), "token_invalid");
+                let now = h.ports().env.now.get();
+                let hash = crypto::token_hash(other);
+                let live = pollster::block_on(store.email_token(&hash, *purpose, now)).unwrap();
+                assert_eq!(live, None, "a reset voids every other link");
+                assert_eq!(start_sign_in(h, PW).code(), "invalid_credentials");
+                let state = if factor { "second_step" } else { "signed_in" };
+                assert_eq!(start_sign_in(h, NEW_PW).body["state"], state);
+            },
+        );
+    }
+}
+
+#[test]
+fn a_password_change_is_all_or_nothing_in_an_outage() {
+    let act = |h: &Harness, s: &str| {
+        let body = json!({"current": PW, "password": NEW_PW});
+        h.call("POST", "password/change", Some(s), Some(body))
+    };
+    saves_survive_outages(
+        || {
+            let h = Harness::new(SignupMode::Invite);
+            let s = h.signed_up("ada");
+            let other = h.login(&addr("ada"));
+            let link = reset_link(&h);
+            (h, (s, other, link))
+        },
+        |h, (s, ..)| act(h, s),
+        &["password_changed"],
+        &["Your password was changed"],
+        |h, (s, other, link), answer| {
+            let sessions = h.ports().store.all_sessions();
+            assert_eq!(sessions.len(), 1, "only this device's new session is left");
+            if answer.status == 200 {
+                assert_eq!(h.stored_session(&answer.token()), sessions[0]);
+                let me = h.call("POST", "session/resolve", Some(&answer.token()), None);
+                assert_eq!(me.status, 200, "{}", me.body);
+            }
+            assert_eq!(act(h, s).code(), "session_invalid");
+            let theirs = h.call("POST", "session/resolve", Some(other), None);
+            assert_eq!(theirs.code(), "session_invalid");
+            assert_eq!(reset(h, link, None).code(), "token_invalid");
+            assert_eq!(start_sign_in(h, PW).code(), "invalid_credentials");
+            assert_eq!(start_sign_in(h, NEW_PW).body["state"], "signed_in");
+        },
+    );
+}
+
+#[test]
+fn a_wrong_code_spends_the_reset_link_and_nothing_else() {
+    let used = "used";
+    for wrong in ["000000", "00000-00000", "not a code", used] {
+        let h = Harness::new(SignupMode::Invite);
+        let s = h.signed_up("ada");
+        let (secret, codes) = h.enable_totp(&s);
+        h.login_second(&codes[0]);
+        h.advance(30_000);
+        assert_ne!(h.totp_code(&secret, 0), wrong);
+        let link = reset_link(&h);
+        let sessions = h.ports().store.all_sessions();
+        let mailed = h.ports().mailer.sent.borrow().len();
+
+        let refused = reset(&h, &link, Some(if wrong == used { &codes[0] } else { wrong }));
+        assert_eq!((refused.status, refused.code()), (401, "code_invalid"), "{wrong}");
+        let detail = refused.body["detail"].as_str().unwrap();
+        assert!(detail.contains("the link is now used"), "{detail}");
+
+        assert_eq!(h.ports().store.all_sessions(), sessions, "{wrong}");
+        assert_eq!(h.ports().mailer.sent.borrow().len(), mailed, "{wrong}");
+        let log = h.call("GET", "security-log", Some(&s), None);
+        assert_eq!(log.body["data"][0]["kind"], "second_step_failed", "{wrong}");
+        assert_eq!(reset(&h, &link, Some(&codes[1])).code(), "token_invalid");
+        assert_eq!(codes_left(&h), 9, "{wrong}");
+        assert_eq!(start_sign_in(&h, PW).body["state"], "second_step");
+        let fresh = reset(&h, &reset_link(&h), Some(&codes[1]));
+        assert_eq!(fresh.status, 200, "{}", fresh.body);
+    }
+}
+
+#[test]
+fn a_code_or_password_save_that_loses_a_race_changes_nothing_more() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    let (_, codes) = h.enable_totp(&s);
+    let store = &h.ports().store;
+    let sign_in = |half: &str, code: &str| {
+        h.call("POST", "login/recovery", Some(half), Some(json!({"code": code})))
+    };
+    let mails = || h.ports().mailer.sent.borrow().len();
+    let half = start_sign_in(&h, PW).token();
+    let link = reset_link(&h);
+    let mailed = mails();
+
+    store.race_next_code_use.set(true);
+    assert_eq!(sign_in(&half, &codes[0]).code(), "code_invalid");
+    assert_eq!((codes_left(&h), store.all_sessions().len()), (9, 2));
+
+    store.race_next_code_use.set(true);
+    assert_eq!(reset(&h, &link, Some(&codes[1])).code(), "code_invalid");
+    assert_eq!(reset(&h, &link, Some(&codes[2])).code(), "token_invalid");
+    assert_eq!((codes_left(&h), store.all_sessions().len()), (8, 2));
+
+    store.race_next_session_delete.set(true);
+    assert_eq!(sign_in(&half, &codes[2]).code(), "session_invalid");
+    assert_eq!((codes_left(&h), store.all_sessions().len()), (8, 0));
+    assert_eq!(mails(), mailed, "no notice for a code that did nothing");
+
+    let half = start_sign_in(&h, PW).token();
+    let full = sign_in(&half, &codes[2]).token();
+    let link = reset_link(&h);
+    let mailed = mails();
+    store.race_next_session_delete.set(true);
+    let change = json!({"current": PW, "password": NEW_PW});
+    let ended = h.call("POST", "password/change", Some(&full), Some(change));
+    assert_eq!(ended.code(), "session_invalid");
+    assert!(store.all_sessions().is_empty());
+
+    store.raise_epoch_before_next_write.set(true);
+    assert_eq!(reset(&h, &link, Some(&codes[3])).code(), "token_invalid");
+    assert_eq!((codes_left(&h), mails()), (7, mailed));
+    assert_eq!(start_sign_in(&h, PW).body["state"], "second_step");
 }
 
 #[test]
@@ -2268,7 +2671,7 @@ fn a_link_that_expires_mid_reset_never_spends_a_recovery_code() {
         Some(json!({"email": addr("ada")})),
     );
     let link = h.mailed_token(&addr("ada"));
-    h.ports().store.expire_next_take.set(true);
+    h.ports().store.expire_link_before_next_write.set(true);
     let r = h.call(
         "POST",
         "password/reset",
@@ -2441,6 +2844,29 @@ fn bodies_over_the_limit_are_refused_on_every_route() {
     assert_eq!(res.status, 400);
 }
 
+fn receipt(id: &str, user_id: &str, at: u64) -> ChallengeRecord {
+    ChallengeRecord {
+        id: id.into(),
+        purpose: ChallengePurpose::Reauth,
+        user_id: Some(user_id.into()),
+        challenge: [0; 32],
+        created_at: at,
+        expires_at: at + 1,
+    }
+}
+
+/// Spends a recovery code the way the user's own session would.
+fn use_code(store: &impl Store, user_id: &str, hash: &[u8; 32]) -> bool {
+    pollster::block_on(async {
+        let session = store.sessions(user_id, T0).await.unwrap().remove(0);
+        let code = FactorCode::Recovery { hash: *hash };
+        let receipt = receipt(&format!("{hash:?}"), user_id, T0);
+        let done = store.step_up(&session, &session, &code, &receipt).await;
+        let saved = store.take_challenge(&receipt.id, receipt.purpose, T0).await;
+        done.unwrap() == StepUp::Done && saved.unwrap() == Some(receipt)
+    })
+}
+
 fn totp_confirm_survives_outages(unused: &[[u8; 32]]) {
     for steps in 0.. {
         let h = Harness::new(SignupMode::Invite);
@@ -2489,7 +2915,7 @@ fn totp_confirm_survives_outages(unused: &[[u8; 32]]) {
         assert_eq!(confirm().code(), "not_found", "the setup is saved once");
         assert_eq!(state(), saved);
         for hash in unused {
-            assert!(pollster::block_on(store.take_recovery_code(user_id, hash, T0)).unwrap());
+            assert!(use_code(store, user_id, hash));
         }
         let again = h.call("POST", "recovery-codes", Some(&s), None);
         assert_eq!(
@@ -2526,7 +2952,7 @@ fn totp_setup_shows_and_logs_only_codes_it_saved() {
         let hashes: Vec<[u8; 32]> = old.iter().map(|(c, _)| *c).collect();
         pollster::block_on(store.replace_recovery_codes(&id, &hashes, session.epoch, T0)).unwrap();
         for (code, _) in old.iter().filter(|(_, used)| *used) {
-            assert!(pollster::block_on(store.take_recovery_code(&id, code, T0)).unwrap());
+            assert!(use_code(store, &id, code));
         }
         let begin = h.call("POST", "totp/begin", Some(&s), None);
         let code = h.totp_code(begin.body["secret"].as_str().unwrap(), 0);
@@ -2581,10 +3007,7 @@ fn totp_setup_shows_and_logs_only_codes_it_saved() {
         let left = || pollster::block_on(store.recovery_codes_left(&id)).unwrap() as usize;
         assert_eq!(left(), stored.len(), "{case}");
         for code in stored {
-            assert!(
-                pollster::block_on(store.take_recovery_code(&id, code, T0)).unwrap(),
-                "{case}"
-            );
+            assert!(use_code(store, &id, code), "{case}");
         }
     }
 }
@@ -2774,17 +3197,32 @@ fn credential_writes_reject_stale_foreign_and_missing_keep_sessions() {
                 None,
                 "disable with {keep}"
             );
+            let from = SessionRecord {
+                id: keep.to_owned(),
+                epoch,
+                ..old.clone()
+            };
+            let code = FactorCode::Recovery { hash };
+            assert_eq!(
+                store
+                    .step_up(&from, &from, &code, &receipt("chl_1", &from.user_id, T0 + 1))
+                    .await
+                    .unwrap(),
+                StepUp::SessionEnded,
+                "step up with {keep}"
+            );
+            assert!(
+                !store
+                    .change_password(&from, &from, "new hash", T0 + 1)
+                    .await
+                    .unwrap(),
+                "change the password with {keep}"
+            );
             assert_eq!(store.user(&old.user_id).await.unwrap().unwrap(), user);
             assert_eq!(store.all_sessions(), sessions);
             assert_eq!(store.totp_row(&old.user_id).unwrap(), pending);
             assert_eq!(store.recovery_codes_left(&old.user_id).await.unwrap(), 1);
         }
-        assert!(
-            store
-                .take_recovery_code(&old.user_id, &hash, T0)
-                .await
-                .unwrap()
-        );
     });
 }
 

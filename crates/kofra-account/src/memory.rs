@@ -7,13 +7,14 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     model::{
-        ChallengePurpose, ChallengeRecord, EmailToken, InviteRecord, MemberRecord, PasskeyRecord,
-        Purpose, SecurityEvent, SessionRecord, TotpRecord, UserRecord, WorkspaceRecord,
-        WorkspaceState,
+        ChallengePurpose, ChallengeRecord, EmailToken, FactorCode, InviteRecord, MemberRecord,
+        PasskeyRecord, Purpose, SecurityEvent, SessionRecord, TotpRecord, UserRecord,
+        WorkspaceRecord, WorkspaceState,
     },
     ports::{
         BreachCheck, Captcha, CreateTenant, DeletePasskey, Env, InsertPasskey, InsertUser, Mail,
-        Mailer, PortError, PortResult, Ports, Store, Tenancy, TenancyError, Throttle,
+        Mailer, PortError, PortResult, Ports, ResetPassword, StepUp, Store, Tenancy, TenancyError,
+        Throttle,
     },
 };
 
@@ -35,13 +36,15 @@ pub struct MemoryStore {
     challenges: RefCell<Vec<ChallengeRecord>>,
     pub fail: Cell<Option<PortError>>,
     outage_after: Cell<Option<u32>>,
+    outage_once: Cell<bool>,
     pub equalised: Cell<u32>,
-    pub expire_next_take: Cell<bool>,
+    pub expire_link_before_next_write: Cell<bool>,
     pub bump_epoch_before_passkey_insert: Cell<bool>,
     pub raise_epoch_before_next_write: Cell<bool>,
     pub restamp_before_next_session_update: Cell<bool>,
     pub race_next_sign_up: Cell<bool>,
-    pub race_next_totp_advance: Cell<bool>,
+    pub race_next_code_use: Cell<bool>,
+    pub fail_next_step_up: Cell<bool>,
     pub race_next_passkey_use: Cell<bool>,
     pub race_next_session_delete: Cell<bool>,
 }
@@ -53,6 +56,13 @@ impl MemoryStore {
 
     pub fn set_outage_after(&self, calls: Option<u32>) {
         self.outage_after.set(calls);
+        self.outage_once.set(false);
+    }
+
+    /// Fails one step after `calls` more, then works again.
+    pub fn fail_once_after(&self, calls: u32) {
+        self.outage_after.set(Some(calls));
+        self.outage_once.set(true);
     }
 
     fn check(&self) -> PortResult<()> {
@@ -60,7 +70,12 @@ impl MemoryStore {
             return Err(e);
         }
         match self.outage_after.get() {
-            Some(0) => Err(PortError::Unavailable { retry_after: 1 }),
+            Some(0) => {
+                if self.outage_once.get() {
+                    self.outage_after.set(None);
+                }
+                Err(PortError::Unavailable { retry_after: 1 })
+            }
             Some(left) => {
                 self.outage_after.set(Some(left - 1));
                 Ok(())
@@ -74,6 +89,74 @@ impl MemoryStore {
             && let Some(user) = self.users.borrow_mut().iter_mut().find(|u| u.id == user_id)
         {
             self.raise_epoch(user, None, None, now_ms);
+        }
+    }
+
+    fn race_session_write(&self, user_id: &str) {
+        if self.race_next_session_delete.replace(false) {
+            self.sessions.borrow_mut().retain(|s| s.user_id != user_id);
+        }
+    }
+
+    fn race_restamp(&self, session: &SessionRecord, now_ms: u64) {
+        if self.restamp_before_next_session_update.replace(false)
+            && let Some(user) = self
+                .users
+                .borrow_mut()
+                .iter_mut()
+                .find(|u| u.id == session.user_id)
+        {
+            self.raise_epoch(user, Some(&session.id), Some(1), now_ms);
+        }
+    }
+
+    fn race_code_use(&self, user_id: &str, code: &FactorCode, now_ms: u64) {
+        if self.race_next_code_use.replace(false) {
+            self.spend_code(user_id, code, now_ms);
+        }
+    }
+
+    fn race_link_expiry(&self, hash: &[u8; 32], now_ms: u64) {
+        if self.expire_link_before_next_write.replace(false)
+            && let Some(t) = self
+                .email_tokens
+                .borrow_mut()
+                .iter_mut()
+                .find(|t| &t.token_hash == hash)
+        {
+            t.expires_at = now_ms;
+        }
+    }
+
+    fn code_is_unspent(&self, user_id: &str, code: &FactorCode) -> bool {
+        match code {
+            FactorCode::Totp { step } => self
+                .totp
+                .borrow()
+                .get(user_id)
+                .is_some_and(|r| r.last_step < *step),
+            FactorCode::Recovery { hash } => self
+                .recovery
+                .borrow()
+                .iter()
+                .any(|(u, h, used)| u == user_id && h == hash && used.is_none()),
+        }
+    }
+
+    fn spend_code(&self, user_id: &str, code: &FactorCode, now_ms: u64) {
+        match code {
+            FactorCode::Totp { step } => {
+                if let Some(r) = self.totp.borrow_mut().get_mut(user_id) {
+                    r.last_step = *step;
+                }
+            }
+            FactorCode::Recovery { hash } => {
+                for (u, h, used) in self.recovery.borrow_mut().iter_mut() {
+                    if u == user_id && h == hash {
+                        *used = Some(now_ms);
+                    }
+                }
+            }
         }
     }
 
@@ -230,26 +313,87 @@ impl Store for MemoryStore {
         Ok(())
     }
 
-    async fn set_password_hash(
+    async fn change_password(
         &self,
-        user_id: &str,
+        from: &SessionRecord,
+        to: &SessionRecord,
         hash: &str,
-        expected_epoch: u64,
         now_ms: u64,
-    ) -> PortResult<Option<u64>> {
-        self.race_credential_write(user_id, now_ms);
+    ) -> PortResult<bool> {
+        self.race_credential_write(&from.user_id, now_ms);
+        self.race_session_write(&from.user_id);
         self.check()?;
+        if !self.keep_at_epoch(&from.id, &from.user_id, from.epoch) {
+            return Ok(false);
+        }
         let mut users = self.users.borrow_mut();
         let Some(u) = users
             .iter_mut()
-            .find(|u| u.id == user_id && u.epoch == expected_epoch)
+            .find(|u| u.id == from.user_id && u.epoch == from.epoch)
         else {
-            return Ok(None);
+            return Ok(false);
         };
         hash.clone_into(&mut u.password_hash);
         u.epoch += 1;
         u.updated_at = now_ms;
-        Ok(Some(u.epoch))
+        void_links(
+            &mut self.email_tokens.borrow_mut(),
+            &from.user_id,
+            &Purpose::ALL,
+            now_ms,
+        );
+        let mut sessions = self.sessions.borrow_mut();
+        sessions.retain(|s| s.user_id != from.user_id);
+        sessions.push(to.clone());
+        // An outage here loses the answer of a change that was saved.
+        self.check()?;
+        Ok(true)
+    }
+
+    async fn reset_password(
+        &self,
+        link: &EmailToken,
+        code: Option<&FactorCode>,
+        hash: &str,
+        now_ms: u64,
+    ) -> PortResult<ResetPassword> {
+        self.race_credential_write(&link.user_id, now_ms);
+        self.race_link_expiry(&link.token_hash, now_ms);
+        if let Some(code) = code {
+            self.race_code_use(&link.user_id, code, now_ms);
+        }
+        self.check()?;
+        let mut users = self.users.borrow_mut();
+        let mut tokens = self.email_tokens.borrow_mut();
+        let Some(u) = users
+            .iter_mut()
+            .find(|u| u.id == link.user_id && u.epoch == link.epoch)
+            .filter(|_| link_is_live(&tokens, link, Purpose::Reset, now_ms))
+        else {
+            return Ok(ResetPassword::LinkUnusable);
+        };
+        if code.is_some_and(|c| !self.code_is_unspent(&link.user_id, c)) {
+            for t in tokens.iter_mut() {
+                if t.token_hash == link.token_hash {
+                    t.used_at = Some(now_ms);
+                }
+            }
+            return Ok(ResetPassword::CodeRefused);
+        }
+        if let Some(code) = code {
+            self.spend_code(&link.user_id, code, now_ms);
+        }
+        hash.clone_into(&mut u.password_hash);
+        u.email_verified_at.get_or_insert(now_ms);
+        u.epoch += 1;
+        u.updated_at = now_ms;
+        void_links(&mut tokens, &link.user_id, &Purpose::ALL, now_ms);
+        self.sessions
+            .borrow_mut()
+            .retain(|s| s.user_id != link.user_id);
+        // An outage here loses the answer of a reset that was saved.
+        self.check()?;
+        Ok(ResetPassword::Saved)
     }
 
     async fn bump_epoch(
@@ -272,21 +416,6 @@ impl Store for MemoryStore {
             return Ok(None);
         };
         Ok(Some(self.raise_epoch(u, keep, None, now_ms)))
-    }
-
-    async fn mark_email_verified(&self, user_id: &str, now_ms: u64) -> PortResult<bool> {
-        self.check()?;
-        let mut users = self.users.borrow_mut();
-        let Some(u) = users
-            .iter_mut()
-            .find(|u| u.id == user_id && u.email_verified_at.is_none())
-        else {
-            return Ok(false);
-        };
-        u.email_verified_at = Some(now_ms);
-        u.epoch += 1;
-        u.updated_at = now_ms;
-        Ok(true)
     }
 
     async fn confirm_email(&self, link: &EmailToken, now_ms: u64) -> PortResult<bool> {
@@ -361,15 +490,7 @@ impl Store for MemoryStore {
     }
 
     async fn update_session(&self, session: &SessionRecord) -> PortResult<bool> {
-        if self.restamp_before_next_session_update.replace(false)
-            && let Some(user) = self
-                .users
-                .borrow_mut()
-                .iter_mut()
-                .find(|u| u.id == session.user_id)
-        {
-            self.raise_epoch(user, Some(&session.id), Some(1), session.last_seen_at);
-        }
+        self.race_restamp(session, session.last_seen_at);
         self.check()?;
         let mut sessions = self.sessions.borrow_mut();
         let Some(s) = sessions
@@ -384,6 +505,49 @@ impl Store for MemoryStore {
         Ok(true)
     }
 
+    async fn step_up(
+        &self,
+        from: &SessionRecord,
+        to: &SessionRecord,
+        code: &FactorCode,
+        receipt: &ChallengeRecord,
+    ) -> PortResult<StepUp> {
+        let now_ms = receipt.created_at;
+        self.race_session_write(&from.user_id);
+        self.race_restamp(from, now_ms);
+        self.race_code_use(&from.user_id, code, now_ms);
+        if self.fail_next_step_up.replace(false) {
+            self.fail_once_after(0);
+        }
+        self.check()?;
+        if !self.code_is_unspent(&from.user_id, code) {
+            return Ok(StepUp::CodeRefused);
+        }
+        let current = self
+            .users
+            .borrow()
+            .iter()
+            .any(|u| u.id == from.user_id && u.epoch == from.epoch);
+        let mut sessions = self.sessions.borrow_mut();
+        let Some(s) = sessions
+            .iter_mut()
+            .find(|s| s.id == from.id && s.user_id == from.user_id && s.epoch == from.epoch)
+            .filter(|_| current)
+        else {
+            return Ok(StepUp::SessionEnded);
+        };
+        let last_seen_at = s.last_seen_at.max(to.last_seen_at);
+        *s = SessionRecord {
+            last_seen_at,
+            ..to.clone()
+        };
+        self.spend_code(&from.user_id, code, now_ms);
+        self.challenges.borrow_mut().push(receipt.clone());
+        // An outage here loses the answer of a step that was saved.
+        self.check()?;
+        Ok(StepUp::Done)
+    }
+
     async fn touch_session(&self, id: &str, epoch: u64, last_seen_at: u64) -> PortResult<bool> {
         self.check()?;
         let mut sessions = self.sessions.borrow_mut();
@@ -396,10 +560,8 @@ impl Store for MemoryStore {
 
     async fn delete_session(&self, user_id: &str, id: &str) -> PortResult<bool> {
         self.check()?;
+        self.race_session_write(user_id);
         let mut sessions = self.sessions.borrow_mut();
-        if self.race_next_session_delete.replace(false) {
-            sessions.retain(|s| s.user_id != user_id);
-        }
         let before = sessions.len();
         sessions.retain(|s| !(s.user_id == user_id && s.id == id));
         Ok(sessions.len() != before)
@@ -475,9 +637,7 @@ impl Store for MemoryStore {
         now_ms: u64,
     ) -> PortResult<Option<EmailToken>> {
         self.check()?;
-        if self.expire_next_take.replace(false) {
-            return Ok(None);
-        }
+        self.race_link_expiry(hash, now_ms);
         let users = self.users.borrow();
         let mut tokens = self.email_tokens.borrow_mut();
         let Some(t) = tokens.iter_mut().find(|t| {
@@ -595,22 +755,6 @@ impl Store for MemoryStore {
         Ok(Some((epoch, last_factor)))
     }
 
-    async fn advance_totp(&self, user_id: &str, step: u64) -> PortResult<bool> {
-        self.check()?;
-        let mut map = self.totp.borrow_mut();
-        let Some(r) = map.get_mut(user_id) else {
-            return Ok(false);
-        };
-        if self.race_next_totp_advance.replace(false) {
-            r.last_step = step;
-        }
-        if r.last_step >= step {
-            return Ok(false);
-        }
-        r.last_step = step;
-        Ok(true)
-    }
-
     async fn replace_recovery_codes(
         &self,
         user_id: &str,
@@ -631,24 +775,6 @@ impl Store for MemoryStore {
         let mut codes = self.recovery.borrow_mut();
         codes.retain(|(u, _, _)| u != user_id);
         codes.extend(hashes.iter().map(|h| (user_id.to_owned(), *h, None)));
-        Ok(true)
-    }
-
-    async fn take_recovery_code(
-        &self,
-        user_id: &str,
-        hash: &[u8; 32],
-        now_ms: u64,
-    ) -> PortResult<bool> {
-        self.check()?;
-        let mut codes = self.recovery.borrow_mut();
-        let Some(c) = codes
-            .iter_mut()
-            .find(|(u, h, used)| u == user_id && h == hash && used.is_none())
-        else {
-            return Ok(false);
-        };
-        c.2 = Some(now_ms);
         Ok(true)
     }
 
@@ -1172,6 +1298,10 @@ impl MemoryPorts {
             captcha: MemoryCaptcha::default(),
             env: TestEnv::new(now_ms),
         }
+    }
+
+    pub fn reset_throttles(&self) {
+        self.throttle.windows.borrow_mut().clear();
     }
 }
 

@@ -5,13 +5,14 @@ use crate::{
     error::{AccountError, Code, Result},
     mail,
     model::{
-        EmailToken, EventKind, MemberRecord, Purpose, Role, SecurityEvent, SessionRecord, Stage,
-        TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
+        ChallengePurpose, EmailToken, EventKind, FactorCode, MemberRecord, Purpose, Role,
+        SecurityEvent, SessionRecord, Stage, TotpRecord, UserRecord, WorkspaceRecord,
+        WorkspaceState,
     },
     password,
     ports::{
-        BreachCheck, Captcha, CreateTenant, Env, InsertUser, Mail, Mailer, Ports, Store, Tenancy,
-        TenancyError, Throttle,
+        BreachCheck, Captcha, CreateTenant, Env, InsertUser, Mail, Mailer, Ports, ResetPassword,
+        StepUp, Store, Tenancy, TenancyError, Throttle,
     },
     recovery, totp,
 };
@@ -328,14 +329,14 @@ impl<P: Ports> Accounts<P> {
         Ok(store.equalise().await?)
     }
 
-    pub(crate) async fn issue(
+    fn new_session(
         &self,
         user: &UserRecord,
         stage: Stage,
         level: u8,
         step_at: Option<u64>,
         client: &Client,
-    ) -> Result<Issued> {
+    ) -> (Issued, SessionRecord) {
         let now = self.now();
         let (token, hash) = crypto::new_token(self.random());
         let expires_at = match stage {
@@ -357,12 +358,25 @@ impl<P: Ports> Accounts<P> {
             country: client.country.clone(),
             user_agent: client.user_agent.clone(),
         };
-        self.ports.store().insert_session(&s).await?;
-        Ok(Issued {
+        let issued = Issued {
             token,
             stage,
             expires_at,
-        })
+        };
+        (issued, s)
+    }
+
+    pub(crate) async fn issue(
+        &self,
+        user: &UserRecord,
+        stage: Stage,
+        level: u8,
+        step_at: Option<u64>,
+        client: &Client,
+    ) -> Result<Issued> {
+        let (issued, s) = self.new_session(user, stage, level, step_at, client);
+        self.ports.store().insert_session(&s).await?;
+        Ok(issued)
     }
 
     pub(crate) async fn session(
@@ -460,62 +474,88 @@ impl<P: Ports> Accounts<P> {
             || !self.ports.store().passkeys(user_id).await?.is_empty())
     }
 
-    pub(crate) async fn second_factor(
-        &self,
-        user: &UserRecord,
-        code: &str,
-        client: &Client,
-    ) -> Result<bool> {
-        self.charge_second(&user.id).await?;
-        self.check_second_factor(user, code, client).await
-    }
-
-    pub(crate) async fn charge_second(&self, user_id: &str) -> Result<()> {
+    async fn charge_second(&self, user_id: &str) -> Result<()> {
         self.limit(&format!("second:{user_id}"), 10, 15 * MINUTE)
             .await
     }
 
-    pub(crate) async fn check_second_factor(
-        &self,
-        user: &UserRecord,
-        code: &str,
-        client: &Client,
-    ) -> Result<bool> {
-        let store = self.ports.store();
+    /// `None` is a wrong code. Only the store knows whether a recovery code is
+    /// the user's and unspent, so it refuses the others when it spends one.
+    async fn read_code(&self, user: &UserRecord, code: &str) -> Result<Option<FactorCode>> {
         if let Some(c) = totp::parse_code(code) {
             let Some(t) = self.totp_enabled(&user.id).await? else {
-                return Ok(false);
+                return Ok(None);
             };
             let Some(secret) = self.keys.open("totp", &user.id, &t.sealed) else {
                 return Err(Code::Internal.into());
             };
-            let Some(step) = totp::verify(&secret, c, self.now(), t.last_step) else {
-                return Ok(false);
-            };
-            return Ok(store.advance_totp(&user.id, step).await?);
+            return Ok(totp::verify(&secret, c, self.now(), t.last_step)
+                .map(|step| FactorCode::Totp { step }));
         }
-        let Some(n) = recovery::normalise(code) else {
+        Ok(recovery::normalise(code).map(|n| FactorCode::Recovery {
+            hash: self.keys.recovery_hash(&user.id, &n),
+        }))
+    }
+
+    /// Spends `code` to turn session `from` into `to`. `false` is a wrong or
+    /// spent code.
+    async fn step_up(
+        &self,
+        user: &UserRecord,
+        from: &SessionRecord,
+        to: &SessionRecord,
+        code: &str,
+        client: &Client,
+    ) -> Result<bool> {
+        self.charge_second(&user.id).await?;
+        let Some(code) = self.read_code(user, code).await? else {
             return Ok(false);
         };
-        let hash = self.keys.recovery_hash(&user.id, &n);
-        if store
-            .take_recovery_code(&user.id, &hash, self.now())
-            .await?
-        {
-            self.log_event_best_effort(&user.id, EventKind::RecoveryCodeUsed, client)
-                .await;
-            let left = store.recovery_codes_left(&user.id).await.unwrap_or(0);
-            self.send(mail::notice(
-                &user.email,
-                &user.name,
-                &format!(
-                    "A recovery code was used to sign in to your account. You have {left} left."
-                ),
-            ))
-            .await;
-            return Ok(true);
+        let store = self.ports.store();
+        // Only the answer may be lost, and another request can leave the same
+        // session and code behind. This receipt proves who saved: its ID never
+        // leaves the service, and it expires and is purged like a challenge.
+        let receipt = self.challenge(ChallengePurpose::Reauth, Some(&user.id));
+        let outcome = match store.step_up(from, to, &code, &receipt).await {
+            Ok(outcome) => outcome,
+            Err(e) => match store
+                .take_challenge(&receipt.id, receipt.purpose, self.now())
+                .await
+            {
+                Ok(Some(_)) => StepUp::Done,
+                _ => return Err(e.into()),
+            },
+        };
+        match outcome {
+            StepUp::Done => {}
+            StepUp::CodeRefused => return Ok(false),
+            StepUp::SessionEnded => return Err(Code::SessionInvalid.into()),
         }
-        Ok(false)
+        self.report_code_use(user, &code, client).await;
+        Ok(true)
+    }
+
+    async fn report_code_use(&self, user: &UserRecord, code: &FactorCode, client: &Client) {
+        let FactorCode::Recovery { .. } = code else {
+            return;
+        };
+        self.log_event_best_effort(&user.id, EventKind::RecoveryCodeUsed, client)
+            .await;
+        let store = self.ports.store();
+        let left = store.recovery_codes_left(&user.id).await.unwrap_or(0);
+        self.send(mail::notice(
+            &user.email,
+            &user.name,
+            &format!("A recovery code was used to sign in to your account. You have {left} left."),
+        ))
+        .await;
+    }
+
+    /// Whether a password write that failed was saved and only its answer was
+    /// lost. The salt makes `hash` unique to one request.
+    async fn password_was_saved(&self, user_id: &str, hash: &str) -> bool {
+        let user = self.ports.store().user(user_id).await;
+        matches!(user, Ok(Some(u)) if u.password_hash == hash)
     }
 
     pub(crate) fn make_recovery_codes(&self, user_id: &str) -> (Vec<String>, Vec<[u8; 32]>) {
@@ -855,23 +895,21 @@ impl<P: Ports> Accounts<P> {
         recovery_only: bool,
         client: &Client,
     ) -> Result<Issued> {
-        let (s, user) = self.session(token, Want::SecondStep).await?;
+        let (half, user) = self.session(token, Want::SecondStep).await?;
+        let (issued, full) = self.new_session(&user, Stage::Full, 2, None, client);
         let shape_ok = if recovery_only {
             recovery::normalise(code).is_some()
         } else {
             totp::parse_code(code).is_some()
         };
-        if !shape_ok || !self.second_factor(&user, code, client).await? {
+        if !shape_ok || !self.step_up(&user, &half, &full, code, client).await? {
             self.log_event_best_effort(&user.id, EventKind::SecondStepFailed, client)
                 .await;
             return Err(Code::CodeInvalid.into());
         }
-        if !self.ports.store().delete_session(&user.id, &s.id).await? {
-            return Err(Code::SessionInvalid.into());
-        }
         self.log_event_best_effort(&user.id, EventKind::SignIn, client)
             .await;
-        self.issue(&user, Stage::Full, 2, None, client).await
+        Ok(issued)
     }
 
     pub async fn login_totp(
@@ -988,7 +1026,7 @@ impl<P: Ports> Accounts<P> {
         code: Option<&str>,
         client: &Client,
     ) -> Result<u64> {
-        let (mut s, user) = self.session(token, Want::Full).await?;
+        let (s, user) = self.session(token, Want::Full).await?;
         self.limit(&format!("reauth:{}", user.id), 10, 15 * MINUTE)
             .await?;
         if !password::verify(pw, &user.password_hash) {
@@ -996,9 +1034,16 @@ impl<P: Ports> Accounts<P> {
                 .await;
             return Err(invalid_credentials());
         }
+        let now = self.now();
+        let mut stepped = SessionRecord {
+            step_at: now,
+            last_seen_at: now,
+            ..s.clone()
+        };
         if self.has_second_factor(&user.id).await? {
+            stepped.level = 2;
             let ok = match code {
-                Some(c) => self.second_factor(&user, c, client).await?,
+                Some(c) => self.step_up(&user, &s, &stepped, c, client).await?,
                 None => false,
             };
             if !ok {
@@ -1006,14 +1051,10 @@ impl<P: Ports> Accounts<P> {
                     .await;
                 return Err(Code::CodeInvalid.into());
             }
-            s.level = 2;
-        }
-        s.step_at = self.now();
-        s.last_seen_at = s.step_at;
-        if !self.ports.store().update_session(&s).await? {
+        } else if !self.ports.store().update_session(&stepped).await? {
             return Err(Code::SessionInvalid.into());
         }
-        Ok(s.step_at)
+        Ok(stepped.step_at)
     }
 
     pub async fn forgot_password(&self, email_in: &str, client: &Client) -> Result<()> {
@@ -1073,39 +1114,39 @@ impl<P: Ports> Accounts<P> {
         if needs_factor {
             self.charge_second(&user.id).await?;
         }
+        let code = match code {
+            Some(c) if needs_factor => self.read_code(&user, c).await?,
+            _ => None,
+        };
         let store = self.ports.store();
-        if store
-            .take_email_token(&t.token_hash, Purpose::Reset, self.now())
-            .await?
-            .is_none()
-        {
-            return Err(Code::TokenInvalid.into());
-        }
-        if needs_factor {
-            let ok = match code {
-                Some(c) => self.check_second_factor(&user, c, client).await?,
-                None => false,
-            };
-            if !ok {
+        let outcome = if needs_factor && code.is_none() {
+            let link = store
+                .take_email_token(&t.token_hash, Purpose::Reset, self.now())
+                .await?;
+            link.map_or(ResetPassword::LinkUnusable, |_| ResetPassword::CodeRefused)
+        } else {
+            let hash = self.hash_password(pw)?;
+            match store
+                .reset_password(&t, code.as_ref(), &hash, self.now())
+                .await
+            {
+                Err(_) if self.password_was_saved(&user.id, &hash).await => ResetPassword::Saved,
+                outcome => outcome?,
+            }
+        };
+        match outcome {
+            ResetPassword::Saved => {}
+            ResetPassword::LinkUnusable => return Err(Code::TokenInvalid.into()),
+            ResetPassword::CodeRefused => {
                 self.log_event_best_effort(&user.id, EventKind::SecondStepFailed, client)
                     .await;
                 return Err(AccountError::new(Code::CodeInvalid)
                     .detail("The code was wrong, and the link is now used. Ask for a new one."));
             }
         }
-        let now = self.now();
-        if store
-            .set_password_hash(&user.id, &self.hash_password(pw)?, t.epoch, now)
-            .await?
-            .is_none()
-        {
-            return Err(Code::TokenInvalid.into());
+        if let Some(code) = &code {
+            self.report_code_use(&user, code, client).await;
         }
-        store.mark_email_verified(&user.id, now).await?;
-        store
-            .void_email_tokens(&user.id, &ALL_PURPOSES, now)
-            .await?;
-        store.delete_sessions(&user.id, None).await?;
         self.log_event_best_effort(&user.id, EventKind::PasswordReset, client)
             .await;
         self.send(mail::notice(
@@ -1138,18 +1179,20 @@ impl<P: Ports> Accounts<P> {
         }
         self.check_new_password(new, &user.email_key, &user.name)
             .await?;
-        let store = self.ports.store();
-        let now = self.now();
-        let Some(epoch) = store
-            .set_password_hash(&user.id, &self.hash_password(new)?, s.epoch, now)
-            .await?
-        else {
-            return Err(Code::SessionInvalid.into());
+        let hash = self.hash_password(new)?;
+        let user = UserRecord {
+            epoch: s.epoch + 1,
+            ..user
         };
-        store
-            .void_email_tokens(&user.id, &ALL_PURPOSES, now)
-            .await?;
-        store.delete_sessions(&user.id, None).await?;
+        let (issued, next) = self.new_session(&user, Stage::Full, s.level, Some(s.step_at), client);
+        let store = self.ports.store();
+        let saved = match store.change_password(&s, &next, &hash, self.now()).await {
+            Err(_) if self.password_was_saved(&user.id, &hash).await => true,
+            saved => saved?,
+        };
+        if !saved {
+            return Err(Code::SessionInvalid.into());
+        }
         self.log_event_best_effort(&user.id, EventKind::PasswordChanged, client)
             .await;
         self.send(mail::notice(
@@ -1158,9 +1201,7 @@ impl<P: Ports> Accounts<P> {
             "Your password was changed, and your other devices were signed out.",
         ))
         .await;
-        let user = UserRecord { epoch, ..user };
-        self.issue(&user, Stage::Full, s.level, Some(s.step_at), client)
-            .await
+        Ok(issued)
     }
 
     pub async fn change_email(

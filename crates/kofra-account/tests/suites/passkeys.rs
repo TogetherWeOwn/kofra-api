@@ -3,8 +3,11 @@ use ciborium::Value;
 use kofra_account::{
     Accounts, Config, SignupMode, crypto,
     handler::{Request, handle},
-    model::{EventKind, InviteRecord, PasskeyRecord, SessionRecord, TotpRecord},
-    ports::{DeletePasskey, InsertPasskey, Store},
+    model::{
+        ChallengePurpose, ChallengeRecord, EventKind, FactorCode, InviteRecord, PasskeyRecord,
+        SessionRecord, TotpRecord,
+    },
+    ports::{DeletePasskey, InsertPasskey, StepUp, Store},
     recovery,
     webauthn::{self, Refused, Rp},
 };
@@ -528,6 +531,29 @@ fn register_then_sign_in_without_a_password() {
     assert!(list.body["data"][0]["last_used_at"].is_string());
 }
 
+fn receipt(id: &str, user_id: &str, at: u64) -> ChallengeRecord {
+    ChallengeRecord {
+        id: id.into(),
+        purpose: ChallengePurpose::Reauth,
+        user_id: Some(user_id.into()),
+        challenge: [0; 32],
+        created_at: at,
+        expires_at: at + 1,
+    }
+}
+
+/// Spends a recovery code the way the user's own session would.
+fn use_code(store: &impl Store, user_id: &str, hash: &[u8; 32]) -> bool {
+    pollster::block_on(async {
+        let session = store.sessions(user_id, T0).await.unwrap().remove(0);
+        let code = FactorCode::Recovery { hash: *hash };
+        let receipt = receipt(&format!("{hash:?}"), user_id, T0);
+        let done = store.step_up(&session, &session, &code, &receipt).await;
+        let saved = store.take_challenge(&receipt.id, receipt.purpose, T0).await;
+        done.unwrap() == StepUp::Done && saved.unwrap() == Some(receipt)
+    })
+}
+
 fn registration_survives_outages(unused: &[[u8; 32]]) {
     for steps in 0.. {
         let h = Harness::new();
@@ -578,7 +604,7 @@ fn registration_survives_outages(unused: &[[u8; 32]]) {
         assert_eq!(h.register(&s, &mut a).code(), "invalid_request");
         assert_eq!(state(), saved, "the passkey is saved once");
         for hash in unused {
-            assert!(pollster::block_on(store.take_recovery_code(user_id, hash, T0)).unwrap());
+            assert!(use_code(store, user_id, hash));
         }
         let again = h.call("POST", "recovery-codes", Some(&s), None);
         assert_eq!(
@@ -615,7 +641,7 @@ fn passkey_setup_shows_and_logs_only_codes_it_saved() {
         let hashes: Vec<[u8; 32]> = old.iter().map(|(c, _)| *c).collect();
         pollster::block_on(store.replace_recovery_codes(&id, &hashes, session.epoch, T0)).unwrap();
         for (code, _) in old.iter().filter(|(_, used)| *used) {
-            assert!(pollster::block_on(store.take_recovery_code(&id, code, T0)).unwrap());
+            assert!(use_code(store, &id, code));
         }
         let answer = h.register(&s, &mut Authenticator::es256(11));
         assert_eq!(answer.status, 201, "{}", answer.body);
@@ -674,10 +700,7 @@ fn passkey_setup_shows_and_logs_only_codes_it_saved() {
         let left = || pollster::block_on(store.recovery_codes_left(&id)).unwrap() as usize;
         assert_eq!(left(), stored.len(), "{case}");
         for code in stored {
-            assert!(
-                pollster::block_on(store.take_recovery_code(&id, code, T0)).unwrap(),
-                "{case}"
-            );
+            assert!(use_code(store, &id, code), "{case}");
         }
     }
 }

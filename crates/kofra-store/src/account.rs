@@ -3,13 +3,13 @@ use std::cell::Cell;
 use hmac::{Hmac, Mac};
 use kofra_account::{
     model::{
-        ChallengePurpose, ChallengeRecord, EmailToken, EventKind, InviteRecord, MemberRecord,
-        PasskeyRecord, Purpose, Role, SecurityEvent, SessionRecord, Stage, TotpRecord, UserRecord,
-        WorkspaceRecord, WorkspaceState,
+        ChallengePurpose, ChallengeRecord, EmailToken, EventKind, FactorCode, InviteRecord,
+        MemberRecord, PasskeyRecord, Purpose, Role, SecurityEvent, SessionRecord, Stage,
+        TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
     },
     ports::{
-        DeletePasskey, InsertPasskey, InsertUser, PortError, PortResult, Store, Throttle,
-        UserSecuritySummary,
+        DeletePasskey, InsertPasskey, InsertUser, PortError, PortResult, ResetPassword, StepUp,
+        Store, Throttle, UserSecuritySummary,
     },
     service::{PROVISION_RETRY_MAX_MS, PROVISION_RETRY_MS, retry_batch},
 };
@@ -54,6 +54,9 @@ const KEEP_AT_E: &str =
 const KEEP_MOVED: &str =
     "EXISTS (SELECT 1 FROM account_sessions WHERE id = ?3 AND user_id = ?1 AND epoch = -(?2 + 1))";
 const KEEP_STAMP: &str = "UPDATE account_sessions SET epoch = ?2 + 1 WHERE id = ?3 AND user_id = ?1 AND epoch = -(?2 + 1)";
+/// This batch set the password: the salt makes its hash ?6 unique.
+const PASSWORD_SET: &str =
+    "EXISTS (SELECT 1 FROM account_users WHERE id = ?1 AND epoch = ?2 + 1 AND password_hash = ?6)";
 const HAS_PASSKEY: &str = "EXISTS (SELECT 1 FROM account_passkeys WHERE user_id = ?1)";
 const HAS_TOTP: &str =
     "EXISTS (SELECT 1 FROM account_totp_credentials WHERE user_id = ?1 AND enabled = 1)";
@@ -278,6 +281,57 @@ fn live_link(purpose: Purpose) -> String {
     )
 }
 
+/// Whether code ?5 of user ?1 is unspent, and the write that spends it at ?4.
+fn code_sql(code: &FactorCode) -> (&'static str, &'static str) {
+    match code {
+        FactorCode::Totp { .. } => (
+            "EXISTS (SELECT 1 FROM account_totp_credentials WHERE user_id = ?1 AND last_step < ?5)",
+            "UPDATE account_totp_credentials SET last_step = ?5 WHERE user_id = ?1 AND last_step < ?5",
+        ),
+        FactorCode::Recovery { .. } => (
+            "EXISTS (SELECT 1 FROM account_recovery_codes \
+             WHERE user_id = ?1 AND code_hash = ?5 AND used_at IS NULL)",
+            "UPDATE account_recovery_codes SET used_at = ?4 \
+             WHERE user_id = ?1 AND code_hash = ?5 AND used_at IS NULL",
+        ),
+    }
+}
+
+fn code_value(code: &FactorCode) -> Value {
+    match code {
+        FactorCode::Totp { step } => (*step).into(),
+        FactorCode::Recovery { hash } => hash.into(),
+    }
+}
+
+/// Turns session ?3 of user ?1 at epoch ?2 into `to`, whose values follow the
+/// batch's own six parameters.
+fn replace_session(mut params: Vec<Value>, to: &SessionRecord, guard: &str) -> Stmt {
+    params.extend(params![
+        &to.id,
+        to.epoch,
+        &to.token_hash,
+        to.stage.as_str(),
+        to.level,
+        to.step_at,
+        to.created_at,
+        to.last_seen_at,
+        to.expires_at,
+        to.ip.as_deref(),
+        to.country.as_deref(),
+        &to.user_agent
+    ]);
+    Stmt::new(
+        format!(
+            "UPDATE account_sessions SET id = ?7, epoch = ?8, token_hash = ?9, stage = ?10, \
+             level = ?11, step_at = ?12, created_at = ?13, \
+             last_seen_at = max(last_seen_at, ?14), expires_at = ?15, ip = ?16, country = ?17, \
+             user_agent = ?18 WHERE id = ?3 AND user_id = ?1 AND epoch = ?2 AND {guard}"
+        ),
+        params,
+    )
+}
+
 fn value_rows(first: usize, n: usize) -> String {
     (first..first + n)
         .map(|i| format!("(?{i})"))
@@ -474,21 +528,105 @@ impl<D: Db> Store for SqlStore<D> {
         .map(drop)
     }
 
-    async fn set_password_hash(
+    async fn change_password(
         &self,
-        user_id: &str,
+        from: &SessionRecord,
+        to: &SessionRecord,
         hash: &str,
-        expected_epoch: u64,
         now_ms: u64,
-    ) -> PortResult<Option<u64>> {
-        let d = self
-            .run(
-                "UPDATE account_users SET password_hash = ?3, epoch = epoch + 1, updated_at = ?4 \
-                 WHERE id = ?1 AND epoch = ?2 RETURNING epoch",
-                params![user_id, expected_epoch, hash, now_ms],
-            )
+    ) -> PortResult<bool> {
+        let p = || {
+            params![
+                &from.user_id,
+                from.epoch,
+                &from.id,
+                now_ms,
+                None::<u64>,
+                hash
+            ]
+        };
+        let done = self
+            .batch(&[
+                Stmt::new(
+                    format!(
+                        "UPDATE account_users SET password_hash = ?6, epoch = epoch + 1, \
+                         updated_at = ?4 WHERE id = ?1 AND epoch = ?2 AND {KEEP_AT_E}"
+                    ),
+                    p(),
+                ),
+                Stmt::new(
+                    format!(
+                        "DELETE FROM account_sessions WHERE user_id = ?1 AND id <> ?3 \
+                         AND {PASSWORD_SET}"
+                    ),
+                    p(),
+                ),
+                replace_session(p(), to, PASSWORD_SET),
+                Stmt::new(
+                    format!(
+                        "UPDATE account_email_tokens SET used_at = ?4 \
+                         WHERE user_id = ?1 AND used_at IS NULL AND {PASSWORD_SET}"
+                    ),
+                    p(),
+                ),
+            ])
             .await?;
-        one(&d, |r| r.u64("epoch"))
+        Ok(done.first().is_some_and(|d| d.changes == 1))
+    }
+
+    async fn reset_password(
+        &self,
+        link: &EmailToken,
+        code: Option<&FactorCode>,
+        hash: &str,
+        now_ms: u64,
+    ) -> PortResult<ResetPassword> {
+        let p = || {
+            params![
+                &link.user_id,
+                link.epoch,
+                &link.token_hash,
+                now_ms,
+                code.map(code_value),
+                hash
+            ]
+        };
+        let live = live_link(Purpose::Reset);
+        let (unspent, spend) = code.map_or(("1", None), |c| {
+            let (unspent, spend) = code_sql(c);
+            (unspent, Some(spend))
+        });
+        let mut stmts = vec![
+            Stmt::new(
+                format!(
+                    "UPDATE account_users SET password_hash = ?6, \
+                     email_verified_at = coalesce(email_verified_at, ?4), epoch = epoch + 1, \
+                     updated_at = ?4 WHERE id = ?1 AND epoch = ?2 AND {live} AND {unspent}"
+                ),
+                p(),
+            ),
+            Stmt::new(
+                format!("DELETE FROM account_sessions WHERE user_id = ?1 AND {PASSWORD_SET}"),
+                p(),
+            ),
+        ];
+        stmts.extend(spend.map(|s| Stmt::new(format!("{s} AND {PASSWORD_SET}"), p())));
+        stmts.push(Stmt::new(
+            format!(
+                "UPDATE account_email_tokens SET used_at = ?4 \
+                 WHERE user_id = ?1 AND used_at IS NULL \
+                 AND ({PASSWORD_SET} OR (token_hash = ?3 AND {USER_AT_E} AND {live}))"
+            ),
+            p(),
+        ));
+        let done = self.batch(&stmts).await?;
+        Ok(if done.first().is_some_and(|d| d.changes == 1) {
+            ResetPassword::Saved
+        } else if last(&done)?.changes == 1 {
+            ResetPassword::CodeRefused
+        } else {
+            ResetPassword::LinkUnusable
+        })
     }
 
     async fn bump_epoch(
@@ -529,17 +667,6 @@ impl<D: Db> Store for SqlStore<D> {
             ])
             .await?;
         one(raised(&done)?, |r| r.u64("epoch"))
-    }
-
-    async fn mark_email_verified(&self, user_id: &str, now_ms: u64) -> PortResult<bool> {
-        let d = self
-            .run(
-                "UPDATE account_users SET email_verified_at = ?2, epoch = epoch + 1, updated_at = ?2 \
-                 WHERE id = ?1 AND email_verified_at IS NULL",
-                params![user_id, now_ms],
-            )
-            .await?;
-        Ok(d.changes == 1)
     }
 
     async fn confirm_email(&self, link: &EmailToken, now_ms: u64) -> PortResult<bool> {
@@ -666,6 +793,58 @@ impl<D: Db> Store for SqlStore<D> {
             )
             .await?;
         Ok(d.changes == 1)
+    }
+
+    async fn step_up(
+        &self,
+        from: &SessionRecord,
+        to: &SessionRecord,
+        code: &FactorCode,
+        receipt: &ChallengeRecord,
+    ) -> PortResult<StepUp> {
+        let p = || {
+            params![
+                &from.user_id,
+                from.epoch,
+                &from.id,
+                receipt.created_at,
+                code_value(code),
+                &receipt.id
+            ]
+        };
+        let (unspent, spend) = code_sql(code);
+        let allowed = "EXISTS (SELECT 1 FROM account_challenges WHERE id = ?6)";
+        let mut stored = p();
+        stored.extend(params![
+            receipt.purpose.as_str(),
+            &receipt.challenge,
+            receipt.expires_at
+        ]);
+        let done = self
+            .batch(&[
+                Stmt::new(
+                    format!(
+                        "INSERT INTO account_challenges \
+                         (id, purpose, user_id, challenge, created_at, expires_at) \
+                         SELECT ?6, ?7, ?1, ?8, ?4, ?9 \
+                         WHERE {USER_AT_E} AND {KEEP_AT_E} AND {unspent}"
+                    ),
+                    stored,
+                ),
+                replace_session(p(), to, allowed),
+                Stmt::new(format!("{spend} AND {USER_AT_E} AND {allowed}"), p()),
+                Stmt::new(format!("SELECT {unspent} AS unspent"), p()),
+            ])
+            .await?;
+        if done.first().is_some_and(|d| d.changes == 1) {
+            return Ok(StepUp::Done);
+        }
+        let unspent = one(last(&done)?, |r| r.bool("unspent"))?.unwrap_or(false);
+        Ok(if unspent {
+            StepUp::SessionEnded
+        } else {
+            StepUp::CodeRefused
+        })
     }
 
     async fn touch_session(&self, id: &str, epoch: u64, last_seen_at: u64) -> PortResult<bool> {
@@ -967,17 +1146,6 @@ impl<D: Db> Store for SqlStore<D> {
         })
     }
 
-    async fn advance_totp(&self, user_id: &str, step: u64) -> PortResult<bool> {
-        let d = self
-            .run(
-                "UPDATE account_totp_credentials SET last_step = ?2 \
-                 WHERE user_id = ?1 AND last_step < ?2",
-                params![user_id, step],
-            )
-            .await?;
-        Ok(d.changes == 1)
-    }
-
     async fn replace_recovery_codes(
         &self,
         user_id: &str,
@@ -1007,22 +1175,6 @@ impl<D: Db> Store for SqlStore<D> {
         ));
         let done = self.batch(&stmts).await?;
         Ok(!last(&done)?.rows.is_empty())
-    }
-
-    async fn take_recovery_code(
-        &self,
-        user_id: &str,
-        hash: &[u8; 32],
-        now_ms: u64,
-    ) -> PortResult<bool> {
-        let d = self
-            .run(
-                "UPDATE account_recovery_codes SET used_at = ?3 \
-                 WHERE user_id = ?1 AND code_hash = ?2 AND used_at IS NULL",
-                params![user_id, hash, now_ms],
-            )
-            .await?;
-        Ok(d.changes == 1)
     }
 
     async fn recovery_codes_left(&self, user_id: &str) -> PortResult<u32> {
