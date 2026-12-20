@@ -7,10 +7,12 @@ use std::rc::Rc;
 
 use kofra_account::{
     model::{
-        EmailToken, InviteRecord, MemberRecord, PasskeyRecord, Purpose, Role, SessionRecord, Stage,
-        TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
+        EmailToken, FactorCode, InviteRecord, MemberRecord, PasskeyRecord, Purpose, Role,
+        SessionRecord, Stage, TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
     },
-    ports::{DeletePasskey, InsertPasskey, InsertUser, Store, UserSecuritySummary},
+    ports::{
+        DeletePasskey, InsertPasskey, InsertUser, ResetPassword, StepUp, Store, UserSecuritySummary,
+    },
     service::{PROVISION_RETRY_MAX_MS, PROVISION_RETRY_MS, provision_backoff_ms},
 };
 use kofra_store::account::SqlStore;
@@ -150,6 +152,13 @@ impl S {
             .unwrap()
         );
     }
+    fn use_code(&self, user: &str, hash: [u8; 32]) {
+        let used = self.db.exec(
+            "UPDATE account_recovery_codes SET used_at = 1 WHERE user_id = ?1 AND code_hash = ?2",
+            &[user.into(), (&hash).into()],
+        );
+        assert_eq!(used, 1);
+    }
     fn unchanged<T>(&self, f: impl FnOnce() -> T) -> T {
         let before = snapshot(&self.db);
         let out = f();
@@ -182,7 +191,7 @@ fn user_security_summary_counts_only_the_requested_users_current_factors() {
         )
         .unwrap()
     );
-    assert!(block_on(s.store.take_recovery_code("usr_a", &[1; 32], T0)).unwrap());
+    s.use_code("usr_a", [1; 32]);
 
     assert_eq!(
         block_on(s.store.user_security_summary("usr_a")).unwrap(),
@@ -425,8 +434,8 @@ fn epoch_bumps_and_code_sets_refuse_stale_epochs() {
     assert!(
         !s.unchanged(|| block_on(s.store.init_recovery_codes("usr_a", &[[5; 32]], 4, T0)).unwrap())
     );
-    assert!(block_on(s.store.take_recovery_code("usr_a", &[1; 32], T0)).unwrap());
-    assert!(block_on(s.store.take_recovery_code("usr_a", &[2; 32], T0)).unwrap());
+    s.use_code("usr_a", [1; 32]);
+    s.use_code("usr_a", [2; 32]);
     assert!(
         !s.unchanged(|| block_on(s.store.init_recovery_codes("usr_a", &[[5; 32]], 3, T0)).unwrap())
     );
@@ -752,6 +761,92 @@ fn a_confirmation_applies_once_or_writes_nothing() {
     }
 }
 
+#[test]
+fn a_code_or_password_write_stays_with_its_user_and_a_refused_one_writes_nothing() {
+    let code = FactorCode::Recovery { hash: [1; 32] };
+    let from = session("ses_a", "usr_a", 3, 1);
+    let reset = link(1, "usr_a", Purpose::Reset, 3);
+    let setup = || {
+        let s = setup();
+        for (user, first) in [("usr_a", 1), ("usr_b", 11)] {
+            let set = [[1; 32], [2; 32]];
+            assert!(block_on(s.store.replace_recovery_codes(user, &set, 3, T0)).unwrap());
+            s.add_links(&[
+                link(first, user, Purpose::Reset, 3),
+                link(first + 1, user, Purpose::Verify, 3),
+            ]);
+        }
+        s
+    };
+    let theirs = |s: &S| -> Vec<String> {
+        let rows = snapshot(&s.db).into_iter();
+        rows.filter(|r| r.contains("usr_b")).collect()
+    };
+    let stale = |epoch| SessionRecord {
+        epoch,
+        ..from.clone()
+    };
+
+    let s = setup();
+    let before = theirs(&s);
+    let refused = |from: &SessionRecord| {
+        let step = s.unchanged(|| block_on(s.store.step_up(from, from, &code, T0)).unwrap());
+        assert_eq!(step, StepUp::SessionEnded);
+        let change = || block_on(s.store.change_password(from, from, "new", T0)).unwrap();
+        assert!(!s.unchanged(change));
+    };
+    for from in [stale(2), stale(4), session("ses_b", "usr_a", 3, 1)] {
+        refused(&from);
+    }
+    let epoch = |n| format!("UPDATE account_users SET epoch = {n} WHERE id = 'usr_a'");
+    s.db.exec(&epoch(4), &[]);
+    refused(&from);
+    s.db.exec(&epoch(3), &[]);
+    let full = SessionRecord {
+        level: 2,
+        ..session("ses_new", "usr_a", 3, 2)
+    };
+    let step = |from, to| block_on(s.store.step_up(from, to, &code, T0 + 1)).unwrap();
+    assert_eq!(step(&from, &full), StepUp::Done);
+    assert_eq!(s.session("ses_new"), (3, 2));
+    assert_eq!(block_on(s.store.recovery_codes_left("usr_a")).unwrap(), 1);
+    let other = session("ses_a2", "usr_a", 3, 1);
+    assert_eq!(s.unchanged(|| step(&other, &other)), StepUp::CodeRefused);
+    assert_eq!(theirs(&s), before);
+
+    let s = setup();
+    let next = session("ses_new", "usr_a", 4, 1);
+    assert!(block_on(s.store.change_password(&from, &next, "new", T0 + 1)).unwrap());
+    let mine = block_on(s.store.sessions("usr_a", T0)).unwrap();
+    assert_eq!(mine, [next]);
+    assert_eq!(s.epoch("usr_a"), 4);
+    assert_eq!(theirs(&s), before);
+
+    let s = setup();
+    let write = |link: &EmailToken, code| {
+        block_on(s.store.reset_password(link, Some(code), "new", T0 + 1)).unwrap()
+    };
+    for bad in [
+        link(1, "usr_a", Purpose::Reset, 2),
+        link(1, "usr_b", Purpose::Reset, 3),
+        link(2, "usr_a", Purpose::Reset, 3),
+        link(9, "usr_a", Purpose::Reset, 3),
+    ] {
+        assert_eq!(
+            s.unchanged(|| write(&bad, &code)),
+            ResetPassword::LinkUnusable
+        );
+    }
+    assert_eq!(write(&reset, &code), ResetPassword::Saved);
+    assert!(block_on(s.store.sessions("usr_a", T0)).unwrap().is_empty());
+    assert_eq!(s.epoch("usr_a"), 4);
+    assert_eq!(theirs(&s), before);
+    assert_eq!(
+        s.unchanged(|| write(&reset, &code)),
+        ResetPassword::LinkUnusable
+    );
+}
+
 fn add_setting_up(s: &S, id: &str, at: u64) {
     let ws = WorkspaceRecord {
         id: id.into(),
@@ -807,7 +902,7 @@ fn workspaces_still_setting_up_come_newest_first_once_due() {
 fn an_empty_first_set_still_clears_used_codes() {
     let s = setup();
     assert!(block_on(s.store.replace_recovery_codes("usr_a", &[[1; 32]], 3, T0)).unwrap());
-    assert!(block_on(s.store.take_recovery_code("usr_a", &[1; 32], T0)).unwrap());
+    s.use_code("usr_a", [1; 32]);
     assert!(!s.unchanged(|| block_on(s.store.init_recovery_codes("usr_a", &[], 2, T0)).unwrap()));
     assert!(block_on(s.store.init_recovery_codes("usr_a", &[], 3, T0)).unwrap());
     assert!(

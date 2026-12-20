@@ -2,8 +2,8 @@ use kofra_account::{
     Accounts, Config, SignupMode, crypto,
     handler::{Request, handle},
     memory::StubTenancy,
-    model::{InviteRecord, Purpose, SessionRecord, WorkspaceState},
-    ports::{Store, Throttle},
+    model::{FactorCode, InviteRecord, Purpose, SecurityEvent, SessionRecord, WorkspaceState},
+    ports::{StepUp, Store, Throttle},
     service::ProvisioningRetries,
     totp,
 };
@@ -1097,7 +1097,7 @@ fn totp_setup_second_step_and_replay_guard() {
     );
     assert_eq!(replay.code(), "code_invalid");
     h.advance(30_000);
-    h.ports().store.race_next_totp_advance.set(true);
+    h.ports().store.race_next_code_use.set(true);
     let raced = h.call(
         "POST",
         "login/totp",
@@ -1500,12 +1500,20 @@ fn account_state(h: &Harness) -> impl PartialEq + std::fmt::Debug + use<> {
         let user = store.user_by_email(&addr("ada")).await.unwrap().unwrap();
         (
             store.recovery_codes_left(&user.id).await.unwrap(),
-            store.events(&user.id, 100).await.unwrap(),
             store.totp_row(&user.id),
             user,
+            security_log(h),
             store.all_sessions(),
             h.ports().mailer.sent.borrow().clone(),
         )
+    })
+}
+
+fn security_log(h: &Harness) -> Vec<SecurityEvent> {
+    pollster::block_on(async {
+        let store = &h.ports().store;
+        let user = store.user_by_email(&addr("ada")).await.unwrap().unwrap();
+        store.events(&user.id, 100).await.unwrap()
     })
 }
 
@@ -1528,18 +1536,18 @@ fn saves_survive_outages<T>(
             let store = &h.ports().store;
             let mailed = h.ports().mailer.sent.borrow().len();
             let before = account_state(&h);
-            let (answer, failed) = loop {
+            let old_events = security_log(&h);
+            let answer = loop {
                 if once {
                     store.fail_once_after(steps);
                 } else {
                     store.set_outage_after(Some(steps));
                 }
                 let answer = act(&h, &input);
-                let failed = store.outage_left().is_none_or(|left| left == 0);
                 store.set_outage_after(None);
                 steps += 1;
                 if account_state(&h) != before {
-                    break (answer, failed);
+                    break answer;
                 }
                 assert_eq!(answer.code(), "service_unavailable", "step {steps}");
                 h.ports().reset_throttles();
@@ -1547,10 +1555,8 @@ fn saves_survive_outages<T>(
             let at = format!("failed once: {once}, step {steps}");
             assert!(steps > 1, "the outage never reached the store");
 
-            let user = pollster::block_on(store.user_by_email(&addr("ada")))
-                .unwrap()
-                .unwrap();
-            let log = pollster::block_on(store.events(&user.id, 100)).unwrap();
+            let mut log = security_log(&h);
+            log.retain(|e| !old_events.contains(e));
             let logged = |kind: &&&str| log.iter().filter(|e| e.kind.as_str() == **kind).count();
             let sent: Vec<String> = h.ports().mailer.sent.borrow()[mailed..]
                 .iter()
@@ -1560,16 +1566,13 @@ fn saves_survive_outages<T>(
             if answer.status == 200 || once {
                 assert_eq!(answer.status, 200, "{at}: {}", answer.body);
                 assert!(notices.iter().all(|n| mailed(&n) == 1), "{at}: {sent:?}");
-                let missing = events.iter().filter(|k| logged(k) == 0).count();
-                assert!(
-                    missing == 0 || failed && (!once || missing == 1),
-                    "{at}: only the log entry the store refused is missing"
-                );
+                // The log is best effort: a lasting outage also refuses it.
+                let expected = usize::from(once);
+                assert!(events.iter().all(|k| logged(&k) == expected), "{at}");
             }
-            assert!(events.iter().all(|k| logged(&k) <= 1), "{at}");
             assert!(sent.len() <= notices.len(), "{at}: {sent:?}");
             check(&h, &input, &answer);
-            if answer.status == 200 && !(once && failed) {
+            if answer.status == 200 {
                 break;
             }
         }
@@ -1623,7 +1626,6 @@ fn signing_in_with_a_code_is_all_or_nothing_in_an_outage() {
                 let h = Harness::new(SignupMode::Invite);
                 let s = h.signed_up("ada");
                 let (secret, codes) = h.enable_totp(&s);
-                // Leaves one sign-in event to count: the one under test.
                 h.call("POST", "logout", Some(&s), None);
                 h.advance(30_000);
                 let (path, code) = if recovery {
@@ -1800,6 +1802,50 @@ fn a_wrong_code_spends_the_reset_link_and_nothing_else() {
         let fresh = reset(&h, &reset_link(&h), Some(&codes[1]));
         assert_eq!(fresh.status, 200, "{}", fresh.body);
     }
+}
+
+#[test]
+fn a_code_or_password_save_that_loses_a_race_changes_nothing_more() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    let (_, codes) = h.enable_totp(&s);
+    let store = &h.ports().store;
+    let sign_in = |half: &str, code: &str| {
+        h.call("POST", "login/recovery", Some(half), Some(json!({"code": code})))
+    };
+    let mails = || h.ports().mailer.sent.borrow().len();
+    let half = start_sign_in(&h, PW).token();
+    let link = reset_link(&h);
+    let mailed = mails();
+
+    store.race_next_code_use.set(true);
+    assert_eq!(sign_in(&half, &codes[0]).code(), "code_invalid");
+    assert_eq!((codes_left(&h), store.all_sessions().len()), (9, 2));
+
+    store.race_next_code_use.set(true);
+    assert_eq!(reset(&h, &link, Some(&codes[1])).code(), "code_invalid");
+    assert_eq!(reset(&h, &link, Some(&codes[2])).code(), "token_invalid");
+    assert_eq!((codes_left(&h), store.all_sessions().len()), (8, 2));
+
+    store.race_next_session_delete.set(true);
+    assert_eq!(sign_in(&half, &codes[2]).code(), "session_invalid");
+    assert_eq!((codes_left(&h), store.all_sessions().len()), (8, 0));
+    assert_eq!(mails(), mailed, "no notice for a code that did nothing");
+
+    let half = start_sign_in(&h, PW).token();
+    let full = sign_in(&half, &codes[2]).token();
+    let link = reset_link(&h);
+    let mailed = mails();
+    store.race_next_session_delete.set(true);
+    let change = json!({"current": PW, "password": NEW_PW});
+    let ended = h.call("POST", "password/change", Some(&full), Some(change));
+    assert_eq!(ended.code(), "session_invalid");
+    assert!(store.all_sessions().is_empty());
+
+    store.raise_epoch_before_next_write.set(true);
+    assert_eq!(reset(&h, &link, Some(&codes[3])).code(), "token_invalid");
+    assert_eq!((codes_left(&h), mails()), (7, mailed));
+    assert_eq!(start_sign_in(&h, PW).body["state"], "second_step");
 }
 
 #[test]
@@ -2579,7 +2625,7 @@ fn a_link_that_expires_mid_reset_never_spends_a_recovery_code() {
         Some(json!({"email": addr("ada")})),
     );
     let link = h.mailed_token(&addr("ada"));
-    h.ports().store.expire_next_take.set(true);
+    h.ports().store.expire_link_before_next_write.set(true);
     let r = h.call(
         "POST",
         "password/reset",
@@ -2771,10 +2817,15 @@ fn a_second_first_set_of_recovery_codes_keeps_the_first() {
         pollster::block_on(store.recovery_codes_left(&user_id)).unwrap(),
         2
     );
-    assert!(!pollster::block_on(store.take_recovery_code(&user_id, &second[0], T0)).unwrap());
-    assert!(pollster::block_on(store.take_recovery_code(&user_id, &first[0], T0)).unwrap());
+    let session = h.stored_session(&s);
+    let use_code = |hash| {
+        let code = FactorCode::Recovery { hash };
+        pollster::block_on(store.step_up(&session, &session, &code, T0)).unwrap()
+    };
+    assert_eq!(use_code(second[0]), StepUp::CodeRefused);
+    assert_eq!(use_code(first[0]), StepUp::Done);
     assert!(!pollster::block_on(store.init_recovery_codes(&user_id, &second, epoch, T0)).unwrap());
-    assert!(pollster::block_on(store.take_recovery_code(&user_id, &first[1], T0)).unwrap());
+    assert_eq!(use_code(first[1]), StepUp::Done);
     assert_eq!(
         pollster::block_on(store.recovery_codes_left(&user_id)).unwrap(),
         0
@@ -2973,17 +3024,29 @@ fn credential_writes_reject_stale_foreign_and_missing_keep_sessions() {
                 None,
                 "disable with {keep}"
             );
+            let from = SessionRecord {
+                id: keep.to_owned(),
+                epoch,
+                ..old.clone()
+            };
+            let code = FactorCode::Recovery { hash };
+            assert_eq!(
+                store.step_up(&from, &from, &code, T0 + 1).await.unwrap(),
+                StepUp::SessionEnded,
+                "step up with {keep}"
+            );
+            assert!(
+                !store
+                    .change_password(&from, &from, "new hash", T0 + 1)
+                    .await
+                    .unwrap(),
+                "change the password with {keep}"
+            );
             assert_eq!(store.user(&old.user_id).await.unwrap().unwrap(), user);
             assert_eq!(store.all_sessions(), sessions);
             assert_eq!(store.totp_row(&old.user_id).unwrap(), pending);
             assert_eq!(store.recovery_codes_left(&old.user_id).await.unwrap(), 1);
         }
-        assert!(
-            store
-                .take_recovery_code(&old.user_id, &hash, T0)
-                .await
-                .unwrap()
-        );
     });
 }
 

@@ -4,8 +4,8 @@
 #![allow(async_fn_in_trait)]
 
 use crate::model::{
-    ChallengePurpose, ChallengeRecord, EmailToken, InviteRecord, MemberRecord, PasskeyRecord,
-    Purpose, SecurityEvent, SessionRecord, TotpRecord, UserRecord, WorkspaceRecord,
+    ChallengePurpose, ChallengeRecord, EmailToken, FactorCode, InviteRecord, MemberRecord,
+    PasskeyRecord, Purpose, SecurityEvent, SessionRecord, TotpRecord, UserRecord, WorkspaceRecord,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,13 +34,27 @@ pub trait Store {
         legal_version: Option<&str>,
     ) -> PortResult<InsertUser>;
     async fn set_name(&self, user_id: &str, name: &str, now_ms: u64) -> PortResult<()>;
-    async fn set_password_hash(
+    /// Sets the password and replaces session `from` with `to`, which is of the
+    /// next epoch, in one transaction, which also ends the user's other
+    /// sessions and voids their links. `false` writes nothing: `from` ended or
+    /// is from an older epoch.
+    async fn change_password(
         &self,
-        user_id: &str,
+        from: &SessionRecord,
+        to: &SessionRecord,
         hash: &str,
-        expected_epoch: u64,
         now_ms: u64,
-    ) -> PortResult<Option<u64>>;
+    ) -> PortResult<bool>;
+    /// Spends `link` and `code` and sets the password in one transaction, which
+    /// also confirms the address, ends the user's sessions and voids their
+    /// other links. A code that was spent before still spends the link.
+    async fn reset_password(
+        &self,
+        link: &EmailToken,
+        code: Option<&FactorCode>,
+        hash: &str,
+        now_ms: u64,
+    ) -> PortResult<ResetPassword>;
     async fn bump_epoch(
         &self,
         user_id: &str,
@@ -48,7 +62,6 @@ pub trait Store {
         keep: Option<&str>,
         now_ms: u64,
     ) -> PortResult<Option<u64>>;
-    async fn mark_email_verified(&self, user_id: &str, now_ms: u64) -> PortResult<bool>;
     /// Spends `link` and confirms its user's address in one transaction, which
     /// also ends the user's sessions and voids the other confirmation links.
     /// `false` writes nothing: the link is spent, expired or from an older
@@ -68,6 +81,15 @@ pub trait Store {
     async fn insert_session(&self, session: &SessionRecord) -> PortResult<()>;
     async fn session_by_hash(&self, hash: &[u8; 32]) -> PortResult<Option<SessionRecord>>;
     async fn update_session(&self, session: &SessionRecord) -> PortResult<bool>;
+    /// Spends `code` and replaces session `from` with `to` in one transaction.
+    /// Any answer but `Done` writes nothing.
+    async fn step_up(
+        &self,
+        from: &SessionRecord,
+        to: &SessionRecord,
+        code: &FactorCode,
+        now_ms: u64,
+    ) -> PortResult<StepUp>;
     async fn touch_session(&self, id: &str, epoch: u64, last_seen_at: u64) -> PortResult<bool>;
     async fn delete_session(&self, user_id: &str, id: &str) -> PortResult<bool>;
     async fn delete_sessions(&self, user_id: &str, keep: Option<&str>) -> PortResult<u32>;
@@ -113,7 +135,6 @@ pub trait Store {
         keep: &str,
         now_ms: u64,
     ) -> PortResult<Option<(u64, bool)>>;
-    async fn advance_totp(&self, user_id: &str, step: u64) -> PortResult<bool>;
 
     async fn replace_recovery_codes(
         &self,
@@ -127,12 +148,6 @@ pub trait Store {
         user_id: &str,
         hashes: &[[u8; 32]],
         expected_epoch: u64,
-        now_ms: u64,
-    ) -> PortResult<bool>;
-    async fn take_recovery_code(
-        &self,
-        user_id: &str,
-        hash: &[u8; 32],
         now_ms: u64,
     ) -> PortResult<bool>;
     async fn recovery_codes_left(&self, user_id: &str) -> PortResult<u32>;
@@ -212,6 +227,20 @@ pub trait Store {
         purpose: ChallengePurpose,
         now_ms: u64,
     ) -> PortResult<Option<ChallengeRecord>>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepUp {
+    Done,
+    CodeRefused,
+    SessionEnded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetPassword {
+    Saved,
+    CodeRefused,
+    LinkUnusable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

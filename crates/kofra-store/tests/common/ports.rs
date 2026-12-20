@@ -5,13 +5,13 @@ use std::{cell::Cell, rc::Rc};
 use kofra_account::{
     memory::{MemoryBreach, MemoryMailer, StubTenancy, TestEnv},
     model::{
-        ChallengePurpose, ChallengeRecord, EmailToken, InviteRecord, MemberRecord, PasskeyRecord,
-        Purpose, SecurityEvent, SessionRecord, Stage, TotpRecord, UserRecord, WorkspaceRecord,
-        WorkspaceState,
+        ChallengePurpose, ChallengeRecord, EmailToken, FactorCode, InviteRecord, MemberRecord,
+        PasskeyRecord, Purpose, SecurityEvent, SessionRecord, Stage, TotpRecord, UserRecord,
+        WorkspaceRecord, WorkspaceState,
     },
     ports::{
-        DeletePasskey, InsertPasskey, InsertUser, PortError, PortResult, Ports, Store,
-        UserSecuritySummary,
+        DeletePasskey, InsertPasskey, InsertUser, PortError, PortResult, Ports, ResetPassword,
+        StepUp, Store, UserSecuritySummary,
     },
 };
 use kofra_store::{
@@ -25,12 +25,12 @@ pub struct SqlTestStore {
     pub inner: SqlStore<Rc<SqliteDb>>,
     pub db: Rc<SqliteDb>,
     pub equalised: Cell<u32>,
-    pub expire_next_take: Cell<bool>,
+    pub expire_link_before_next_write: Cell<bool>,
     pub bump_epoch_before_passkey_insert: Cell<bool>,
     pub raise_epoch_before_next_write: Cell<bool>,
     pub restamp_before_next_session_update: Cell<bool>,
     pub race_next_sign_up: Cell<bool>,
-    pub race_next_totp_advance: Cell<bool>,
+    pub race_next_code_use: Cell<bool>,
     pub race_next_passkey_use: Cell<bool>,
     pub race_next_session_delete: Cell<bool>,
     pub fail: Cell<Option<PortError>>,
@@ -146,10 +146,6 @@ impl SqlTestStore {
         self.db.outage_once.set(true);
     }
 
-    pub fn outage_left(&self) -> Option<u32> {
-        self.db.outage_after.get()
-    }
-
     fn check(&self) -> PortResult<()> {
         match self.fail.get() {
             Some(error) => Err(error),
@@ -167,6 +163,52 @@ impl SqlTestStore {
     fn race_credential_write(&self, user_id: &str, now_ms: u64) {
         if self.raise_epoch_before_next_write.replace(false) {
             self.raise_epoch(user_id, now_ms);
+        }
+    }
+
+    fn race_session_write(&self, user_id: &str) {
+        if self.race_next_session_delete.replace(false) {
+            self.db.exec(
+                "DELETE FROM account_sessions WHERE user_id = ?1",
+                &[Value::from(user_id)],
+            );
+        }
+    }
+
+    fn race_restamp(&self, session: &SessionRecord, now_ms: u64) {
+        if self.restamp_before_next_session_update.replace(false) {
+            self.raise_epoch(&session.user_id, now_ms);
+            self.db.exec(
+                "UPDATE account_sessions
+                 SET epoch = (SELECT epoch FROM account_users WHERE id = ?2), level = 1
+                 WHERE id = ?1 AND user_id = ?2",
+                &[Value::from(&session.id), Value::from(&session.user_id)],
+            );
+        }
+    }
+
+    fn race_code_use(&self, user_id: &str, code: &FactorCode, now_ms: u64) {
+        if self.race_next_code_use.replace(false) {
+            match code {
+                FactorCode::Totp { step } => self.db.exec(
+                    "UPDATE account_totp_credentials SET last_step = ?2 WHERE user_id = ?1",
+                    &[Value::from(user_id), Value::from(*step)],
+                ),
+                FactorCode::Recovery { hash } => self.db.exec(
+                    "UPDATE account_recovery_codes SET used_at = ?3
+                     WHERE user_id = ?1 AND code_hash = ?2",
+                    &[Value::from(user_id), Value::from(hash), Value::from(now_ms)],
+                ),
+            };
+        }
+    }
+
+    fn race_link_expiry(&self, hash: &[u8; 32], now_ms: u64) {
+        if self.expire_link_before_next_write.replace(false) {
+            self.db.exec(
+                "UPDATE account_email_tokens SET expires_at = ?2 WHERE token_hash = ?1",
+                &[Value::from(hash), Value::from(now_ms)],
+            );
         }
     }
 }
@@ -207,18 +249,33 @@ impl Store for SqlTestStore {
         self.inner.set_name(user_id, name, now_ms).await
     }
 
-    async fn set_password_hash(
+    async fn change_password(
         &self,
-        user_id: &str,
+        from: &SessionRecord,
+        to: &SessionRecord,
         hash: &str,
-        expected_epoch: u64,
         now_ms: u64,
-    ) -> PortResult<Option<u64>> {
-        self.race_credential_write(user_id, now_ms);
+    ) -> PortResult<bool> {
+        self.race_credential_write(&from.user_id, now_ms);
+        self.race_session_write(&from.user_id);
         self.check()?;
-        self.inner
-            .set_password_hash(user_id, hash, expected_epoch, now_ms)
-            .await
+        self.inner.change_password(from, to, hash, now_ms).await
+    }
+
+    async fn reset_password(
+        &self,
+        link: &EmailToken,
+        code: Option<&FactorCode>,
+        hash: &str,
+        now_ms: u64,
+    ) -> PortResult<ResetPassword> {
+        self.race_credential_write(&link.user_id, now_ms);
+        self.race_link_expiry(&link.token_hash, now_ms);
+        if let Some(code) = code {
+            self.race_code_use(&link.user_id, code, now_ms);
+        }
+        self.check()?;
+        self.inner.reset_password(link, code, hash, now_ms).await
     }
 
     async fn bump_epoch(
@@ -233,11 +290,6 @@ impl Store for SqlTestStore {
         self.inner
             .bump_epoch(user_id, expected_epoch, keep, now_ms)
             .await
-    }
-
-    async fn mark_email_verified(&self, user_id: &str, now_ms: u64) -> PortResult<bool> {
-        self.check()?;
-        self.inner.mark_email_verified(user_id, now_ms).await
     }
 
     async fn confirm_email(&self, link: &EmailToken, now_ms: u64) -> PortResult<bool> {
@@ -269,17 +321,23 @@ impl Store for SqlTestStore {
     }
 
     async fn update_session(&self, session: &SessionRecord) -> PortResult<bool> {
-        if self.restamp_before_next_session_update.replace(false) {
-            self.raise_epoch(&session.user_id, session.last_seen_at);
-            self.db.exec(
-                "UPDATE account_sessions
-                 SET epoch = (SELECT epoch FROM account_users WHERE id = ?2), level = 1
-                 WHERE id = ?1 AND user_id = ?2",
-                &[Value::from(&session.id), Value::from(&session.user_id)],
-            );
-        }
+        self.race_restamp(session, session.last_seen_at);
         self.check()?;
         self.inner.update_session(session).await
+    }
+
+    async fn step_up(
+        &self,
+        from: &SessionRecord,
+        to: &SessionRecord,
+        code: &FactorCode,
+        now_ms: u64,
+    ) -> PortResult<StepUp> {
+        self.race_session_write(&from.user_id);
+        self.race_restamp(from, now_ms);
+        self.race_code_use(&from.user_id, code, now_ms);
+        self.check()?;
+        self.inner.step_up(from, to, code, now_ms).await
     }
 
     async fn touch_session(&self, id: &str, epoch: u64, last_seen_at: u64) -> PortResult<bool> {
@@ -289,9 +347,7 @@ impl Store for SqlTestStore {
 
     async fn delete_session(&self, user_id: &str, id: &str) -> PortResult<bool> {
         self.check()?;
-        if self.race_next_session_delete.replace(false) {
-            self.inner.delete_sessions(user_id, None).await?;
-        }
+        self.race_session_write(user_id);
         self.inner.delete_session(user_id, id).await
     }
 
@@ -339,9 +395,7 @@ impl Store for SqlTestStore {
         now_ms: u64,
     ) -> PortResult<Option<EmailToken>> {
         self.check()?;
-        if self.expire_next_take.replace(false) {
-            return Ok(None);
-        }
+        self.race_link_expiry(hash, now_ms);
         self.inner.take_email_token(hash, purpose, now_ms).await
     }
 
@@ -391,14 +445,6 @@ impl Store for SqlTestStore {
             .await
     }
 
-    async fn advance_totp(&self, user_id: &str, step: u64) -> PortResult<bool> {
-        self.check()?;
-        if self.race_next_totp_advance.replace(false) {
-            self.inner.advance_totp(user_id, step).await?;
-        }
-        self.inner.advance_totp(user_id, step).await
-    }
-
     async fn replace_recovery_codes(
         &self,
         user_id: &str,
@@ -424,16 +470,6 @@ impl Store for SqlTestStore {
         self.inner
             .init_recovery_codes(user_id, hashes, expected_epoch, now_ms)
             .await
-    }
-
-    async fn take_recovery_code(
-        &self,
-        user_id: &str,
-        hash: &[u8; 32],
-        now_ms: u64,
-    ) -> PortResult<bool> {
-        self.check()?;
-        self.inner.take_recovery_code(user_id, hash, now_ms).await
     }
 
     async fn recovery_codes_left(&self, user_id: &str) -> PortResult<u32> {
@@ -625,12 +661,12 @@ impl TestPorts {
                 inner: SqlStore::new(Rc::clone(&db)),
                 db: Rc::clone(&db),
                 equalised: Cell::new(0),
-                expire_next_take: Cell::new(false),
+                expire_link_before_next_write: Cell::new(false),
                 bump_epoch_before_passkey_insert: Cell::new(false),
                 raise_epoch_before_next_write: Cell::new(false),
                 restamp_before_next_session_update: Cell::new(false),
                 race_next_sign_up: Cell::new(false),
-                race_next_totp_advance: Cell::new(false),
+                race_next_code_use: Cell::new(false),
                 race_next_passkey_use: Cell::new(false),
                 race_next_session_delete: Cell::new(false),
                 fail: Cell::new(None),
