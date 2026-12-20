@@ -580,7 +580,12 @@ fn registration_survives_outages(unused: &[[u8; 32]]) {
             assert!(pollster::block_on(store.take_recovery_code(user_id, hash, T0)).unwrap());
         }
         let again = h.call("POST", "recovery-codes", Some(&s), None);
-        assert_eq!(shown(&again), 10, "a lost answer is replaced: {}", again.body);
+        assert_eq!(
+            shown(&again),
+            10,
+            "a lost answer is replaced: {}",
+            again.body
+        );
         if first.status == 201 {
             assert!(steps > 0, "the outage never reached the store");
             return;
@@ -1237,8 +1242,14 @@ fn passkey_insert_checks_the_epoch_and_stamps_the_enrolling_session() {
     let store = &h.acc.ports().store;
     let user = pollster::block_on(store.user(&session.user_id)).unwrap();
     assert_eq!(
-        pollster::block_on(store.insert_passkey(&rec, session.epoch + 1, &session.id, T0 + 1))
-            .unwrap(),
+        pollster::block_on(store.insert_passkey(
+            &rec,
+            &[[1; 32]],
+            session.epoch + 1,
+            &session.id,
+            T0 + 1
+        ))
+        .unwrap(),
         InsertPasskey::Stale
     );
     assert!(
@@ -1254,8 +1265,12 @@ fn passkey_insert_checks_the_epoch_and_stamps_the_enrolling_session() {
 
     let epoch = session.epoch + 1;
     assert_eq!(
-        pollster::block_on(store.insert_passkey(&rec, session.epoch, &session.id, T0 + 1)).unwrap(),
-        InsertPasskey::Created { epoch }
+        pollster::block_on(store.insert_passkey(&rec, &[], session.epoch, &session.id, T0 + 1))
+            .unwrap(),
+        InsertPasskey::Created {
+            epoch,
+            codes_saved: false
+        }
     );
     assert_eq!(
         pollster::block_on(store.passkeys(&session.user_id)).unwrap()[0].id,
@@ -1498,7 +1513,7 @@ fn a_keep_session_that_is_not_the_users_cannot_add_a_passkey() {
         };
         assert_eq!(
             store
-                .insert_passkey(&record, user.epoch, "ses_missing", T0 + 2)
+                .insert_passkey(&record, &[[1; 32]], user.epoch, "ses_missing", T0 + 2)
                 .await
                 .unwrap(),
             InsertPasskey::Stale

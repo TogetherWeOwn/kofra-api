@@ -2491,7 +2491,12 @@ fn totp_confirm_survives_outages(unused: &[[u8; 32]]) {
             assert!(pollster::block_on(store.take_recovery_code(user_id, hash, T0)).unwrap());
         }
         let again = h.call("POST", "recovery-codes", Some(&s), None);
-        assert_eq!(shown(&again), 10, "a lost answer is replaced: {}", again.body);
+        assert_eq!(
+            shown(&again),
+            10,
+            "a lost answer is replaced: {}",
+            again.body
+        );
         if first.status == 200 {
             assert!(steps > 0, "the outage never reached the store");
             return;
@@ -2663,7 +2668,7 @@ fn credential_writes_reject_stale_foreign_and_missing_keep_sessions() {
         let hash = [1; 32];
         assert!(
             store
-                .init_recovery_codes(&old.user_id, &[hash], epoch, T0)
+                .replace_recovery_codes(&old.user_id, &[hash], epoch, T0)
                 .await
                 .unwrap()
         );
@@ -2680,14 +2685,7 @@ fn credential_writes_reject_stale_foreign_and_missing_keep_sessions() {
             );
             assert_eq!(
                 store
-                    .enable_totp(
-                        &old.user_id,
-                        &pending.sealed,
-                        totp::step(T0),
-                        epoch,
-                        keep,
-                        T0 + 1
-                    )
+                    .enable_totp(&pending, totp::step(T0), &[[2; 32]], epoch, keep, T0 + 1)
                     .await
                     .unwrap(),
                 None,
@@ -2856,31 +2854,6 @@ fn a_late_close_leaves_an_active_workspace_alone() {
 }
 
 #[test]
-fn a_first_code_set_is_refused_once_a_credential_changed() {
-    let h = Harness::new(SignupMode::Invite);
-    let s = h.signed_up("ada");
-    let session = h.stored_session(&s);
-    let store = &h.ports().store;
-    pollster::block_on(async {
-        store
-            .bump_epoch(&session.user_id, session.epoch, None, T0)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            !store
-                .init_recovery_codes(&session.user_id, &[[9; 32]], session.epoch, T0)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            store.recovery_codes_left(&session.user_id).await.unwrap(),
-            0
-        );
-    });
-}
-
-#[test]
 fn only_the_checked_pending_secret_is_enabled() {
     let h = Harness::new(SignupMode::Invite);
     let s = h.signed_up("ada");
@@ -2894,9 +2867,9 @@ fn only_the_checked_pending_secret_is_enabled() {
     store.set_totp_row(other.clone());
     assert_eq!(
         pollster::block_on(store.enable_totp(
-            &session.user_id,
-            &pending.sealed,
+            &pending,
             totp::step(T0),
+            &[[1; 32]],
             session.epoch,
             &session.id,
             T0,

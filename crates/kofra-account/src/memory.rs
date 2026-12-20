@@ -77,6 +77,20 @@ impl MemoryStore {
         }
     }
 
+    fn save_first_codes(&self, user_id: &str, hashes: &[[u8; 32]]) -> bool {
+        let mut codes = self.recovery.borrow_mut();
+        if hashes.is_empty()
+            || codes
+                .iter()
+                .any(|(u, _, used)| u == user_id && used.is_none())
+        {
+            return false;
+        }
+        codes.retain(|(u, _, _)| u != user_id);
+        codes.extend(hashes.iter().map(|h| (user_id.to_owned(), *h, None)));
+        true
+    }
+
     fn keep_at_epoch(&self, keep: &str, user_id: &str, expected_epoch: u64) -> bool {
         self.sessions
             .borrow()
@@ -517,13 +531,14 @@ impl Store for MemoryStore {
 
     async fn enable_totp(
         &self,
-        user_id: &str,
-        sealed: &[u8],
+        pending: &TotpRecord,
         step: u64,
+        first_codes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
         now_ms: u64,
-    ) -> PortResult<Option<u64>> {
+    ) -> PortResult<Option<(u64, bool)>> {
+        let user_id = pending.user_id.as_str();
         self.race_credential_write(user_id, now_ms);
         self.check()?;
         if !self.keep_at_epoch(keep, user_id, expected_epoch) {
@@ -539,13 +554,15 @@ impl Store for MemoryStore {
         let mut map = self.totp.borrow_mut();
         let Some(record) = map
             .get_mut(user_id)
-            .filter(|r| !r.enabled && r.sealed == sealed)
+            .filter(|r| !r.enabled && r.sealed == pending.sealed)
         else {
             return Ok(None);
         };
         record.enabled = true;
         record.last_step = step;
-        Ok(Some(self.raise_epoch(u, Some(keep), Some(2), now_ms)))
+        let codes_saved = self.save_first_codes(user_id, first_codes);
+        let epoch = self.raise_epoch(u, Some(keep), Some(2), now_ms);
+        Ok(Some((epoch, codes_saved)))
     }
 
     async fn disable_totp(
@@ -612,34 +629,6 @@ impl Store for MemoryStore {
             return Ok(false);
         }
         let mut codes = self.recovery.borrow_mut();
-        codes.retain(|(u, _, _)| u != user_id);
-        codes.extend(hashes.iter().map(|h| (user_id.to_owned(), *h, None)));
-        Ok(true)
-    }
-
-    async fn init_recovery_codes(
-        &self,
-        user_id: &str,
-        hashes: &[[u8; 32]],
-        expected_epoch: u64,
-        _now_ms: u64,
-    ) -> PortResult<bool> {
-        self.check()?;
-        if !self
-            .users
-            .borrow()
-            .iter()
-            .any(|u| u.id == user_id && u.epoch == expected_epoch)
-        {
-            return Ok(false);
-        }
-        let mut codes = self.recovery.borrow_mut();
-        if codes
-            .iter()
-            .any(|(u, _, used)| u == user_id && used.is_none())
-        {
-            return Ok(false);
-        }
         codes.retain(|(u, _, _)| u != user_id);
         codes.extend(hashes.iter().map(|h| (user_id.to_owned(), *h, None)));
         Ok(true)
@@ -824,6 +813,7 @@ impl Store for MemoryStore {
     async fn insert_passkey(
         &self,
         passkey: &PasskeyRecord,
+        first_codes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
         now_ms: u64,
@@ -852,8 +842,9 @@ impl Store for MemoryStore {
             return Ok(InsertPasskey::Duplicate);
         }
         all.push(passkey.clone());
+        let codes_saved = self.save_first_codes(&passkey.user_id, first_codes);
         let epoch = self.raise_epoch(user, Some(keep), Some(2), now_ms);
-        Ok(InsertPasskey::Created { epoch })
+        Ok(InsertPasskey::Created { epoch, codes_saved })
     }
 
     async fn passkey_by_credential(

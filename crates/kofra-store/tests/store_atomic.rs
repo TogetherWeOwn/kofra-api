@@ -102,6 +102,16 @@ fn passkey(id: &str, user: &str, credential: u8) -> PasskeyRecord {
     }
 }
 
+fn pending(user: &str, sealed: &[u8]) -> TotpRecord {
+    TotpRecord {
+        user_id: user.into(),
+        sealed: sealed.to_vec(),
+        enabled: false,
+        last_step: 0,
+        created_at: T0,
+    }
+}
+
 fn setup() -> S {
     let db = Rc::new(SqliteDb::new());
     let store = SqlStore::new(Rc::clone(&db));
@@ -137,18 +147,22 @@ impl S {
     }
     fn pending_totp(&self, user: &str, sealed: &[u8]) {
         assert!(
-            block_on(self.store.begin_totp(
-                &TotpRecord {
-                    user_id: user.into(),
-                    sealed: sealed.to_vec(),
-                    enabled: false,
-                    last_step: 0,
-                    created_at: T0,
-                },
-                self.epoch(user)
-            ))
+            block_on(
+                self.store
+                    .begin_totp(&pending(user, sealed), self.epoch(user))
+            )
             .unwrap()
         );
+    }
+    fn enable_totp(
+        &self,
+        sealed: &[u8],
+        codes: &[[u8; 32]],
+        epoch: u64,
+        keep: &str,
+    ) -> Option<(u64, bool)> {
+        let pending = pending("usr_a", sealed);
+        block_on(self.store.enable_totp(&pending, 7, codes, epoch, keep, T0)).unwrap()
     }
     fn unchanged<T>(&self, f: impl FnOnce() -> T) -> T {
         let before = snapshot(&self.db);
@@ -163,22 +177,22 @@ fn user_security_summary_counts_only_the_requested_users_current_factors() {
     let s = setup();
     s.pending_totp("usr_a", b"a");
     s.pending_totp("usr_b", b"b");
-    assert_eq!(
-        block_on(s.store.enable_totp("usr_a", b"a", 1, 3, "ses_a", T0)).unwrap(),
-        Some(4)
-    );
+    assert_eq!(s.enable_totp(b"a", &[], 3, "ses_a"), Some((4, false)));
     assert_eq!(
         block_on(
             s.store
-                .insert_passkey(&passkey("pk_a", "usr_a", 1), 4, "ses_a", T0)
+                .insert_passkey(&passkey("pk_a", "usr_a", 1), &[], 4, "ses_a", T0)
         )
         .unwrap(),
-        InsertPasskey::Created { epoch: 5 }
+        InsertPasskey::Created {
+            epoch: 5,
+            codes_saved: false
+        }
     );
     assert!(
         block_on(
             s.store
-                .init_recovery_codes("usr_a", &[[1; 32], [2; 32]], 5, T0)
+                .replace_recovery_codes("usr_a", &[[1; 32], [2; 32]], 5, T0)
         )
         .unwrap()
     );
@@ -207,8 +221,8 @@ fn enabling_totp_moves_the_epoch_the_keep_session_and_nothing_else() {
     let s = setup();
     s.pending_totp("usr_a", b"sealed-1");
     assert_eq!(
-        block_on(s.store.enable_totp("usr_a", b"sealed-1", 7, 3, "ses_a", T0)).unwrap(),
-        Some(4)
+        s.enable_totp(b"sealed-1", &[], 3, "ses_a"),
+        Some((4, false))
     );
     assert_eq!(s.epoch("usr_a"), 4);
     assert_eq!(s.session("ses_a"), (4, 2));
@@ -230,9 +244,7 @@ fn a_refused_totp_enable_writes_nothing() {
         (&b"sealed-1"[..], 3, "ses_none"),
     ] {
         assert_eq!(
-            s.unchanged(
-                || block_on(s.store.enable_totp("usr_a", sealed, 7, epoch, keep, T0)).unwrap()
-            ),
+            s.unchanged(|| s.enable_totp(sealed, &[[1; 32]], epoch, keep)),
             None
         );
     }
@@ -241,9 +253,7 @@ fn a_refused_totp_enable_writes_nothing() {
         &[],
     );
     assert_eq!(
-        s.unchanged(
-            || block_on(s.store.enable_totp("usr_a", b"sealed-1", 7, 3, "ses_a", T0)).unwrap()
-        ),
+        s.unchanged(|| s.enable_totp(b"sealed-1", &[[1; 32]], 3, "ses_a")),
         None
     );
 }
@@ -252,14 +262,11 @@ fn a_refused_totp_enable_writes_nothing() {
 fn disabling_totp_voids_codes_only_without_a_passkey() {
     let s = setup();
     s.pending_totp("usr_a", b"x");
-    assert_eq!(
-        block_on(s.store.enable_totp("usr_a", b"x", 1, 3, "ses_a", T0)).unwrap(),
-        Some(4)
-    );
+    assert_eq!(s.enable_totp(b"x", &[], 3, "ses_a"), Some((4, false)));
     assert!(
         block_on(
             s.store
-                .init_recovery_codes("usr_a", &[[1; 32], [2; 32]], 4, T0)
+                .replace_recovery_codes("usr_a", &[[1; 32], [2; 32]], 4, T0)
         )
         .unwrap()
     );
@@ -285,17 +292,17 @@ fn disabling_totp_voids_codes_only_without_a_passkey() {
     assert_eq!(
         block_on(
             s.store
-                .insert_passkey(&passkey("pk_1", "usr_a", 1), 3, "ses_a", T0)
+                .insert_passkey(&passkey("pk_1", "usr_a", 1), &[], 3, "ses_a", T0)
         )
         .unwrap(),
-        InsertPasskey::Created { epoch: 4 }
+        InsertPasskey::Created {
+            epoch: 4,
+            codes_saved: false
+        }
     );
     s.pending_totp("usr_a", b"y");
-    assert_eq!(
-        block_on(s.store.enable_totp("usr_a", b"y", 1, 4, "ses_a", T0)).unwrap(),
-        Some(5)
-    );
-    assert!(block_on(s.store.init_recovery_codes("usr_a", &[[3; 32]], 5, T0)).unwrap());
+    assert_eq!(s.enable_totp(b"y", &[], 4, "ses_a"), Some((5, false)));
+    assert!(block_on(s.store.replace_recovery_codes("usr_a", &[[3; 32]], 5, T0)).unwrap());
     assert_eq!(
         block_on(s.store.disable_totp("usr_a", 5, "ses_a", T0)).unwrap(),
         Some((6, false))
@@ -310,15 +317,19 @@ fn passkey_inserts_refuse_stale_and_duplicate_without_writing() {
     assert_eq!(
         block_on(
             s.store
-                .insert_passkey(&passkey("pk_1", "usr_a", 1), 3, "ses_a", T0)
+                .insert_passkey(&passkey("pk_1", "usr_a", 1), &[], 3, "ses_a", T0)
         )
         .unwrap(),
-        InsertPasskey::Created { epoch: 4 }
+        InsertPasskey::Created {
+            epoch: 4,
+            codes_saved: false
+        }
     );
     assert_eq!(s.session("ses_a"), (4, 2));
     assert_eq!(
         s.unchanged(|| block_on(s.store.insert_passkey(
             &passkey("pk_2", "usr_b", 1),
+            &[[1; 32]],
             3,
             "ses_b",
             T0
@@ -330,6 +341,7 @@ fn passkey_inserts_refuse_stale_and_duplicate_without_writing() {
         assert_eq!(
             s.unchanged(|| block_on(s.store.insert_passkey(
                 &passkey("pk_3", "usr_a", 3),
+                &[[1; 32]],
                 epoch,
                 keep,
                 T0
@@ -346,20 +358,26 @@ fn passkey_deletes_tell_not_found_from_stale_and_keep_factors() {
     assert_eq!(
         block_on(
             s.store
-                .insert_passkey(&passkey("pk_1", "usr_a", 1), 3, "ses_a", T0)
+                .insert_passkey(&passkey("pk_1", "usr_a", 1), &[], 3, "ses_a", T0)
         )
         .unwrap(),
-        InsertPasskey::Created { epoch: 4 }
+        InsertPasskey::Created {
+            epoch: 4,
+            codes_saved: false
+        }
     );
     assert_eq!(
         block_on(
             s.store
-                .insert_passkey(&passkey("pk_2", "usr_a", 2), 4, "ses_a", T0)
+                .insert_passkey(&passkey("pk_2", "usr_a", 2), &[], 4, "ses_a", T0)
         )
         .unwrap(),
-        InsertPasskey::Created { epoch: 5 }
+        InsertPasskey::Created {
+            epoch: 5,
+            codes_saved: false
+        }
     );
-    assert!(block_on(s.store.init_recovery_codes("usr_a", &[[1; 32]], 5, T0)).unwrap());
+    assert!(block_on(s.store.replace_recovery_codes("usr_a", &[[1; 32]], 5, T0)).unwrap());
     assert_eq!(
         s.unchanged(|| block_on(s.store.delete_passkey("usr_a", "pk_9", 5, "ses_a", T0)).unwrap()),
         DeletePasskey::NotFound
@@ -422,25 +440,48 @@ fn epoch_bumps_and_code_sets_refuse_stale_epochs() {
         )
         .unwrap()
     );
-    assert!(
-        !s.unchanged(|| block_on(s.store.init_recovery_codes("usr_a", &[[5; 32]], 4, T0)).unwrap())
-    );
-    assert!(block_on(s.store.take_recovery_code("usr_a", &[1; 32], T0)).unwrap());
-    assert!(block_on(s.store.take_recovery_code("usr_a", &[2; 32], T0)).unwrap());
-    assert!(
-        !s.unchanged(|| block_on(s.store.init_recovery_codes("usr_a", &[[5; 32]], 3, T0)).unwrap())
-    );
-    let set: Vec<[u8; 32]> = (10..20).map(|i| [i; 32]).collect();
-    assert!(block_on(s.store.init_recovery_codes("usr_a", &set, 4, T0)).unwrap());
-    assert_eq!(block_on(s.store.recovery_codes_left("usr_a")).unwrap(), 10);
-    assert_eq!(
-        s.db.rows(
-            "SELECT 1 FROM account_recovery_codes WHERE user_id = 'usr_a'",
-            &[]
-        )
-        .len(),
-        10
-    );
+}
+
+#[test]
+fn a_new_factor_saves_first_codes_unless_one_is_unused() {
+    type Add = fn(&S, &[[u8; 32]]) -> (u64, bool);
+    let totp: Add = |s, codes| {
+        s.pending_totp("usr_a", b"sealed-1");
+        s.enable_totp(b"sealed-1", codes, 3, "ses_a").unwrap()
+    };
+    let passkey: Add = |s, codes| {
+        let pk = passkey("pk_1", "usr_a", 1);
+        match block_on(s.store.insert_passkey(&pk, codes, 3, "ses_a", T0)).unwrap() {
+            InsertPasskey::Created { epoch, codes_saved } => (epoch, codes_saved),
+            refused => panic!("{refused:?}"),
+        }
+    };
+    let new: Vec<[u8; 32]> = (10..20).map(|i| [i; 32]).collect();
+    let old = [[1; 32], [2; 32]];
+    for add in [totp, passkey] {
+        for used in 0..=old.len() {
+            let s = setup();
+            for user in ["usr_a", "usr_b"] {
+                assert!(block_on(s.store.replace_recovery_codes(user, &old, 3, T0)).unwrap());
+            }
+            for code in &old[..used] {
+                assert!(block_on(s.store.take_recovery_code("usr_a", code, T0)).unwrap());
+            }
+            let codes = |user: &str| -> Vec<[u8; 32]> {
+                s.db.rows(
+                    "SELECT code_hash FROM account_recovery_codes WHERE user_id = ?1 ORDER BY 1",
+                    &[user.into()],
+                )
+                .iter()
+                .map(|r| r.hash("code_hash").unwrap())
+                .collect()
+            };
+            let all_used = used == old.len();
+            assert_eq!(add(&s, &new), (4, all_used), "{used} used");
+            assert_eq!(codes("usr_a"), if all_used { &new[..] } else { &old[..] });
+            assert_eq!(codes("usr_b"), old);
+        }
+    }
 }
 
 #[test]
@@ -578,10 +619,13 @@ fn a_keep_session_ahead_of_its_user_never_lets_a_batch_through() {
     assert_eq!(
         block_on(
             s.store
-                .insert_passkey(&passkey("pk_1", "usr_a", 1), 3, "ses_a", T0)
+                .insert_passkey(&passkey("pk_1", "usr_a", 1), &[], 3, "ses_a", T0)
         )
         .unwrap(),
-        InsertPasskey::Created { epoch: 4 }
+        InsertPasskey::Created {
+            epoch: 4,
+            codes_saved: false
+        }
     );
     s.pending_totp("usr_a", b"z");
     s.db.exec(
@@ -592,13 +636,11 @@ fn a_keep_session_ahead_of_its_user_never_lets_a_batch_through() {
         s.unchanged(|| block_on(s.store.bump_epoch("usr_a", 4, Some("ses_a2"), T0)).unwrap()),
         None
     );
-    assert_eq!(
-        s.unchanged(|| block_on(s.store.enable_totp("usr_a", b"z", 1, 4, "ses_a2", T0)).unwrap()),
-        None
-    );
+    assert_eq!(s.unchanged(|| s.enable_totp(b"z", &[], 4, "ses_a2")), None);
     assert_eq!(
         s.unchanged(|| block_on(s.store.insert_passkey(
             &passkey("pk_2", "usr_a", 2),
+            &[],
             4,
             "ses_a2",
             T0
@@ -800,22 +842,6 @@ fn workspaces_still_setting_up_come_newest_first_once_due() {
     assert_eq!(
         block_on(s.store.owners("ws_a")).unwrap(),
         vec!["usr_b".to_owned()]
-    );
-}
-
-#[test]
-fn an_empty_first_set_still_clears_used_codes() {
-    let s = setup();
-    assert!(block_on(s.store.replace_recovery_codes("usr_a", &[[1; 32]], 3, T0)).unwrap());
-    assert!(block_on(s.store.take_recovery_code("usr_a", &[1; 32], T0)).unwrap());
-    assert!(!s.unchanged(|| block_on(s.store.init_recovery_codes("usr_a", &[], 2, T0)).unwrap()));
-    assert!(block_on(s.store.init_recovery_codes("usr_a", &[], 3, T0)).unwrap());
-    assert!(
-        s.db.rows(
-            "SELECT 1 FROM account_recovery_codes WHERE user_id = 'usr_a'",
-            &[]
-        )
-        .is_empty()
     );
 }
 
