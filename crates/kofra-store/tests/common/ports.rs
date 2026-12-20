@@ -31,6 +31,7 @@ pub struct SqlTestStore {
     pub restamp_before_next_session_update: Cell<bool>,
     pub race_next_sign_up: Cell<bool>,
     pub race_next_code_use: Cell<bool>,
+    pub fail_next_step_up: Cell<bool>,
     pub race_next_passkey_use: Cell<bool>,
     pub race_next_session_delete: Cell<bool>,
     pub fail: Cell<Option<PortError>>,
@@ -336,6 +337,9 @@ impl Store for SqlTestStore {
         self.race_session_write(&from.user_id);
         self.race_restamp(from, now_ms);
         self.race_code_use(&from.user_id, code, now_ms);
+        if self.fail_next_step_up.replace(false) {
+            self.fail_once_after(0);
+        }
         self.check()?;
         self.inner.step_up(from, to, code, now_ms).await
     }
@@ -655,6 +659,7 @@ impl TestPorts {
                 restamp_before_next_session_update: Cell::new(false),
                 race_next_sign_up: Cell::new(false),
                 race_next_code_use: Cell::new(false),
+                fail_next_step_up: Cell::new(false),
                 race_next_passkey_use: Cell::new(false),
                 race_next_session_delete: Cell::new(false),
                 fail: Cell::new(None),

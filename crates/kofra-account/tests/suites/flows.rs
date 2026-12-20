@@ -1663,30 +1663,72 @@ fn signing_in_with_a_code_is_all_or_nothing_in_an_outage() {
     }
 }
 
+fn confirm(h: &Harness, s: &str, code: &str) -> Answer {
+    let body = json!({"password": PW, "code": code});
+    h.call("POST", "reauth", Some(s), Some(body))
+}
+
 #[test]
 fn confirming_identity_with_a_code_is_all_or_nothing_in_an_outage() {
-    let act = |h: &Harness, (s, code): &(String, String)| {
-        let body = json!({"password": PW, "code": code});
-        h.call("POST", "reauth", Some(s), Some(body))
+    // Another confirmation at the same time leaves the session this one asks for.
+    for same_time in [false, true] {
+        saves_survive_outages(
+            || {
+                let h = Harness::new(SignupMode::Invite);
+                let s = h.signed_up("ada");
+                let (_, mut codes) = h.enable_totp(&s);
+                h.advance(11 * MINUTE);
+                if same_time {
+                    assert_eq!(confirm(&h, &s, &codes[1]).status, 200);
+                }
+                (h, (s, codes.remove(0)))
+            },
+            |h, (s, code)| confirm(h, s, code),
+            &["recovery_code_used"],
+            &["A recovery code was used"],
+            |h, (s, code), _| {
+                assert_eq!(codes_left(h), if same_time { 8 } else { 9 });
+                assert_eq!(h.stored_session(s).step_at, h.ports().env.now.get());
+                assert_eq!(confirm(h, s, code).code(), "code_invalid");
+                assert_eq!(h.call("DELETE", "totp", Some(s), None).status, 204);
+            },
+        );
+    }
+}
+
+#[test]
+fn a_failed_confirmation_never_claims_another_requests_save() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    let (secret, codes) = h.enable_totp(&s);
+    let store = &h.ports().store;
+    h.advance(11 * MINUTE);
+    assert_eq!(confirm(&h, &s, &codes[0]).status, 200);
+    let outcome = || {
+        let used = security_log(&h)
+            .iter()
+            .filter(|e| e.kind.as_str() == "recovery_code_used")
+            .count();
+        (codes_left(&h), used, h.ports().mailer.sent.borrow().len())
     };
-    saves_survive_outages(
-        || {
-            let h = Harness::new(SignupMode::Invite);
-            let s = h.signed_up("ada");
-            let (_, mut codes) = h.enable_totp(&s);
-            h.advance(11 * MINUTE);
-            (h, (s, codes.remove(0)))
-        },
-        act,
-        &["recovery_code_used"],
-        &["A recovery code was used"],
-        |h, (s, code), _| {
-            assert_eq!(codes_left(h), 9);
-            assert_eq!(h.stored_session(s).step_at, h.ports().env.now.get());
-            assert_eq!(act(h, &(s.clone(), code.clone())).code(), "code_invalid");
-            assert_eq!(h.call("DELETE", "totp", Some(s), None).status, 204);
-        },
-    );
+    let (_, used, mailed) = outcome();
+
+    let before = account_state(&h);
+    store.fail_next_step_up.set(true);
+    assert_eq!(confirm(&h, &s, &codes[1]).code(), "service_unavailable");
+    assert!(account_state(&h) == before, "nothing was saved");
+    assert_eq!(confirm(&h, &s, &codes[1]).status, 200);
+    assert_eq!(outcome(), (8, used + 1, mailed + 1));
+
+    // A twin request with the same code saves first, so the session and the
+    // code both look as this failed one wanted them.
+    for (code, left) in [(codes[2].clone(), 7), (h.totp_code(&secret, 0), 7)] {
+        store.race_next_code_use.set(true);
+        store.fail_next_step_up.set(true);
+        assert_eq!(confirm(&h, &s, &code).code(), "service_unavailable");
+        assert_eq!(confirm(&h, &s, &code).code(), "code_invalid");
+        assert_eq!(outcome(), (left, used + 1, mailed + 1));
+    }
 }
 
 #[test]

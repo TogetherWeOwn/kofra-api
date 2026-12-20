@@ -44,6 +44,7 @@ pub struct MemoryStore {
     pub restamp_before_next_session_update: Cell<bool>,
     pub race_next_sign_up: Cell<bool>,
     pub race_next_code_use: Cell<bool>,
+    pub fail_next_step_up: Cell<bool>,
     pub race_next_passkey_use: Cell<bool>,
     pub race_next_session_delete: Cell<bool>,
 }
@@ -514,6 +515,9 @@ impl Store for MemoryStore {
         self.race_session_write(&from.user_id);
         self.race_restamp(from, now_ms);
         self.race_code_use(&from.user_id, code, now_ms);
+        if self.fail_next_step_up.replace(false) {
+            self.fail_once_after(0);
+        }
         self.check()?;
         if !self.code_is_unspent(&from.user_id, code) {
             return Ok(StepUp::CodeRefused);
