@@ -10,6 +10,7 @@ use rusqlite::{Connection, ErrorCode, types::ValueRef};
 pub struct SqliteDb {
     pub conn: RefCell<Connection>,
     pub outage_after: Cell<Option<u32>>,
+    pub outage_once: Cell<bool>,
 }
 
 impl SqliteDb {
@@ -30,12 +31,18 @@ impl SqliteDb {
         Self {
             conn: RefCell::new(conn),
             outage_after: Cell::new(None),
+            outage_once: Cell::new(false),
         }
     }
 
     fn step(&self) -> Result<(), DbError> {
         match self.outage_after.get() {
-            Some(0) => Err(DbError::Unavailable),
+            Some(0) => {
+                if self.outage_once.get() {
+                    self.outage_after.set(None);
+                }
+                Err(DbError::Unavailable)
+            }
             Some(left) => {
                 self.outage_after.set(Some(left - 1));
                 Ok(())

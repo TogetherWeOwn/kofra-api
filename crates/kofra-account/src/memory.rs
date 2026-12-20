@@ -35,6 +35,7 @@ pub struct MemoryStore {
     challenges: RefCell<Vec<ChallengeRecord>>,
     pub fail: Cell<Option<PortError>>,
     outage_after: Cell<Option<u32>>,
+    outage_once: Cell<bool>,
     pub equalised: Cell<u32>,
     pub expire_next_take: Cell<bool>,
     pub bump_epoch_before_passkey_insert: Cell<bool>,
@@ -53,6 +54,17 @@ impl MemoryStore {
 
     pub fn set_outage_after(&self, calls: Option<u32>) {
         self.outage_after.set(calls);
+        self.outage_once.set(false);
+    }
+
+    /// Fails one step after `calls` more, then works again.
+    pub fn fail_once_after(&self, calls: u32) {
+        self.outage_after.set(Some(calls));
+        self.outage_once.set(true);
+    }
+
+    pub fn outage_left(&self) -> Option<u32> {
+        self.outage_after.get()
     }
 
     fn check(&self) -> PortResult<()> {
@@ -60,7 +72,12 @@ impl MemoryStore {
             return Err(e);
         }
         match self.outage_after.get() {
-            Some(0) => Err(PortError::Unavailable { retry_after: 1 }),
+            Some(0) => {
+                if self.outage_once.get() {
+                    self.outage_after.set(None);
+                }
+                Err(PortError::Unavailable { retry_after: 1 })
+            }
             Some(left) => {
                 self.outage_after.set(Some(left - 1));
                 Ok(())
@@ -1181,6 +1198,10 @@ impl MemoryPorts {
             captcha: MemoryCaptcha::default(),
             env: TestEnv::new(now_ms),
         }
+    }
+
+    pub fn reset_throttles(&self) {
+        self.throttle.windows.borrow_mut().clear();
     }
 }
 

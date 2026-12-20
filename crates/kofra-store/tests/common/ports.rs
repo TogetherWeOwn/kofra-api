@@ -137,6 +137,17 @@ impl SqlTestStore {
 
     pub fn set_outage_after(&self, steps: Option<u32>) {
         self.db.outage_after.set(steps);
+        self.db.outage_once.set(false);
+    }
+
+    /// Fails one step after `steps` more, then works again.
+    pub fn fail_once_after(&self, steps: u32) {
+        self.db.outage_after.set(Some(steps));
+        self.db.outage_once.set(true);
+    }
+
+    pub fn outage_left(&self) -> Option<u32> {
+        self.db.outage_after.get()
     }
 
     fn check(&self) -> PortResult<()> {
@@ -631,6 +642,10 @@ impl TestPorts {
             captcha: kofra_account::memory::MemoryCaptcha::default(),
             env: TestEnv::new(now_ms),
         }
+    }
+
+    pub fn reset_throttles(&self) {
+        self.store.db.exec("DELETE FROM account_throttle", &[]);
     }
 }
 

@@ -1490,6 +1490,318 @@ fn changing_the_address_is_all_or_nothing_in_an_outage() {
     );
 }
 
+const NEW_PW: &str = "a brand new pass phrase";
+
+/// Everything of `ada` that a sign-in or a password write can change, the
+/// security log and the mails sent included.
+fn account_state(h: &Harness) -> impl PartialEq + std::fmt::Debug + use<> {
+    let store = &h.ports().store;
+    pollster::block_on(async {
+        let user = store.user_by_email(&addr("ada")).await.unwrap().unwrap();
+        (
+            store.recovery_codes_left(&user.id).await.unwrap(),
+            store.events(&user.id, 100).await.unwrap(),
+            store.totp_row(&user.id),
+            user,
+            store.all_sessions(),
+            h.ports().mailer.sent.borrow().clone(),
+        )
+    })
+}
+
+/// Sends `act` while the store fails at each of its steps in turn, for good
+/// or for that step only, until a save goes through. A save that fails must
+/// leave the account as it was, so the next try is the caller's retry of the
+/// same request. `check` then sees the whole save, also when only its answer
+/// was lost. `events` and `notices` are what one save records and mails.
+fn saves_survive_outages<T>(
+    prepare: impl Fn() -> (Harness, T),
+    act: impl Fn(&Harness, &T) -> Answer,
+    events: &[&str],
+    notices: &[&str],
+    check: impl Fn(&Harness, &T, &Answer),
+) {
+    for once in [false, true] {
+        let mut steps = 0;
+        loop {
+            let (h, input) = prepare();
+            let store = &h.ports().store;
+            let mailed = h.ports().mailer.sent.borrow().len();
+            let before = account_state(&h);
+            let (answer, failed) = loop {
+                if once {
+                    store.fail_once_after(steps);
+                } else {
+                    store.set_outage_after(Some(steps));
+                }
+                let answer = act(&h, &input);
+                let failed = store.outage_left().is_none_or(|left| left == 0);
+                store.set_outage_after(None);
+                steps += 1;
+                if account_state(&h) != before {
+                    break (answer, failed);
+                }
+                assert_eq!(answer.code(), "service_unavailable", "step {steps}");
+                h.ports().reset_throttles();
+            };
+            let at = format!("failed once: {once}, step {steps}");
+            assert!(steps > 1, "the outage never reached the store");
+
+            let user = pollster::block_on(store.user_by_email(&addr("ada")))
+                .unwrap()
+                .unwrap();
+            let log = pollster::block_on(store.events(&user.id, 100)).unwrap();
+            let logged = |kind: &&&str| log.iter().filter(|e| e.kind.as_str() == **kind).count();
+            let sent: Vec<String> = h.ports().mailer.sent.borrow()[mailed..]
+                .iter()
+                .map(|m| m.text.clone())
+                .collect();
+            let mailed = |text: &&&str| sent.iter().filter(|m| m.contains(**text)).count();
+            if answer.status == 200 || once {
+                assert_eq!(answer.status, 200, "{at}: {}", answer.body);
+                assert!(notices.iter().all(|n| mailed(&n) == 1), "{at}: {sent:?}");
+                let missing = events.iter().filter(|k| logged(k) == 0).count();
+                assert!(
+                    missing == 0 || failed && (!once || missing == 1),
+                    "{at}: only the log entry the store refused is missing"
+                );
+            }
+            assert!(events.iter().all(|k| logged(&k) <= 1), "{at}");
+            assert!(sent.len() <= notices.len(), "{at}: {sent:?}");
+            check(&h, &input, &answer);
+            if answer.status == 200 && !(once && failed) {
+                break;
+            }
+        }
+    }
+}
+
+fn codes_left(h: &Harness) -> u32 {
+    pollster::block_on(async {
+        let store = &h.ports().store;
+        let user = store.user_by_email(&addr("ada")).await.unwrap().unwrap();
+        store.recovery_codes_left(&user.id).await.unwrap()
+    })
+}
+
+fn start_sign_in(h: &Harness, password: &str) -> Answer {
+    let body = json!({"email": addr("ada"), "password": password});
+    h.call("POST", "login/password", None, Some(body))
+}
+
+fn reset_link(h: &Harness) -> String {
+    let body = json!({"email": addr("ada")});
+    h.call("POST", "password/forgot", None, Some(body));
+    h.mailed_token(&addr("ada"))
+}
+
+fn reset(h: &Harness, link: &str, code: Option<&str>) -> Answer {
+    let body = json!({"token": link, "password": NEW_PW, "code": code});
+    h.call("POST", "password/reset", None, Some(body))
+}
+
+#[test]
+fn signing_in_with_a_code_is_all_or_nothing_in_an_outage() {
+    struct SignIn {
+        path: &'static str,
+        half: String,
+        code: String,
+        spare: String,
+    }
+    let act = |h: &Harness, i: &SignIn| {
+        h.call("POST", i.path, Some(&i.half), Some(json!({"code": i.code})))
+    };
+    for recovery in [true, false] {
+        let events: &[&str] = if recovery {
+            &["recovery_code_used", "sign_in"]
+        } else {
+            &["sign_in"]
+        };
+        let notices: &[&str] = if recovery { &["A recovery code was used"] } else { &[] };
+        saves_survive_outages(
+            || {
+                let h = Harness::new(SignupMode::Invite);
+                let s = h.signed_up("ada");
+                let (secret, codes) = h.enable_totp(&s);
+                // Leaves one sign-in event to count: the one under test.
+                h.call("POST", "logout", Some(&s), None);
+                h.advance(30_000);
+                let (path, code) = if recovery {
+                    ("login/recovery", codes[0].clone())
+                } else {
+                    ("login/totp", h.totp_code(&secret, 0))
+                };
+                let half = start_sign_in(&h, PW).token();
+                let spare = codes[1].clone();
+                (h, SignIn { path, half, code, spare })
+            },
+            act,
+            events,
+            notices,
+            |h, i, answer| {
+                let sessions = h.ports().store.all_sessions();
+                assert_eq!(sessions.len(), 1, "the second step became the sign-in");
+                assert_eq!((sessions[0].stage.as_str(), sessions[0].level), ("full", 2));
+                assert_eq!(codes_left(h), if recovery { 9 } else { 10 });
+                if answer.status == 200 {
+                    assert_eq!(h.stored_session(&answer.token()), sessions[0]);
+                }
+                assert_eq!(act(h, i).code(), "session_invalid");
+                let half = start_sign_in(h, PW).token();
+                let again = h.call("POST", i.path, Some(&half), Some(json!({"code": i.code})));
+                assert_eq!(again.code(), "code_invalid", "a code works once");
+                let spare = json!({"code": i.spare});
+                let ok = h.call("POST", "login/recovery", Some(&half), Some(spare));
+                assert_eq!(ok.status, 200, "{}", ok.body);
+            },
+        );
+    }
+}
+
+#[test]
+fn confirming_identity_with_a_code_is_all_or_nothing_in_an_outage() {
+    let act = |h: &Harness, (s, code): &(String, String)| {
+        let body = json!({"password": PW, "code": code});
+        h.call("POST", "reauth", Some(s), Some(body))
+    };
+    saves_survive_outages(
+        || {
+            let h = Harness::new(SignupMode::Invite);
+            let s = h.signed_up("ada");
+            let (_, mut codes) = h.enable_totp(&s);
+            h.advance(11 * MINUTE);
+            (h, (s, codes.remove(0)))
+        },
+        act,
+        &["recovery_code_used"],
+        &["A recovery code was used"],
+        |h, (s, code), _| {
+            assert_eq!(codes_left(h), 9);
+            assert_eq!(h.stored_session(s).step_at, h.ports().env.now.get());
+            assert_eq!(act(h, &(s.clone(), code.clone())).code(), "code_invalid");
+            assert_eq!(h.call("DELETE", "totp", Some(s), None).status, 204);
+        },
+    );
+}
+
+#[test]
+fn a_password_reset_is_all_or_nothing_in_an_outage() {
+    for factor in [true, false] {
+        let events: &[&str] = if factor {
+            &["recovery_code_used", "password_reset"]
+        } else {
+            &["password_reset"]
+        };
+        let notices: &[&str] = if factor {
+            &["A recovery code was used", "Your password was reset"]
+        } else {
+            &["Your password was reset"]
+        };
+        saves_survive_outages(
+            || {
+                let h = Harness::new(SignupMode::Open);
+                if !factor {
+                    // Nobody opened the mailed link: the reset confirms the address.
+                    let body = json!({"email": addr("ada"), "name": "Ada", "password": PW});
+                    h.call("POST", "signup", None, Some(body));
+                    let verify = h.mailed_token(&addr("ada"));
+                    let link = reset_link(&h);
+                    return (h, (link, None, verify, Purpose::Verify));
+                }
+                let s = h.signed_up_by_link("ada");
+                let (_, mut codes) = h.enable_totp(&s);
+                let body = json!({"email": addr("ada.new")});
+                h.call("POST", "email/change", Some(&s), Some(body));
+                let change = h.mailed_token(&addr("ada.new"));
+                let input = (reset_link(&h), Some(codes.remove(0)), change, Purpose::EmailChange);
+                (h, input)
+            },
+            |h, (link, code, ..)| reset(h, link, code.as_deref()),
+            events,
+            notices,
+            |h, (link, code, other, purpose), _| {
+                let store = &h.ports().store;
+                assert!(store.all_sessions().is_empty());
+                assert_eq!(codes_left(h), if factor { 9 } else { 0 });
+                assert_eq!(reset(h, link, code.as_deref()).code(), "token_invalid");
+                let now = h.ports().env.now.get();
+                let hash = crypto::token_hash(other);
+                let live = pollster::block_on(store.email_token(&hash, *purpose, now)).unwrap();
+                assert_eq!(live, None, "a reset voids every other link");
+                assert_eq!(start_sign_in(h, PW).code(), "invalid_credentials");
+                let state = if factor { "second_step" } else { "signed_in" };
+                assert_eq!(start_sign_in(h, NEW_PW).body["state"], state);
+            },
+        );
+    }
+}
+
+#[test]
+fn a_password_change_is_all_or_nothing_in_an_outage() {
+    let act = |h: &Harness, s: &str| {
+        let body = json!({"current": PW, "password": NEW_PW});
+        h.call("POST", "password/change", Some(s), Some(body))
+    };
+    saves_survive_outages(
+        || {
+            let h = Harness::new(SignupMode::Invite);
+            let s = h.signed_up("ada");
+            let other = h.login(&addr("ada"));
+            let link = reset_link(&h);
+            (h, (s, other, link))
+        },
+        |h, (s, ..)| act(h, s),
+        &["password_changed"],
+        &["Your password was changed"],
+        |h, (s, other, link), answer| {
+            let sessions = h.ports().store.all_sessions();
+            assert_eq!(sessions.len(), 1, "only this device's new session is left");
+            if answer.status == 200 {
+                assert_eq!(h.stored_session(&answer.token()), sessions[0]);
+                let me = h.call("POST", "session/resolve", Some(&answer.token()), None);
+                assert_eq!(me.status, 200, "{}", me.body);
+            }
+            assert_eq!(act(h, s).code(), "session_invalid");
+            let theirs = h.call("POST", "session/resolve", Some(other), None);
+            assert_eq!(theirs.code(), "session_invalid");
+            assert_eq!(reset(h, link, None).code(), "token_invalid");
+            assert_eq!(start_sign_in(h, PW).code(), "invalid_credentials");
+            assert_eq!(start_sign_in(h, NEW_PW).body["state"], "signed_in");
+        },
+    );
+}
+
+#[test]
+fn a_wrong_code_spends_the_reset_link_and_nothing_else() {
+    let used = "used";
+    for wrong in ["000000", "00000-00000", "not a code", used] {
+        let h = Harness::new(SignupMode::Invite);
+        let s = h.signed_up("ada");
+        let (secret, codes) = h.enable_totp(&s);
+        h.login_second(&codes[0]);
+        h.advance(30_000);
+        assert_ne!(h.totp_code(&secret, 0), wrong);
+        let link = reset_link(&h);
+        let sessions = h.ports().store.all_sessions();
+        let mailed = h.ports().mailer.sent.borrow().len();
+
+        let refused = reset(&h, &link, Some(if wrong == used { &codes[0] } else { wrong }));
+        assert_eq!((refused.status, refused.code()), (401, "code_invalid"), "{wrong}");
+        let detail = refused.body["detail"].as_str().unwrap();
+        assert!(detail.contains("the link is now used"), "{detail}");
+
+        assert_eq!(h.ports().store.all_sessions(), sessions, "{wrong}");
+        assert_eq!(h.ports().mailer.sent.borrow().len(), mailed, "{wrong}");
+        let log = h.call("GET", "security-log", Some(&s), None);
+        assert_eq!(log.body["data"][0]["kind"], "second_step_failed", "{wrong}");
+        assert_eq!(reset(&h, &link, Some(&codes[1])).code(), "token_invalid");
+        assert_eq!(codes_left(&h), 9, "{wrong}");
+        assert_eq!(start_sign_in(&h, PW).body["state"], "second_step");
+        let fresh = reset(&h, &reset_link(&h), Some(&codes[1]));
+        assert_eq!(fresh.status, 200, "{}", fresh.body);
+    }
+}
+
 #[test]
 fn a_refused_email_link_changes_nothing() {
     let h = Harness::new(SignupMode::Open);
