@@ -103,12 +103,6 @@ pub trait Store {
         purpose: Purpose,
         now_ms: u64,
     ) -> PortResult<Option<EmailToken>>;
-    async fn void_email_tokens(
-        &self,
-        user_id: &str,
-        purposes: &[Purpose],
-        now_ms: u64,
-    ) -> PortResult<()>;
     async fn take_email_token(
         &self,
         hash: &[u8; 32],
@@ -132,12 +126,15 @@ pub trait Store {
         keep: &str,
         now_ms: u64,
     ) -> PortResult<Option<(u64, bool)>>;
+    /// Removes the authenticator app of `removed`'s user and stores `removed`
+    /// in one transaction, which also ends the user's other sessions and voids
+    /// their links. Answers the new epoch and whether it was the last second
+    /// factor. `None` writes nothing.
     async fn disable_totp(
         &self,
-        user_id: &str,
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        removed: &SecurityEvent,
     ) -> PortResult<Option<(u64, bool)>>;
 
     async fn replace_recovery_codes(
@@ -211,13 +208,14 @@ pub trait Store {
         now_ms: u64,
     ) -> PortResult<bool>;
     async fn rename_passkey(&self, user_id: &str, id: &str, name: &str) -> PortResult<bool>;
+    /// Removes passkey `id` of `removed`'s user as `disable_totp` removes an
+    /// authenticator app. Any answer but `Deleted` writes nothing.
     async fn delete_passkey(
         &self,
-        user_id: &str,
         id: &str,
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        removed: &SecurityEvent,
     ) -> PortResult<DeletePasskey>;
 
     async fn insert_challenge(&self, challenge: &ChallengeRecord) -> PortResult<()>;

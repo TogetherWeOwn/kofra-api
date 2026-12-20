@@ -381,18 +381,6 @@ impl Store for SqlTestStore {
         self.inner.email_token(hash, purpose, now_ms).await
     }
 
-    async fn void_email_tokens(
-        &self,
-        user_id: &str,
-        purposes: &[Purpose],
-        now_ms: u64,
-    ) -> PortResult<()> {
-        self.check()?;
-        self.inner
-            .void_email_tokens(user_id, purposes, now_ms)
-            .await
-    }
-
     async fn take_email_token(
         &self,
         hash: &[u8; 32],
@@ -438,16 +426,13 @@ impl Store for SqlTestStore {
 
     async fn disable_totp(
         &self,
-        user_id: &str,
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        removed: &SecurityEvent,
     ) -> PortResult<Option<(u64, bool)>> {
-        self.race_credential_write(user_id, now_ms);
+        self.race_credential_write(&removed.user_id, removed.at);
         self.check()?;
-        self.inner
-            .disable_totp(user_id, expected_epoch, keep, now_ms)
-            .await
+        self.inner.disable_totp(expected_epoch, keep, removed).await
     }
 
     async fn replace_recovery_codes(
@@ -602,16 +587,15 @@ impl Store for SqlTestStore {
 
     async fn delete_passkey(
         &self,
-        user_id: &str,
         id: &str,
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        removed: &SecurityEvent,
     ) -> PortResult<DeletePasskey> {
-        self.race_credential_write(user_id, now_ms);
+        self.race_credential_write(&removed.user_id, removed.at);
         self.check()?;
         self.inner
-            .delete_passkey(user_id, id, expected_epoch, keep, now_ms)
+            .delete_passkey(id, expected_epoch, keep, removed)
             .await
     }
 

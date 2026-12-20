@@ -15,7 +15,7 @@ use kofra_account::{
 };
 use sha2::Sha256;
 
-use crate::{Db, DbError, Done, Row, Stmt, Value, params, placeholders};
+use crate::{Db, DbError, Done, Row, Stmt, Value, params};
 
 pub fn port_error(e: DbError) -> PortError {
     match e {
@@ -381,6 +381,40 @@ fn save_first_codes(
             p,
         ),
     ]
+}
+
+/// Ends the user's other sessions, voids their links and stores `removed` in
+/// the batch that removes a second factor, after it marked the keep session.
+fn finish_removal(expected_epoch: u64, keep: &str, removed: &SecurityEvent) -> [Stmt; 3] {
+    let allowed = format!("{KEEP_MOVED} AND {USER_AT_E}");
+    [
+        format!("DELETE FROM account_sessions WHERE id <> ?3 AND user_id = ?1 AND {allowed}"),
+        format!(
+            "UPDATE account_email_tokens SET used_at = ?4 \
+             WHERE user_id = ?1 AND used_at IS NULL AND {allowed}"
+        ),
+        format!(
+            "INSERT INTO account_security_events \
+             (id, user_id, kind, at, ip, country, user_agent) \
+             SELECT ?5, ?1, ?6, ?4, ?7, ?8, ?9 WHERE {allowed}"
+        ),
+    ]
+    .map(|sql| {
+        Stmt::new(
+            sql,
+            params![
+                &removed.user_id,
+                expected_epoch,
+                keep,
+                removed.at,
+                &removed.id,
+                removed.kind.as_str(),
+                removed.ip.as_deref(),
+                removed.country.as_deref(),
+                &removed.user_agent
+            ],
+        )
+    })
 }
 
 pub struct SqlStore<D> {
@@ -930,29 +964,6 @@ impl<D: Db> Store for SqlStore<D> {
         one(&d, email_token)
     }
 
-    async fn void_email_tokens(
-        &self,
-        user_id: &str,
-        purposes: &[Purpose],
-        now_ms: u64,
-    ) -> PortResult<()> {
-        if purposes.is_empty() {
-            return Ok(());
-        }
-        let mut p = params![user_id, now_ms];
-        p.extend(purposes.iter().map(|x| Value::from(x.as_str())));
-        self.run(
-            &format!(
-                "UPDATE account_email_tokens SET used_at = ?2 \
-                 WHERE user_id = ?1 AND used_at IS NULL AND purpose IN ({})",
-                placeholders(3, purposes.len())
-            ),
-            p,
-        )
-        .await
-        .map(drop)
-    }
-
     async fn take_email_token(
         &self,
         hash: &[u8; 32],
@@ -1092,12 +1103,12 @@ impl<D: Db> Store for SqlStore<D> {
 
     async fn disable_totp(
         &self,
-        user_id: &str,
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        removed: &SecurityEvent,
     ) -> PortResult<Option<(u64, bool)>> {
-        let p = || params![user_id, expected_epoch, keep, now_ms];
+        let p = || params![&removed.user_id, expected_epoch, keep, removed.at];
+        let [sessions, links, record] = finish_removal(expected_epoch, keep, removed);
         let done = self
             .batch(&[
                 Stmt::new(
@@ -1130,6 +1141,9 @@ impl<D: Db> Store for SqlStore<D> {
                     ),
                     p(),
                 ),
+                sessions,
+                links,
+                record,
                 Stmt::new(
                     format!(
                         "UPDATE account_users SET epoch = epoch + 1, updated_at = ?4 \
@@ -1546,14 +1560,14 @@ impl<D: Db> Store for SqlStore<D> {
 
     async fn delete_passkey(
         &self,
-        user_id: &str,
         id: &str,
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        removed: &SecurityEvent,
     ) -> PortResult<DeletePasskey> {
-        let p = || params![user_id, expected_epoch, keep, now_ms, id];
+        let p = || params![&removed.user_id, expected_epoch, keep, removed.at, id];
         let no_factor = format!("NOT {HAS_PASSKEY} AND NOT {HAS_TOTP}");
+        let [sessions, links, record] = finish_removal(expected_epoch, keep, removed);
         let done = self
             .batch(&[
                 Stmt::new(
@@ -1586,6 +1600,9 @@ impl<D: Db> Store for SqlStore<D> {
                     ),
                     p(),
                 ),
+                sessions,
+                links,
+                record,
                 Stmt::new(
                     format!(
                         "UPDATE account_users SET epoch = epoch + 1, updated_at = ?4 \
@@ -1607,7 +1624,7 @@ impl<D: Db> Store for SqlStore<D> {
                 &format!(
                     "SELECT 1 AS ok FROM account_users WHERE id = ?1 AND epoch = ?2 AND {KEEP_AT_E}"
                 ),
-                params![user_id, expected_epoch, keep],
+                params![&removed.user_id, expected_epoch, keep],
             )
             .await?;
         Ok(if d.rows.is_empty() {

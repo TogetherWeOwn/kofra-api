@@ -180,8 +180,6 @@ pub struct ProvisioningRetries {
     pub closed: usize,
 }
 
-const ALL_PURPOSES: [Purpose; 3] = [Purpose::Verify, Purpose::Reset, Purpose::EmailChange];
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TotpSetup {
     pub secret: String,
@@ -275,13 +273,8 @@ impl<P: Ports> Accounts<P> {
         self.ports.mailer().send(&m);
     }
 
-    pub(crate) async fn log_event_best_effort(
-        &self,
-        user_id: &str,
-        kind: EventKind,
-        client: &Client,
-    ) {
-        let e = SecurityEvent {
+    pub(crate) fn event(&self, user_id: &str, kind: EventKind, client: &Client) -> SecurityEvent {
+        SecurityEvent {
             id: self.id("sev"),
             user_id: user_id.to_owned(),
             kind,
@@ -289,8 +282,24 @@ impl<P: Ports> Accounts<P> {
             ip: client.ip.clone(),
             country: client.country.clone(),
             user_agent: client.user_agent.clone(),
-        };
+        }
+    }
+
+    pub(crate) async fn log_event_best_effort(
+        &self,
+        user_id: &str,
+        kind: EventKind,
+        client: &Client,
+    ) {
+        let e = self.event(user_id, kind, client);
         let _ = self.ports.store().insert_event(&e).await;
+    }
+
+    /// Whether a factor removal that failed was saved and only its answer was
+    /// lost. The ID of `removed` belongs to one request.
+    pub(crate) async fn removal_was_saved(&self, removed: &SecurityEvent) -> bool {
+        let log = self.ports.store().events(&removed.user_id, 50).await;
+        log.is_ok_and(|log| log.iter().any(|e| e.id == removed.id))
     }
 
     pub(crate) fn link(&self, path: &str, token: &str) -> String {
@@ -1346,16 +1355,14 @@ impl<P: Ports> Accounts<P> {
         if store.totp(&user.id).await?.is_none() {
             return Err(Code::NotFound.into());
         }
-        let (_, last_factor) = store
-            .disable_totp(&user.id, s.epoch, &s.id, self.now())
-            .await?
-            .ok_or(Code::SessionInvalid)?;
-        store
-            .void_email_tokens(&user.id, &ALL_PURPOSES, self.now())
-            .await?;
-        store.delete_sessions(&user.id, Some(&s.id)).await?;
-        self.log_event_best_effort(&user.id, EventKind::TotpDisabled, client)
-            .await;
+        let removed = self.event(&user.id, EventKind::TotpDisabled, client);
+        let last_factor = match store.disable_totp(s.epoch, &s.id, &removed).await {
+            Ok(saved) => saved.ok_or(Code::SessionInvalid)?.1,
+            Err(e) => match store.passkeys(&user.id).await {
+                Ok(left) if self.removal_was_saved(&removed).await => left.is_empty(),
+                _ => return Err(e.into()),
+            },
+        };
         let what = if last_factor {
             "Two-step verification was turned off for your account, and your other devices were signed out."
         } else {

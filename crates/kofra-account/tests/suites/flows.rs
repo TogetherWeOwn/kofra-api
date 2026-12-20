@@ -1585,6 +1585,18 @@ fn saves_survive_outages<T>(
     }
 }
 
+fn totp_removal(session: &SessionRecord) -> SecurityEvent {
+    SecurityEvent {
+        id: "sev_1".into(),
+        user_id: session.user_id.clone(),
+        kind: EventKind::TotpDisabled,
+        at: T0,
+        ip: None,
+        country: None,
+        user_agent: String::new(),
+    }
+}
+
 /// Adds the passkey `pk_1` without its ceremony.
 fn add_passkey(h: &Harness, s: &str) {
     let session = h.stored_session(s);
@@ -3286,7 +3298,7 @@ fn credential_writes_reject_stale_foreign_and_missing_keep_sessions() {
             );
             assert_eq!(
                 store
-                    .disable_totp(&old.user_id, epoch, keep, T0 + 1)
+                    .disable_totp(epoch, keep, &totp_removal(&old))
                     .await
                     .unwrap(),
                 None,
@@ -3353,11 +3365,12 @@ fn disabling_totp_in_the_store_removes_the_record_and_all_codes() {
     let token = h.signed_up("ada");
     h.enable_totp(&token);
     let session = h.stored_session(&token);
+    let removed = totp_removal(&session);
     let store = &h.ports().store;
     pollster::block_on(async {
         assert_eq!(
             store
-                .disable_totp(&session.user_id, session.epoch - 1, &session.id, T0)
+                .disable_totp(session.epoch - 1, &session.id, &removed)
                 .await
                 .unwrap(),
             None
@@ -3369,7 +3382,7 @@ fn disabling_totp_in_the_store_removes_the_record_and_all_codes() {
         );
         assert_eq!(
             store
-                .disable_totp(&session.user_id, session.epoch, &session.id, T0)
+                .disable_totp(session.epoch, &session.id, &removed)
                 .await
                 .unwrap(),
             Some((session.epoch + 1, true))
@@ -3496,7 +3509,8 @@ fn a_stale_session_copy_cannot_put_back_a_level_it_lost() {
     let read = h.stored_session(&s);
     assert_eq!(read.level, 2);
     let store = &h.ports().store;
-    pollster::block_on(store.disable_totp(&read.user_id, read.epoch, &read.id, T0))
+    let removed = totp_removal(&read);
+    pollster::block_on(store.disable_totp(read.epoch, &read.id, &removed))
         .unwrap()
         .unwrap();
     let mut stale = read.clone();

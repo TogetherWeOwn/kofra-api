@@ -205,6 +205,16 @@ impl MemoryStore {
         user.epoch
     }
 
+    fn finish_removal(&self, keep: &str, removed: &SecurityEvent) {
+        let user_id = removed.user_id.as_str();
+        let mut tokens = self.email_tokens.borrow_mut();
+        void_links(&mut tokens, user_id, &Purpose::ALL, removed.at);
+        self.sessions
+            .borrow_mut()
+            .retain(|s| s.user_id != user_id || s.id == keep);
+        self.events.borrow_mut().push(removed.clone());
+    }
+
     pub fn add_invite(&self, invite: InviteRecord) {
         self.invites.borrow_mut().push(invite);
     }
@@ -614,22 +624,6 @@ impl Store for MemoryStore {
             .cloned())
     }
 
-    async fn void_email_tokens(
-        &self,
-        user_id: &str,
-        purposes: &[Purpose],
-        now_ms: u64,
-    ) -> PortResult<()> {
-        self.check()?;
-        void_links(
-            &mut self.email_tokens.borrow_mut(),
-            user_id,
-            purposes,
-            now_ms,
-        );
-        Ok(())
-    }
-
     async fn take_email_token(
         &self,
         hash: &[u8; 32],
@@ -727,11 +721,11 @@ impl Store for MemoryStore {
 
     async fn disable_totp(
         &self,
-        user_id: &str,
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        removed: &SecurityEvent,
     ) -> PortResult<Option<(u64, bool)>> {
+        let (user_id, now_ms) = (removed.user_id.as_str(), removed.at);
         self.race_credential_write(user_id, now_ms);
         self.check()?;
         if !self.keep_at_epoch(keep, user_id, expected_epoch) {
@@ -752,6 +746,7 @@ impl Store for MemoryStore {
             self.recovery.borrow_mut().retain(|(u, _, _)| u != user_id);
         }
         let epoch = self.raise_epoch(u, Some(keep), last_factor.then_some(1), now_ms);
+        self.finish_removal(keep, removed);
         // An outage here loses the answer of a removal that was saved.
         self.check()?;
         Ok(Some((epoch, last_factor)))
@@ -1038,12 +1033,12 @@ impl Store for MemoryStore {
 
     async fn delete_passkey(
         &self,
-        user_id: &str,
         id: &str,
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        removed: &SecurityEvent,
     ) -> PortResult<DeletePasskey> {
+        let (user_id, now_ms) = (removed.user_id.as_str(), removed.at);
         self.race_credential_write(user_id, now_ms);
         self.check()?;
         if !self.keep_at_epoch(keep, user_id, expected_epoch) {
@@ -1067,6 +1062,7 @@ impl Store for MemoryStore {
             self.recovery.borrow_mut().retain(|(u, _, _)| u != user_id);
         }
         let epoch = self.raise_epoch(user, Some(keep), last_factor.then_some(1), now_ms);
+        self.finish_removal(keep, removed);
         // An outage here loses the answer of a removal that was saved.
         self.check()?;
         Ok(DeletePasskey::Deleted { epoch, last_factor })
