@@ -97,15 +97,18 @@ pub trait Store {
 
     async fn totp(&self, user_id: &str) -> PortResult<Option<TotpRecord>>;
     async fn begin_totp(&self, record: &TotpRecord, expected_epoch: u64) -> PortResult<bool>;
+    /// Turns on the `pending` setup and, when the user has no unused recovery
+    /// code, saves `first_codes`, in one transaction. Answers the new epoch and
+    /// whether the codes were saved. `None` writes nothing.
     async fn enable_totp(
         &self,
-        user_id: &str,
-        sealed: &[u8],
+        pending: &TotpRecord,
         step: u64,
+        first_codes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
         now_ms: u64,
-    ) -> PortResult<Option<u64>>;
+    ) -> PortResult<Option<(u64, bool)>>;
     async fn disable_totp(
         &self,
         user_id: &str,
@@ -116,13 +119,6 @@ pub trait Store {
     async fn advance_totp(&self, user_id: &str, step: u64) -> PortResult<bool>;
 
     async fn replace_recovery_codes(
-        &self,
-        user_id: &str,
-        hashes: &[[u8; 32]],
-        expected_epoch: u64,
-        now_ms: u64,
-    ) -> PortResult<bool>;
-    async fn init_recovery_codes(
         &self,
         user_id: &str,
         hashes: &[[u8; 32]],
@@ -174,9 +170,13 @@ pub trait Store {
     async fn insert_event(&self, event: &SecurityEvent) -> PortResult<()>;
     async fn events(&self, user_id: &str, limit: usize) -> PortResult<Vec<SecurityEvent>>;
 
+    /// Adds `passkey` and, when the user has no unused recovery code, saves
+    /// `first_codes` (empty for a passkey that is not the first second factor),
+    /// in one transaction. Any answer but `Created` writes nothing.
     async fn insert_passkey(
         &self,
         passkey: &PasskeyRecord,
+        first_codes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
         now_ms: u64,
@@ -216,7 +216,7 @@ pub trait Store {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertPasskey {
-    Created { epoch: u64 },
+    Created { epoch: u64, codes_saved: bool },
     Duplicate,
     Stale,
 }

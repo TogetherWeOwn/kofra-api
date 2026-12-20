@@ -256,22 +256,26 @@ impl<P: Ports> Accounts<P> {
             created_at: self.now(),
             last_used_at: None,
         };
-        let epoch = match store
-            .insert_passkey(&record, session.epoch, &session.id, self.now())
+        let (codes, hashes) = if first_factor {
+            self.make_recovery_codes(&user.id)
+        } else {
+            Default::default()
+        };
+        let codes_saved = match store
+            .insert_passkey(&record, &hashes, session.epoch, &session.id, self.now())
             .await?
         {
-            InsertPasskey::Created { epoch } => epoch,
+            InsertPasskey::Created { codes_saved, .. } => codes_saved,
             InsertPasskey::Duplicate => {
                 return Err(AccountError::new(Code::InvalidRequest)
                     .detail("This passkey is already registered."));
             }
             InsertPasskey::Stale => return Err(Code::SessionInvalid.into()),
         };
-        let codes = if first_factor {
-            self.first_recovery_codes(&user.id, epoch, client).await?
-        } else {
-            None
-        };
+        if codes_saved {
+            self.log_event_best_effort(&user.id, EventKind::RecoveryCodesCreated, client)
+                .await;
+        }
         self.log_event_best_effort(&user.id, EventKind::PasskeyAdded, client)
             .await;
         self.send(mail::notice(
@@ -283,7 +287,7 @@ impl<P: Ports> Accounts<P> {
             ),
         ))
         .await;
-        Ok((record, codes))
+        Ok((record, codes_saved.then_some(codes)))
     }
 
     pub async fn passkey_login_begin(

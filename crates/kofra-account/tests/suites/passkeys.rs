@@ -3,8 +3,9 @@ use ciborium::Value;
 use kofra_account::{
     Accounts, Config, SignupMode, crypto,
     handler::{Request, handle},
-    model::{InviteRecord, PasskeyRecord, SessionRecord, TotpRecord},
+    model::{EventKind, InviteRecord, PasskeyRecord, SessionRecord, TotpRecord},
     ports::{DeletePasskey, InsertPasskey, Store},
+    recovery,
     webauthn::{self, Refused, Rp},
 };
 use serde_json::{Value as Json, json};
@@ -525,6 +526,160 @@ fn register_then_sign_in_without_a_password() {
 
     let list = h.call("GET", "passkeys", Some(&l.token()), None);
     assert!(list.body["data"][0]["last_used_at"].is_string());
+}
+
+fn registration_survives_outages(unused: &[[u8; 32]]) {
+    for steps in 0.. {
+        let h = Harness::new();
+        let s = h.signed_up("ada");
+        let session = h.stored_session(&s);
+        let user_id = &session.user_id;
+        let store = &h.acc.ports().store;
+        pollster::block_on(store.replace_recovery_codes(user_id, unused, session.epoch, T0))
+            .unwrap();
+        let mut a = Authenticator::es256(11);
+        let begin = h.call("POST", "passkeys/register/begin", Some(&s), None);
+        let finish = json!({
+            "challenge_id": begin.body["challenge_id"],
+            "name": "Laptop",
+            "credential": a.registration_json(&begin.body["options"]),
+            "password": PW,
+        });
+        let codes_left = || pollster::block_on(store.recovery_codes_left(user_id)).unwrap();
+        let state = || {
+            let user = pollster::block_on(store.user(user_id)).unwrap();
+            let passkeys = pollster::block_on(store.passkeys(user_id)).unwrap();
+            (user, store.all_sessions(), passkeys, codes_left())
+        };
+        let shown = |a: &Answer| a.body["recovery_codes"].as_array().map_or(0, Vec::len);
+        let (new, left) = if unused.is_empty() {
+            (10, 10)
+        } else {
+            (0, u32::try_from(unused.len()).unwrap())
+        };
+
+        let before = state();
+        store.set_outage_after(Some(steps));
+        let first = h.call("POST", "passkeys/register/finish", Some(&s), Some(finish));
+        store.set_outage_after(None);
+        if first.status == 201 {
+            assert_eq!(shown(&first), new);
+        } else {
+            assert_eq!(first.code(), "service_unavailable", "outage after {steps}");
+        }
+        if state().2.is_empty() {
+            assert_eq!(state(), before, "outage after {steps}");
+            let retry = h.register(&s, &mut a);
+            assert_eq!((retry.status, shown(&retry)), (201, new), "{}", retry.body);
+        }
+        assert_eq!(codes_left(), left, "outage after {steps}");
+
+        let saved = state();
+        assert_eq!(h.register(&s, &mut a).code(), "invalid_request");
+        assert_eq!(state(), saved, "the passkey is saved once");
+        for hash in unused {
+            assert!(pollster::block_on(store.take_recovery_code(user_id, hash, T0)).unwrap());
+        }
+        let again = h.call("POST", "recovery-codes", Some(&s), None);
+        assert_eq!(
+            shown(&again),
+            10,
+            "a lost answer is replaced: {}",
+            again.body
+        );
+        if first.status == 201 {
+            assert!(steps > 0, "the outage never reached the store");
+            return;
+        }
+    }
+}
+
+#[test]
+fn the_first_passkey_saves_its_recovery_codes_or_nothing_in_an_outage() {
+    registration_survives_outages(&[]);
+}
+
+#[test]
+fn the_first_passkey_keeps_unused_codes_in_an_outage() {
+    registration_survives_outages(&[[1; 32], [2; 32]]);
+}
+
+#[test]
+fn passkey_setup_shows_and_logs_only_codes_it_saved() {
+    let setup = |old: &[([u8; 32], bool)]| {
+        let h = Harness::new();
+        let s = h.signed_up("ada");
+        let session = h.stored_session(&s);
+        let id = session.user_id;
+        let store = &h.acc.ports().store;
+        let hashes: Vec<[u8; 32]> = old.iter().map(|(c, _)| *c).collect();
+        pollster::block_on(store.replace_recovery_codes(&id, &hashes, session.epoch, T0)).unwrap();
+        for (code, _) in old.iter().filter(|(_, used)| *used) {
+            assert!(pollster::block_on(store.take_recovery_code(&id, code, T0)).unwrap());
+        }
+        let answer = h.register(&s, &mut Authenticator::es256(11));
+        assert_eq!(answer.status, 201, "{}", answer.body);
+        let second = h.register(&s, &mut Authenticator::es256(12));
+        assert_eq!(second.status, 201, "{}", second.body);
+        assert_eq!(
+            second.body["recovery_codes"],
+            Json::Null,
+            "not the first factor"
+        );
+        (h, id, answer)
+    };
+    let (_, user_id, plain) = setup(&[]);
+    let proposed: Vec<[u8; 32]> = plain.body["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| recovery::normalise(c.as_str().unwrap()).unwrap())
+        .map(|c| crypto::Keys::derive(&[42; 32]).recovery_hash(&user_id, &c))
+        .collect();
+    let (same, other) = (proposed[0], [1; 32]);
+    let cases = [
+        ("no old code", vec![]),
+        ("disjoint", vec![(other, false)]),
+        (
+            "overlap with an unused code",
+            vec![(same, false), (other, false)],
+        ),
+        (
+            "overlap with a used code",
+            vec![(same, true), (other, false)],
+        ),
+        ("all used", vec![(other, true)]),
+        ("all used, overlap", vec![(same, true), (other, true)]),
+    ];
+    for (case, old) in cases {
+        let (h, id, answer) = setup(&old);
+        assert_eq!(id, user_id);
+        let unused: Vec<[u8; 32]> = old.iter().filter(|(_, u)| !u).map(|(c, _)| *c).collect();
+        let saves = unused.is_empty();
+        let (shown, stored) = if saves {
+            (&plain.body["recovery_codes"], &proposed)
+        } else {
+            (&Json::Null, &unused)
+        };
+        assert_eq!(&answer.body["recovery_codes"], shown, "{case}");
+        let store = &h.acc.ports().store;
+        let events = pollster::block_on(store.events(&id, 50)).unwrap();
+        let count = |kind| events.iter().filter(|e| e.kind == kind).count();
+        assert_eq!(
+            count(EventKind::RecoveryCodesCreated),
+            usize::from(saves),
+            "{case}"
+        );
+        assert_eq!(count(EventKind::PasskeyAdded), 2, "{case}");
+        let left = || pollster::block_on(store.recovery_codes_left(&id)).unwrap() as usize;
+        assert_eq!(left(), stored.len(), "{case}");
+        for code in stored {
+            assert!(
+                pollster::block_on(store.take_recovery_code(&id, code, T0)).unwrap(),
+                "{case}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1166,8 +1321,14 @@ fn passkey_insert_checks_the_epoch_and_stamps_the_enrolling_session() {
     let store = &h.acc.ports().store;
     let user = pollster::block_on(store.user(&session.user_id)).unwrap();
     assert_eq!(
-        pollster::block_on(store.insert_passkey(&rec, session.epoch + 1, &session.id, T0 + 1))
-            .unwrap(),
+        pollster::block_on(store.insert_passkey(
+            &rec,
+            &[[1; 32]],
+            session.epoch + 1,
+            &session.id,
+            T0 + 1
+        ))
+        .unwrap(),
         InsertPasskey::Stale
     );
     assert!(
@@ -1183,8 +1344,12 @@ fn passkey_insert_checks_the_epoch_and_stamps_the_enrolling_session() {
 
     let epoch = session.epoch + 1;
     assert_eq!(
-        pollster::block_on(store.insert_passkey(&rec, session.epoch, &session.id, T0 + 1)).unwrap(),
-        InsertPasskey::Created { epoch }
+        pollster::block_on(store.insert_passkey(&rec, &[], session.epoch, &session.id, T0 + 1))
+            .unwrap(),
+        InsertPasskey::Created {
+            epoch,
+            codes_saved: false
+        }
     );
     assert_eq!(
         pollster::block_on(store.passkeys(&session.user_id)).unwrap()[0].id,
@@ -1427,7 +1592,7 @@ fn a_keep_session_that_is_not_the_users_cannot_add_a_passkey() {
         };
         assert_eq!(
             store
-                .insert_passkey(&record, user.epoch, "ses_missing", T0 + 2)
+                .insert_passkey(&record, &[[1; 32]], user.epoch, "ses_missing", T0 + 2)
                 .await
                 .unwrap(),
             InsertPasskey::Stale

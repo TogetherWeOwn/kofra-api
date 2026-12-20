@@ -285,6 +285,50 @@ fn value_rows(first: usize, n: usize) -> String {
         .join(", ")
 }
 
+/// Whether the insert of `save_first_codes`, which runs right before the epoch
+/// raise and the stamp, wrote every one of `codes`.
+fn saved_first_codes(done: &[Done], codes: &[[u8; 32]]) -> bool {
+    let insert = done.iter().rev().nth(2);
+    !codes.is_empty() && insert.is_some_and(|d| d.changes == codes.len() as u64)
+}
+
+/// Saves a user's first recovery codes in the batch that adds a second factor,
+/// after the batch marked the keep session. An unused code keeps the old set.
+fn save_first_codes(
+    user_id: &str,
+    expected_epoch: u64,
+    keep: &str,
+    now_ms: u64,
+    hashes: &[[u8; 32]],
+) -> Vec<Stmt> {
+    if hashes.is_empty() {
+        return Vec::new();
+    }
+    let allowed = format!(
+        "{KEEP_MOVED} AND {USER_AT_E} AND NOT EXISTS (SELECT 1 FROM account_recovery_codes \
+         WHERE user_id = ?1 AND used_at IS NULL)"
+    );
+    let mut p = params![user_id, expected_epoch, keep, now_ms];
+    p.extend(hashes.iter().map(Value::from));
+    vec![
+        Stmt::new(
+            format!("DELETE FROM account_recovery_codes WHERE user_id = ?1 AND {allowed}"),
+            p.clone(),
+        ),
+        // SQLite runs an INSERT whose SELECT reads the target table through
+        // a temporary copy, so the "no unused code" guard is evaluated once,
+        // before any row is inserted (the test checks all rows land).
+        Stmt::new(
+            format!(
+                "INSERT INTO account_recovery_codes (user_id, code_hash, created_at) \
+                 SELECT ?1, v.column1, ?4 FROM (VALUES {}) AS v WHERE {allowed}",
+                value_rows(5, hashes.len())
+            ),
+            p,
+        ),
+    ]
+}
+
 pub struct SqlStore<D> {
     db: D,
 }
@@ -804,48 +848,67 @@ impl<D: Db> Store for SqlStore<D> {
 
     async fn enable_totp(
         &self,
-        user_id: &str,
-        sealed: &[u8],
+        pending: &TotpRecord,
         step: u64,
+        first_codes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
         now_ms: u64,
-    ) -> PortResult<Option<u64>> {
-        let p = || params![user_id, expected_epoch, keep, now_ms, sealed, step];
-        let pending = "EXISTS (SELECT 1 FROM account_totp_credentials \
-                       WHERE user_id = ?1 AND enabled = 0 AND sealed = ?5)";
-        let done = self
-            .batch(&[
-                Stmt::new(
-                    format!(
-                        "UPDATE account_sessions SET epoch = -(?2 + 1), level = 2 \
-                         WHERE id = ?3 AND user_id = ?1 AND epoch = ?2 AND {USER_AT_E} \
-                         AND {pending}"
-                    ),
-                    p(),
+    ) -> PortResult<Option<(u64, bool)>> {
+        let user_id = pending.user_id.as_str();
+        let p = || {
+            params![
+                user_id,
+                expected_epoch,
+                keep,
+                now_ms,
+                pending.sealed.as_slice(),
+                step
+            ]
+        };
+        let is_pending = "EXISTS (SELECT 1 FROM account_totp_credentials \
+                          WHERE user_id = ?1 AND enabled = 0 AND sealed = ?5)";
+        let mut stmts = vec![
+            Stmt::new(
+                format!(
+                    "UPDATE account_sessions SET epoch = -(?2 + 1), level = 2 \
+                     WHERE id = ?3 AND user_id = ?1 AND epoch = ?2 AND {USER_AT_E} \
+                     AND {is_pending}"
                 ),
-                Stmt::new(
-                    format!(
-                        "UPDATE account_totp_credentials SET enabled = 1, last_step = ?6 \
-                         WHERE user_id = ?1 AND enabled = 0 AND sealed = ?5 \
-                         AND {KEEP_MOVED} AND {USER_AT_E}"
-                    ),
-                    p(),
+                p(),
+            ),
+            Stmt::new(
+                format!(
+                    "UPDATE account_totp_credentials SET enabled = 1, last_step = ?6 \
+                     WHERE user_id = ?1 AND enabled = 0 AND sealed = ?5 \
+                     AND {KEEP_MOVED} AND {USER_AT_E}"
                 ),
-                Stmt::new(
-                    format!(
-                        "UPDATE account_users SET epoch = epoch + 1, updated_at = ?4 \
-                         WHERE id = ?1 AND epoch = ?2 AND {KEEP_MOVED} \
-                         AND EXISTS (SELECT 1 FROM account_totp_credentials \
-                                     WHERE user_id = ?1 AND enabled = 1 AND sealed = ?5) \
-                         RETURNING epoch"
-                    ),
-                    p(),
+                p(),
+            ),
+        ];
+        stmts.extend(save_first_codes(
+            user_id,
+            expected_epoch,
+            keep,
+            now_ms,
+            first_codes,
+        ));
+        stmts.extend([
+            Stmt::new(
+                format!(
+                    "UPDATE account_users SET epoch = epoch + 1, updated_at = ?4 \
+                     WHERE id = ?1 AND epoch = ?2 AND {KEEP_MOVED} \
+                     AND EXISTS (SELECT 1 FROM account_totp_credentials \
+                                 WHERE user_id = ?1 AND enabled = 1 AND sealed = ?5) \
+                     RETURNING epoch"
                 ),
-                Stmt::new(KEEP_STAMP, p()),
-            ])
-            .await?;
-        one(raised(&done)?, |r| r.u64("epoch"))
+                p(),
+            ),
+            Stmt::new(KEEP_STAMP, p()),
+        ]);
+        let done = self.batch(&stmts).await?;
+        let epoch = one(raised(&done)?, |r| r.u64("epoch"))?;
+        Ok(epoch.map(|epoch| (epoch, saved_first_codes(&done, first_codes))))
     }
 
     async fn disable_totp(
@@ -944,68 +1007,6 @@ impl<D: Db> Store for SqlStore<D> {
         ));
         let done = self.batch(&stmts).await?;
         Ok(!last(&done)?.rows.is_empty())
-    }
-
-    async fn init_recovery_codes(
-        &self,
-        user_id: &str,
-        hashes: &[[u8; 32]],
-        expected_epoch: u64,
-        now_ms: u64,
-    ) -> PortResult<bool> {
-        let none_unused = "NOT EXISTS (SELECT 1 FROM account_recovery_codes \
-                           WHERE user_id = ?1 AND used_at IS NULL)";
-        if hashes.is_empty() {
-            let done = self
-                .batch(&[
-                    Stmt::new(
-                        format!(
-                            "SELECT 1 AS ok FROM account_users \
-                             WHERE id = ?1 AND epoch = ?2 AND {none_unused}"
-                        ),
-                        params![user_id, expected_epoch],
-                    ),
-                    Stmt::new(
-                        format!(
-                            "DELETE FROM account_recovery_codes WHERE user_id = ?1 \
-                             AND {USER_AT_E} AND {none_unused}"
-                        ),
-                        params![user_id, expected_epoch],
-                    ),
-                ])
-                .await?;
-            return Ok(done.first().is_some_and(|d| !d.rows.is_empty()));
-        }
-        let mut p = params![user_id, expected_epoch, now_ms];
-        p.extend(hashes.iter().map(Value::from));
-        // SQLite runs an INSERT whose SELECT reads the target table through
-        // a temporary copy, so the "no unused code" guard is evaluated once,
-        // before any row is inserted (the test checks all rows land).
-        let done = self
-            .batch(&[
-                Stmt::new(
-                    format!(
-                        "DELETE FROM account_recovery_codes WHERE user_id = ?1 \
-                         AND {USER_AT_E} AND {none_unused}"
-                    ),
-                    params![user_id, expected_epoch],
-                ),
-                Stmt::new(
-                    format!(
-                        "INSERT INTO account_recovery_codes (user_id, code_hash, created_at) \
-                         SELECT ?1, v.column1, ?3 FROM (VALUES {}) AS v \
-                         WHERE {USER_AT_E} AND {none_unused}",
-                        value_rows(4, hashes.len())
-                    ),
-                    p,
-                ),
-            ])
-            .await?;
-        let inserted = last(&done)?.changes;
-        if inserted != 0 && inserted != hashes.len() as u64 {
-            return Err(PortError::Internal);
-        }
-        Ok(inserted != 0)
     }
 
     async fn take_recovery_code(
@@ -1263,58 +1264,65 @@ impl<D: Db> Store for SqlStore<D> {
     async fn insert_passkey(
         &self,
         pk: &PasskeyRecord,
+        first_codes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
         now_ms: u64,
     ) -> PortResult<InsertPasskey> {
         let p = || params![&pk.user_id, expected_epoch, keep, now_ms, &pk.id];
         let inserted = "EXISTS (SELECT 1 FROM account_passkeys WHERE id = ?5)";
-        let result = self
-            .db
-            .batch(&[
-                Stmt::new(
-                    format!(
-                        "INSERT INTO account_passkeys ({PASSKEY_COLS}) \
-                         SELECT ?5, ?1, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14 \
-                         FROM account_users WHERE account_users.id = ?1 \
-                         AND account_users.epoch = ?2 AND {KEEP_AT_E}"
-                    ),
-                    {
-                        let mut v = p();
-                        v.extend(params![
-                            pk.credential_id.as_slice(),
-                            pk.public_key.as_slice(),
-                            pk.alg,
-                            pk.sign_count,
-                            pk.backup_eligible,
-                            pk.backed_up,
-                            &pk.name,
-                            pk.created_at,
-                            pk.last_used_at
-                        ]);
-                        v
-                    },
+        let mut stmts = vec![
+            Stmt::new(
+                format!(
+                    "INSERT INTO account_passkeys ({PASSKEY_COLS}) \
+                     SELECT ?5, ?1, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14 \
+                     FROM account_users WHERE account_users.id = ?1 \
+                     AND account_users.epoch = ?2 AND {KEEP_AT_E}"
                 ),
-                Stmt::new(
-                    format!(
-                        "UPDATE account_sessions SET epoch = -(?2 + 1), level = 2 \
-                         WHERE id = ?3 AND user_id = ?1 AND epoch = ?2 AND {USER_AT_E} \
-                         AND {inserted}"
-                    ),
-                    p(),
+                {
+                    let mut v = p();
+                    v.extend(params![
+                        pk.credential_id.as_slice(),
+                        pk.public_key.as_slice(),
+                        pk.alg,
+                        pk.sign_count,
+                        pk.backup_eligible,
+                        pk.backed_up,
+                        &pk.name,
+                        pk.created_at,
+                        pk.last_used_at
+                    ]);
+                    v
+                },
+            ),
+            Stmt::new(
+                format!(
+                    "UPDATE account_sessions SET epoch = -(?2 + 1), level = 2 \
+                     WHERE id = ?3 AND user_id = ?1 AND epoch = ?2 AND {USER_AT_E} \
+                     AND {inserted}"
                 ),
-                Stmt::new(
-                    format!(
-                        "UPDATE account_users SET epoch = epoch + 1, updated_at = ?4 \
-                         WHERE id = ?1 AND epoch = ?2 AND {KEEP_MOVED} AND {inserted} \
-                         RETURNING epoch"
-                    ),
-                    p(),
+                p(),
+            ),
+        ];
+        stmts.extend(save_first_codes(
+            &pk.user_id,
+            expected_epoch,
+            keep,
+            now_ms,
+            first_codes,
+        ));
+        stmts.extend([
+            Stmt::new(
+                format!(
+                    "UPDATE account_users SET epoch = epoch + 1, updated_at = ?4 \
+                     WHERE id = ?1 AND epoch = ?2 AND {KEEP_MOVED} AND {inserted} \
+                     RETURNING epoch"
                 ),
-                Stmt::new(KEEP_STAMP, p()),
-            ])
-            .await;
-        let done = match result {
+                p(),
+            ),
+            Stmt::new(KEEP_STAMP, p()),
+        ]);
+        let done = match self.db.batch(&stmts).await {
             Ok(done) => done,
             Err(DbError::Constraint(c)) if c.contains("account_passkeys.credential_id") => {
                 return Ok(InsertPasskey::Duplicate);
@@ -1322,7 +1330,10 @@ impl<D: Db> Store for SqlStore<D> {
             Err(e) => return Err(port_error(e)),
         };
         Ok(match one(raised(&done)?, |r| r.u64("epoch"))? {
-            Some(epoch) => InsertPasskey::Created { epoch },
+            Some(epoch) => InsertPasskey::Created {
+                epoch,
+                codes_saved: saved_first_codes(&done, first_codes),
+            },
             None => InsertPasskey::Stale,
         })
     }

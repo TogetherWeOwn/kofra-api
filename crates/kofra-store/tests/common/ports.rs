@@ -352,17 +352,17 @@ impl Store for SqlTestStore {
 
     async fn enable_totp(
         &self,
-        user_id: &str,
-        sealed: &[u8],
+        pending: &TotpRecord,
         step: u64,
+        first_codes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
         now_ms: u64,
-    ) -> PortResult<Option<u64>> {
-        self.race_credential_write(user_id, now_ms);
+    ) -> PortResult<Option<(u64, bool)>> {
+        self.race_credential_write(&pending.user_id, now_ms);
         self.check()?;
         self.inner
-            .enable_totp(user_id, sealed, step, expected_epoch, keep, now_ms)
+            .enable_totp(pending, step, first_codes, expected_epoch, keep, now_ms)
             .await
     }
 
@@ -399,19 +399,6 @@ impl Store for SqlTestStore {
         self.check()?;
         self.inner
             .replace_recovery_codes(user_id, hashes, expected_epoch, now_ms)
-            .await
-    }
-
-    async fn init_recovery_codes(
-        &self,
-        user_id: &str,
-        hashes: &[[u8; 32]],
-        expected_epoch: u64,
-        now_ms: u64,
-    ) -> PortResult<bool> {
-        self.check()?;
-        self.inner
-            .init_recovery_codes(user_id, hashes, expected_epoch, now_ms)
             .await
     }
 
@@ -506,6 +493,7 @@ impl Store for SqlTestStore {
     async fn insert_passkey(
         &self,
         passkey: &PasskeyRecord,
+        first_codes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
         now_ms: u64,
@@ -519,7 +507,7 @@ impl Store for SqlTestStore {
         }
         self.race_credential_write(&passkey.user_id, now_ms);
         self.inner
-            .insert_passkey(passkey, expected_epoch, keep, now_ms)
+            .insert_passkey(passkey, first_codes, expected_epoch, keep, now_ms)
             .await
     }
 
