@@ -11,8 +11,8 @@ use crate::{
     },
     password,
     ports::{
-        BreachCheck, Captcha, CreateTenant, Env, InsertUser, Mail, Mailer, Ports, ResetPassword,
-        StepUp, Store, Tenancy, TenancyError, Throttle,
+        BreachCheck, Captcha, CreateTenant, Env, InsertUser, Mail, Mailer, PortResult, Ports,
+        ResetPassword, StepUp, Store, Tenancy, TenancyError, Throttle,
     },
     recovery, totp,
 };
@@ -32,6 +32,8 @@ pub const TOUCH_MS: u64 = HOUR;
 pub const VERIFY_TTL_MS: u64 = DAY;
 pub const RESET_TTL_MS: u64 = 30 * MINUTE;
 pub const EMAIL_CHANGE_TTL_MS: u64 = DAY;
+const NOTICE_BATCH: usize = 10;
+
 pub const PROVISION_RETRY_MS: u64 = 10 * SECOND;
 pub const PROVISION_RETRY_MAX_MS: u64 = HOUR;
 
@@ -295,11 +297,42 @@ impl<P: Ports> Accounts<P> {
         let _ = self.ports.store().insert_event(&e).await;
     }
 
-    /// Whether a factor removal that failed was saved and only its answer was
-    /// lost. The ID of `removed` belongs to one request.
-    pub(crate) async fn removal_was_saved(&self, removed: &SecurityEvent) -> bool {
-        let log = self.ports.store().events(&removed.user_id, 50).await;
-        log.is_ok_and(|log| log.iter().any(|e| e.id == removed.id))
+    /// Mails the notice of a factor removal that the store `answered`. One that
+    /// failed counts as done if its notice is there, because only the answer was
+    /// lost then. A notice that cannot be claimed here is left to the cron.
+    pub(crate) async fn finish_removal(
+        &self,
+        removed: &SecurityEvent,
+        answered: PortResult<()>,
+    ) -> Result<()> {
+        let claimed = self.send_removal_notices(Some(&removed.id)).await;
+        match answered {
+            Err(e) if !matches!(claimed, Ok(1..)) => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Mails the removal notices that are due, or only the one of event `only`,
+    /// and answers how many it claimed.
+    pub async fn send_removal_notices(&self, only: Option<&str>) -> Result<usize> {
+        let store = self.ports.store();
+        let due = store.claim_notices(only, self.now(), NOTICE_BATCH).await?;
+        for n in &due {
+            if email::is_fixture(&n.email) {
+                let _ = store.finish_notice(&n.event_id).await;
+                continue;
+            }
+            let what = if n.kind == EventKind::PasskeyRemoved {
+                "A passkey was removed from your account."
+            } else if n.last_factor {
+                "Two-step verification was turned off for your account, and your other devices were signed out."
+            } else {
+                "The authenticator app was removed from your account; your passkeys still protect it. Your other devices were signed out."
+            };
+            let mail = mail::notice(&n.email, &n.name, what);
+            self.ports.mailer().send_notice(&mail, &n.event_id);
+        }
+        Ok(due.len())
     }
 
     pub(crate) fn link(&self, path: &str, token: &str) -> String {
@@ -1356,20 +1389,11 @@ impl<P: Ports> Accounts<P> {
             return Err(Code::NotFound.into());
         }
         let removed = self.event(&user.id, EventKind::TotpDisabled, client);
-        let last_factor = match store.disable_totp(s.epoch, &s.id, &removed).await {
-            Ok(saved) => saved.ok_or(Code::SessionInvalid)?.1,
-            Err(e) => match store.passkeys(&user.id).await {
-                Ok(left) if self.removal_was_saved(&removed).await => left.is_empty(),
-                _ => return Err(e.into()),
-            },
+        let answered = match store.disable_totp(s.epoch, &s.id, &removed).await {
+            Ok(None) => return Err(Code::SessionInvalid.into()),
+            answered => answered.map(drop),
         };
-        let what = if last_factor {
-            "Two-step verification was turned off for your account, and your other devices were signed out."
-        } else {
-            "The authenticator app was removed from your account; your passkeys still protect it. Your other devices were signed out."
-        };
-        self.send(mail::notice(&user.email, &user.name, what)).await;
-        Ok(())
+        self.finish_removal(&removed, answered).await
     }
 
     pub async fn regenerate_recovery_codes(

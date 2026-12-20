@@ -10,8 +10,8 @@ use kofra_account::{
         WorkspaceRecord, WorkspaceState,
     },
     ports::{
-        DeletePasskey, InsertPasskey, InsertUser, PortError, PortResult, Ports, ResetPassword,
-        StepUp, Store, UserSecuritySummary,
+        DeletePasskey, InsertPasskey, InsertUser, PortError, PortResult, Ports, RemovalNotice,
+        ResetPassword, StepUp, Store, UserSecuritySummary,
     },
 };
 use kofra_store::{
@@ -134,6 +134,10 @@ impl SqlTestStore {
                 last_step: row.u64("last_step").unwrap(),
                 created_at: row.u64("created_at").unwrap(),
             })
+    }
+
+    pub fn outage_hit(&self) -> bool {
+        self.db.outage_hit.get()
     }
 
     pub fn set_outage_after(&self, steps: Option<u32>) {
@@ -525,6 +529,21 @@ impl Store for SqlTestStore {
     async fn events(&self, user_id: &str, limit: usize) -> PortResult<Vec<SecurityEvent>> {
         self.check()?;
         self.inner.events(user_id, limit).await
+    }
+
+    async fn claim_notices(
+        &self,
+        only: Option<&str>,
+        now_ms: u64,
+        limit: usize,
+    ) -> PortResult<Vec<RemovalNotice>> {
+        self.check()?;
+        self.inner.claim_notices(only, now_ms, limit).await
+    }
+
+    async fn finish_notice(&self, event_id: &str) -> PortResult<()> {
+        self.check()?;
+        self.inner.finish_notice(event_id).await
     }
 
     async fn insert_passkey(

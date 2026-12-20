@@ -4,8 +4,9 @@
 #![allow(async_fn_in_trait)]
 
 use crate::model::{
-    ChallengePurpose, ChallengeRecord, EmailToken, FactorCode, InviteRecord, MemberRecord,
-    PasskeyRecord, Purpose, SecurityEvent, SessionRecord, TotpRecord, UserRecord, WorkspaceRecord,
+    ChallengePurpose, ChallengeRecord, EmailToken, EventKind, FactorCode, InviteRecord,
+    MemberRecord, PasskeyRecord, Purpose, SecurityEvent, SessionRecord, TotpRecord, UserRecord,
+    WorkspaceRecord,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,9 +128,9 @@ pub trait Store {
         now_ms: u64,
     ) -> PortResult<Option<(u64, bool)>>;
     /// Removes the authenticator app of `removed`'s user and stores `removed`
-    /// in one transaction, which also ends the user's other sessions and voids
-    /// their links. Answers the new epoch and whether it was the last second
-    /// factor. `None` writes nothing.
+    /// and its pending notice in one transaction, which also ends the user's
+    /// other sessions and voids their links. Answers the new epoch and whether
+    /// it was the last second factor. `None` writes nothing.
     async fn disable_totp(
         &self,
         expected_epoch: u64,
@@ -182,6 +183,17 @@ pub trait Store {
 
     async fn insert_event(&self, event: &SecurityEvent) -> PortResult<()>;
     async fn events(&self, user_id: &str, limit: usize) -> PortResult<Vec<SecurityEvent>>;
+    /// Claims up to `limit` removal notices that are due, or only the one of
+    /// event `only`, for one try each: no other caller gets them before
+    /// `NOTICE_RETRY_MS`, and later tries come at growing intervals.
+    async fn claim_notices(
+        &self,
+        only: Option<&str>,
+        now_ms: u64,
+        limit: usize,
+    ) -> PortResult<Vec<RemovalNotice>>;
+    /// Forgets the notice of `event_id`: its mail was accepted.
+    async fn finish_notice(&self, event_id: &str) -> PortResult<()>;
 
     /// Adds `passkey` and, when the user has no unused recovery code, saves
     /// `first_codes` (empty for a passkey that is not the first second factor),
@@ -256,6 +268,21 @@ pub enum DeletePasskey {
     Deleted { epoch: u64, last_factor: bool },
 }
 
+/// How long a claimed notice waits before its next try. Far longer than a send
+/// takes, so two tries never overlap. A mail that was accepted without the
+/// notice being finished goes out again: twice is better than never.
+pub const NOTICE_RETRY_MS: u64 = 15 * 60_000;
+
+/// A removal notice claimed for one try, with the user's current address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovalNotice {
+    pub event_id: String,
+    pub kind: EventKind,
+    pub last_factor: bool,
+    pub email: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertUser {
     Created,
@@ -273,6 +300,9 @@ pub struct Mail {
 
 pub trait Mailer {
     fn send(&self, mail: &Mail);
+    /// Sends the mail of a claimed notice, and calls `Store::finish_notice`
+    /// for `event_id` only once the mail is accepted.
+    fn send_notice(&self, mail: &Mail, event_id: &str);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

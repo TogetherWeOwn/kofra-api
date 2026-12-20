@@ -491,19 +491,11 @@ impl<P: Ports> Accounts<P> {
         let (s, user) = self.fresh(token).await?;
         let store = self.ports.store();
         let removed = self.event(&user.id, EventKind::PasskeyRemoved, client);
-        match store.delete_passkey(id, s.epoch, &s.id, &removed).await {
-            Ok(DeletePasskey::Deleted { .. }) => {}
+        let answered = match store.delete_passkey(id, s.epoch, &s.id, &removed).await {
             Ok(DeletePasskey::NotFound) => return Err(Code::NotFound.into()),
             Ok(DeletePasskey::Stale) => return Err(Code::SessionInvalid.into()),
-            Err(_) if self.removal_was_saved(&removed).await => {}
-            Err(e) => return Err(e.into()),
-        }
-        self.send(mail::notice(
-            &user.email,
-            &user.name,
-            "A passkey was removed from your account.",
-        ))
-        .await;
-        Ok(())
+            answered => answered.map(drop),
+        };
+        self.finish_removal(&removed, answered).await
     }
 }

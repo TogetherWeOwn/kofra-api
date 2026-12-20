@@ -6,7 +6,7 @@ use kofra_account::{
         ChallengePurpose, ChallengeRecord, EventKind, FactorCode, InviteRecord, PasskeyRecord,
         Purpose, SecurityEvent, SessionRecord, WorkspaceState,
     },
-    ports::{InsertPasskey, StepUp, Store, Throttle},
+    ports::{InsertPasskey, NOTICE_RETRY_MS, StepUp, Store, Throttle},
     recovery,
     service::ProvisioningRetries,
     totp,
@@ -133,6 +133,7 @@ impl Harness {
             from_console: console,
         };
         let res = pollster::block_on(handle(&self.acc, &req));
+        self.finish_notices();
         let body = if res.body.is_empty() {
             Value::Null
         } else {
@@ -166,6 +167,22 @@ impl Harness {
 
     fn call(&self, method: &str, path: &str, session: Option<&str>, body: Option<Value>) -> Answer {
         self.send(method, path, session, body, true)
+    }
+
+    /// The work after a response: accepted mails finish their notices. Answers
+    /// whether the store took it.
+    fn finish_notices(&self) -> bool {
+        let accepted = self.ports().mailer.accepted.take();
+        let store = &self.ports().store;
+        let finish = |id: &String| pollster::block_on(store.finish_notice(id)).is_ok();
+        accepted.iter().all(finish)
+    }
+
+    /// The cron, which answers how many removal notices it claimed.
+    fn cron(&self) -> usize {
+        let claimed = pollster::block_on(self.acc.send_removal_notices(None)).unwrap();
+        assert!(self.finish_notices());
+        claimed
     }
 
     fn invite(&self, email: &str) -> String {
@@ -1526,7 +1543,8 @@ fn security_log(h: &Harness) -> Vec<SecurityEvent> {
 /// or for that step only, until a save goes through. A save that fails must
 /// leave the account as it was, so the next try is the caller's retry of the
 /// same request. `check` then sees the whole save, also when only its answer
-/// was lost. `events` and `notices` are what one save records and mails.
+/// was lost. `events` and `notices` are what one save records and mails, a
+/// notice the outage held back by the next cron.
 fn saves_survive_outages<T>(
     prepare: impl Fn() -> (Harness, T),
     act: impl Fn(&Harness, &T) -> Answer,
@@ -1557,6 +1575,7 @@ fn saves_survive_outages<T>(
                 assert_eq!(answer.code(), "service_unavailable", "step {steps}");
                 h.ports().reset_throttles();
             };
+            h.cron();
             let at = format!("failed once: {once}, step {steps}");
             assert!(steps > 1, "the outage never reached the store");
 
@@ -1924,6 +1943,80 @@ fn removing_a_factor_is_all_or_nothing_in_an_outage() {
             },
         );
     }
+}
+
+#[test]
+fn a_removal_notice_outlives_an_outage() {
+    for once in [false, true] {
+        let mut step = 0;
+        loop {
+            let h = Harness::new(SignupMode::Invite);
+            let s = h.signed_up("ada");
+            h.enable_totp(&s);
+            let store = &h.ports().store;
+            let mailed = h.ports().mailer.sent.borrow().len();
+            let notices = || h.ports().mailer.sent.borrow().len() - mailed;
+            let logged = || {
+                let log = security_log(&h);
+                log.iter().filter(|e| e.kind == EventKind::TotpDisabled).count()
+            };
+            if once {
+                store.fail_once_after(step);
+            } else {
+                store.set_outage_after(Some(step));
+            }
+            let answer = h.call("DELETE", "totp", Some(&s), None);
+            store.set_outage_after(None);
+            let at = format!("failed once: {once}, step {step}, {}", answer.status);
+            if !store.outage_hit() {
+                assert_eq!((answer.status, logged(), notices()), (204, 1, 1), "{at}");
+                assert_eq!(h.cron(), 0, "{at}");
+                break;
+            }
+            let in_request = notices();
+
+            h.advance(MINUTE);
+            let first = h.cron();
+            assert_eq!(h.cron(), 0, "{at}: a second worker finds nothing");
+            h.advance(NOTICE_RETRY_MS);
+            let late = h.cron();
+            assert_eq!(h.cron(), 0, "{at}");
+            h.advance(DAY_MS);
+            assert_eq!(h.cron(), 0, "{at}");
+
+            let saved = usize::from(store.totp_row(&h.stored_session(&s).user_id).is_none());
+            assert_eq!(logged(), saved, "{at}");
+            // Only a mail that was accepted and could not be marked goes out
+            // again: a second notice is better than none.
+            let unmarked = usize::from(in_request == 1 && late == 1);
+            assert_eq!(notices(), saved + unmarked, "{at}");
+            assert_eq!(first + late, saved + unmarked - in_request, "{at}");
+            step += 1;
+        }
+        assert!(step > 3, "the outage never reached the notice");
+    }
+}
+
+#[test]
+fn a_refused_removal_notice_is_tried_again_at_growing_intervals() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    h.enable_totp(&s);
+    let mailer = &h.ports().mailer;
+    let mailed = mailer.sent.borrow().len();
+    mailer.fail.set(true);
+    assert_eq!(h.call("DELETE", "totp", Some(&s), None).status, 204);
+    let quarter = |_| {
+        h.advance(NOTICE_RETRY_MS);
+        h.cron()
+    };
+    let tries: Vec<usize> = (1..=8).map(quarter).collect();
+    assert_eq!(tries, [1, 1, 0, 1, 0, 0, 0, 1]);
+    mailer.fail.set(false);
+    let tries: Vec<usize> = (9..=40).map(quarter).collect();
+    assert_eq!(tries.iter().sum::<usize>(), 1, "an accepted notice is over");
+    assert_eq!(mailer.sent.borrow().len(), mailed + 1);
+    assert_eq!(mailer.sent.borrow()[mailed].to, addr("ada"));
 }
 
 #[test]
