@@ -269,6 +269,15 @@ fn raised(done: &[Done]) -> PortResult<&Done> {
         .ok_or(PortError::Internal)
 }
 
+/// The link ?3 of user ?1 at epoch ?2 can still be used at ?4.
+fn live_link(purpose: Purpose) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM account_email_tokens WHERE token_hash = ?3 AND user_id = ?1 \
+         AND epoch = ?2 AND purpose = '{}' AND used_at IS NULL AND expires_at > ?4)",
+        purpose.as_str()
+    )
+}
+
 fn value_rows(first: usize, n: usize) -> String {
     (first..first + n)
         .map(|i| format!("(?{i})"))
@@ -489,23 +498,83 @@ impl<D: Db> Store for SqlStore<D> {
         Ok(d.changes == 1)
     }
 
-    async fn set_email(
+    async fn confirm_email(&self, link: &EmailToken, now_ms: u64) -> PortResult<bool> {
+        let p = || params![&link.user_id, link.epoch, &link.token_hash, now_ms];
+        let unconfirmed = format!(
+            "EXISTS (SELECT 1 FROM account_users WHERE id = ?1 AND epoch = ?2 \
+             AND email_verified_at IS NULL) AND {}",
+            live_link(Purpose::Verify)
+        );
+        let done = self
+            .batch(&[
+                Stmt::new(
+                    format!("DELETE FROM account_sessions WHERE user_id = ?1 AND {unconfirmed}"),
+                    p(),
+                ),
+                Stmt::new(
+                    format!(
+                        "UPDATE account_users SET email_verified_at = ?4, epoch = epoch + 1, \
+                         updated_at = ?4 WHERE id = ?1 AND {unconfirmed} RETURNING epoch"
+                    ),
+                    p(),
+                ),
+                Stmt::new(
+                    format!(
+                        "UPDATE account_email_tokens SET used_at = ?4 \
+                         WHERE user_id = ?1 AND purpose = '{}' AND used_at IS NULL \
+                         AND EXISTS (SELECT 1 FROM account_users WHERE id = ?1 \
+                                     AND epoch = ?2 + 1 AND email_verified_at = ?4)",
+                        Purpose::Verify.as_str()
+                    ),
+                    p(),
+                ),
+            ])
+            .await?;
+        Ok(raised(&done)?.rows.len() == 1)
+    }
+
+    async fn change_email(
         &self,
-        user_id: &str,
+        link: &EmailToken,
         display: &str,
         key: &str,
-        expected_epoch: u64,
         now_ms: u64,
     ) -> PortResult<bool> {
-        let d = self
-            .run(
-                "UPDATE account_users SET email = ?3, email_key = ?4, email_verified_at = ?5, \
-                 updated_at = ?5 WHERE id = ?1 AND epoch = ?2 \
-                 AND NOT EXISTS (SELECT 1 FROM account_users WHERE email_key = ?4 AND id <> ?1)",
-                params![user_id, expected_epoch, display, key, now_ms],
-            )
+        let p = || {
+            params![
+                &link.user_id,
+                link.epoch,
+                &link.token_hash,
+                now_ms,
+                key,
+                display
+            ]
+        };
+        let live = live_link(Purpose::EmailChange);
+        let done = self
+            .batch(&[
+                Stmt::new(
+                    format!(
+                        "UPDATE account_users SET email = ?6, email_key = ?5, \
+                         email_verified_at = ?4, updated_at = ?4 \
+                         WHERE id = ?1 AND epoch = ?2 AND {live} \
+                         AND NOT EXISTS (SELECT 1 FROM account_users \
+                                         WHERE email_key = ?5 AND id <> ?1)"
+                    ),
+                    p(),
+                ),
+                Stmt::new(
+                    format!(
+                        "UPDATE account_email_tokens SET used_at = ?4 \
+                         WHERE user_id = ?1 AND used_at IS NULL AND {live} \
+                         AND EXISTS (SELECT 1 FROM account_users \
+                                     WHERE id = ?1 AND epoch = ?2 AND email_key = ?5)"
+                    ),
+                    p(),
+                ),
+            ])
             .await?;
-        Ok(d.changes == 1)
+        Ok(done.first().is_some_and(|d| d.changes == 1))
     }
 
     async fn insert_session(&self, s: &SessionRecord) -> PortResult<()> {

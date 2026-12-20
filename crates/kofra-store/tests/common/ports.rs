@@ -135,6 +135,10 @@ impl SqlTestStore {
             })
     }
 
+    pub fn set_outage_after(&self, steps: Option<u32>) {
+        self.db.outage_after.set(steps);
+    }
+
     fn check(&self) -> PortResult<()> {
         match self.fail.get() {
             Some(error) => Err(error),
@@ -225,18 +229,22 @@ impl Store for SqlTestStore {
         self.inner.mark_email_verified(user_id, now_ms).await
     }
 
-    async fn set_email(
+    async fn confirm_email(&self, link: &EmailToken, now_ms: u64) -> PortResult<bool> {
+        self.race_credential_write(&link.user_id, now_ms);
+        self.check()?;
+        self.inner.confirm_email(link, now_ms).await
+    }
+
+    async fn change_email(
         &self,
-        user_id: &str,
+        link: &EmailToken,
         display: &str,
         key: &str,
-        expected_epoch: u64,
         now_ms: u64,
     ) -> PortResult<bool> {
+        self.race_credential_write(&link.user_id, now_ms);
         self.check()?;
-        self.inner
-            .set_email(user_id, display, key, expected_epoch, now_ms)
-            .await
+        self.inner.change_email(link, display, key, now_ms).await
     }
 
     async fn insert_session(&self, session: &SessionRecord) -> PortResult<()> {

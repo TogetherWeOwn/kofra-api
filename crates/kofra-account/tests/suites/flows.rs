@@ -1397,6 +1397,145 @@ fn email_change_waits_for_the_new_link_and_notifies_the_old_address() {
     assert_eq!(l.status, 200);
 }
 
+fn verify_survives_outages(
+    prepare: impl Fn() -> (Harness, Value),
+    applied: impl Fn(&Harness) -> bool,
+    check: impl Fn(&Harness),
+) {
+    for steps in 0.. {
+        let (h, link) = prepare();
+        let verify = || h.call("POST", "email/verify", None, Some(link.clone()));
+        h.ports().store.set_outage_after(Some(steps));
+        let first = verify();
+        h.ports().store.set_outage_after(None);
+        if first.status != 200 {
+            assert_eq!(first.code(), "service_unavailable", "outage after {steps}");
+            let expected = if applied(&h) { 400 } else { 200 };
+            let retry = verify();
+            assert_eq!(
+                retry.status, expected,
+                "a link is spent exactly when its change is saved; outage after {steps}: {}",
+                retry.body
+            );
+        }
+        assert!(applied(&h), "outage after {steps}");
+        assert_eq!(verify().code(), "token_invalid", "outage after {steps}");
+        check(&h);
+        if first.status == 200 {
+            assert!(steps > 0, "the outage never reached the store");
+            return;
+        }
+    }
+}
+
+#[test]
+fn confirming_an_address_is_all_or_nothing_in_an_outage() {
+    let email = addr("ada");
+    let user = |h: &Harness| {
+        pollster::block_on(h.ports().store.user_by_email(&email))
+            .unwrap()
+            .unwrap()
+    };
+    verify_survives_outages(
+        || {
+            let h = Harness::new(SignupMode::Open);
+            h.call(
+                "POST",
+                "signup",
+                None,
+                Some(json!({"email": email, "name": "Ada", "password": PW})),
+            );
+            let link = json!({"token": h.mailed_token(&email), "password": PW});
+            (h, link)
+        },
+        |h| user(h).email_verified_at.is_some(),
+        |h| {
+            assert_eq!(user(h).epoch, 1, "confirmed once");
+            h.login(&email);
+        },
+    );
+}
+
+#[test]
+fn changing_the_address_is_all_or_nothing_in_an_outage() {
+    let (old, new, other) = (addr("ada"), addr("ada.new"), addr("ada.other"));
+    let holds = |h: &Harness, email: &str| {
+        pollster::block_on(h.ports().store.user_by_email(email))
+            .unwrap()
+            .is_some()
+    };
+    verify_survives_outages(
+        || {
+            let h = Harness::new(SignupMode::Invite);
+            let s = h.signed_up("ada");
+            for to in [&other, &new] {
+                let a = h.call("POST", "email/change", Some(&s), Some(json!({"email": to})));
+                assert_eq!(a.status, 202);
+            }
+            let link = json!({"token": h.mailed_token(&new)});
+            (h, link)
+        },
+        |h| holds(h, &new),
+        |h| {
+            let late = h.call(
+                "POST",
+                "email/verify",
+                None,
+                Some(json!({"token": h.mailed_token(&other)})),
+            );
+            assert_eq!(late.code(), "token_invalid", "the change voids other links");
+            assert!(holds(h, &new) && !holds(h, &old) && !holds(h, &other));
+            h.login(&new);
+        },
+    );
+}
+
+#[test]
+fn a_refused_email_link_changes_nothing() {
+    let h = Harness::new(SignupMode::Open);
+    let (old, new) = (addr("ada"), addr("taken"));
+    let verify = |body: Value| h.call("POST", "email/verify", None, Some(body));
+    let user = |email: &str| {
+        pollster::block_on(h.ports().store.user_by_email(email))
+            .unwrap()
+            .unwrap()
+    };
+    let signup = |email: &str| {
+        let body = json!({"email": email, "name": "Ada", "password": PW});
+        assert_eq!(h.call("POST", "signup", None, Some(body)).status, 202);
+    };
+    let link = |purpose, token: &str| {
+        pollster::block_on(h.ports().store.email_token(
+            &crypto::token_hash(token),
+            purpose,
+            T0,
+        ))
+        .unwrap()
+    };
+
+    signup(&old);
+    let stale = h.mailed_token(&old);
+    h.ports().store.raise_epoch_before_next_write.set(true);
+    let lost = verify(json!({"token": stale, "password": PW}));
+    assert_eq!(lost.code(), "token_invalid");
+    assert_eq!(user(&old).email_verified_at, None);
+    assert!(link(Purpose::Verify, &stale).is_some());
+
+    h.call("POST", "email/resend", None, Some(json!({"email": old})));
+    let fresh = json!({"token": h.mailed_token(&old), "password": PW});
+    assert_eq!(verify(fresh).status, 200);
+
+    let s = h.login(&old);
+    h.call("POST", "email/change", Some(&s), Some(json!({"email": new})));
+    let change = h.mailed_token(&new);
+    signup(&new);
+    let before = (user(&old), user(&new));
+    let taken = verify(json!({"token": change}));
+    assert_eq!(taken.code(), "token_invalid");
+    assert_eq!((user(&old), user(&new)), before);
+    assert!(link(Purpose::EmailChange, &change).is_some());
+}
+
 #[test]
 fn sessions_list_revoke_and_logout() {
     let h = Harness::new(SignupMode::Invite);

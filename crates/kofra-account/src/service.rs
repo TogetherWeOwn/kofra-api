@@ -788,41 +788,22 @@ impl<P: Ports> Accounts<P> {
             if !password.is_some_and(|p| password::verify(p, &user.password_hash)) {
                 return Err(invalid_credentials());
             }
-            if store
-                .take_email_token(&hash, Purpose::Verify, self.now())
-                .await?
-                .is_none()
-            {
+            if !store.confirm_email(&t, self.now()).await? {
                 return Err(Code::TokenInvalid.into());
             }
-            if store.mark_email_verified(&user.id, now).await? {
-                store
-                    .void_email_tokens(&user.id, &[Purpose::Verify], now)
-                    .await?;
-                store.delete_sessions(&user.id, None).await?;
-                self.log_event_best_effort(&user.id, EventKind::EmailVerified, client)
-                    .await;
-            }
+            self.log_event_best_effort(&user.id, EventKind::EmailVerified, client)
+                .await;
             return Ok(Verified::Address);
         }
-        if let Some(t) = store
-            .take_email_token(&hash, Purpose::EmailChange, now)
-            .await?
-        {
+        if let Some(t) = store.email_token(&hash, Purpose::EmailChange, now).await? {
             let user = store.user(&t.user_id).await?.ok_or(Code::TokenInvalid)?;
             let new = email::parse(&t.email).ok_or(Code::TokenInvalid)?;
             if email::is_fixture(&new.key) || email::is_fixture(&user.email_key) {
                 return Err(Code::TokenInvalid.into());
             }
-            if !store
-                .set_email(&user.id, &new.display, &new.key, t.epoch, now)
-                .await?
-            {
+            if !store.change_email(&t, &new.display, &new.key, now).await? {
                 return Err(Code::TokenInvalid.into());
             }
-            store
-                .void_email_tokens(&user.id, &ALL_PURPOSES, now)
-                .await?;
             self.log_event_best_effort(&user.id, EventKind::EmailChanged, client)
                 .await;
             self.send(mail::notice(
