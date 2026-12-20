@@ -12,9 +12,9 @@ use crate::{
         WorkspaceRecord, WorkspaceState,
     },
     ports::{
-        BreachCheck, Captcha, CreateTenant, DeletePasskey, Env, InsertPasskey, InsertUser, Mail,
-        Mailer, NOTICE_RETRY_MS, PortError, PortResult, Ports, RemovalNotice, ResetPassword,
-        StepUp, Store, Tenancy, TenancyError, Throttle,
+        BreachCheck, Captcha, CreateTenant, DeletePasskey, EVENT_RETENTION_MS, Env, InsertPasskey,
+        InsertUser, Mail, Mailer, NOTICE_RETRY_MS, PortError, PortResult, Ports, RemovalNotice,
+        ResetPassword, StepUp, Store, Tenancy, TenancyError, Throttle,
     },
 };
 
@@ -972,6 +972,7 @@ impl Store for MemoryStore {
             if claimed.len() == limit
                 || only.is_some_and(|id| id != n.event_id)
                 || n.last_try_at + wait > now_ms
+                || event.at < now_ms.saturating_sub(EVENT_RETENTION_MS)
             {
                 continue;
             }

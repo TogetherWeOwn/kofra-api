@@ -8,8 +8,8 @@ use kofra_account::{
         TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
     },
     ports::{
-        DeletePasskey, InsertPasskey, InsertUser, NOTICE_RETRY_MS, PortError, PortResult,
-        RemovalNotice, ResetPassword, StepUp, Store, Throttle, UserSecuritySummary,
+        DeletePasskey, EVENT_RETENTION_MS, InsertPasskey, InsertUser, NOTICE_RETRY_MS, PortError,
+        PortResult, RemovalNotice, ResetPassword, StepUp, Store, Throttle, UserSecuritySummary,
     },
     service::{PROVISION_RETRY_MAX_MS, PROVISION_RETRY_MS, retry_batch},
 };
@@ -1463,7 +1463,7 @@ impl<D: Db> Store for SqlStore<D> {
                          SELECT n.event_id FROM account_notices n \
                          JOIN account_security_events e ON e.id = n.event_id \
                          WHERE n.last_try_at + max(?2, n.last_try_at - e.at) <= ?1 \
-                         AND (?4 IS NULL OR n.event_id = ?4) \
+                         AND e.at >= ?5 AND (?4 IS NULL OR n.event_id = ?4) \
                          ORDER BY n.last_try_at LIMIT ?3) \
                      RETURNING event_id, last_factor, (SELECT e.kind {of_event}) AS kind, \
                          (SELECT e.at {of_event}) AS at, \
@@ -1473,7 +1473,8 @@ impl<D: Db> Store for SqlStore<D> {
                     now_ms,
                     NOTICE_RETRY_MS,
                     u64::try_from(limit).unwrap_or(u64::MAX),
-                    only
+                    only,
+                    now_ms.saturating_sub(EVENT_RETENTION_MS)
                 ],
             )
             .await?;

@@ -1,9 +1,9 @@
+use kofra_account::ports::EVENT_RETENTION_MS;
+
 use crate::{Db, DbError, Stmt, params};
 
 const HOUR: u64 = 3_600_000;
 const DAY: u64 = 24 * HOUR;
-
-pub const EVENT_RETENTION_MS: u64 = 400 * DAY;
 
 const CLIENT_DATA_RETENTION_MS: u64 = 365 * DAY;
 const CLIENT_DATA_BATCH_SIZE: u64 = 1_000;

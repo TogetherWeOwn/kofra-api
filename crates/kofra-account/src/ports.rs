@@ -185,7 +185,8 @@ pub trait Store {
     async fn events(&self, user_id: &str, limit: usize) -> PortResult<Vec<SecurityEvent>>;
     /// Claims up to `limit` removal notices that are due, or only the one of
     /// event `only`, for one try each: no other caller gets them before
-    /// `NOTICE_RETRY_MS`, and later tries come at growing intervals.
+    /// `NOTICE_RETRY_MS`, and later tries come at growing intervals. Skips the
+    /// notices of events older than `EVENT_RETENTION_MS`.
     async fn claim_notices(
         &self,
         only: Option<&str>,
@@ -272,6 +273,10 @@ pub enum DeletePasskey {
 /// takes, so two tries never overlap. A mail that was accepted without the
 /// notice being finished goes out again: twice is better than never.
 pub const NOTICE_RETRY_MS: u64 = 15 * 60_000;
+
+/// How long a security event is kept. An older one is not mailed about any
+/// more, even while it still waits for the purge.
+pub const EVENT_RETENTION_MS: u64 = 400 * 24 * 60 * 60_000;
 
 /// A removal notice claimed for one try, with the user's current address.
 /// `at` and `last_factor` are of the removal: the account may have changed
