@@ -456,30 +456,44 @@ fn a_new_factor_saves_first_codes_unless_one_is_unused() {
             refused => panic!("{refused:?}"),
         }
     };
-    let new: Vec<[u8; 32]> = (10..20).map(|i| [i; 32]).collect();
-    let old = [[1; 32], [2; 32]];
+    let hashes = |ids: &[u8]| -> Vec<[u8; 32]> { ids.iter().map(|i| [*i; 32]).collect() };
+    let candidates: [&[u8]; 5] = [&[], &[10, 11, 12], &[1, 11, 12], &[2, 11, 12], &[10, 11, 2]];
+    let old_sets: [&[(u8, bool)]; 5] = [
+        &[],
+        &[(1, false), (2, false)],
+        &[(1, true), (2, false)],
+        &[(1, false), (2, true)],
+        &[(1, true), (2, true)],
+    ];
     for add in [totp, passkey] {
-        for used in 0..=old.len() {
+        for (new, old) in candidates.iter().flat_map(|n| old_sets.map(|o| (*n, o))) {
             let s = setup();
+            let rows: Vec<[u8; 32]> = old.iter().map(|(id, _)| [*id; 32]).collect();
             for user in ["usr_a", "usr_b"] {
-                assert!(block_on(s.store.replace_recovery_codes(user, &old, 3, T0)).unwrap());
+                assert!(block_on(s.store.replace_recovery_codes(user, &rows, 3, T0)).unwrap());
             }
-            for code in &old[..used] {
-                assert!(block_on(s.store.take_recovery_code("usr_a", code, T0)).unwrap());
+            for (id, _) in old.iter().filter(|(_, used)| *used) {
+                assert!(block_on(s.store.take_recovery_code("usr_a", &[*id; 32], T0)).unwrap());
             }
-            let codes = |user: &str| -> Vec<[u8; 32]> {
+            let codes = |user: &str| -> Vec<(u8, bool)> {
                 s.db.rows(
-                    "SELECT code_hash FROM account_recovery_codes WHERE user_id = ?1 ORDER BY 1",
+                    "SELECT code_hash, used_at IS NOT NULL AS used FROM account_recovery_codes \
+                     WHERE user_id = ?1 ORDER BY 1",
                     &[user.into()],
                 )
                 .iter()
-                .map(|r| r.hash("code_hash").unwrap())
+                .map(|r| (r.hash("code_hash").unwrap()[0], r.bool("used").unwrap()))
                 .collect()
             };
-            let all_used = used == old.len();
-            assert_eq!(add(&s, &new), (4, all_used), "{used} used");
-            assert_eq!(codes("usr_a"), if all_used { &new[..] } else { &old[..] });
-            assert_eq!(codes("usr_b"), old);
+            let saves = !new.is_empty() && old.iter().all(|(_, used)| *used);
+            let mut kept = old.to_vec();
+            if saves {
+                kept = new.iter().map(|id| (*id, false)).collect();
+                kept.sort_unstable();
+            }
+            assert_eq!(add(&s, &hashes(new)), (4, saves), "{new:?} over {old:?}");
+            assert_eq!(codes("usr_a"), kept, "{new:?} over {old:?}");
+            assert_eq!(codes("usr_b").len(), old.len());
         }
     }
 }

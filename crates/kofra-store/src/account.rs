@@ -285,9 +285,11 @@ fn value_rows(first: usize, n: usize) -> String {
         .join(", ")
 }
 
-/// Whether user ?1 has the recovery code whose hash is parameter `n`.
-fn has_code(n: usize) -> String {
-    format!("EXISTS (SELECT 1 FROM account_recovery_codes WHERE user_id = ?1 AND code_hash = ?{n})")
+/// Whether the insert of `save_first_codes`, which runs right before the epoch
+/// raise and the stamp, wrote every one of `codes`.
+fn saved_first_codes(done: &[Done], codes: &[[u8; 32]]) -> bool {
+    let insert = done.iter().rev().nth(2);
+    !codes.is_empty() && insert.is_some_and(|d| d.changes == codes.len() as u64)
 }
 
 /// Saves a user's first recovery codes in the batch that adds a second factor,
@@ -861,8 +863,7 @@ impl<D: Db> Store for SqlStore<D> {
                 keep,
                 now_ms,
                 pending.sealed.as_slice(),
-                step,
-                first_codes.first()
+                step
             ]
         };
         let is_pending = "EXISTS (SELECT 1 FROM account_totp_credentials \
@@ -899,17 +900,15 @@ impl<D: Db> Store for SqlStore<D> {
                      WHERE id = ?1 AND epoch = ?2 AND {KEEP_MOVED} \
                      AND EXISTS (SELECT 1 FROM account_totp_credentials \
                                  WHERE user_id = ?1 AND enabled = 1 AND sealed = ?5) \
-                     RETURNING epoch, {} AS codes_saved",
-                    has_code(7)
+                     RETURNING epoch"
                 ),
                 p(),
             ),
             Stmt::new(KEEP_STAMP, p()),
         ]);
         let done = self.batch(&stmts).await?;
-        one(raised(&done)?, |r| {
-            Ok((r.u64("epoch")?, r.bool("codes_saved")?))
-        })
+        let epoch = one(raised(&done)?, |r| r.u64("epoch"))?;
+        Ok(epoch.map(|epoch| (epoch, saved_first_codes(&done, first_codes))))
     }
 
     async fn disable_totp(
@@ -1317,14 +1316,9 @@ impl<D: Db> Store for SqlStore<D> {
                 format!(
                     "UPDATE account_users SET epoch = epoch + 1, updated_at = ?4 \
                      WHERE id = ?1 AND epoch = ?2 AND {KEEP_MOVED} AND {inserted} \
-                     RETURNING epoch, {} AS codes_saved",
-                    has_code(6)
+                     RETURNING epoch"
                 ),
-                {
-                    let mut v = p();
-                    v.push(first_codes.first().into());
-                    v
-                },
+                p(),
             ),
             Stmt::new(KEEP_STAMP, p()),
         ]);
@@ -1335,13 +1329,13 @@ impl<D: Db> Store for SqlStore<D> {
             }
             Err(e) => return Err(port_error(e)),
         };
-        let created = one(raised(&done)?, |r| {
-            Ok(InsertPasskey::Created {
-                epoch: r.u64("epoch")?,
-                codes_saved: r.bool("codes_saved")?,
-            })
-        })?;
-        Ok(created.unwrap_or(InsertPasskey::Stale))
+        Ok(match one(raised(&done)?, |r| r.u64("epoch"))? {
+            Some(epoch) => InsertPasskey::Created {
+                epoch,
+                codes_saved: saved_first_codes(&done, first_codes),
+            },
+            None => InsertPasskey::Stale,
+        })
     }
 
     async fn passkey_by_credential(

@@ -2,8 +2,9 @@ use kofra_account::{
     Accounts, Config, SignupMode, crypto,
     handler::{Request, handle},
     memory::StubTenancy,
-    model::{InviteRecord, Purpose, SessionRecord, WorkspaceState},
+    model::{EventKind, InviteRecord, Purpose, SessionRecord, WorkspaceState},
     ports::{Store, Throttle},
+    recovery,
     service::ProvisioningRetries,
     totp,
 };
@@ -2512,6 +2513,80 @@ fn turning_on_totp_saves_its_first_codes_or_nothing_in_an_outage() {
 #[test]
 fn turning_on_totp_keeps_unused_codes_in_an_outage() {
     totp_confirm_survives_outages(&[[1; 32], [2; 32]]);
+}
+
+#[test]
+fn totp_setup_shows_and_logs_only_codes_it_saved() {
+    let setup = |old: &[([u8; 32], bool)]| {
+        let h = Harness::new(SignupMode::Invite);
+        let s = h.signed_up("ada");
+        let session = h.stored_session(&s);
+        let id = session.user_id;
+        let store = &h.ports().store;
+        let hashes: Vec<[u8; 32]> = old.iter().map(|(c, _)| *c).collect();
+        pollster::block_on(store.replace_recovery_codes(&id, &hashes, session.epoch, T0)).unwrap();
+        for (code, _) in old.iter().filter(|(_, used)| *used) {
+            assert!(pollster::block_on(store.take_recovery_code(&id, code, T0)).unwrap());
+        }
+        let begin = h.call("POST", "totp/begin", Some(&s), None);
+        let code = h.totp_code(begin.body["secret"].as_str().unwrap(), 0);
+        let body = json!({"code": code, "password": PW});
+        let answer = h.call("POST", "totp/confirm", Some(&s), Some(body));
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        (h, id, answer)
+    };
+    let (_, user_id, plain) = setup(&[]);
+    let proposed: Vec<[u8; 32]> = plain.body["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| recovery::normalise(c.as_str().unwrap()).unwrap())
+        .map(|c| crypto::Keys::derive(&[42; 32]).recovery_hash(&user_id, &c))
+        .collect();
+    let (same, other) = (proposed[0], [1; 32]);
+    let cases = [
+        ("no old code", vec![]),
+        ("disjoint", vec![(other, false)]),
+        (
+            "overlap with an unused code",
+            vec![(same, false), (other, false)],
+        ),
+        (
+            "overlap with a used code",
+            vec![(same, true), (other, false)],
+        ),
+        ("all used", vec![(other, true)]),
+        ("all used, overlap", vec![(same, true), (other, true)]),
+    ];
+    for (case, old) in cases {
+        let (h, id, answer) = setup(&old);
+        assert_eq!(id, user_id);
+        let unused: Vec<[u8; 32]> = old.iter().filter(|(_, u)| !u).map(|(c, _)| *c).collect();
+        let saves = unused.is_empty();
+        let (shown, stored) = if saves {
+            (&plain.body["recovery_codes"], &proposed)
+        } else {
+            (&Value::Null, &unused)
+        };
+        assert_eq!(&answer.body["recovery_codes"], shown, "{case}");
+        let store = &h.ports().store;
+        let events = pollster::block_on(store.events(&id, 50)).unwrap();
+        let count = |kind| events.iter().filter(|e| e.kind == kind).count();
+        assert_eq!(
+            count(EventKind::RecoveryCodesCreated),
+            usize::from(saves),
+            "{case}"
+        );
+        assert_eq!(count(EventKind::TotpEnabled), 1, "{case}");
+        let left = || pollster::block_on(store.recovery_codes_left(&id)).unwrap() as usize;
+        assert_eq!(left(), stored.len(), "{case}");
+        for code in stored {
+            assert!(
+                pollster::block_on(store.take_recovery_code(&id, code, T0)).unwrap(),
+                "{case}"
+            );
+        }
+    }
 }
 
 #[test]
