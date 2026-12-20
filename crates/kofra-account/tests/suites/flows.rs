@@ -3,7 +3,8 @@ use kofra_account::{
     handler::{Request, handle},
     memory::StubTenancy,
     model::{
-        EventKind, FactorCode, InviteRecord, Purpose, SecurityEvent, SessionRecord, WorkspaceState,
+        ChallengePurpose, ChallengeRecord, EventKind, FactorCode, InviteRecord, Purpose,
+        SecurityEvent, SessionRecord, WorkspaceState,
     },
     ports::{StepUp, Store, Throttle},
     recovery,
@@ -2843,12 +2844,26 @@ fn bodies_over_the_limit_are_refused_on_every_route() {
     assert_eq!(res.status, 400);
 }
 
+fn receipt(id: &str, user_id: &str, at: u64) -> ChallengeRecord {
+    ChallengeRecord {
+        id: id.into(),
+        purpose: ChallengePurpose::Reauth,
+        user_id: Some(user_id.into()),
+        challenge: [0; 32],
+        created_at: at,
+        expires_at: at + 1,
+    }
+}
+
 /// Spends a recovery code the way the user's own session would.
 fn use_code(store: &impl Store, user_id: &str, hash: &[u8; 32]) -> bool {
     pollster::block_on(async {
         let session = store.sessions(user_id, T0).await.unwrap().remove(0);
         let code = FactorCode::Recovery { hash: *hash };
-        store.step_up(&session, &session, &code, T0).await.unwrap() == StepUp::Done
+        let receipt = receipt(&format!("{hash:?}"), user_id, T0);
+        let done = store.step_up(&session, &session, &code, &receipt).await;
+        let saved = store.take_challenge(&receipt.id, receipt.purpose, T0).await;
+        done.unwrap() == StepUp::Done && saved.unwrap() == Some(receipt)
     })
 }
 
@@ -3189,7 +3204,10 @@ fn credential_writes_reject_stale_foreign_and_missing_keep_sessions() {
             };
             let code = FactorCode::Recovery { hash };
             assert_eq!(
-                store.step_up(&from, &from, &code, T0 + 1).await.unwrap(),
+                store
+                    .step_up(&from, &from, &code, &receipt("chl_1", &from.user_id, T0 + 1))
+                    .await
+                    .unwrap(),
                 StepUp::SessionEnded,
                 "step up with {keep}"
             );

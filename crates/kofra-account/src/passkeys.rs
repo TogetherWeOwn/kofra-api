@@ -136,22 +136,31 @@ impl<P: Ports> Accounts<P> {
         }
     }
 
-    async fn new_challenge(
+    pub(crate) fn challenge(
         &self,
         purpose: ChallengePurpose,
         user_id: Option<&str>,
-    ) -> Result<ChallengeRecord> {
+    ) -> ChallengeRecord {
         let now = self.now();
-        self.ports.store().delete_expired_challenges(now).await?;
-        let c = ChallengeRecord {
+        ChallengeRecord {
             id: self.id("chl"),
             purpose,
             user_id: user_id.map(str::to_owned),
             challenge: self.random(),
             created_at: now,
             expires_at: now + CHALLENGE_TTL_MS,
-        };
-        self.ports.store().insert_challenge(&c).await?;
+        }
+    }
+
+    async fn new_challenge(
+        &self,
+        purpose: ChallengePurpose,
+        user_id: Option<&str>,
+    ) -> Result<ChallengeRecord> {
+        let c = self.challenge(purpose, user_id);
+        let store = self.ports.store();
+        store.delete_expired_challenges(c.created_at).await?;
+        store.insert_challenge(&c).await?;
         Ok(c)
     }
 

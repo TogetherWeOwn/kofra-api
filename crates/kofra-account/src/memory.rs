@@ -510,8 +510,9 @@ impl Store for MemoryStore {
         from: &SessionRecord,
         to: &SessionRecord,
         code: &FactorCode,
-        now_ms: u64,
+        receipt: &ChallengeRecord,
     ) -> PortResult<StepUp> {
+        let now_ms = receipt.created_at;
         self.race_session_write(&from.user_id);
         self.race_restamp(from, now_ms);
         self.race_code_use(&from.user_id, code, now_ms);
@@ -541,6 +542,7 @@ impl Store for MemoryStore {
             ..to.clone()
         };
         self.spend_code(&from.user_id, code, now_ms);
+        self.challenges.borrow_mut().push(receipt.clone());
         // An outage here loses the answer of a step that was saved.
         self.check()?;
         Ok(StepUp::Done)

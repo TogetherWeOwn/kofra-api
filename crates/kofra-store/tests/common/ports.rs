@@ -332,8 +332,9 @@ impl Store for SqlTestStore {
         from: &SessionRecord,
         to: &SessionRecord,
         code: &FactorCode,
-        now_ms: u64,
+        receipt: &ChallengeRecord,
     ) -> PortResult<StepUp> {
+        let now_ms = receipt.created_at;
         self.race_session_write(&from.user_id);
         self.race_restamp(from, now_ms);
         self.race_code_use(&from.user_id, code, now_ms);
@@ -341,7 +342,7 @@ impl Store for SqlTestStore {
             self.fail_once_after(0);
         }
         self.check()?;
-        self.inner.step_up(from, to, code, now_ms).await
+        self.inner.step_up(from, to, code, receipt).await
     }
 
     async fn touch_session(&self, id: &str, epoch: u64, last_seen_at: u64) -> PortResult<bool> {

@@ -800,31 +800,39 @@ impl<D: Db> Store for SqlStore<D> {
         from: &SessionRecord,
         to: &SessionRecord,
         code: &FactorCode,
-        now_ms: u64,
+        receipt: &ChallengeRecord,
     ) -> PortResult<StepUp> {
         let p = || {
             params![
                 &from.user_id,
                 from.epoch,
                 &from.id,
-                now_ms,
+                receipt.created_at,
                 code_value(code),
-                None::<u64>
+                &receipt.id
             ]
         };
         let (unspent, spend) = code_sql(code);
-        let mut stepped = p();
-        stepped.push((&to.id).into());
+        let allowed = "EXISTS (SELECT 1 FROM account_challenges WHERE id = ?6)";
+        let mut stored = p();
+        stored.extend(params![
+            receipt.purpose.as_str(),
+            &receipt.challenge,
+            receipt.expires_at
+        ]);
         let done = self
             .batch(&[
-                replace_session(p(), to, &format!("{USER_AT_E} AND {unspent}")),
                 Stmt::new(
                     format!(
-                        "{spend} AND {USER_AT_E} AND EXISTS (SELECT 1 FROM account_sessions \
-                         WHERE id = ?7 AND user_id = ?1 AND epoch = ?2)"
+                        "INSERT INTO account_challenges \
+                         (id, purpose, user_id, challenge, created_at, expires_at) \
+                         SELECT ?6, ?7, ?1, ?8, ?4, ?9 \
+                         WHERE {USER_AT_E} AND {KEEP_AT_E} AND {unspent}"
                     ),
-                    stepped,
+                    stored,
                 ),
+                replace_session(p(), to, allowed),
+                Stmt::new(format!("{spend} AND {USER_AT_E} AND {allowed}"), p()),
                 Stmt::new(format!("SELECT {unspent} AS unspent"), p()),
             ])
             .await?;

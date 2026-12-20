@@ -3,7 +3,10 @@ use ciborium::Value;
 use kofra_account::{
     Accounts, Config, SignupMode, crypto,
     handler::{Request, handle},
-    model::{EventKind, FactorCode, InviteRecord, PasskeyRecord, SessionRecord, TotpRecord},
+    model::{
+        ChallengePurpose, ChallengeRecord, EventKind, FactorCode, InviteRecord, PasskeyRecord,
+        SessionRecord, TotpRecord,
+    },
     ports::{DeletePasskey, InsertPasskey, StepUp, Store},
     recovery,
     webauthn::{self, Refused, Rp},
@@ -528,12 +531,26 @@ fn register_then_sign_in_without_a_password() {
     assert!(list.body["data"][0]["last_used_at"].is_string());
 }
 
+fn receipt(id: &str, user_id: &str, at: u64) -> ChallengeRecord {
+    ChallengeRecord {
+        id: id.into(),
+        purpose: ChallengePurpose::Reauth,
+        user_id: Some(user_id.into()),
+        challenge: [0; 32],
+        created_at: at,
+        expires_at: at + 1,
+    }
+}
+
 /// Spends a recovery code the way the user's own session would.
 fn use_code(store: &impl Store, user_id: &str, hash: &[u8; 32]) -> bool {
     pollster::block_on(async {
         let session = store.sessions(user_id, T0).await.unwrap().remove(0);
         let code = FactorCode::Recovery { hash: *hash };
-        store.step_up(&session, &session, &code, T0).await.unwrap() == StepUp::Done
+        let receipt = receipt(&format!("{hash:?}"), user_id, T0);
+        let done = store.step_up(&session, &session, &code, &receipt).await;
+        let saved = store.take_challenge(&receipt.id, receipt.purpose, T0).await;
+        done.unwrap() == StepUp::Done && saved.unwrap() == Some(receipt)
     })
 }
 

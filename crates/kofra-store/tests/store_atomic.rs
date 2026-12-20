@@ -7,8 +7,9 @@ use std::rc::Rc;
 
 use kofra_account::{
     model::{
-        EmailToken, FactorCode, InviteRecord, MemberRecord, PasskeyRecord, Purpose, Role,
-        SessionRecord, Stage, TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
+        ChallengePurpose, ChallengeRecord, EmailToken, FactorCode, InviteRecord, MemberRecord,
+        PasskeyRecord, Purpose, Role, SessionRecord, Stage, TotpRecord, UserRecord,
+        WorkspaceRecord, WorkspaceState,
     },
     ports::{
         DeletePasskey, InsertPasskey, InsertUser, ResetPassword, StepUp, Store, UserSecuritySummary,
@@ -842,12 +843,20 @@ fn a_code_or_password_write_stays_with_its_user_and_a_refused_one_writes_nothing
         epoch,
         ..from.clone()
     };
+    let receipt = |id: &str| ChallengeRecord {
+        id: id.into(),
+        purpose: ChallengePurpose::Reauth,
+        user_id: Some("usr_a".into()),
+        challenge: [7; 32],
+        created_at: T0,
+        expires_at: T0 + 1,
+    };
 
     let s = setup();
     let before = theirs(&s);
     let refused = |from: &SessionRecord| {
-        let step = s.unchanged(|| block_on(s.store.step_up(from, from, &code, T0)).unwrap());
-        assert_eq!(step, StepUp::SessionEnded);
+        let step = || block_on(s.store.step_up(from, from, &code, &receipt("chl_1"))).unwrap();
+        assert_eq!(s.unchanged(step), StepUp::SessionEnded);
         let change = || block_on(s.store.change_password(from, from, "new", T0)).unwrap();
         assert!(!s.unchanged(change));
     };
@@ -862,12 +871,25 @@ fn a_code_or_password_write_stays_with_its_user_and_a_refused_one_writes_nothing
         level: 2,
         ..session("ses_new", "usr_a", 3, 2)
     };
-    let step = |from, to| block_on(s.store.step_up(from, to, &code, T0 + 1)).unwrap();
-    assert_eq!(step(&from, &full), StepUp::Done);
+    let step = |from, to, id| block_on(s.store.step_up(from, to, &code, &receipt(id))).unwrap();
+    let saved = |id| {
+        let reauth = ChallengePurpose::Reauth;
+        block_on(s.store.take_challenge(id, reauth, T0)).unwrap()
+    };
+    assert_eq!(step(&from, &full, "chl_1"), StepUp::Done);
     assert_eq!(s.session("ses_new"), (3, 2));
     assert_eq!(block_on(s.store.recovery_codes_left("usr_a")).unwrap(), 1);
     let other = session("ses_a2", "usr_a", 3, 1);
-    assert_eq!(s.unchanged(|| step(&other, &other)), StepUp::CodeRefused);
+    assert_eq!(
+        s.unchanged(|| step(&other, &other, "chl_2")),
+        StepUp::CodeRefused
+    );
+    assert_eq!(saved("chl_2"), None);
+    assert_eq!(
+        saved("chl_1"),
+        Some(receipt("chl_1")),
+        "only the save left a receipt"
+    );
     assert_eq!(theirs(&s), before);
 
     let s = setup();

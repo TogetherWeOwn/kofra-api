@@ -5,8 +5,9 @@ use crate::{
     error::{AccountError, Code, Result},
     mail,
     model::{
-        EmailToken, EventKind, FactorCode, MemberRecord, Purpose, Role, SecurityEvent,
-        SessionRecord, Stage, TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
+        ChallengePurpose, EmailToken, EventKind, FactorCode, MemberRecord, Purpose, Role,
+        SecurityEvent, SessionRecord, Stage, TotpRecord, UserRecord, WorkspaceRecord,
+        WorkspaceState,
     },
     password,
     ports::{
@@ -511,11 +512,17 @@ impl<P: Ports> Accounts<P> {
             return Ok(false);
         };
         let store = self.ports.store();
-        let outcome = match store.step_up(from, to, &code, self.now()).await {
+        // Only the answer may be lost, and another request can leave the same
+        // session and code behind. This receipt proves who saved: its ID never
+        // leaves the service, and it expires and is purged like a challenge.
+        let receipt = self.challenge(ChallengePurpose::Reauth, Some(&user.id));
+        let outcome = match store.step_up(from, to, &code, &receipt).await {
             Ok(outcome) => outcome,
-            // Only the answer may be lost: then the session is already `to`.
-            Err(e) => match store.session_by_hash(&to.token_hash).await {
-                Ok(Some(s)) if s == *to => StepUp::Done,
+            Err(e) => match store
+                .take_challenge(&receipt.id, receipt.purpose, self.now())
+                .await
+            {
+                Ok(Some(_)) => StepUp::Done,
                 _ => return Err(e.into()),
             },
         };

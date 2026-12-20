@@ -81,14 +81,15 @@ pub trait Store {
     async fn insert_session(&self, session: &SessionRecord) -> PortResult<()>;
     async fn session_by_hash(&self, hash: &[u8; 32]) -> PortResult<Option<SessionRecord>>;
     async fn update_session(&self, session: &SessionRecord) -> PortResult<bool>;
-    /// Spends `code` and replaces session `from` with `to` in one transaction.
-    /// Any answer but `Done` writes nothing.
+    /// Spends `code` and replaces session `from` with `to` at
+    /// `receipt.created_at`, in one transaction, which also stores `receipt`
+    /// for `take_challenge`. Any answer but `Done` writes nothing.
     async fn step_up(
         &self,
         from: &SessionRecord,
         to: &SessionRecord,
         code: &FactorCode,
-        now_ms: u64,
+        receipt: &ChallengeRecord,
     ) -> PortResult<StepUp>;
     async fn touch_session(&self, id: &str, epoch: u64, last_seen_at: u64) -> PortResult<bool>;
     async fn delete_session(&self, user_id: &str, id: &str) -> PortResult<bool>;
