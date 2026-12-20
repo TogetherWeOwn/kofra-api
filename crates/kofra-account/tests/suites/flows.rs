@@ -3,10 +3,10 @@ use kofra_account::{
     handler::{Request, handle},
     memory::StubTenancy,
     model::{
-        ChallengePurpose, ChallengeRecord, EventKind, FactorCode, InviteRecord, Purpose,
-        SecurityEvent, SessionRecord, WorkspaceState,
+        ChallengePurpose, ChallengeRecord, EventKind, FactorCode, InviteRecord, PasskeyRecord,
+        Purpose, SecurityEvent, SessionRecord, WorkspaceState,
     },
-    ports::{StepUp, Store, Throttle},
+    ports::{InsertPasskey, StepUp, Store, Throttle},
     recovery,
     service::ProvisioningRetries,
     totp,
@@ -1496,8 +1496,8 @@ fn changing_the_address_is_all_or_nothing_in_an_outage() {
 
 const NEW_PW: &str = "a brand new pass phrase";
 
-/// Everything of `ada` that a sign-in or a password write can change, the
-/// security log and the mails sent included.
+/// Everything of `ada` that a sign-in, a password write or a factor removal can
+/// change, the security log and the mails sent included.
 fn account_state(h: &Harness) -> impl PartialEq + std::fmt::Debug + use<> {
     let store = &h.ports().store;
     pollster::block_on(async {
@@ -1505,6 +1505,7 @@ fn account_state(h: &Harness) -> impl PartialEq + std::fmt::Debug + use<> {
         (
             store.recovery_codes_left(&user.id).await.unwrap(),
             store.totp_row(&user.id),
+            store.passkeys(&user.id).await.unwrap(),
             user,
             security_log(h),
             store.all_sessions(),
@@ -1567,8 +1568,9 @@ fn saves_survive_outages<T>(
                 .map(|m| m.text.clone())
                 .collect();
             let mailed = |text: &&&str| sent.iter().filter(|m| m.contains(**text)).count();
-            if answer.status == 200 || once {
-                assert_eq!(answer.status, 200, "{at}: {}", answer.body);
+            let ok = matches!(answer.status, 200 | 204);
+            if ok || once {
+                assert!(ok, "{at}: {}", answer.body);
                 assert!(notices.iter().all(|n| mailed(&n) == 1), "{at}: {sent:?}");
                 // The log is best effort: a lasting outage also refuses it.
                 let expected = usize::from(once);
@@ -1576,11 +1578,34 @@ fn saves_survive_outages<T>(
             }
             assert!(sent.len() <= notices.len(), "{at}: {sent:?}");
             check(&h, &input, &answer);
-            if answer.status == 200 {
+            if ok {
                 break;
             }
         }
     }
+}
+
+/// Adds the passkey `pk_1` without its ceremony.
+fn add_passkey(h: &Harness, s: &str) {
+    let session = h.stored_session(s);
+    let passkey = PasskeyRecord {
+        id: "pk_1".into(),
+        user_id: session.user_id,
+        credential_id: vec![1; 16],
+        public_key: Vec::new(),
+        alg: -7,
+        sign_count: 0,
+        backup_eligible: false,
+        backed_up: false,
+        name: "Laptop".into(),
+        created_at: T0,
+        last_used_at: None,
+    };
+    let store = &h.ports().store;
+    let codes = [[1; 32]];
+    let added = store.insert_passkey(&passkey, &codes, session.epoch, &session.id, T0);
+    let added = pollster::block_on(added).unwrap();
+    assert!(matches!(added, InsertPasskey::Created { .. }), "{added:?}");
 }
 
 fn codes_left(h: &Harness) -> u32 {
@@ -1817,6 +1842,76 @@ fn a_password_change_is_all_or_nothing_in_an_outage() {
             assert_eq!(start_sign_in(h, NEW_PW).body["state"], "signed_in");
         },
     );
+}
+
+#[test]
+fn removing_a_factor_is_all_or_nothing_in_an_outage() {
+    const APP: &str = "totp";
+    const PASSKEY: &str = "passkeys/pk_1";
+    for (path, other_left, event, notice) in [
+        (APP, false, "totp_disabled", "Two-step verification was turned off"),
+        (APP, true, "totp_disabled", "your passkeys still protect it"),
+        (PASSKEY, false, "passkey_removed", "A passkey was removed"),
+        (PASSKEY, true, "passkey_removed", "A passkey was removed"),
+    ] {
+        saves_survive_outages(
+            || {
+                let h = Harness::new(SignupMode::Invite);
+                let s = h.signed_up("ada");
+                let app = path == APP || other_left;
+                let secret = app.then(|| h.enable_totp(&s).0);
+                if path == PASSKEY || other_left {
+                    add_passkey(&h, &s);
+                }
+                h.advance(30_000);
+                let mut other = start_sign_in(&h, PW).token();
+                if let Some(secret) = &secret {
+                    let code = json!({"code": h.totp_code(secret, 0)});
+                    other = h.call("POST", "login/totp", Some(&other), Some(code)).token();
+                }
+                let link = reset_link(&h);
+                (h, (s, other, link, secret))
+            },
+            |h, (s, ..)| h.call("DELETE", path, Some(s), None),
+            &[],
+            &[notice],
+            |h, (s, other, link, secret), _| {
+                let logged = security_log(h);
+                let logged = logged.iter().filter(|e| e.kind.as_str() == event);
+                assert_eq!(logged.count(), 1, "a removal is recorded once");
+                let sessions = h.ports().store.all_sessions();
+                assert_eq!(sessions.len(), 1, "only this device stays signed in");
+                assert_eq!(h.stored_session(s), sessions[0]);
+                assert_eq!(sessions[0].level, if other_left { 2 } else { 1 });
+                let theirs = h.call("POST", "session/resolve", Some(other), None);
+                assert_eq!(theirs.code(), "session_invalid");
+                let now = h.ports().env.now.get();
+                let hash = crypto::token_hash(link);
+                let live = h.ports().store.email_token(&hash, Purpose::Reset, now);
+                assert_eq!(pollster::block_on(live).unwrap(), None, "links are void");
+
+                let removed = account_state(h);
+                assert_eq!(h.call("DELETE", path, Some(s), None).code(), "not_found");
+                assert!(account_state(h) == removed, "a repeat changes nothing");
+
+                let me = h.call("POST", "session/resolve", Some(s), None);
+                let user = &me.body["user"];
+                let app_left = other_left && path == PASSKEY;
+                assert_eq!(user["totp"], app_left);
+                assert_eq!(user["passkeys"], u32::from(other_left && path == APP));
+                assert_eq!(codes_left(h), if other_left { 10 } else { 0 });
+                let half = start_sign_in(h, PW);
+                let state = if other_left { "second_step" } else { "signed_in" };
+                assert_eq!(half.body["state"], state);
+                if let Some(secret) = secret.as_ref().filter(|_| app_left) {
+                    h.advance(30_000);
+                    let code = json!({"code": h.totp_code(secret, 0)});
+                    let full = h.call("POST", "login/totp", Some(&half.token()), Some(code));
+                    assert_eq!(full.status, 200, "{}", full.body);
+                }
+            },
+        );
+    }
 }
 
 #[test]

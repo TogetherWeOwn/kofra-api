@@ -752,6 +752,8 @@ impl Store for MemoryStore {
             self.recovery.borrow_mut().retain(|(u, _, _)| u != user_id);
         }
         let epoch = self.raise_epoch(u, Some(keep), last_factor.then_some(1), now_ms);
+        // An outage here loses the answer of a removal that was saved.
+        self.check()?;
         Ok(Some((epoch, last_factor)))
     }
 
@@ -1065,6 +1067,8 @@ impl Store for MemoryStore {
             self.recovery.borrow_mut().retain(|(u, _, _)| u != user_id);
         }
         let epoch = self.raise_epoch(user, Some(keep), last_factor.then_some(1), now_ms);
+        // An outage here loses the answer of a removal that was saved.
+        self.check()?;
         Ok(DeletePasskey::Deleted { epoch, last_factor })
     }
 
