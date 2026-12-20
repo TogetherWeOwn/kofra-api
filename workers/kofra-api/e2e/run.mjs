@@ -124,15 +124,81 @@ after(async () => {
 	assert.equal(cleaned?.status, 204, 'the run removes the rows it made');
 });
 
-async function neutralText(response) {
+// A digit followed by letters inside a generated ID starts a new word for
+// the short-prefix rule. Keep strict matches everywhere, including in IDs.
+function neutralResponse(text, response, path) {
+	const hits = text.split('\n').flatMap((line) => scanLine(line));
+	if (!hits.length) return true;
+	if (hits.some((hit) => hit.cls !== 'short')) return false;
+	let body;
+	try {
+		body = JSON.parse(text);
+	} catch {
+		return false;
+	}
+	// Only edit canonical Worker JSON. Never lose duplicate keys or raw text
+	// through parsing and re-serialization.
+	if (JSON.stringify(body) !== text) return false;
+	const generated = /^(req|ses)_[0-7][0-9abcdefghjkmnpqrstvwxyz]{25}$/;
+	if (
+		response.headers.get('Content-Type') === 'application/problem+json' &&
+		typeof body?.request_id === 'string' &&
+		body.request_id.startsWith('req_') &&
+		generated.test(body.request_id) &&
+		body.request_id === response.headers.get('Kofra-Request-Id')
+	) {
+		body.request_id = 'req';
+	} else if (
+		path === '/account/v1/sessions' &&
+		response.status === 200 &&
+		Array.isArray(body?.data)
+	) {
+		for (const row of body.data) {
+			if (typeof row?.id === 'string' && row.id.startsWith('ses_') && generated.test(row.id))
+				row.id = 'ses';
+		}
+	} else return false;
+	return scanLine(JSON.stringify(body)).length === 0;
+}
+
+async function neutralText(response, path) {
 	const text = await response.text();
-	assert.equal(
-		text.split('\n').some((line) => scanLine(line).length > 0),
-		false,
-		'response text is neutral'
-	);
+	assert.ok(neutralResponse(text, response, path), 'response text is neutral');
 	return text;
 }
+
+test('short prefixes in generated IDs do not exempt other response text', () => {
+	const alphabet = '0123456789abcdefghjkmnpqrstvwxyz';
+	const bytes = createHash('sha256').update('synthetic-6286').digest().subarray(0, 16);
+	const suffix = '01kx012345' + Array.from(bytes, (b) => alphabet[b % 32]).join('');
+	const request_id = 'req_' + suffix;
+	const id = 'ses_' + suffix;
+	for (const value of [request_id, id])
+		assert.deepEqual(
+			scanLine(value).map((h) => h.cls),
+			['short']
+		);
+	const problem = new Response(null, {
+		status: 401,
+		headers: { 'Content-Type': 'application/problem+json', 'Kofra-Request-Id': request_id }
+	});
+	assert.ok(neutralResponse(JSON.stringify({ request_id }), problem));
+	assert.ok(!neutralResponse(JSON.stringify({ request_id, detail: request_id }), problem));
+	problem.headers.set('Kofra-Request-Id', 'req_' + '0'.repeat(26));
+	assert.ok(!neutralResponse(JSON.stringify({ request_id }), problem));
+	const sessions = '/account/v1/sessions';
+	const listing = JSON.stringify({ data: [{ id }] });
+	assert.ok(neutralResponse(listing, new Response(), sessions));
+	assert.ok(!neutralResponse(listing, new Response(), '/other'));
+	assert.ok(!neutralResponse(listing, new Response(null, { status: 401 }), sessions));
+	assert.ok(!neutralResponse(`{"data":[{"id":"${id}","id":"other"}]}`, new Response(), sessions));
+	assert.ok(
+		!neutralResponse(JSON.stringify({ data: [{ id, user_agent: id }] }), new Response(), sessions)
+	);
+	assert.ok(
+		!neutralResponse(JSON.stringify({ data: [{ id: id + '0' }] }), new Response(), sessions)
+	);
+});
 
 async function operatorCall(method, { body, token, path = '/operator/v1/invites' } = {}) {
 	let answer;
@@ -157,7 +223,7 @@ async function call(method, p, { session, body, token, base = BASE } = {}) {
 		headers,
 		body: body === undefined ? undefined : JSON.stringify(body)
 	});
-	const text = await neutralText(r);
+	const text = await neutralText(r, p);
 	let json = null;
 	try {
 		json = JSON.parse(text);
