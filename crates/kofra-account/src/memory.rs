@@ -982,6 +982,7 @@ impl Store for MemoryStore {
             claimed.push(RemovalNotice {
                 event_id: n.event_id.clone(),
                 kind: event.kind,
+                at: event.at,
                 last_factor: n.last_factor,
                 email: user.email.clone(),
                 name: user.name.clone(),

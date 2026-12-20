@@ -1881,7 +1881,7 @@ fn removing_a_factor_is_all_or_nothing_in_an_outage() {
     const PASSKEY: &str = "passkeys/pk_1";
     for (path, other_left, event, notice) in [
         (APP, false, "totp_disabled", "Two-step verification was turned off"),
-        (APP, true, "totp_disabled", "your passkeys still protect it"),
+        (APP, true, "totp_disabled", "The authenticator app was removed"),
         (PASSKEY, false, "passkey_removed", "A passkey was removed"),
         (PASSKEY, true, "passkey_removed", "A passkey was removed"),
     ] {
@@ -1995,6 +1995,36 @@ fn a_removal_notice_outlives_an_outage() {
         }
         assert!(step > 3, "the outage never reached the notice");
     }
+}
+
+#[test]
+fn a_late_removal_notice_tells_what_happened_and_when() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    h.enable_totp(&s);
+    add_passkey(&h, &s);
+    let mailer = &h.ports().mailer;
+    let mailed = mailer.sent.borrow().len();
+    mailer.fail.set(true);
+    assert_eq!(h.call("DELETE", "totp", Some(&s), None).status, 204);
+    mailer.fail.set(false);
+    h.advance(5 * MINUTE);
+    let passkey = h.call("DELETE", "passkeys/pk_1", Some(&s), None);
+    assert_eq!(passkey.status, 204);
+    h.advance(DAY_MS);
+    assert_eq!(h.cron(), 1);
+    let sent = mailer.sent.borrow();
+    let told = |i: usize| sent[mailed + i].text.split("\n\n").nth(1).unwrap().to_owned();
+    assert_eq!(sent.len(), mailed + 2);
+    assert_eq!(
+        told(0),
+        "A passkey was removed from your account on 2025-11-19 at 10:05:00 UTC."
+    );
+    assert_eq!(
+        told(1),
+        "The authenticator app was removed from your account on 2025-11-19 at 10:00:00 UTC, \
+         and your other devices were signed out."
+    );
 }
 
 #[test]

@@ -207,6 +207,7 @@ fn removal_notice(r: &Row) -> Result<RemovalNotice, DbError> {
     Ok(RemovalNotice {
         event_id: r.text("event_id")?,
         kind: event_kind(r)?,
+        at: r.u64("at")?,
         last_factor: r.bool("last_factor")?,
         email: r.text("email")?,
         name: r.text("name")?,
@@ -1465,6 +1466,7 @@ impl<D: Db> Store for SqlStore<D> {
                          AND (?4 IS NULL OR n.event_id = ?4) \
                          ORDER BY n.last_try_at LIMIT ?3) \
                      RETURNING event_id, last_factor, (SELECT e.kind {of_event}) AS kind, \
+                         (SELECT e.at {of_event}) AS at, \
                          (SELECT u.email {of_event}) AS email, (SELECT u.name {of_event}) AS name"
                 ),
                 params![

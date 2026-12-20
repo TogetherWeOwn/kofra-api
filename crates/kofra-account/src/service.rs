@@ -322,14 +322,22 @@ impl<P: Ports> Accounts<P> {
                 let _ = store.finish_notice(&n.event_id).await;
                 continue;
             }
+            // The mail may arrive late, so it only tells what happened and when.
+            let at = codec::rfc3339(n.at)
+                .replace('T', " at ")
+                .replace('Z', " UTC");
             let what = if n.kind == EventKind::PasskeyRemoved {
-                "A passkey was removed from your account."
+                format!("A passkey was removed from your account on {at}.")
             } else if n.last_factor {
-                "Two-step verification was turned off for your account, and your other devices were signed out."
+                format!(
+                    "Two-step verification was turned off for your account on {at}, and your other devices were signed out."
+                )
             } else {
-                "The authenticator app was removed from your account; your passkeys still protect it. Your other devices were signed out."
+                format!(
+                    "The authenticator app was removed from your account on {at}, and your other devices were signed out."
+                )
             };
-            let mail = mail::notice(&n.email, &n.name, what);
+            let mail = mail::notice(&n.email, &n.name, &what);
             self.ports.mailer().send_notice(&mail, &n.event_id);
         }
         Ok(due.len())

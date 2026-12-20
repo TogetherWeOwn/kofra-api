@@ -274,10 +274,13 @@ pub enum DeletePasskey {
 pub const NOTICE_RETRY_MS: u64 = 15 * 60_000;
 
 /// A removal notice claimed for one try, with the user's current address.
+/// `at` and `last_factor` are of the removal: the account may have changed
+/// since.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemovalNotice {
     pub event_id: String,
     pub kind: EventKind,
+    pub at: u64,
     pub last_factor: bool,
     pub email: String,
     pub name: String,

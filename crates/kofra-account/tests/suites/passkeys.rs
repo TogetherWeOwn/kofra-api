@@ -1508,7 +1508,7 @@ fn disabling_totp_with_a_passkey_keeps_the_codes_and_session_level() {
     let after = h.stored_session(&s);
     assert_eq!((after.epoch, after.level), (before.epoch + 1, before.level));
     let notice = h.acc.ports().mailer.last_to(&addr("ada")).unwrap();
-    assert!(notice.text.contains("your passkeys still protect it"));
+    assert!(notice.text.contains("The authenticator app was removed"));
 }
 
 #[test]
