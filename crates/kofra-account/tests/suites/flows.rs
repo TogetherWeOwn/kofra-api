@@ -2028,6 +2028,35 @@ fn a_late_removal_notice_tells_what_happened_and_when() {
 }
 
 #[test]
+fn a_removal_notice_is_not_mailed_once_its_record_expired() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    let mailer = &h.ports().mailer;
+    let mailed = mailer.sent.borrow().len();
+    let remove = |path| assert_eq!(h.call("DELETE", path, Some(&s), None).status, 204);
+    mailer.fail.set(true);
+    h.enable_totp(&s);
+    add_passkey(&h, &s);
+    remove("totp");
+    remove("passkeys/pk_1");
+    // More than one cron handles at once, and all due before the last one.
+    for _ in 0..10 {
+        add_passkey(&h, &s);
+        remove("passkeys/pk_1");
+    }
+    h.advance(1);
+    h.enable_totp(&s);
+    remove("totp");
+    mailer.fail.set(false);
+
+    h.advance(400 * DAY_MS);
+    assert_eq!(h.cron(), 1, "only the record of exactly 400 days is kept");
+    let sent = mailer.sent.borrow();
+    assert_eq!(sent.len(), mailed + 1);
+    assert!(sent[mailed].text.contains("Two-step verification was turned off"));
+}
+
+#[test]
 fn a_refused_removal_notice_is_tried_again_at_growing_intervals() {
     let h = Harness::new(SignupMode::Invite);
     let s = h.signed_up("ada");
