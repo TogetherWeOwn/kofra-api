@@ -4,14 +4,17 @@ use kofra_api_core::{
     idempotency::{self, Begin, Stored},
     ports::{
         After, AuditStore, DeletionRequest, Directory, IdempotencyStore, MemberRecord,
-        MemberStatus, Membership, PortError, RateLimiter, TokenRecord, WorkspaceRecord,
-        WorkspaceState,
+        MemberStatus, Membership, PortError, RateLimiter, TokenRecord, TokenSummary,
+        WorkspaceRecord, WorkspaceState,
     },
     ratelimit::{Decision, Policy, gcra},
     scope::{Role, ScopeSet},
 };
 
-use crate::{Db, DbError, Done, Row, Stmt, Value, params};
+use crate::{
+    Db, DbError, Done, Row, Stmt, Value, params,
+    row::{take_bool, take_opt_text, take_opt_u64, take_text, take_u64},
+};
 
 pub fn port_error(e: DbError) -> PortError {
     match e {
@@ -48,10 +51,54 @@ const TOKEN_COLS: &str = "id, workspace_id, user_id, name, secret_hash, scopes, 
      allowed_ips, agent, created_at, expires_at, last_used_at, revoked_at, idempotency_key, \
      idempotency_fingerprint";
 
-fn json_list(r: &Row, name: &str) -> Result<Option<Vec<String>>, DbError> {
-    r.opt_text(name)?
-        .map(|s| serde_json::from_str::<Vec<String>>(&s).map_err(|_| DbError::Other))
+const TOKEN_LIST_COLS: &str = "id, user_id, name, scopes, buckets, allowed_ips, agent, \
+     created_at, expires_at, last_used_at";
+
+fn parse_json_list(text: Option<String>) -> Result<Option<Vec<String>>, DbError> {
+    text.map(|s| serde_json::from_str::<Vec<String>>(&s).map_err(|_| DbError::Other))
         .transpose()
+}
+
+fn json_list(r: &Row, name: &str) -> Result<Option<Vec<String>>, DbError> {
+    parse_json_list(r.opt_text(name)?)
+}
+
+fn parse_allowed_ips(text: Option<String>) -> Result<Option<Vec<IpRange>>, DbError> {
+    parse_json_list(text)?
+        .map(|list| {
+            list.iter()
+                .map(|s| IpRange::parse(s).ok_or(DbError::Other))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()
+}
+
+fn token_summary_owned(r: Row) -> Result<TokenSummary, DbError> {
+    let [
+        id,
+        user_id,
+        name,
+        scopes,
+        buckets,
+        allowed_ips,
+        agent,
+        created_at,
+        expires_at,
+        last_used_at,
+    ] = r.into_values()?;
+    let scopes = parse_json_list(take_opt_text(scopes)?)?.ok_or(DbError::Other)?;
+    Ok(TokenSummary {
+        id: take_text(id)?,
+        user_id: take_text(user_id)?,
+        name: take_text(name)?,
+        scopes: ScopeSet::parse_names(&scopes).ok_or(DbError::Other)?,
+        buckets: parse_json_list(take_opt_text(buckets)?)?,
+        allowed_ips: parse_allowed_ips(take_opt_text(allowed_ips)?)?,
+        agent: take_bool(agent)?,
+        created_at_ms: take_u64(created_at)?,
+        expires_at_ms: take_u64(expires_at)?,
+        last_used_at_ms: take_opt_u64(last_used_at)?,
+    })
 }
 
 fn token(r: &Row) -> Result<TokenRecord, DbError> {
@@ -142,6 +189,37 @@ fn membership(r: &Row, workspace_id: &str, user_id: &str) -> Result<Membership, 
 
 fn to_json<T: serde::Serialize>(v: &T) -> Value {
     Value::Text(serde_json::to_string(v).unwrap_or_else(|_| "[]".into()))
+}
+
+fn list_tokens_query(
+    cols: &str,
+    workspace: &str,
+    user: Option<&str>,
+    after: Option<&After>,
+    limit: usize,
+) -> (String, Vec<Value>) {
+    let mut sql =
+        format!("SELECT {cols} FROM api_tokens WHERE workspace_id = ?1 AND revoked_at IS NULL");
+    let mut p: Vec<Value> = vec![workspace.into()];
+    if let Some(u) = user {
+        p.push(u.into());
+        sql.push_str(&format!(" AND user_id = ?{}", p.len()));
+    }
+    if let Some((at, id)) = after {
+        p.push((*at).into());
+        p.push(id.as_str().into());
+        sql.push_str(&format!(
+            " AND (created_at, id) < (?{}, ?{})",
+            p.len() - 1,
+            p.len()
+        ));
+    }
+    p.push(limit_value(limit));
+    sql.push_str(&format!(
+        " ORDER BY created_at DESC, id DESC LIMIT ?{}",
+        p.len()
+    ));
+    (sql, p)
 }
 
 pub struct SqlDirectory<D> {
@@ -315,30 +393,28 @@ impl<D: Db> Directory for SqlDirectory<D> {
         after: Option<&After>,
         limit: usize,
     ) -> Res<Vec<TokenRecord>> {
-        let mut sql = format!(
-            "SELECT {TOKEN_COLS} FROM api_tokens WHERE workspace_id = ?1 AND revoked_at IS NULL"
-        );
-        let mut p: Vec<Value> = vec![workspace.into()];
-        if let Some(u) = user {
-            p.push(u.into());
-            sql.push_str(&format!(" AND user_id = ?{}", p.len()));
-        }
-        if let Some((at, id)) = after {
-            p.push((*at).into());
-            p.push(id.as_str().into());
-            sql.push_str(&format!(
-                " AND (created_at, id) < (?{}, ?{})",
-                p.len() - 1,
-                p.len()
-            ));
-        }
-        p.push(limit_value(limit));
-        sql.push_str(&format!(
-            " ORDER BY created_at DESC, id DESC LIMIT ?{}",
-            p.len()
-        ));
+        let (sql, p) = list_tokens_query(TOKEN_COLS, workspace, user, after, limit);
         let d = run(&self.db, &sql, p).await?;
         all(&d, token)
+    }
+
+    async fn list_token_summaries(
+        &self,
+        workspace: &str,
+        user: Option<&str>,
+        after: Option<&After>,
+        limit: usize,
+    ) -> Res<Vec<TokenSummary>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let (sql, p) = list_tokens_query(TOKEN_LIST_COLS, workspace, user, after, limit);
+        let d = run(&self.db, &sql, p).await?;
+        d.rows
+            .into_iter()
+            .map(token_summary_owned)
+            .collect::<Result<_, _>>()
+            .map_err(port_error)
     }
 
     async fn revoke_token(&self, workspace: &str, id: &str, at_ms: u64) -> Res<bool> {
@@ -594,37 +670,55 @@ impl<D: Db> SqlAudit<D> {
 const AUDIT_COLS: &str = "id, workspace_id, created_at, actor_type, actor_id, credential_id, \
      operation, target, dry_run, outcome, status, code, request_id, ip, user_agent";
 
-fn audit_row(r: &Row) -> Result<AuditRecord, DbError> {
+const AUDIT_LIST_COLS: &str = "id, created_at, actor_type, actor_id, credential_id, \
+     operation, target, dry_run, outcome, status, code, request_id, ip, user_agent";
+
+fn audit_list_row_owned(r: Row, workspace_id: &str) -> Result<AuditRecord, DbError> {
+    let [
+        id,
+        created_at,
+        actor_type,
+        actor_id,
+        credential_id,
+        operation,
+        target,
+        dry_run,
+        outcome,
+        status,
+        code,
+        request_id,
+        ip,
+        user_agent,
+    ] = r.into_values()?;
     Ok(AuditRecord {
-        id: r.text("id")?,
-        workspace_id: r.text("workspace_id")?,
-        created_at_ms: r.u64("created_at")?,
-        actor_type: match r.text("actor_type")?.as_str() {
+        id: take_text(id)?,
+        workspace_id: workspace_id.to_owned(),
+        created_at_ms: take_u64(created_at)?,
+        actor_type: match take_text(actor_type)?.as_str() {
             "user" => ActorType::User,
             "token" => ActorType::Token,
             "agent" => ActorType::Agent,
             _ => return Err(DbError::Other),
         },
-        actor_id: r.opt_text("actor_id")?,
-        credential_id: r.opt_text("credential_id")?,
-        operation: r.text("operation")?,
-        target: r.opt_text("target")?,
-        dry_run: r.bool("dry_run")?,
-        outcome: match r.text("outcome")?.as_str() {
+        actor_id: take_opt_text(actor_id)?,
+        credential_id: take_opt_text(credential_id)?,
+        operation: take_text(operation)?,
+        target: take_opt_text(target)?,
+        dry_run: take_bool(dry_run)?,
+        outcome: match take_text(outcome)?.as_str() {
             "pending" => Outcome::Pending,
             "succeeded" => Outcome::Succeeded,
             "refused" => Outcome::Refused,
             "failed" => Outcome::Failed,
             _ => return Err(DbError::Other),
         },
-        status: r
-            .opt_u64("status")?
+        status: take_opt_u64(status)?
             .map(|s| u16::try_from(s).map_err(|_| DbError::Other))
             .transpose()?,
-        code: r.opt_text("code")?,
-        request_id: r.text("request_id")?,
-        ip: r.opt_text("ip")?,
-        user_agent: r.opt_text("user_agent")?,
+        code: take_opt_text(code)?,
+        request_id: take_text(request_id)?,
+        ip: take_opt_text(ip)?,
+        user_agent: take_opt_text(user_agent)?,
     })
 }
 
@@ -684,7 +778,16 @@ impl<D: Db> AuditStore for SqlAudit<D> {
         after: Option<&After>,
         limit: usize,
     ) -> Res<Vec<AuditRecord>> {
-        let mut sql = format!("SELECT {AUDIT_COLS} FROM api_audit WHERE workspace_id = ?1");
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(since) = filter.since_ms
+            && (filter.until_ms.is_some_and(|until| since >= until)
+                || after.is_some_and(|(at, _)| *at < since))
+        {
+            return Ok(Vec::new());
+        }
+        let mut sql = format!("SELECT {AUDIT_LIST_COLS} FROM api_audit WHERE workspace_id = ?1");
         let mut p: Vec<Value> = vec![workspace.into()];
         let cond = |p: &mut Vec<Value>, sql: &mut String, column: &str, op: &str, v: Value| {
             p.push(v);
@@ -703,17 +806,23 @@ impl<D: Db> AuditStore for SqlAudit<D> {
         if let Some(t) = filter.since_ms {
             cond(&mut p, &mut sql, "created_at", ">=", t.into());
         }
-        if let Some(t) = filter.until_ms {
-            cond(&mut p, &mut sql, "created_at", "<", t.into());
-        }
-        if let Some((at, id)) = after {
-            p.push((*at).into());
-            p.push(id.as_str().into());
-            sql.push_str(&format!(
-                " AND (created_at, id) < (?{}, ?{})",
-                p.len() - 1,
-                p.len()
-            ));
+        // Keep a single upper bound on `created_at`: emitting both `created_at < ?`
+        // and `(created_at, id) < (?, ?)` makes SQLite drop the cursor seek.
+        match (filter.until_ms, after) {
+            (Some(until), Some((at, _))) if *at >= until => {
+                cond(&mut p, &mut sql, "created_at", "<", until.into());
+            }
+            (Some(until), None) => cond(&mut p, &mut sql, "created_at", "<", until.into()),
+            (_, Some((at, id))) => {
+                p.push((*at).into());
+                p.push(id.as_str().into());
+                sql.push_str(&format!(
+                    " AND (created_at, id) < (?{}, ?{})",
+                    p.len() - 1,
+                    p.len()
+                ));
+            }
+            (None, None) => {}
         }
         p.push(limit_value(limit));
         sql.push_str(&format!(
@@ -721,7 +830,11 @@ impl<D: Db> AuditStore for SqlAudit<D> {
             p.len()
         ));
         let d = run(&self.db, &sql, p).await?;
-        all(&d, audit_row)
+        d.rows
+            .into_iter()
+            .map(|r| audit_list_row_owned(r, workspace))
+            .collect::<Result<_, _>>()
+            .map_err(port_error)
     }
 }
 

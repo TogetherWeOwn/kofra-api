@@ -794,12 +794,147 @@ fn filtered_lists_seek_the_index_of_their_filter() {
         assert!(p.contains("(created_at,id)<(?,?)"), "cursor as range: {p}");
         assert!(!p.contains("TEMP B-TREE"), "no sort step: {p}");
     }
+    for (filter, index) in [
+        (
+            AuditFilter {
+                until_ms: Some(T0 + 10_000),
+                ..AuditFilter::default()
+            },
+            "api_audit_by_workspace",
+        ),
+        (
+            AuditFilter {
+                since_ms: Some(T0 - 10_000),
+                until_ms: Some(T0 + 10_000),
+                ..AuditFilter::default()
+            },
+            "api_audit_by_workspace",
+        ),
+        (
+            AuditFilter {
+                actor: Some("usr_1".into()),
+                until_ms: Some(T0 + 10_000),
+                ..AuditFilter::default()
+            },
+            "api_audit_by_actor",
+        ),
+    ] {
+        block_on(audit.list("ws_a", &filter, Some(&after), 10)).unwrap();
+        let s = rec.seen.borrow_mut().pop().unwrap();
+        let p = plan(&db, &s);
+        assert!(p.contains(index), "{p}");
+        assert!(p.contains("(created_at,id)<(?,?)"), "cursor as range: {p}");
+        assert!(!p.contains("TEMP B-TREE"), "no sort step: {p}");
+    }
     let dir = SqlDirectory::new(Rc::clone(&rec));
-    block_on(dir.list_tokens("ws_a", Some("usr_1"), Some(&(T0, "tok_9".into())), 10)).unwrap();
+    block_on(dir.list_token_summaries("ws_a", Some("usr_1"), Some(&(T0, "tok_9".into())), 10))
+        .unwrap();
     let s = rec.seen.borrow_mut().pop().unwrap();
     let p = plan(&db, &s);
     assert!(p.contains("api_tokens_by_member"), "{p}");
     assert!(p.contains("(created_at,id)<(?,?)"), "cursor as range: {p}");
+    assert!(
+        !s.sql.contains("secret_hash"),
+        "list omits secret_hash: {}",
+        s.sql
+    );
+}
+
+#[test]
+fn audit_and_token_summary_lists_match_memory_at_bound_edges() {
+    let db = db();
+    let mem_dir = MemoryDirectory::default();
+    seed_directory(&db, &mem_dir);
+    let sql_dir = SqlDirectory::new(Rc::clone(&db));
+    let mut rng = Rng(19);
+    for i in 0..12 {
+        let mut t = a_token(&mut rng, i, T0 + (i as u64 / 3) * 1000);
+        t.workspace_id = "ws_a".into();
+        t.user_id = if i % 2 == 0 { "usr_1" } else { "usr_2" }.into();
+        block_on(sql_dir.insert_token(&t)).unwrap();
+        block_on(mem_dir.insert_token(&t)).unwrap();
+    }
+    for user in [None, Some("usr_1")] {
+        let full = block_on(sql_dir.list_tokens("ws_a", user, None, 20)).unwrap();
+        let slim = block_on(sql_dir.list_token_summaries("ws_a", user, None, 20)).unwrap();
+        let want: Vec<_> = full
+            .into_iter()
+            .map(kofra_api_core::ports::TokenSummary::from)
+            .collect();
+        assert_eq!(slim, want);
+    }
+
+    let sql_audit = SqlAudit::new(Rc::clone(&db));
+    let mem_audit = MemoryAudit::default();
+    for (idx, (at, id, actor, op)) in [
+        (T0 + 100, "aud_a", "usr_1", "buckets.create"),
+        (T0 + 100, "aud_b", "usr_1", "keys.create"),
+        (T0 + 100, "aud_c", "tok_1", "buckets.create"),
+        (T0 + 200, "aud_d", "usr_1", "buckets.create"),
+        (T0 + 200, "aud_e", "tok_1", "buckets.create"),
+        (T0 + 300, "aud_f", "usr_2", "buckets.create"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rec = kofra_api_core::audit::AuditRecord {
+            id: id.into(),
+            workspace_id: "ws_a".into(),
+            created_at_ms: at,
+            actor_type: if actor.starts_with("tok_") {
+                ActorType::Token
+            } else {
+                ActorType::User
+            },
+            actor_id: if actor.starts_with("usr_") {
+                Some(actor.into())
+            } else {
+                None
+            },
+            credential_id: if actor.starts_with("tok_") {
+                Some(actor.into())
+            } else {
+                None
+            },
+            operation: op.into(),
+            target: Some(format!("t{idx}")),
+            dry_run: false,
+            outcome: Outcome::Succeeded,
+            status: Some(200),
+            code: None,
+            request_id: format!("req_{idx}"),
+            ip: None,
+            user_agent: None,
+        };
+        block_on(sql_audit.begin(&rec)).unwrap();
+        block_on(mem_audit.begin(&rec)).unwrap();
+    }
+    let afters = [
+        None,
+        Some((T0 + 200, "aud_e".to_owned())),
+        Some((T0 + 200, "aud_d".to_owned())),
+        Some((T0 + 100, "aud_c".to_owned())),
+        Some((T0 + 50, "aud_z".to_owned())),
+    ];
+    for since_ms in [None, Some(T0 + 100), Some(T0 + 200), Some(T0 + 300)] {
+        for until_ms in [None, Some(T0 + 100), Some(T0 + 200), Some(T0 + 300)] {
+            for actor in [None, Some("usr_1".to_owned()), Some("tok_1".to_owned())] {
+                for operation in [None, Some("buckets.create".to_owned())] {
+                    let f = AuditFilter {
+                        actor: actor.clone(),
+                        operation: operation.clone(),
+                        since_ms,
+                        until_ms,
+                    };
+                    for after in &afters {
+                        let got = block_on(sql_audit.list("ws_a", &f, after.as_ref(), 3)).unwrap();
+                        let want = block_on(mem_audit.list("ws_a", &f, after.as_ref(), 3)).unwrap();
+                        assert_eq!(got, want, "filter={f:?} after={after:?}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

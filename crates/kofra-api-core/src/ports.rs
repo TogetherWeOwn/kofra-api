@@ -78,6 +78,39 @@ pub struct TokenRecord {
     pub idempotency_fingerprint: Option<[u8; 32]>,
 }
 
+/// Public fields of a token row needed for `tokens.list`, without the secret
+/// hash or idempotency blobs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenSummary {
+    pub id: String,
+    pub user_id: String,
+    pub name: String,
+    pub scopes: ScopeSet,
+    pub buckets: Option<Vec<String>>,
+    pub allowed_ips: Option<Vec<IpRange>>,
+    pub agent: bool,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub last_used_at_ms: Option<u64>,
+}
+
+impl From<TokenRecord> for TokenSummary {
+    fn from(t: TokenRecord) -> Self {
+        Self {
+            id: t.id,
+            user_id: t.user_id,
+            name: t.name,
+            scopes: t.scopes,
+            buckets: t.buckets,
+            allowed_ips: t.allowed_ips,
+            agent: t.agent,
+            created_at_ms: t.created_at_ms,
+            expires_at_ms: t.expires_at_ms,
+            last_used_at_ms: t.last_used_at_ms,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletionRequest {
     pub id: String,
@@ -130,6 +163,22 @@ pub trait Directory {
         after: Option<&After>,
         limit: usize,
     ) -> Result<Vec<TokenRecord>, PortError>;
+    /// Unrevoked token summaries for `tokens.list`, newest first. Stores may
+    /// override this to avoid reading unused secret hashes and idempotency blobs.
+    async fn list_token_summaries(
+        &self,
+        workspace: &str,
+        user: Option<&str>,
+        after: Option<&After>,
+        limit: usize,
+    ) -> Result<Vec<TokenSummary>, PortError> {
+        Ok(self
+            .list_tokens(workspace, user, after, limit)
+            .await?
+            .into_iter()
+            .map(TokenSummary::from)
+            .collect())
+    }
     /// Revokes a token of the workspace. `false` when no such unrevoked token
     /// exists.
     async fn revoke_token(&self, workspace: &str, id: &str, at_ms: u64) -> Result<bool, PortError>;

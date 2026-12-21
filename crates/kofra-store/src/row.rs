@@ -88,6 +88,60 @@ impl Row {
             .map(|b| b.try_into().map_err(|_| DbError::Other))
             .transpose()
     }
+
+    pub fn into_values<const N: usize>(self) -> Result<[Value; N], DbError> {
+        if self.0.len() != N {
+            return Err(DbError::Other);
+        }
+        let mut iter = self.0.into_iter().map(|(_, v)| v);
+        Ok(std::array::from_fn(|_| iter.next().unwrap_or(Value::Null)))
+    }
+}
+
+pub(crate) fn take_text(v: Value) -> Result<String, DbError> {
+    match v {
+        Value::Text(s) => Ok(s),
+        _ => Err(DbError::Other),
+    }
+}
+
+pub(crate) fn take_opt_text(v: Value) -> Result<Option<String>, DbError> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Text(s) => Ok(Some(s)),
+        _ => Err(DbError::Other),
+    }
+}
+
+pub(crate) fn take_i64(v: Value) -> Result<i64, DbError> {
+    match v {
+        Value::Int(i) => Ok(i),
+        Value::Real(f) if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 =>
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            Ok(f as i64)
+        }
+        _ => Err(DbError::Other),
+    }
+}
+
+pub(crate) fn take_u64(v: Value) -> Result<u64, DbError> {
+    u64::try_from(take_i64(v)?).map_err(|_| DbError::Other)
+}
+
+pub(crate) fn take_opt_u64(v: Value) -> Result<Option<u64>, DbError> {
+    match v {
+        Value::Null => Ok(None),
+        other => take_u64(other).map(Some),
+    }
+}
+
+pub(crate) fn take_bool(v: Value) -> Result<bool, DbError> {
+    match take_i64(v)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(DbError::Other),
+    }
 }
 
 #[cfg(test)]

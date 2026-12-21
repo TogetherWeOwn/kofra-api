@@ -6,7 +6,7 @@ use crate::{
     cursor::{parse_time_position, time_position},
     ids,
     pipeline::{Ctx, Reply, ReplyBody},
-    ports::{Directory, Env, Ports, Reach, TokenRecord},
+    ports::{Directory, Env, Ports, Reach, TokenRecord, TokenSummary},
     problem::{FieldError, Problem},
     scope::{Scope, ScopeSet},
     timefmt::{self, DAY_MS},
@@ -55,11 +55,12 @@ pub(super) fn verify<P: Ports>(ctx: &Ctx<'_, P>) -> Result<Reply, Problem> {
     ))
 }
 
+fn buckets_allowed_for(p: &crate::auth::Principal, buckets: Option<&[String]>) -> bool {
+    p.buckets.is_none() || buckets.is_some_and(|list| list.iter().all(|b| p.bucket_allowed(b)))
+}
+
 fn buckets_covered(p: &crate::auth::Principal, t: &TokenRecord) -> bool {
-    p.buckets.is_none()
-        || t.buckets
-            .as_ref()
-            .is_some_and(|list| list.iter().all(|b| p.bucket_allowed(b)))
+    buckets_allowed_for(p, t.buckets.as_deref())
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -82,8 +83,8 @@ struct ListedToken {
     scopes: Vec<Scope>,
 }
 
-impl From<TokenRecord> for ListedToken {
-    fn from(t: TokenRecord) -> Self {
+impl From<TokenSummary> for ListedToken {
+    fn from(t: TokenSummary) -> Self {
         Self {
             agent: t.agent,
             allowed_ips: t
@@ -116,7 +117,7 @@ pub(super) async fn list<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Proble
             .api
             .ports
             .directory()
-            .list_tokens(&p.workspace.id, only, after.as_ref(), limit + 1)
+            .list_token_summaries(&p.workspace.id, only, after.as_ref(), limit + 1)
             .await?;
         next = if rows.len() > limit {
             rows.truncate(limit);
@@ -126,7 +127,7 @@ pub(super) async fn list<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Proble
         };
         data.extend(
             rows.into_iter()
-                .filter(|t| buckets_covered(p, t))
+                .filter(|t| buckets_allowed_for(p, t.buckets.as_deref()))
                 .map(ListedToken::from),
         );
         if !data.is_empty() || next.is_none() {

@@ -416,3 +416,95 @@ fn a_folder_marker_key_is_rolled_up_with_its_folder() {
     let (_, body, _) = f.get(&t, "/v1/buckets/photos/objects?delimiter=/&prefix=trips/");
     assert_eq!(keys(&body), ["trips/", "trips/a.jpg"]);
 }
+
+#[test]
+fn deep_pages_delimiters_utf8_boundaries_and_other_tenants_stay_exact() {
+    let f = Fixture::new();
+    let t = reader(&f);
+    f.api.ports.storage.add_tenant("tenant_b");
+    f.api.ports.storage.add_bucket("tenant_b", "photos", 0, 0);
+    f.api
+        .ports
+        .storage
+        .add_object("tenant_b", "photos", "secret/private.txt", 99);
+
+    let mut expected_all = Vec::new();
+    for folder in ["a-", "a.", "a", "a0", "été", "dir-\u{d7ff}", "dir-\u{e000}"] {
+        for i in 0..12 {
+            let key = format!("{folder}/item-{i:02}.dat");
+            f.api
+                .ports
+                .storage
+                .add_object(TENANT, "photos", &key, i + 1);
+            expected_all.push(key);
+        }
+    }
+    for root in ["a", "a.", "a0", "a0.txt", "root.txt", "z\u{10ffff}"] {
+        f.api.ports.storage.add_object(TENANT, "photos", root, 5);
+        expected_all.push(root.to_owned());
+    }
+    expected_all.sort();
+    expected_all.dedup();
+
+    let mut seen_all = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let q = match &cursor {
+            Some(c) => format!("limit=7&cursor={c}"),
+            None => "limit=7".to_owned(),
+        };
+        let (status, body, _) = f.get(&t, &format!("/v1/buckets/photos/objects?{q}"));
+        assert_eq!(status, 200, "{body}");
+        assert!(prefixes(&body).is_empty());
+        seen_all.extend(keys(&body));
+        cursor = body["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen_all, expected_all);
+    assert!(!seen_all.iter().any(|k| k.contains("secret/")));
+
+    let mut seen_delim = Vec::new();
+    cursor = None;
+    loop {
+        let q = match &cursor {
+            Some(c) => format!("delimiter=/&limit=2&cursor={c}"),
+            None => "delimiter=/&limit=2".to_owned(),
+        };
+        let (status, body, _) = f.get(&t, &format!("/v1/buckets/photos/objects?{q}"));
+        assert_eq!(status, 200, "{body}");
+        let mut page_entries: Vec<String> = prefixes(&body)
+            .into_iter()
+            .map(|p| format!("p:{p}"))
+            .chain(keys(&body).into_iter().map(|k| format!("k:{k}")))
+            .collect();
+        page_entries.sort();
+        seen_delim.extend(page_entries);
+        cursor = body["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let mut want_delim = vec![
+        "k:a",
+        "k:a.",
+        "k:a0",
+        "k:a0.txt",
+        "k:root.txt",
+        "k:z\u{10ffff}",
+        "p:a-/",
+        "p:a./",
+        "p:a/",
+        "p:a0/",
+        "p:dir-\u{d7ff}/",
+        "p:dir-\u{e000}/",
+        "p:été/",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    want_delim.sort();
+    seen_delim.sort();
+    assert_eq!(seen_delim, want_delim);
+}

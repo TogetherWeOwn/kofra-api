@@ -239,6 +239,14 @@ pub fn object(o: &w::ObjectEntry) -> Result<t::ObjectSummary, StorageError> {
     })
 }
 
+pub fn object_owned(o: w::ObjectEntry) -> Result<t::ObjectSummary, StorageError> {
+    Ok(t::ObjectSummary {
+        key: t::ObjectSummaryKey::try_from(o.key).map_err(|_| BAD)?,
+        size_bytes: int(o.size_bytes),
+        last_modified_at: ts(o.last_modified_ms),
+    })
+}
+
 pub fn presigned(p: &w::Presigned) -> t::PresignedUrl {
     t::PresignedUrl {
         method: t::PresignedUrlMethod::Get,

@@ -623,9 +623,13 @@ impl TenantData {
     }
 
     fn named_buckets<'a>(&'a self, after: Option<&'a str>) -> impl Iterator<Item = &'a t::Bucket> {
+        let bound = match after {
+            Some(name) => std::ops::Bound::Excluded(name),
+            None => std::ops::Bound::Unbounded,
+        };
         self.buckets
-            .values()
-            .filter(move |bucket| after.is_none_or(|name| bucket.name.as_str() > name))
+            .range::<str, _>((bound, std::ops::Bound::Unbounded))
+            .map(|(_, bucket)| bucket)
     }
 
     fn reach(&self) -> Reach {
@@ -713,6 +717,25 @@ impl ListPosition {
     }
 }
 
+/// Smallest valid UTF-8 string strictly greater than every string starting
+/// with `prefix`, or `None` when none exists (all `U+10FFFF`).
+fn prefix_successor(prefix: &str) -> Option<String> {
+    for (idx, ch) in prefix.char_indices().rev() {
+        let next = match u32::from(ch) {
+            0xD7FF => Some('\u{E000}'),
+            0x10_FFFF => None,
+            code => char::from_u32(code + 1),
+        };
+        if let Some(c) = next {
+            let mut out = String::with_capacity(idx + c.len_utf8());
+            out.push_str(&prefix[..idx]);
+            out.push(c);
+            return Some(out);
+        }
+    }
+    None
+}
+
 fn list_objects(
     keys: &BTreeMap<String, t::ObjectSummary>,
     prefix: &str,
@@ -720,47 +743,81 @@ fn list_objects(
     after: Option<&ListPosition>,
     limit: usize,
 ) -> ObjectPage {
+    use std::ops::Bound;
+
     let mut objects = Vec::new();
     let mut prefixes: Vec<String> = Vec::new();
     let mut last: Option<ListPosition> = None;
     let mut more = false;
-    for (key, summary) in keys.range::<str, _>((
-        std::ops::Bound::Included(prefix),
-        std::ops::Bound::Unbounded,
-    )) {
-        if !key.starts_with(prefix) {
-            break;
-        }
-        match after {
-            Some(ListPosition::Key(k)) if key <= k => continue,
-            Some(ListPosition::Prefix(p)) if key.starts_with(p.as_str()) || key <= p => continue,
-            _ => {}
-        }
-        let rolled = delimiter.and_then(|d| {
-            key[prefix.len()..]
-                .find(d)
-                .map(|i| key[..prefix.len() + i + d.len()].to_owned())
-        });
-        if let Some(common) = &rolled
-            && prefixes.last() == Some(common)
-        {
-            continue;
-        }
-        if objects.len() + prefixes.len() == limit {
-            more = true;
-            break;
-        }
-        match rolled {
-            Some(common) => {
-                last = Some(ListPosition::Prefix(common.clone()));
-                prefixes.push(common);
-            }
+
+    enum Start {
+        Included(String),
+        Excluded(String),
+    }
+
+    let mut cursor = match after {
+        None => Start::Included(prefix.to_owned()),
+        Some(ListPosition::Key(k)) if k.as_str() >= prefix => Start::Excluded(k.clone()),
+        Some(ListPosition::Key(_)) => Start::Included(prefix.to_owned()),
+        Some(ListPosition::Prefix(p)) => match prefix_successor(p) {
+            Some(next) if next.as_str() >= prefix => Start::Included(next),
+            Some(_) => Start::Included(prefix.to_owned()),
             None => {
-                last = Some(ListPosition::Key(key.clone()));
-                objects.push(summary.clone());
+                return ObjectPage {
+                    objects,
+                    prefixes,
+                    next: None,
+                };
             }
+        },
+    };
+
+    loop {
+        let range = match &cursor {
+            Start::Included(s) => {
+                keys.range::<str, _>((Bound::Included(s.as_str()), Bound::Unbounded))
+            }
+            Start::Excluded(s) => {
+                keys.range::<str, _>((Bound::Excluded(s.as_str()), Bound::Unbounded))
+            }
+        };
+        let mut jump: Option<String> = None;
+        for (key, summary) in range {
+            if !key.starts_with(prefix) {
+                break;
+            }
+            let rolled = delimiter.and_then(|d| {
+                key[prefix.len()..]
+                    .find(d)
+                    .map(|i| &key[..prefix.len() + i + d.len()])
+            });
+            if objects.len() + prefixes.len() == limit {
+                more = true;
+                break;
+            }
+            match rolled {
+                Some(common) => {
+                    let common = common.to_owned();
+                    jump = prefix_successor(&common);
+                    last = Some(ListPosition::Prefix(common.clone()));
+                    prefixes.push(common);
+                    break;
+                }
+                None => {
+                    last = Some(ListPosition::Key(key.clone()));
+                    objects.push(summary.clone());
+                }
+            }
+        }
+        if more {
+            break;
+        }
+        match jump {
+            Some(next) => cursor = Start::Included(next),
+            None => break,
         }
     }
+
     ObjectPage {
         objects,
         prefixes,

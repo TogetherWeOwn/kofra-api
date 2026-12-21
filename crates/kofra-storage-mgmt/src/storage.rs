@@ -668,8 +668,8 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
         Ok(ObjectPage {
             objects: p
                 .objects
-                .iter()
-                .map(shape::object)
+                .into_iter()
+                .map(shape::object_owned)
                 .collect::<Result<_, _>>()?,
             prefixes: p.prefixes,
             next: p.next,
