@@ -11,8 +11,6 @@
 Start with the [development runbook](./operations/00_development.md),
 [contribution policy](../CONTRIBUTING.md), and [trademark policy](../TRADEMARK.md).
 
-Follow the [documentation rules](../AGENTS.md#documentation) before adding anything.
-
 ### Internals (in reading order)
 
 - [00 · Glossary](./internals/00_glossary.md)
