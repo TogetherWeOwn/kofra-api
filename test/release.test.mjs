@@ -88,6 +88,7 @@ const storageFixture = {
 
 // Stands in for the built Worker. Its verdicts are fixed, and it refuses the last
 // host although it is valid, so only a release that asks the Worker gets them right.
+// It names a refused setting after its answer, because a log line can arrive late.
 const refusedByWorker = [
 	'https://xn--a.example',
 	'https://xn--q-ueb39q.example',
@@ -96,12 +97,15 @@ const refusedByWorker = [
 ];
 const failsInWorker = 'https://xn--p1ai.example';
 const workerFixture = `export default {
-	fetch(_request, env) {
+	fetch(_request, env, ctx) {
 		const origins = ['CONSOLE_ORIGIN', 'S3_ENDPOINT'];
 		const refused =
 			['CURSOR_KEY', 'SELLER_LEGAL_NAME'].find((name) => !env[name]) ??
 			origins.find((name) => ${JSON.stringify(refusedByWorker)}.includes(env[name]));
-		if (refused) console.error('config: refused setting ' + refused);
+		if (refused)
+			ctx.waitUntil(
+				scheduler.wait(50).then(() => console.error('config: refused setting ' + refused))
+			);
 		const failed = refused || origins.some((name) => env[name] === '${failsInWorker}');
 		return new Response(null, { status: failed ? 500 : 401 });
 	}
