@@ -1,11 +1,22 @@
 export const billingDefaults = {
 	BILLING_DATA_DELETE_ENABLED: true,
 	FOUNDING_DEFAULT_YEARS: 1,
+	REFUND_WINDOW_DAYS: 14,
+	DUNNING_RETRY_DAYS: 14,
+	READ_ONLY_BEFORE_END_DAYS: 30,
 	PRICE_CHANGE_NOTICE_DAYS: 30,
 	DELETION_WARNING_DAYS: [7, 1],
 	DATA_RETENTION_AFTER_END_DAYS: 30,
-	RENEWAL_REFUND_MODE: 'prorata_whole_months'
+	ANNUAL_AUTO_RENEW: true,
+	RENEWAL_REMINDER_DAYS: 30,
+	RENEWAL_REFUND_MODE: 'prorata_whole_months',
+	TAX_INCLUSIVE_DISPLAY_REGIONS: ['EU']
 };
+
+export const billingTerms = [
+	{ title: 'Fixture backups.', text: 'Backups are purged within {BACKUP_PURGE_DAYS} days.' },
+	{ title: 'Fixture clause.', text: 'Fixture text.' }
+];
 
 const priceSlots = Object.fromEntries(
 	['PLAN_12M', 'DOWNLOAD_OVERAGE'].flatMap((slot, i) => [

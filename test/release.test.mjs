@@ -1,5 +1,5 @@
 import { consoleHasOpenSignup, signupConfig } from '../tools/release/signup.mjs';
-import { billingDefaults, billingSettings } from './fixtures/billing.mjs';
+import { billingDefaults, billingSettings, billingTerms } from './fixtures/billing.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -130,7 +130,10 @@ function release(
 		join(dir, 'release-bundle/billing-policy/defaults.json'),
 		JSON.stringify(billingDefaults)
 	);
-	writeFileSync(join(dir, 'release-bundle/billing-policy/terms.json'), '{}');
+	writeFileSync(
+		join(dir, 'release-bundle/billing-policy/terms.json'),
+		JSON.stringify(billingTerms)
+	);
 	writeFileSync(
 		join(dir, 'release-bundle/billing-policy/seller-defaults.json'),
 		JSON.stringify({
