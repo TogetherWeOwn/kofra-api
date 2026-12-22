@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, extname, join, relative } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 const moduleTypes = { '.js': 'esm', '.mjs': 'esm', '.json': 'json', '.wasm': 'wasm' };
@@ -28,7 +29,7 @@ export async function workerRefusal(configFile, secrets) {
 	}
 	const offline = { type: 'fetcher', handler: () => new Response(null, { status: 503 }) };
 	const host = 'release.invalid';
-	let refused;
+	const refused = Promise.withResolvers();
 	const mf = new Miniflare({
 		workers: [
 			{
@@ -53,16 +54,20 @@ export async function workerRefusal(configFile, secrets) {
 		cf: false,
 		logRequests: false,
 		handleStructuredLogs({ message }) {
-			refused ??= /^config: refused setting (\w+)$/.exec(message)?.[1];
+			const name = /^config: refused setting (\w+)$/.exec(message)?.[1];
+			if (name) refused.resolve(name);
 		}
 	});
-	let status;
 	try {
-		({ status } = await mf.dispatchFetch(`https://${host}/v1/tokens/verify`));
+		const { status } = await mf.dispatchFetch(`https://${host}/v1/tokens/verify`);
+		// Without a token, a Worker that accepts its settings answers 401.
+		if (status === 401) return null;
+		// The log line can arrive after the answer, and is lost once the Worker stops.
+		const name = await Promise.race([refused.promise, delay(5000, null, { ref: false })]);
+		return name
+			? `Invalid setting ${name}`
+			: `The API Worker answered ${status} with these settings`;
 	} finally {
 		await mf.dispose();
 	}
-	if (refused) return `Invalid setting ${refused}`;
-	// Without a token, a Worker that accepts its settings answers 401.
-	return status === 401 ? null : `The API Worker answered ${status} with these settings`;
 }
