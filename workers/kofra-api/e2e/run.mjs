@@ -375,6 +375,35 @@ test('short prefixes in generated values do not exempt other response text', () 
 	])
 		assert.ok(!neutral(body, status, path), `${status} ${path}: misplaced`);
 
+	const rolled = (id) => neutral(created, 201, `/public/v1/tokens/${id}/roll`);
+	for (const id of [tok, `tok_0${'0'.repeat(25)}`, `tok_7${'z'.repeat(25)}`])
+		assert.ok(rolled(id), `${id}: a token ID`);
+	const body = tok.slice(4);
+	for (const id of [
+		...['i', 'l', 'o', 'u'].flatMap((c) => [
+			`tok_${c.repeat(26)}`,
+			`tok_${body.slice(0, 12)}${c}${body.slice(13)}`,
+			`tok_${body.slice(0, -1)}${c}`
+		]),
+		`tok_8${body.slice(1)}`,
+		`tok_z${body.slice(1)}`,
+		`tok_${body.slice(1)}`,
+		`tok_${body}0`,
+		`tok_${body.toUpperCase()}`,
+		`${tok}\n`,
+		`${tok}/${tok}`,
+		`x${tok}`,
+		usr,
+		body,
+		'',
+		'{id}',
+		':id',
+		'undefined'
+	])
+		assert.ok(!rolled(id), `${JSON.stringify(id)}: not a token ID`);
+	for (const path of [`/v1/tokens/${tok}/roll`, `${roll}/`, `${roll}?a=1`, `/x${roll}`])
+		assert.ok(!neutral(created, 201, path), `${path}: not the roll route`);
+
 	const strict = spell(1114525, `${upper}${lower}${digits}-_`, 43);
 	assert.ok(classes(strict).includes('strict'));
 	const login = { session: { token: strict }, state: 'signed_in' };
