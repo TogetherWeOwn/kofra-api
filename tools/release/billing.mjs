@@ -13,6 +13,10 @@ function parseSetting(value, name) {
 	}
 }
 
+// Rust's trim removes U+0085 and keeps U+FEFF. JavaScript's does the opposite.
+const filled = (value) =>
+	typeof value === 'string' && value.isWellFormed() && /\P{White_Space}/u.test(value);
+
 export function approvedCatalog(value) {
 	const catalog = parseSetting(value, 'KOFRA_BILLING_CATALOG');
 	const int = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
@@ -46,7 +50,7 @@ export function approvedCatalog(value) {
 			!allowed(plan, fields) ||
 			typeof plan.id !== 'string' ||
 			!/^[a-z0-9_]{1,24}$/.test(plan.id) ||
-			typeof plan.label !== 'string' ||
+			!filled(plan.label) ||
 			!plan.label.trim() ||
 			Buffer.byteLength(plan.label) > 100 ||
 			!int(plan.monthly_cents, 1, 100_000_000) ||
@@ -204,9 +208,6 @@ function approvedPolicy(env, configDir, production) {
 
 function approvedTerms(configDir) {
 	const clauses = JSON.parse(readFileSync(resolve(configDir, 'terms.json'), 'utf8'));
-	// Rust's trim removes U+0085 and keeps U+FEFF. JavaScript's does the opposite.
-	const filled = (value) =>
-		typeof value === 'string' && value.isWellFormed() && /\P{White_Space}/u.test(value);
 	if (
 		!Array.isArray(clauses) ||
 		!clauses.every(

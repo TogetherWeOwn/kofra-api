@@ -47,6 +47,19 @@ the outcome undecided by this attempt, including when another request claimed
 the retry. Use the workspace state to check whether a specific workspace is
 ready. Empty batches log once an hour.
 
+### Values that a release refuses
+
+`tools/release/deploy.mjs` is stricter than the Worker. The Worker accepts both
+values below, for example in a local run. A release that has one stops with
+`Invalid setting` before it changes anything.
+
+- `@domain` entries in `MAIL_ALLOW`. The Worker applies `MAIL_MODE` to every
+  address at that domain. A release needs each full address. While sign-up is by
+  invite, it sends mail only to the addresses on the list.
+- `SIGNUP_MODE=closed`. The Worker refuses every sign-up, even with a valid
+  invite. A release accepts only `invite` (the default) and `open`. The release
+  check that signs up a test account needs an invite to work.
+
 ## Storage
 
 The management plane is off by default. New workspaces stay `setting_up`

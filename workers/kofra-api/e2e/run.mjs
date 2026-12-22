@@ -2,12 +2,13 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { scanLine } from '../../../tools/f7/check.mjs';
+import { workerRefusal } from '../../../tools/release/worker-settings.mjs';
 import { storageBindingVariables } from './tests/storage-tokens.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -549,6 +550,43 @@ test(
 		}
 	}
 );
+
+test('a release learns which host the built Worker refuses', { skip: !!EXTERNAL }, async (t) => {
+	const bundle = mkdtempSync(path.join(tmpdir(), 'kofra-api-bundle-'));
+	t.after(() => rmSync(bundle, { recursive: true }));
+	for (const part of [
+		'entry.mjs',
+		'private-fetch.mjs',
+		'request-log.mjs',
+		'build',
+		'cost-telemetry'
+	])
+		cpSync(path.join(root, part), path.join(bundle, part), { recursive: true });
+	const config = path.join(bundle, 'wrangler.json');
+	const hosts = {
+		CONSOLE_ORIGIN: 'https://xn--bcher-kva.example',
+		S3_ENDPOINT: 'https://xn--4dbcd'
+	};
+	const ask = (host) => {
+		const vars = {
+			KOFRA_ENV: 'local',
+			SIGNUP_MODE: 'invite',
+			MAIL_MODE: 'outbox',
+			MAIL_FROM: 'noreply@example.com',
+			...hosts,
+			...host
+		};
+		writeFileSync(
+			config,
+			JSON.stringify({ main: 'entry.mjs', compatibility_date: '2026-11-19', vars })
+		);
+		return workerRefusal(config, keys);
+	};
+	assert.equal(await ask({}), null);
+	for (const name of Object.keys(hosts))
+		for (const host of ['xn--a.example', 'xn--q-ueb39q.example', 'console.xn--a-ccb52s'])
+			assert.equal(await ask({ [name]: `https://${host}` }), `Invalid setting ${name}`, host);
+});
 
 test('billing flag off leaves both entry points dark with the base schema', async () => {
 	for (const prefix of ['', '/public']) {

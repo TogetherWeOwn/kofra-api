@@ -673,6 +673,17 @@ test('requires an approved catalog and accepts custom metered and fixed-term pro
 		]
 	};
 	assert.deepEqual(approvedCatalog(JSON.stringify(catalog)), catalog);
+	const labeled = (label) => ({ ...catalog, PLANS: [{ ...catalog.PLANS[0], label }] });
+	for (const label of ['', ' ', '\u0085', ' \u0085\u3000', '\ufeff']) {
+		assert.throws(
+			() => approvedCatalog(JSON.stringify(labeled(label))),
+			/Invalid plan in/,
+			JSON.stringify(label)
+		);
+	}
+	for (const label of ['\u0085Archive', '\u0085\ufeff']) {
+		assert.deepEqual(approvedCatalog(JSON.stringify(labeled(label))), labeled(label));
+	}
 	assert.throws(
 		() =>
 			approvedCatalog(

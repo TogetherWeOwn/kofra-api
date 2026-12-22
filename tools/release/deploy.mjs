@@ -15,6 +15,7 @@ import {
 	selfServeConfig
 } from './billing.mjs';
 import { consoleHasOpenSignup, signupConfig } from './signup.mjs';
+import { workerRefusal } from './worker-settings.mjs';
 
 class ReleaseError extends Error {}
 
@@ -28,6 +29,12 @@ function workerErrors(worker) {
 function setting(name, pattern) {
 	const value = process.env[name] ?? '';
 	if (!pattern.test(value)) throw new ReleaseError(`Invalid setting ${name}`);
+	return value;
+}
+
+function originSetting(name) {
+	const value = setting(name, /^https:\/\/[a-z0-9.-]+$/);
+	if (!URL.canParse(value)) throw new ReleaseError(`Invalid setting ${name}`);
 	return value;
 }
 
@@ -60,8 +67,8 @@ function tokenCanary(value, apiHost) {
 
 const workerName = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const hexKey = /^[a-f0-9]{64}$/;
+const nonZeroHexKey = /^(?!0{64})[a-f0-9]{64}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-const origin = /^https:\/\/[a-z0-9.-]+$/;
 const publicApiHosts = { production: 'api.kofra.app', staging: 'api-staging.kofra.app' };
 const mailAddress = /^[^\s<>,@]+@[^\s<>,@]+$/;
 const telemetryMigration = '0007_cost_telemetry.sql';
@@ -93,8 +100,8 @@ async function main() {
 	const token = setting('CLOUDFLARE_API_TOKEN', /^[\x21-\x7e]+$/);
 	const dbName = setting('D1_DATABASE_NAME', workerName);
 	const dbId = setting('D1_DATABASE_ID', uuid);
-	const consoleOrigin = setting('CONSOLE_ORIGIN', origin);
-	const endpoint = setting('S3_ENDPOINT', origin);
+	const consoleOrigin = originSetting('CONSOLE_ORIGIN');
+	const endpoint = originSetting('S3_ENDPOINT');
 	const apiHost = process.env.PUBLIC_API_HOST ?? '';
 	if (apiHost && apiHost !== publicApiHosts[target]) {
 		throw new ReleaseError('PUBLIC_API_HOST must match the release environment');
@@ -150,9 +157,9 @@ async function main() {
 	if (turnstile && !consoleHasOpenSignup(resolve('release-bundle/console')))
 		throw new ReleaseError('SIGNUP_MODE=open requires a console bundle with the open sign-up form');
 	const apiSecrets = {
-		ACCOUNT_SECRET_KEY: setting('ACCOUNT_SECRET_KEY', hexKey),
-		ASSERTION_KEY: setting('ASSERTION_KEY', hexKey),
-		CURSOR_KEY: setting('CURSOR_KEY', hexKey),
+		ACCOUNT_SECRET_KEY: setting('ACCOUNT_SECRET_KEY', nonZeroHexKey),
+		ASSERTION_KEY: setting('ASSERTION_KEY', nonZeroHexKey),
+		CURSOR_KEY: setting('CURSOR_KEY', nonZeroHexKey),
 		MAIL_ALLOW: allow.join(',')
 	};
 	if (
@@ -311,6 +318,25 @@ async function main() {
 			...billing.console
 		}
 	});
+
+	const uploadSecrets = {
+		...billing.secrets,
+		...seller,
+		...telemetrySecrets,
+		...spendAlertSecrets,
+		...(smokeWorkspace && { CONSOLE_SMOKE_WORKSPACE: smokeWorkspace }),
+		// Always written: Wrangler keeps an existing secret that a deploy omits,
+		// so an unset hash must overwrite the old one to turn the interface off.
+		OPERATOR_TOKEN_SHA256: operatorTokenHash || 'off',
+		...(turnstile && { TURNSTILE_SECRET: turnstile.secret }),
+		...(canary && { TOKEN_CANARY_CONFIG: JSON.stringify(canary) })
+	};
+	// Whether an xn-- label is valid depends on the Unicode version, and Node's is not
+	// the Worker's. Only the Worker itself gives the answer that it will give live.
+	if ([consoleOrigin, endpoint].some((value) => value.includes('xn--'))) {
+		const refusal = await workerRefusal(apiConfig, { ...uploadSecrets, ...apiSecrets });
+		if (refusal) throw new ReleaseError(refusal);
+	}
 
 	const wrangler = resolve('workers/kofra-api/node_modules/.bin/wrangler');
 	const childEnv = {
@@ -484,18 +510,6 @@ async function main() {
 	if (canary && canary.until_ms - Date.now() < canaryGraceMs) {
 		throw new ReleaseError('Too little time remains in the token canary window');
 	}
-	const uploadSecrets = {
-		...billing.secrets,
-		...seller,
-		...telemetrySecrets,
-		...spendAlertSecrets,
-		...(smokeWorkspace && { CONSOLE_SMOKE_WORKSPACE: smokeWorkspace }),
-		// Always written: Wrangler keeps an existing secret that a deploy omits,
-		// so an unset hash must overwrite the old one to turn the interface off.
-		OPERATOR_TOKEN_SHA256: operatorTokenHash || 'off',
-		...(turnstile && { TURNSTILE_SECRET: turnstile.secret }),
-		...(canary && { TOKEN_CANARY_CONFIG: JSON.stringify(canary) })
-	};
 	deploy(
 		'Deploy API',
 		apiConfig,
