@@ -2,7 +2,6 @@ import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import tr46 from 'tr46';
 import { parseScope } from '../../workers/kofra-api/cost-telemetry/analytics.mjs';
 import {
 	isSpendAlertMailbox,
@@ -16,6 +15,7 @@ import {
 	selfServeConfig
 } from './billing.mjs';
 import { consoleHasOpenSignup, signupConfig } from './signup.mjs';
+import { workerRefusal } from './worker-settings.mjs';
 
 class ReleaseError extends Error {}
 
@@ -33,15 +33,8 @@ function setting(name, pattern) {
 }
 
 function originSetting(name) {
-	// The longest DNS name has 254 characters with its final dot.
-	const value = setting(name, /^https:\/\/[a-z0-9.-]{1,254}$/);
-	// Node's URL keeps xn-- labels that the Worker's URL parser refuses. The Unicode
-	// version of tr46 must not be newer than that of the Worker's ICU data.
-	const host = tr46.toASCII(value.slice('https://'.length), {
-		checkBidi: true,
-		checkJoiners: true
-	});
-	if (host === null || !URL.canParse(value)) throw new ReleaseError(`Invalid setting ${name}`);
+	const value = setting(name, /^https:\/\/[a-z0-9.-]+$/);
+	if (!URL.canParse(value)) throw new ReleaseError(`Invalid setting ${name}`);
 	return value;
 }
 
@@ -326,6 +319,25 @@ async function main() {
 		}
 	});
 
+	const uploadSecrets = {
+		...billing.secrets,
+		...seller,
+		...telemetrySecrets,
+		...spendAlertSecrets,
+		...(smokeWorkspace && { CONSOLE_SMOKE_WORKSPACE: smokeWorkspace }),
+		// Always written: Wrangler keeps an existing secret that a deploy omits,
+		// so an unset hash must overwrite the old one to turn the interface off.
+		OPERATOR_TOKEN_SHA256: operatorTokenHash || 'off',
+		...(turnstile && { TURNSTILE_SECRET: turnstile.secret }),
+		...(canary && { TOKEN_CANARY_CONFIG: JSON.stringify(canary) })
+	};
+	// Whether an xn-- label is valid depends on the Unicode version, and Node's is not
+	// the Worker's. Only the Worker itself gives the answer that it will give live.
+	if ([consoleOrigin, endpoint].some((value) => value.includes('xn--'))) {
+		const refusal = await workerRefusal(apiConfig, { ...uploadSecrets, ...apiSecrets });
+		if (refusal) throw new ReleaseError(refusal);
+	}
+
 	const wrangler = resolve('workers/kofra-api/node_modules/.bin/wrangler');
 	const childEnv = {
 		PATH: process.env.PATH,
@@ -498,18 +510,6 @@ async function main() {
 	if (canary && canary.until_ms - Date.now() < canaryGraceMs) {
 		throw new ReleaseError('Too little time remains in the token canary window');
 	}
-	const uploadSecrets = {
-		...billing.secrets,
-		...seller,
-		...telemetrySecrets,
-		...spendAlertSecrets,
-		...(smokeWorkspace && { CONSOLE_SMOKE_WORKSPACE: smokeWorkspace }),
-		// Always written: Wrangler keeps an existing secret that a deploy omits,
-		// so an unset hash must overwrite the old one to turn the interface off.
-		OPERATOR_TOKEN_SHA256: operatorTokenHash || 'off',
-		...(turnstile && { TURNSTILE_SECRET: turnstile.secret }),
-		...(canary && { TOKEN_CANARY_CONFIG: JSON.stringify(canary) })
-	};
 	deploy(
 		'Deploy API',
 		apiConfig,
