@@ -1,4 +1,4 @@
-import { billingDefaults, billingSettings } from './fixtures/billing.mjs';
+import { billingDefaults, billingSettings, billingTerms } from './fixtures/billing.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -44,7 +44,7 @@ test('billing releases isolate Stripe modes and validate the owner rollout', (t)
 	const dir = mkdtempSync(join(tmpdir(), 'kofra-billing-config-'));
 	t.after(() => rmSync(dir, { recursive: true }));
 	writeFileSync(join(dir, 'defaults.json'), JSON.stringify(billingDefaults));
-	writeFileSync(join(dir, 'terms.json'), '{}');
+	writeFileSync(join(dir, 'terms.json'), JSON.stringify(billingTerms));
 	const env = { ...legal, ...billingSettings, STORAGE_SERVICE: 'fixture' };
 	const config = (target, keyMode, settings = {}, keyClass = 'rk') =>
 		billingConfig(
@@ -76,6 +76,108 @@ test('billing releases isolate Stripe modes and validate the owner rollout', (t)
 		() => config('production', 'live', { STRIPE_WEBHOOK_SECRET: 'invalid' }),
 		/STRIPE_WEBHOOK_SECRET/
 	);
+});
+
+test('a billing release refuses bundled terms and policy that the Worker refuses', (t) => {
+	const dir = mkdtempSync(join(tmpdir(), 'kofra-billing-bundle-'));
+	t.after(() => rmSync(dir, { recursive: true }));
+	const env = {
+		...legal,
+		...billingSettings,
+		STORAGE_SERVICE: 'fixture',
+		STRIPE_SECRET_KEY: `rk_test_${'x'.repeat(12)}`
+	};
+	const config = ({ terms = billingTerms, defaults }) => {
+		writeFileSync(join(dir, 'terms.json'), JSON.stringify(terms));
+		writeFileSync(join(dir, 'defaults.json'), JSON.stringify({ ...billingDefaults, ...defaults }));
+		return billingConfig('staging', env, dir);
+	};
+	assert.equal(config({}).enabled, true);
+
+	const [backups, other] = billingTerms;
+	for (const terms of [
+		{ clauses: billingTerms },
+		[],
+		[other],
+		[backups, backups],
+		[backups, { ...other, title: ' ' }],
+		[backups, { title: other.title, body: other.text }],
+		[backups, { ...other, '\ud800': 'x' }]
+	]) {
+		assert.throws(() => config({ terms }), /terms\.json/, JSON.stringify(terms));
+	}
+	for (const field of ['title', 'text']) {
+		const withValue = (value) => [backups, { ...other, [field]: value }];
+		for (const value of ['', '\u0085', ' \u0085\u3000', '\ud800', 'Half a \udc00 pair']) {
+			const terms = withValue(value);
+			assert.throws(() => config({ terms }), /terms\.json/, JSON.stringify(terms));
+		}
+		for (const value of ['\ufeff', '\u0085Mixed\ufeff', '\u{1f600}']) {
+			const terms = withValue(value);
+			assert.equal(config({ terms }).api.KOFRA_BILLING_TERMS, JSON.stringify(terms));
+		}
+	}
+
+	const [, fields] = readFileSync('workers/kofra-api/src/billing/policy.rs', 'utf8').match(
+		/struct Policy \{(.*?)\n\}/s
+	);
+	const fromTheCatalog = ['PRICE_EXTRA_PER_GB', 'PLANS', 'COSTS', 'DOWNLOAD_MULTIPLE'];
+	const required = [...fields.matchAll(/pub (\w+):/g)]
+		.map(([, name]) => name.toUpperCase())
+		.filter((key) => !fromTheCatalog.includes(key));
+	assert.ok(required.includes('REFUND_WINDOW_DAYS'));
+	for (const key of required) {
+		assert.throws(() => config({ defaults: { [key]: undefined } }), new RegExp(key), key);
+	}
+	for (const [key, value] of [
+		['ANNUAL_AUTO_RENEW', 'true'],
+		['TAX_INCLUSIVE_DISPLAY_REGIONS', 'EU'],
+		['DELETION_WARNING_DAYS', []]
+	]) {
+		assert.throws(() => config({ defaults: { [key]: value } }), new RegExp(key), key);
+	}
+	for (const defaults of [
+		{ TAX_INCLUSIVE_DISPLAY_REGIONS: ['EU', '\ud800'] },
+		{ UNUSED: { nested: '\udc00' } },
+		{ '\ud800': 'x' }
+	]) {
+		assert.throws(() => config({ defaults }), /Unicode/, JSON.stringify(defaults));
+	}
+	assert.equal(config({ defaults: { UNUSED: '\u{1f600}' } }).enabled, true);
+});
+
+test('a billing release checks and sends one effective data deletion setting', (t) => {
+	const dir = mkdtempSync(join(tmpdir(), 'kofra-billing-deletion-'));
+	t.after(() => rmSync(dir, { recursive: true }));
+	writeFileSync(join(dir, 'terms.json'), JSON.stringify(billingTerms));
+	const sent = (target, bundled, setting) => {
+		const defaults = { ...billingDefaults, BILLING_DATA_DELETE_ENABLED: bundled };
+		writeFileSync(join(dir, 'defaults.json'), JSON.stringify(defaults));
+		const mode = target === 'production' ? 'live' : 'test';
+		const env = {
+			...legal,
+			...billingSettings,
+			STORAGE_SERVICE: 'fixture',
+			STRIPE_SECRET_KEY: `rk_${mode}_${'x'.repeat(12)}`,
+			BILLING_DATA_DELETE_ENABLED: setting
+		};
+		const { api } = billingConfig(target, env, dir);
+		const policy = JSON.parse(api.KOFRA_BILLING_POLICY);
+		assert.equal(api.BILLING_DATA_DELETE_ENABLED, String(policy.BILLING_DATA_DELETE_ENABLED));
+		return policy.BILLING_DATA_DELETE_ENABLED;
+	};
+	for (const bundled of [undefined, 'yes', true, false]) {
+		assert.equal(sent('production', bundled), false);
+		for (const target of ['staging', 'production']) {
+			assert.equal(sent(target, bundled, 'true'), true);
+			assert.equal(sent(target, bundled, 'false'), false);
+			assert.throws(() => sent(target, bundled, 'yes'), /BILLING_DATA_DELETE_ENABLED/);
+		}
+	}
+	assert.equal(sent('staging', true), true);
+	for (const bundled of [undefined, 'yes', null]) {
+		assert.throws(() => sent('staging', bundled), /BILLING_DATA_DELETE_ENABLED/);
+	}
 });
 
 test('billing requires each seller detail and a verified positive backup purge window', () => {
