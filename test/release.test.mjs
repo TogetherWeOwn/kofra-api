@@ -733,6 +733,35 @@ test('a public API hostname cannot replace the console or S3', (t) => {
 	}
 });
 
+test('a release refuses keys and hosts that the Worker refuses, before it changes anything', (t) => {
+	const zero = '0'.repeat(64);
+	const publicHost = { PUBLIC_API_HOST: 'api-staging.kofra.app' };
+	for (const [name, value, settings] of [
+		['ACCOUNT_SECRET_KEY', zero],
+		['ASSERTION_KEY', zero],
+		['CURSOR_KEY', zero],
+		...['CONSOLE_ORIGIN', 'S3_ENDPOINT'].flatMap((name) => [
+			[name, 'https://1.2.3.999'],
+			[name, 'https://1.2.3.999', publicHost],
+			[name, 'https://xn--a.example.com'],
+			[name, 'https://console.xn--a', publicHost]
+		])
+	]) {
+		const { result, commands } = release(t, 'staging', [], { ...settings, [name]: value });
+		assert.equal(result.status, 1, `${name} ${value}`);
+		assert.equal(result.stderr.trim(), `Invalid setting ${name}`);
+		assert.equal(commands(), '');
+	}
+	const { result, api } = release(t, 'staging', [], {
+		CONSOLE_ORIGIN: 'https://console-xn--a.example.com',
+		S3_ENDPOINT: 'https://192.0.2.1',
+		CURSOR_KEY: `${'0'.repeat(63)}1`
+	});
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(api.vars.CONSOLE_ORIGIN, 'https://console-xn--a.example.com');
+	assert.equal(api.vars.S3_ENDPOINT, 'https://192.0.2.1');
+});
+
 test('production snapshots, applies every pending migration and deploys, on an existing schema too', (t) => {
 	const { result, commands, api } = release(t, 'production', [{ name: 'account_users' }]);
 	assert.equal(result.status, 0, result.stderr);
