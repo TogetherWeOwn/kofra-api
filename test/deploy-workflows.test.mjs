@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 
@@ -36,6 +36,48 @@ test('production and preview deploy with the same settings', () => {
 		[...new Set(names(preview, 'deploy_preview'))],
 		[...new Set(names(production, 'deploy_production'))]
 	);
+});
+
+const NOT_FROM_THE_RELEASE = {
+	API_ORIGIN: 'private-fetch.mjs derives it from PUBLIC_API_HOST',
+	KOFRA_CONSOLE_INGRESS: 'entry.mjs marks console requests with it',
+	KOFRA_PRIVATE_FETCH: 'entry.mjs hands Rust this function',
+	MAIL_CAPTURE_URL: 'local mail capture only',
+	MAIL_FROM_NAME: 'defaults to Kofra',
+	MAIL_REPLY_TO: 'mail has no reply address without it'
+};
+
+test('the release supplies every setting the Worker reads', () => {
+	const NAME = '[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+';
+	const names = (text, pattern) => new Set([...text.matchAll(pattern)].map(([, name]) => name));
+	const source = (file) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+	const files = (dir, options) =>
+		readdirSync(new URL(`../${dir}`, import.meta.url), options).map((file) => `${dir}/${file}`);
+
+	const rust = files('workers/kofra-api/src', { recursive: true })
+		.filter((file) => file.endsWith('.rs'))
+		.map((file) => source(file).split('#[cfg(test)]')[0]);
+	const js = [...files('workers/kofra-api'), ...files('workers/kofra-api/cost-telemetry')]
+		.filter((file) => file.endsWith('.mjs'))
+		.map(source);
+	const read = [
+		...names(rust.join('\n'), new RegExp(`(?<!rename_all = )"(${NAME})"`, 'g')),
+		...names(js.join('\n'), new RegExp(`\\benv\\.(${NAME})\\b`, 'g'))
+	];
+	const release = ['deploy', 'billing', 'signup'].map((name) =>
+		source(`tools/release/${name}.mjs`)
+	);
+	const supplied = names(release.join('\n'), new RegExp(`\\b(${NAME})\\b`, 'g'));
+	const unsupplied = [...new Set(read)].filter((name) => !supplied.has(name));
+
+	const missing = unsupplied.filter((name) => !(name in NOT_FROM_THE_RELEASE));
+	assert.deepEqual(
+		missing,
+		[],
+		`The Worker reads ${missing.join(', ')}, but no release supplies it. Pass it through tools/release/deploy.mjs and the deploy step of both deploy workflows, or give the reason in NOT_FROM_THE_RELEASE.`
+	);
+	const stale = Object.keys(NOT_FROM_THE_RELEASE).filter((name) => !unsupplied.includes(name));
+	assert.deepEqual(stale, [], `Remove ${stale.join(', ')} from NOT_FROM_THE_RELEASE.`);
 });
 
 test('a preview needs the label, a same-repository PR and the staging environment', () => {
