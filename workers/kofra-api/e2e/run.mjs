@@ -144,6 +144,7 @@ const CREATED_TOKEN = {
 };
 const ERASED = { user_id: ID.usr, workspaces: [ID.ws] };
 // Where each successful answer holds generated values, and their exact shape.
+// A roll has a token ID in its path, so neutralResponse matches it on its own.
 const GENERATED = {
 	'201 /operator/v1/invites': {
 		id: ID.invite,
@@ -172,7 +173,6 @@ const GENERATED = {
 	'200 /v1/account': { id: ID.ws },
 	'201 /v1/tokens': CREATED_TOKEN,
 	'200 /v1/tokens': { data: [LISTED_TOKEN] },
-	'201 /public/v1/tokens/{id}/roll': CREATED_TOKEN,
 	'200 /public/v1/tokens/verify': { id: ID.tok, workspace_id: ID.ws },
 	'200 /v1/audit': {
 		data: [
@@ -225,8 +225,11 @@ function neutralResponse(text, response, path) {
 	) {
 		body.request_id = 'req';
 	} else {
-		const route = path?.replace(/(?<=^\/public\/v1\/tokens\/)tok_[0-9a-z]{26}(?=\/roll$)/, '{id}');
-		const fields = GENERATED[`${response.status} ${route}`];
+		const rolled = /^\/public\/v1\/tokens\/([^/]+)\/roll$/.exec(path)?.[1];
+		const fields =
+			response.status === 201 && ID.tok.test(rolled)
+				? CREATED_TOKEN
+				: GENERATED[`${response.status} ${path}`];
 		if (!fields) return false;
 		body = withoutGenerated(body, fields);
 	}
