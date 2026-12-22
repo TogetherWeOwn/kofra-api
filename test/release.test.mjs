@@ -744,7 +744,11 @@ test('a release refuses keys and hosts that the Worker refuses, before it change
 			[name, 'https://1.2.3.999'],
 			[name, 'https://1.2.3.999', publicHost],
 			[name, 'https://xn--a.example.com'],
-			[name, 'https://console.xn--a', publicHost]
+			[name, 'https://console.xn--a', publicHost],
+			[name, 'https://a.xn--gyb.example', publicHost],
+			[name, 'https://1.xn--4db'],
+			[name, 'https://xn--ab-m1t.example', publicHost],
+			[name, `https://xn--td${'a'.repeat(1001)}`]
 		])
 	]) {
 		const { result, commands } = release(t, 'staging', [], { ...settings, [name]: value });
@@ -752,14 +756,21 @@ test('a release refuses keys and hosts that the Worker refuses, before it change
 		assert.equal(result.stderr.trim(), `Invalid setting ${name}`);
 		assert.equal(commands(), '');
 	}
-	const { result, api } = release(t, 'staging', [], {
-		CONSOLE_ORIGIN: 'https://console-xn--a.example.com',
-		S3_ENDPOINT: 'https://192.0.2.1',
-		CURSOR_KEY: `${'0'.repeat(63)}1`
-	});
-	assert.equal(result.status, 0, result.stderr);
-	assert.equal(api.vars.CONSOLE_ORIGIN, 'https://console-xn--a.example.com');
-	assert.equal(api.vars.S3_ENDPOINT, 'https://192.0.2.1');
+	for (const [CONSOLE_ORIGIN, S3_ENDPOINT, settings] of [
+		['https://ab--xn--a.example.com', 'https://192.0.2.1'],
+		['https://xn--bcher-kva.example', 'https://storage.xn--bcher-kva.example', publicHost],
+		['https://console.xn--4dbcd', 'https://xn--bcher-kva.example']
+	]) {
+		const run = release(t, 'staging', [], {
+			...settings,
+			CONSOLE_ORIGIN,
+			S3_ENDPOINT,
+			CURSOR_KEY: `${'0'.repeat(63)}1`
+		});
+		assert.equal(run.result.status, 0, run.result.stderr);
+		assert.equal(run.api.vars.CONSOLE_ORIGIN, CONSOLE_ORIGIN);
+		assert.equal(run.api.vars.S3_ENDPOINT, S3_ENDPOINT);
+	}
 });
 
 test('production snapshots, applies every pending migration and deploys, on an existing schema too', (t) => {
