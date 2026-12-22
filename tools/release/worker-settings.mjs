@@ -49,6 +49,8 @@ export async function workerRefusal(configFile, secrets) {
 				dev: { outboundService: offline }
 			}
 		],
+		// Otherwise Miniflare downloads a sample `request.cf` object when it starts.
+		cf: false,
 		logRequests: false,
 		handleStructuredLogs({ message }) {
 			refused ??= /^config: refused setting (\w+)$/.exec(message)?.[1];
