@@ -163,10 +163,14 @@ function approvedPolicy(env, configDir, production) {
 			: typeof value === typeof expected;
 		if (!Object.hasOwn(defaults, key) || !valid) throw new Error(`Invalid billing setting ${key}`);
 	}
+	const deletion = env.BILLING_DATA_DELETE_ENABLED;
+	if (deletion && !/^(true|false)$/.test(deletion))
+		throw new Error('Invalid setting BILLING_DATA_DELETE_ENABLED');
 	const policy = {
 		...defaults,
 		...overrides,
-		...(production ? { BILLING_DATA_DELETE_ENABLED: false } : {})
+		...(production ? { BILLING_DATA_DELETE_ENABLED: false } : {}),
+		...(deletion ? { BILLING_DATA_DELETE_ENABLED: deletion === 'true' } : {})
 	};
 	for (const [key, valid] of Object.entries(workerPolicy))
 		if (!valid(policy[key])) throw new Error(`Invalid billing setting ${key}`);
@@ -195,23 +199,26 @@ function approvedPolicy(env, configDir, production) {
 		throw new Error('Invalid setting DELETION_WARNING_DAYS');
 	if (policy.RENEWAL_REFUND_MODE !== 'prorata_whole_months')
 		throw new Error('Invalid setting RENEWAL_REFUND_MODE');
-	if (env.BILLING_DATA_DELETE_ENABLED && !/^(true|false)$/.test(env.BILLING_DATA_DELETE_ENABLED))
-		throw new Error('Invalid setting BILLING_DATA_DELETE_ENABLED');
-	if (env.BILLING_DATA_DELETE_ENABLED)
-		policy.BILLING_DATA_DELETE_ENABLED = env.BILLING_DATA_DELETE_ENABLED === 'true';
 	return policy;
 }
 
 function approvedTerms(configDir) {
 	const clauses = JSON.parse(readFileSync(resolve(configDir, 'terms.json'), 'utf8'));
-	const filled = (value) => typeof value === 'string' && value.trim() !== '';
+	// Rust's trim removes U+0085 and keeps U+FEFF. JavaScript's does the opposite.
+	const filled = (value) =>
+		typeof value === 'string' && value.isWellFormed() && /\P{White_Space}/u.test(value);
 	if (
 		!Array.isArray(clauses) ||
-		!clauses.every((clause) => filled(clause?.title) && filled(clause?.text)) ||
+		!clauses.every(
+			(clause) =>
+				filled(clause?.title) &&
+				filled(clause?.text) &&
+				Object.keys(clause).every((name) => name.isWellFormed())
+		) ||
 		clauses.filter((clause) => clause.text.includes('{BACKUP_PURGE_DAYS}')).length !== 1
 	)
 		throw new Error(
-			'Invalid terms.json: every clause needs a title and text, and exactly one names {BACKUP_PURGE_DAYS}.'
+			'Invalid terms.json: every clause needs a title and text in valid Unicode, and exactly one names {BACKUP_PURGE_DAYS}.'
 		);
 	return JSON.stringify(clauses);
 }
@@ -361,7 +368,12 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 		...catalog,
 		...costs
 	};
-	api.KOFRA_BILLING_POLICY = JSON.stringify(policy);
+	// The Worker cannot parse an unpaired surrogate, even in a value it does not use.
+	api.KOFRA_BILLING_POLICY = JSON.stringify(policy, (key, value) => {
+		if (!key.isWellFormed() || (typeof value === 'string' && !value.isWellFormed()))
+			throw new Error('Billing policy contains invalid Unicode.');
+		return value;
+	});
 	if (Buffer.byteLength(api.KOFRA_BILLING_POLICY) >= 5120)
 		throw new Error('Billing policy exceeds the Worker variable limit.');
 	api.BILLING_DATA_DELETE_ENABLED = String(policy.BILLING_DATA_DELETE_ENABLED);
