@@ -689,6 +689,11 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
     let scheduled_at = event.schedule().max(0.0) as u64;
     let hourly = scheduled_at % 3_600_000 < 60_000;
     let acc = accounts(&db, &s, &env, WaitUntil::Scheduled(Rc::new(ctx)));
+    match acc.send_removal_notices(None).await {
+        Ok(0) => {}
+        Ok(sent) => worker::console_log!("cron: retried {sent} removal notices"),
+        Err(_) => worker::console_error!("cron: removal notices failed"),
+    }
     match acc.retry_provisioning(10).await {
         Ok(outcomes) if hourly || outcomes.active + outcomes.pending + outcomes.closed > 0 => {
             worker::console_log!(

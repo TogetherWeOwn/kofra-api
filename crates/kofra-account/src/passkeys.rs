@@ -490,26 +490,12 @@ impl<P: Ports> Accounts<P> {
     ) -> Result<()> {
         let (s, user) = self.fresh(token).await?;
         let store = self.ports.store();
-        match store
-            .delete_passkey(&user.id, id, s.epoch, &s.id, self.now())
-            .await?
-        {
-            DeletePasskey::NotFound => return Err(Code::NotFound.into()),
-            DeletePasskey::Stale => return Err(Code::SessionInvalid.into()),
-            DeletePasskey::Deleted { .. } => {}
-        }
-        store
-            .void_email_tokens(&user.id, &crate::model::Purpose::ALL, self.now())
-            .await?;
-        store.delete_sessions(&user.id, Some(&s.id)).await?;
-        self.log_event_best_effort(&user.id, EventKind::PasskeyRemoved, client)
-            .await;
-        self.send(mail::notice(
-            &user.email,
-            &user.name,
-            "A passkey was removed from your account.",
-        ))
-        .await;
-        Ok(())
+        let removed = self.event(&user.id, EventKind::PasskeyRemoved, client);
+        let answered = match store.delete_passkey(id, s.epoch, &s.id, &removed).await {
+            Ok(DeletePasskey::NotFound) => return Err(Code::NotFound.into()),
+            Ok(DeletePasskey::Stale) => return Err(Code::SessionInvalid.into()),
+            answered => answered.map(drop),
+        };
+        self.finish_removal(&removed, answered).await
     }
 }

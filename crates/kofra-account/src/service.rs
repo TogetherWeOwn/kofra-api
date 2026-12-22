@@ -11,8 +11,8 @@ use crate::{
     },
     password,
     ports::{
-        BreachCheck, Captcha, CreateTenant, Env, InsertUser, Mail, Mailer, Ports, ResetPassword,
-        StepUp, Store, Tenancy, TenancyError, Throttle,
+        BreachCheck, Captcha, CreateTenant, Env, InsertUser, Mail, Mailer, PortResult, Ports,
+        ResetPassword, StepUp, Store, Tenancy, TenancyError, Throttle,
     },
     recovery, totp,
 };
@@ -32,6 +32,8 @@ pub const TOUCH_MS: u64 = HOUR;
 pub const VERIFY_TTL_MS: u64 = DAY;
 pub const RESET_TTL_MS: u64 = 30 * MINUTE;
 pub const EMAIL_CHANGE_TTL_MS: u64 = DAY;
+const NOTICE_BATCH: usize = 10;
+
 pub const PROVISION_RETRY_MS: u64 = 10 * SECOND;
 pub const PROVISION_RETRY_MAX_MS: u64 = HOUR;
 
@@ -180,8 +182,6 @@ pub struct ProvisioningRetries {
     pub closed: usize,
 }
 
-const ALL_PURPOSES: [Purpose; 3] = [Purpose::Verify, Purpose::Reset, Purpose::EmailChange];
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TotpSetup {
     pub secret: String,
@@ -275,13 +275,8 @@ impl<P: Ports> Accounts<P> {
         self.ports.mailer().send(&m);
     }
 
-    pub(crate) async fn log_event_best_effort(
-        &self,
-        user_id: &str,
-        kind: EventKind,
-        client: &Client,
-    ) {
-        let e = SecurityEvent {
+    pub(crate) fn event(&self, user_id: &str, kind: EventKind, client: &Client) -> SecurityEvent {
+        SecurityEvent {
             id: self.id("sev"),
             user_id: user_id.to_owned(),
             kind,
@@ -289,8 +284,63 @@ impl<P: Ports> Accounts<P> {
             ip: client.ip.clone(),
             country: client.country.clone(),
             user_agent: client.user_agent.clone(),
-        };
+        }
+    }
+
+    pub(crate) async fn log_event_best_effort(
+        &self,
+        user_id: &str,
+        kind: EventKind,
+        client: &Client,
+    ) {
+        let e = self.event(user_id, kind, client);
         let _ = self.ports.store().insert_event(&e).await;
+    }
+
+    /// Mails the notice of a factor removal that the store `answered`. One that
+    /// failed counts as done if its notice is there, because only the answer was
+    /// lost then. A notice that cannot be claimed here is left to the cron.
+    pub(crate) async fn finish_removal(
+        &self,
+        removed: &SecurityEvent,
+        answered: PortResult<()>,
+    ) -> Result<()> {
+        let claimed = self.send_removal_notices(Some(&removed.id)).await;
+        match answered {
+            Err(e) if !matches!(claimed, Ok(1..)) => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Mails the removal notices that are due, or only the one of event `only`,
+    /// and answers how many it claimed.
+    pub async fn send_removal_notices(&self, only: Option<&str>) -> Result<usize> {
+        let store = self.ports.store();
+        let due = store.claim_notices(only, self.now(), NOTICE_BATCH).await?;
+        for n in &due {
+            if email::is_fixture(&n.email) {
+                let _ = store.finish_notice(&n.event_id).await;
+                continue;
+            }
+            // The mail may arrive late, so it only tells what happened and when.
+            let at = codec::rfc3339(n.at)
+                .replace('T', " at ")
+                .replace('Z', " UTC");
+            let what = if n.kind == EventKind::PasskeyRemoved {
+                format!("A passkey was removed from your account on {at}.")
+            } else if n.last_factor {
+                format!(
+                    "Two-step verification was turned off for your account on {at}, and your other devices were signed out."
+                )
+            } else {
+                format!(
+                    "The authenticator app was removed from your account on {at}, and your other devices were signed out."
+                )
+            };
+            let mail = mail::notice(&n.email, &n.name, &what);
+            self.ports.mailer().send_notice(&mail, &n.event_id);
+        }
+        Ok(due.len())
     }
 
     pub(crate) fn link(&self, path: &str, token: &str) -> String {
@@ -1346,23 +1396,12 @@ impl<P: Ports> Accounts<P> {
         if store.totp(&user.id).await?.is_none() {
             return Err(Code::NotFound.into());
         }
-        let (_, last_factor) = store
-            .disable_totp(&user.id, s.epoch, &s.id, self.now())
-            .await?
-            .ok_or(Code::SessionInvalid)?;
-        store
-            .void_email_tokens(&user.id, &ALL_PURPOSES, self.now())
-            .await?;
-        store.delete_sessions(&user.id, Some(&s.id)).await?;
-        self.log_event_best_effort(&user.id, EventKind::TotpDisabled, client)
-            .await;
-        let what = if last_factor {
-            "Two-step verification was turned off for your account, and your other devices were signed out."
-        } else {
-            "The authenticator app was removed from your account; your passkeys still protect it. Your other devices were signed out."
+        let removed = self.event(&user.id, EventKind::TotpDisabled, client);
+        let answered = match store.disable_totp(s.epoch, &s.id, &removed).await {
+            Ok(None) => return Err(Code::SessionInvalid.into()),
+            answered => answered.map(drop),
         };
-        self.send(mail::notice(&user.email, &user.name, what)).await;
-        Ok(())
+        self.finish_removal(&removed, answered).await
     }
 
     pub async fn regenerate_recovery_codes(

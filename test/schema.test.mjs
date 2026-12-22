@@ -46,6 +46,7 @@ test('the migrations apply in order on an empty database', () => {
 		'account_equalise',
 		'account_invites',
 		'account_mail_outbox',
+		'account_notices',
 		'account_passkeys',
 		'account_provisioning',
 		'account_recovery_codes',

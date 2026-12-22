@@ -4,8 +4,9 @@
 #![allow(async_fn_in_trait)]
 
 use crate::model::{
-    ChallengePurpose, ChallengeRecord, EmailToken, FactorCode, InviteRecord, MemberRecord,
-    PasskeyRecord, Purpose, SecurityEvent, SessionRecord, TotpRecord, UserRecord, WorkspaceRecord,
+    ChallengePurpose, ChallengeRecord, EmailToken, EventKind, FactorCode, InviteRecord,
+    MemberRecord, PasskeyRecord, Purpose, SecurityEvent, SessionRecord, TotpRecord, UserRecord,
+    WorkspaceRecord,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,12 +104,6 @@ pub trait Store {
         purpose: Purpose,
         now_ms: u64,
     ) -> PortResult<Option<EmailToken>>;
-    async fn void_email_tokens(
-        &self,
-        user_id: &str,
-        purposes: &[Purpose],
-        now_ms: u64,
-    ) -> PortResult<()>;
     async fn take_email_token(
         &self,
         hash: &[u8; 32],
@@ -132,12 +127,15 @@ pub trait Store {
         keep: &str,
         now_ms: u64,
     ) -> PortResult<Option<(u64, bool)>>;
+    /// Removes the authenticator app of `removed`'s user and stores `removed`
+    /// and its pending notice in one transaction, which also ends the user's
+    /// other sessions and voids their links. Answers the new epoch and whether
+    /// it was the last second factor. `None` writes nothing.
     async fn disable_totp(
         &self,
-        user_id: &str,
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        removed: &SecurityEvent,
     ) -> PortResult<Option<(u64, bool)>>;
 
     async fn replace_recovery_codes(
@@ -185,6 +183,18 @@ pub trait Store {
 
     async fn insert_event(&self, event: &SecurityEvent) -> PortResult<()>;
     async fn events(&self, user_id: &str, limit: usize) -> PortResult<Vec<SecurityEvent>>;
+    /// Claims up to `limit` removal notices that are due, or only the one of
+    /// event `only`, for one try each: no other caller gets them before
+    /// `NOTICE_RETRY_MS`, and later tries come at growing intervals. Skips the
+    /// notices of events older than `EVENT_RETENTION_MS`.
+    async fn claim_notices(
+        &self,
+        only: Option<&str>,
+        now_ms: u64,
+        limit: usize,
+    ) -> PortResult<Vec<RemovalNotice>>;
+    /// Forgets the notice of `event_id`: its mail was accepted.
+    async fn finish_notice(&self, event_id: &str) -> PortResult<()>;
 
     /// Adds `passkey` and, when the user has no unused recovery code, saves
     /// `first_codes` (empty for a passkey that is not the first second factor),
@@ -211,13 +221,14 @@ pub trait Store {
         now_ms: u64,
     ) -> PortResult<bool>;
     async fn rename_passkey(&self, user_id: &str, id: &str, name: &str) -> PortResult<bool>;
+    /// Removes passkey `id` of `removed`'s user as `disable_totp` removes an
+    /// authenticator app. Any answer but `Deleted` writes nothing.
     async fn delete_passkey(
         &self,
-        user_id: &str,
         id: &str,
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        removed: &SecurityEvent,
     ) -> PortResult<DeletePasskey>;
 
     async fn insert_challenge(&self, challenge: &ChallengeRecord) -> PortResult<()>;
@@ -258,6 +269,28 @@ pub enum DeletePasskey {
     Deleted { epoch: u64, last_factor: bool },
 }
 
+/// How long a claimed notice waits before its next try. Far longer than a send
+/// takes, so two tries never overlap. A mail that was accepted without the
+/// notice being finished goes out again: twice is better than never.
+pub const NOTICE_RETRY_MS: u64 = 15 * 60_000;
+
+/// How long a security event is kept. An older one is not mailed about any
+/// more, even while it still waits for the purge.
+pub const EVENT_RETENTION_MS: u64 = 400 * 24 * 60 * 60_000;
+
+/// A removal notice claimed for one try, with the user's current address.
+/// `at` and `last_factor` are of the removal: the account may have changed
+/// since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovalNotice {
+    pub event_id: String,
+    pub kind: EventKind,
+    pub at: u64,
+    pub last_factor: bool,
+    pub email: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertUser {
     Created,
@@ -275,6 +308,9 @@ pub struct Mail {
 
 pub trait Mailer {
     fn send(&self, mail: &Mail);
+    /// Sends the mail of a claimed notice, and calls `Store::finish_notice`
+    /// for `event_id` only once the mail is accepted.
+    fn send_notice(&self, mail: &Mail, event_id: &str);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

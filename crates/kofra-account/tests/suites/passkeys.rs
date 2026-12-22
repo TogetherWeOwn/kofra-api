@@ -5,7 +5,7 @@ use kofra_account::{
     handler::{Request, handle},
     model::{
         ChallengePurpose, ChallengeRecord, EventKind, FactorCode, InviteRecord, PasskeyRecord,
-        SessionRecord, TotpRecord,
+        SecurityEvent, SessionRecord, TotpRecord,
     },
     ports::{DeletePasskey, InsertPasskey, StepUp, Store},
     recovery,
@@ -1447,19 +1447,22 @@ fn passkey_delete_under_an_old_epoch_writes_nothing() {
     let mut a = Authenticator::es256(56);
     assert_eq!(h.register(&s, &mut a).status, 201);
     let session = h.stored_session(&s);
+    let removed = SecurityEvent {
+        id: "sev_1".into(),
+        user_id: session.user_id.clone(),
+        kind: EventKind::PasskeyRemoved,
+        at: T0 + 1,
+        ip: None,
+        country: None,
+        user_agent: String::new(),
+    };
     let store = &h.acc.ports().store;
     pollster::block_on(async {
         let user = store.user(&session.user_id).await.unwrap();
         let passkeys = store.passkeys(&session.user_id).await.unwrap();
         assert_eq!(
             store
-                .delete_passkey(
-                    &session.user_id,
-                    &passkeys[0].id,
-                    session.epoch - 1,
-                    &session.id,
-                    T0 + 1
-                )
+                .delete_passkey(&passkeys[0].id, session.epoch - 1, &session.id, &removed)
                 .await
                 .unwrap(),
             DeletePasskey::Stale
@@ -1505,7 +1508,7 @@ fn disabling_totp_with_a_passkey_keeps_the_codes_and_session_level() {
     let after = h.stored_session(&s);
     assert_eq!((after.epoch, after.level), (before.epoch + 1, before.level));
     let notice = h.acc.ports().mailer.last_to(&addr("ada")).unwrap();
-    assert!(notice.text.contains("your passkeys still protect it"));
+    assert!(notice.text.contains("The authenticator app was removed"));
 }
 
 #[test]

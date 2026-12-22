@@ -11,6 +11,7 @@ pub struct SqliteDb {
     pub conn: RefCell<Connection>,
     pub outage_after: Cell<Option<u32>>,
     pub outage_once: Cell<bool>,
+    pub outage_hit: Cell<bool>,
 }
 
 impl SqliteDb {
@@ -32,12 +33,14 @@ impl SqliteDb {
             conn: RefCell::new(conn),
             outage_after: Cell::new(None),
             outage_once: Cell::new(false),
+            outage_hit: Cell::new(false),
         }
     }
 
     fn step(&self) -> Result<(), DbError> {
         match self.outage_after.get() {
             Some(0) => {
+                self.outage_hit.set(true);
                 if self.outage_once.get() {
                     self.outage_after.set(None);
                 }

@@ -181,22 +181,9 @@ impl<D: Db> Db for std::rc::Rc<D> {
 
 pub const RETRY_AFTER_SECS: u32 = 1;
 
-pub(crate) fn placeholders(first: usize, count: usize) -> String {
-    (first..first + count)
-        .map(|i| format!("?{i}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn placeholders_are_numbered_from_the_first() {
-        assert_eq!(placeholders(3, 3), "?3, ?4, ?5");
-        assert_eq!(placeholders(1, 0), "");
-    }
 
     #[test]
     fn statements_bind_only_the_parameters_they_name() {

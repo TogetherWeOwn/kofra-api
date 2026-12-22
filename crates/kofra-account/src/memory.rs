@@ -12,13 +12,19 @@ use crate::{
         WorkspaceRecord, WorkspaceState,
     },
     ports::{
-        BreachCheck, Captcha, CreateTenant, DeletePasskey, Env, InsertPasskey, InsertUser, Mail,
-        Mailer, PortError, PortResult, Ports, ResetPassword, StepUp, Store, Tenancy, TenancyError,
-        Throttle,
+        BreachCheck, Captcha, CreateTenant, DeletePasskey, EVENT_RETENTION_MS, Env, InsertPasskey,
+        InsertUser, Mail, Mailer, NOTICE_RETRY_MS, PortError, PortResult, Ports, RemovalNotice,
+        ResetPassword, StepUp, Store, Tenancy, TenancyError, Throttle,
     },
 };
 
 type RecoveryRow = (String, [u8; 32], Option<u64>);
+
+struct NoticeRow {
+    event_id: String,
+    last_factor: bool,
+    last_try_at: u64,
+}
 
 #[derive(Default)]
 pub struct MemoryStore {
@@ -32,11 +38,13 @@ pub struct MemoryStore {
     workspaces: RefCell<Vec<WorkspaceRecord>>,
     members: RefCell<Vec<MemberRecord>>,
     events: RefCell<Vec<SecurityEvent>>,
+    notices: RefCell<Vec<NoticeRow>>,
     passkeys: RefCell<Vec<PasskeyRecord>>,
     challenges: RefCell<Vec<ChallengeRecord>>,
     pub fail: Cell<Option<PortError>>,
     outage_after: Cell<Option<u32>>,
     outage_once: Cell<bool>,
+    outage_hit: Cell<bool>,
     pub equalised: Cell<u32>,
     pub expire_link_before_next_write: Cell<bool>,
     pub bump_epoch_before_passkey_insert: Cell<bool>,
@@ -59,6 +67,11 @@ impl MemoryStore {
         self.outage_once.set(false);
     }
 
+    /// Whether an outage refused a call or lost its answer.
+    pub fn outage_hit(&self) -> bool {
+        self.outage_hit.get()
+    }
+
     /// Fails one step after `calls` more, then works again.
     pub fn fail_once_after(&self, calls: u32) {
         self.outage_after.set(Some(calls));
@@ -71,6 +84,7 @@ impl MemoryStore {
         }
         match self.outage_after.get() {
             Some(0) => {
+                self.outage_hit.set(true);
                 if self.outage_once.get() {
                     self.outage_after.set(None);
                 }
@@ -203,6 +217,21 @@ impl MemoryStore {
             }
         }
         user.epoch
+    }
+
+    fn finish_removal(&self, keep: &str, removed: &SecurityEvent, last_factor: bool) {
+        let user_id = removed.user_id.as_str();
+        let mut tokens = self.email_tokens.borrow_mut();
+        void_links(&mut tokens, user_id, &Purpose::ALL, removed.at);
+        self.sessions
+            .borrow_mut()
+            .retain(|s| s.user_id != user_id || s.id == keep);
+        self.events.borrow_mut().push(removed.clone());
+        self.notices.borrow_mut().push(NoticeRow {
+            event_id: removed.id.clone(),
+            last_factor,
+            last_try_at: 0,
+        });
     }
 
     pub fn add_invite(&self, invite: InviteRecord) {
@@ -614,22 +643,6 @@ impl Store for MemoryStore {
             .cloned())
     }
 
-    async fn void_email_tokens(
-        &self,
-        user_id: &str,
-        purposes: &[Purpose],
-        now_ms: u64,
-    ) -> PortResult<()> {
-        self.check()?;
-        void_links(
-            &mut self.email_tokens.borrow_mut(),
-            user_id,
-            purposes,
-            now_ms,
-        );
-        Ok(())
-    }
-
     async fn take_email_token(
         &self,
         hash: &[u8; 32],
@@ -727,11 +740,11 @@ impl Store for MemoryStore {
 
     async fn disable_totp(
         &self,
-        user_id: &str,
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        removed: &SecurityEvent,
     ) -> PortResult<Option<(u64, bool)>> {
+        let (user_id, now_ms) = (removed.user_id.as_str(), removed.at);
         self.race_credential_write(user_id, now_ms);
         self.check()?;
         if !self.keep_at_epoch(keep, user_id, expected_epoch) {
@@ -752,6 +765,9 @@ impl Store for MemoryStore {
             self.recovery.borrow_mut().retain(|(u, _, _)| u != user_id);
         }
         let epoch = self.raise_epoch(u, Some(keep), last_factor.then_some(1), now_ms);
+        self.finish_removal(keep, removed, last_factor);
+        // An outage here loses the answer of a removal that was saved.
+        self.check()?;
         Ok(Some((epoch, last_factor)))
     }
 
@@ -936,6 +952,54 @@ impl Store for MemoryStore {
         v.truncate(limit);
         Ok(v)
     }
+
+    async fn claim_notices(
+        &self,
+        only: Option<&str>,
+        now_ms: u64,
+        limit: usize,
+    ) -> PortResult<Vec<RemovalNotice>> {
+        self.check()?;
+        let (events, users) = (self.events.borrow(), self.users.borrow());
+        let mut notices = self.notices.borrow_mut();
+        notices.sort_by_key(|n| n.last_try_at);
+        let mut claimed = Vec::new();
+        for n in notices.iter_mut() {
+            let Some(event) = events.iter().find(|e| e.id == n.event_id) else {
+                continue;
+            };
+            let wait = NOTICE_RETRY_MS.max(n.last_try_at.saturating_sub(event.at));
+            if claimed.len() == limit
+                || only.is_some_and(|id| id != n.event_id)
+                || n.last_try_at + wait > now_ms
+                || event.at < now_ms.saturating_sub(EVENT_RETENTION_MS)
+            {
+                continue;
+            }
+            let Some(user) = users.iter().find(|u| u.id == event.user_id) else {
+                continue;
+            };
+            n.last_try_at = now_ms;
+            claimed.push(RemovalNotice {
+                event_id: n.event_id.clone(),
+                kind: event.kind,
+                at: event.at,
+                last_factor: n.last_factor,
+                email: user.email.clone(),
+                name: user.name.clone(),
+            });
+        }
+        // An outage here loses the answer of a claim that was saved.
+        self.check()?;
+        Ok(claimed)
+    }
+
+    async fn finish_notice(&self, event_id: &str) -> PortResult<()> {
+        self.check()?;
+        self.notices.borrow_mut().retain(|n| n.event_id != event_id);
+        Ok(())
+    }
+
     async fn insert_passkey(
         &self,
         passkey: &PasskeyRecord,
@@ -1036,12 +1100,12 @@ impl Store for MemoryStore {
 
     async fn delete_passkey(
         &self,
-        user_id: &str,
         id: &str,
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        removed: &SecurityEvent,
     ) -> PortResult<DeletePasskey> {
+        let (user_id, now_ms) = (removed.user_id.as_str(), removed.at);
         self.race_credential_write(user_id, now_ms);
         self.check()?;
         if !self.keep_at_epoch(keep, user_id, expected_epoch) {
@@ -1065,6 +1129,9 @@ impl Store for MemoryStore {
             self.recovery.borrow_mut().retain(|(u, _, _)| u != user_id);
         }
         let epoch = self.raise_epoch(user, Some(keep), last_factor.then_some(1), now_ms);
+        self.finish_removal(keep, removed, last_factor);
+        // An outage here loses the answer of a removal that was saved.
+        self.check()?;
         Ok(DeletePasskey::Deleted { epoch, last_factor })
     }
 
@@ -1101,6 +1168,8 @@ impl Store for MemoryStore {
 #[derive(Default)]
 pub struct MemoryMailer {
     pub sent: RefCell<Vec<Mail>>,
+    /// The notices whose mail was accepted and that are not finished yet.
+    pub accepted: RefCell<Vec<String>>,
     pub fail: Cell<bool>,
 }
 
@@ -1119,6 +1188,13 @@ impl Mailer for MemoryMailer {
     fn send(&self, mail: &Mail) {
         if !self.fail.get() {
             self.sent.borrow_mut().push(mail.clone());
+        }
+    }
+
+    fn send_notice(&self, mail: &Mail, event_id: &str) {
+        self.send(mail);
+        if !self.fail.get() {
+            self.accepted.borrow_mut().push(event_id.to_owned());
         }
     }
 }
