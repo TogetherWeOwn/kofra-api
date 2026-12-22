@@ -117,6 +117,22 @@ export function approvedCatalog(value) {
 	return catalog;
 }
 
+const flag = (value) => typeof value === 'boolean';
+// The Worker answers every billing request with 503 when one of these is missing or has another type.
+const workerPolicy = {
+	REFUND_WINDOW_DAYS: Number.isSafeInteger,
+	DUNNING_RETRY_DAYS: Number.isSafeInteger,
+	READ_ONLY_BEFORE_END_DAYS: Number.isSafeInteger,
+	DATA_RETENTION_AFTER_END_DAYS: Number.isSafeInteger,
+	PRICE_CHANGE_NOTICE_DAYS: Number.isSafeInteger,
+	RENEWAL_REMINDER_DAYS: Number.isSafeInteger,
+	ANNUAL_AUTO_RENEW: flag,
+	BILLING_DATA_DELETE_ENABLED: flag,
+	DELETION_WARNING_DAYS: (value) => Array.isArray(value) && value.length > 0,
+	TAX_INCLUSIVE_DISPLAY_REGIONS: (value) =>
+		Array.isArray(value) && value.every((region) => typeof region === 'string')
+};
+
 function approvedPolicy(env, configDir, production) {
 	const defaults = JSON.parse(readFileSync(resolve(configDir, 'defaults.json'), 'utf8'));
 	const overrides = parseSetting(env.KOFRA_BILLING_OVERRIDES || '{}', 'KOFRA_BILLING_OVERRIDES');
@@ -152,6 +168,8 @@ function approvedPolicy(env, configDir, production) {
 		...overrides,
 		...(production ? { BILLING_DATA_DELETE_ENABLED: false } : {})
 	};
+	for (const [key, valid] of Object.entries(workerPolicy))
+		if (!valid(policy[key])) throw new Error(`Invalid billing setting ${key}`);
 	const positive = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0;
 	for (const [key, value] of Object.entries(policy)) {
 		if (typeof value === 'number' && !positive(value))
@@ -182,6 +200,20 @@ function approvedPolicy(env, configDir, production) {
 	if (env.BILLING_DATA_DELETE_ENABLED)
 		policy.BILLING_DATA_DELETE_ENABLED = env.BILLING_DATA_DELETE_ENABLED === 'true';
 	return policy;
+}
+
+function approvedTerms(configDir) {
+	const clauses = JSON.parse(readFileSync(resolve(configDir, 'terms.json'), 'utf8'));
+	const filled = (value) => typeof value === 'string' && value.trim() !== '';
+	if (
+		!Array.isArray(clauses) ||
+		!clauses.every((clause) => filled(clause?.title) && filled(clause?.text)) ||
+		clauses.filter((clause) => clause.text.includes('{BACKUP_PURGE_DAYS}')).length !== 1
+	)
+		throw new Error(
+			'Invalid terms.json: every clause needs a title and text, and exactly one names {BACKUP_PURGE_DAYS}.'
+		);
+	return JSON.stringify(clauses);
 }
 
 export function sellerSettings(env, configDir) {
@@ -333,9 +365,7 @@ export function billingConfig(target, env, configDir = 'release-bundle/billing-p
 	if (Buffer.byteLength(api.KOFRA_BILLING_POLICY) >= 5120)
 		throw new Error('Billing policy exceeds the Worker variable limit.');
 	api.BILLING_DATA_DELETE_ENABLED = String(policy.BILLING_DATA_DELETE_ENABLED);
-	api.KOFRA_BILLING_TERMS = JSON.stringify(
-		JSON.parse(readFileSync(resolve(configDir, 'terms.json'), 'utf8'))
-	);
+	api.KOFRA_BILLING_TERMS = approvedTerms(configDir);
 	if (Buffer.byteLength(api.KOFRA_BILLING_TERMS) >= 5120)
 		throw new Error('Billing terms exceed the Worker variable limit.');
 
