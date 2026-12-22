@@ -25,6 +25,7 @@
 		"globals": "^17.14.0",
 		"openapi-typescript": "7.13.0",
 		"prettier": "^3.10.1",
+		"tr46": "7.0.0",
 		"yaml": "2.9.1"
 	}
 }

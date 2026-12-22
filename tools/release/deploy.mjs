@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import tr46 from 'tr46';
 import { parseScope } from '../../workers/kofra-api/cost-telemetry/analytics.mjs';
 import {
 	isSpendAlertMailbox,
@@ -32,8 +33,15 @@ function setting(name, pattern) {
 }
 
 function originSetting(name) {
-	const value = setting(name, origin);
-	if (!URL.canParse(value)) throw new ReleaseError(`Invalid setting ${name}`);
+	// The longest DNS name has 254 characters with its final dot.
+	const value = setting(name, /^https:\/\/[a-z0-9.-]{1,254}$/);
+	// Node's URL keeps xn-- labels that the Worker's URL parser refuses. The Unicode
+	// version of tr46 must not be newer than that of the Worker's ICU data.
+	const host = tr46.toASCII(value.slice('https://'.length), {
+		checkBidi: true,
+		checkJoiners: true
+	});
+	if (host === null || !URL.canParse(value)) throw new ReleaseError(`Invalid setting ${name}`);
 	return value;
 }
 
@@ -68,8 +76,6 @@ const workerName = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const hexKey = /^[a-f0-9]{64}$/;
 const nonZeroHexKey = /^(?!0{64})[a-f0-9]{64}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-// Node cannot tell which xn-- labels the Worker's URL parser refuses, so none is allowed.
-const origin = /^https:\/\/(?!(?:.*\.)?xn--)[a-z0-9.-]+$/;
 const publicApiHosts = { production: 'api.kofra.app', staging: 'api-staging.kofra.app' };
 const mailAddress = /^[^\s<>,@]+@[^\s<>,@]+$/;
 const telemetryMigration = '0007_cost_telemetry.sql';
