@@ -7,9 +7,9 @@ use std::rc::Rc;
 
 use kofra_account::{
     model::{
-        ChallengePurpose, ChallengeRecord, EmailToken, FactorCode, InviteRecord, MemberRecord,
-        PasskeyRecord, Purpose, Role, SessionRecord, Stage, TotpRecord, UserRecord,
-        WorkspaceRecord, WorkspaceState,
+        ChallengePurpose, ChallengeRecord, EmailToken, EventKind, FactorCode, InviteRecord,
+        MemberRecord, PasskeyRecord, Purpose, Role, SecurityEvent, SessionRecord, Stage,
+        TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
     },
     ports::{
         DeletePasskey, InsertPasskey, InsertUser, ResetPassword, StepUp, Store, UserSecuritySummary,
@@ -115,6 +115,18 @@ fn pending(user: &str, sealed: &[u8]) -> TotpRecord {
     }
 }
 
+fn removal(user: &str, kind: EventKind, epoch: u64) -> SecurityEvent {
+    SecurityEvent {
+        id: format!("sev_{epoch}"),
+        user_id: user.into(),
+        kind,
+        at: T0,
+        ip: None,
+        country: None,
+        user_agent: String::new(),
+    }
+}
+
 fn setup() -> S {
     let db = Rc::new(SqliteDb::new());
     let store = SqlStore::new(Rc::clone(&db));
@@ -173,6 +185,14 @@ impl S {
     ) -> Option<(u64, bool)> {
         let pending = pending("usr_a", sealed);
         block_on(self.store.enable_totp(&pending, 7, codes, epoch, keep, T0)).unwrap()
+    }
+    fn disable_totp(&self, epoch: u64, keep: &str) -> Option<(u64, bool)> {
+        let removed = removal("usr_a", EventKind::TotpDisabled, epoch);
+        block_on(self.store.disable_totp(epoch, keep, &removed)).unwrap()
+    }
+    fn delete_passkey(&self, user: &str, id: &str, epoch: u64, keep: &str) -> DeletePasskey {
+        let removed = removal(user, EventKind::PasskeyRemoved, epoch);
+        block_on(self.store.delete_passkey(id, epoch, keep, &removed)).unwrap()
     }
     fn unchanged<T>(&self, f: impl FnOnce() -> T) -> T {
         let before = snapshot(&self.db);
@@ -281,22 +301,19 @@ fn disabling_totp_voids_codes_only_without_a_passkey() {
         .unwrap()
     );
     for (epoch, keep) in [(3, "ses_a"), (4, "ses_a2"), (4, "ses_b")] {
-        assert_eq!(
-            s.unchanged(|| block_on(s.store.disable_totp("usr_a", epoch, keep, T0)).unwrap()),
-            None
-        );
+        assert_eq!(s.unchanged(|| s.disable_totp(epoch, keep)), None);
     }
-    assert_eq!(
-        block_on(s.store.disable_totp("usr_a", 4, "ses_a", T0)).unwrap(),
-        Some((5, true))
-    );
+    s.add_links(&[
+        link(1, "usr_a", Purpose::Reset, 4),
+        link(2, "usr_b", Purpose::Reset, 3),
+    ]);
+    assert_eq!(s.disable_totp(4, "ses_a"), Some((5, true)));
+    assert_eq!(s.unused_links(), [2], "other users keep their links");
+    assert_eq!(s.session("ses_b"), (3, 1));
     assert_eq!(s.session("ses_a"), (5, 1));
     assert_eq!(block_on(s.store.recovery_codes_left("usr_a")).unwrap(), 0);
     assert!(block_on(s.store.totp("usr_a")).unwrap().is_none());
-    assert_eq!(
-        s.unchanged(|| block_on(s.store.disable_totp("usr_a", 5, "ses_a", T0)).unwrap()),
-        None
-    );
+    assert_eq!(s.unchanged(|| s.disable_totp(5, "ses_a")), None);
 
     let s = setup();
     assert_eq!(
@@ -313,10 +330,7 @@ fn disabling_totp_voids_codes_only_without_a_passkey() {
     s.pending_totp("usr_a", b"y");
     assert_eq!(s.enable_totp(b"y", &[], 4, "ses_a"), Some((5, false)));
     assert!(block_on(s.store.replace_recovery_codes("usr_a", &[[3; 32]], 5, T0)).unwrap());
-    assert_eq!(
-        block_on(s.store.disable_totp("usr_a", 5, "ses_a", T0)).unwrap(),
-        Some((6, false))
-    );
+    assert_eq!(s.disable_totp(5, "ses_a"), Some((6, false)));
     assert_eq!(s.session("ses_a"), (6, 2));
     assert_eq!(block_on(s.store.recovery_codes_left("usr_a")).unwrap(), 1);
 }
@@ -389,28 +403,34 @@ fn passkey_deletes_tell_not_found_from_stale_and_keep_factors() {
     );
     assert!(block_on(s.store.replace_recovery_codes("usr_a", &[[1; 32]], 5, T0)).unwrap());
     assert_eq!(
-        s.unchanged(|| block_on(s.store.delete_passkey("usr_a", "pk_9", 5, "ses_a", T0)).unwrap()),
+        s.unchanged(|| s.delete_passkey("usr_a", "pk_9", 5, "ses_a")),
         DeletePasskey::NotFound
     );
     assert_eq!(
-        s.unchanged(|| block_on(s.store.delete_passkey("usr_b", "pk_1", 3, "ses_b", T0)).unwrap()),
+        s.unchanged(|| s.delete_passkey("usr_b", "pk_1", 3, "ses_b")),
         DeletePasskey::NotFound
     );
     assert_eq!(
-        s.unchanged(|| block_on(s.store.delete_passkey("usr_a", "pk_1", 4, "ses_a", T0)).unwrap()),
+        s.unchanged(|| s.delete_passkey("usr_a", "pk_1", 4, "ses_a")),
         DeletePasskey::Stale
     );
+    s.add_links(&[
+        link(1, "usr_a", Purpose::Reset, 5),
+        link(2, "usr_b", Purpose::Reset, 3),
+    ]);
     assert_eq!(
-        block_on(s.store.delete_passkey("usr_a", "pk_1", 5, "ses_a", T0)).unwrap(),
+        s.delete_passkey("usr_a", "pk_1", 5, "ses_a"),
         DeletePasskey::Deleted {
             epoch: 6,
             last_factor: false
         }
     );
+    assert_eq!(s.unused_links(), [2], "other users keep their links");
+    assert_eq!(s.session("ses_b"), (3, 1));
     assert_eq!(s.session("ses_a"), (6, 2));
     assert_eq!(block_on(s.store.recovery_codes_left("usr_a")).unwrap(), 1);
     assert_eq!(
-        block_on(s.store.delete_passkey("usr_a", "pk_2", 6, "ses_a", T0)).unwrap(),
+        s.delete_passkey("usr_a", "pk_2", 6, "ses_a"),
         DeletePasskey::Deleted {
             epoch: 7,
             last_factor: true
@@ -673,13 +693,10 @@ fn a_keep_session_ahead_of_its_user_never_lets_a_batch_through() {
         InsertPasskey::Stale
     );
     assert_eq!(
-        s.unchanged(|| block_on(s.store.delete_passkey("usr_a", "pk_1", 4, "ses_a2", T0)).unwrap()),
+        s.unchanged(|| s.delete_passkey("usr_a", "pk_1", 4, "ses_a2")),
         DeletePasskey::Stale
     );
-    assert_eq!(
-        s.unchanged(|| block_on(s.store.disable_totp("usr_a", 4, "ses_a2", T0)).unwrap()),
-        None
-    );
+    assert_eq!(s.unchanged(|| s.disable_totp(4, "ses_a2")), None);
     assert_eq!(
         block_on(s.store.bump_epoch("usr_a", 4, Some("ses_a"), T0)).unwrap(),
         Some(5)

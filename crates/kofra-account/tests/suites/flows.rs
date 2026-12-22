@@ -3,10 +3,10 @@ use kofra_account::{
     handler::{Request, handle},
     memory::StubTenancy,
     model::{
-        ChallengePurpose, ChallengeRecord, EventKind, FactorCode, InviteRecord, Purpose,
-        SecurityEvent, SessionRecord, WorkspaceState,
+        ChallengePurpose, ChallengeRecord, EventKind, FactorCode, InviteRecord, PasskeyRecord,
+        Purpose, SecurityEvent, SessionRecord, WorkspaceState,
     },
-    ports::{StepUp, Store, Throttle},
+    ports::{InsertPasskey, NOTICE_RETRY_MS, StepUp, Store, Throttle},
     recovery,
     service::ProvisioningRetries,
     totp,
@@ -133,6 +133,7 @@ impl Harness {
             from_console: console,
         };
         let res = pollster::block_on(handle(&self.acc, &req));
+        self.finish_notices();
         let body = if res.body.is_empty() {
             Value::Null
         } else {
@@ -166,6 +167,22 @@ impl Harness {
 
     fn call(&self, method: &str, path: &str, session: Option<&str>, body: Option<Value>) -> Answer {
         self.send(method, path, session, body, true)
+    }
+
+    /// The work after a response: accepted mails finish their notices. Answers
+    /// whether the store took it.
+    fn finish_notices(&self) -> bool {
+        let accepted = self.ports().mailer.accepted.take();
+        let store = &self.ports().store;
+        let finish = |id: &String| pollster::block_on(store.finish_notice(id)).is_ok();
+        accepted.iter().all(finish)
+    }
+
+    /// The cron, which answers how many removal notices it claimed.
+    fn cron(&self) -> usize {
+        let claimed = pollster::block_on(self.acc.send_removal_notices(None)).unwrap();
+        assert!(self.finish_notices());
+        claimed
     }
 
     fn invite(&self, email: &str) -> String {
@@ -1496,8 +1513,8 @@ fn changing_the_address_is_all_or_nothing_in_an_outage() {
 
 const NEW_PW: &str = "a brand new pass phrase";
 
-/// Everything of `ada` that a sign-in or a password write can change, the
-/// security log and the mails sent included.
+/// Everything of `ada` that a sign-in, a password write or a factor removal can
+/// change, the security log and the mails sent included.
 fn account_state(h: &Harness) -> impl PartialEq + std::fmt::Debug + use<> {
     let store = &h.ports().store;
     pollster::block_on(async {
@@ -1505,6 +1522,7 @@ fn account_state(h: &Harness) -> impl PartialEq + std::fmt::Debug + use<> {
         (
             store.recovery_codes_left(&user.id).await.unwrap(),
             store.totp_row(&user.id),
+            store.passkeys(&user.id).await.unwrap(),
             user,
             security_log(h),
             store.all_sessions(),
@@ -1525,7 +1543,8 @@ fn security_log(h: &Harness) -> Vec<SecurityEvent> {
 /// or for that step only, until a save goes through. A save that fails must
 /// leave the account as it was, so the next try is the caller's retry of the
 /// same request. `check` then sees the whole save, also when only its answer
-/// was lost. `events` and `notices` are what one save records and mails.
+/// was lost. `events` and `notices` are what one save records and mails, a
+/// notice the outage held back by the next cron.
 fn saves_survive_outages<T>(
     prepare: impl Fn() -> (Harness, T),
     act: impl Fn(&Harness, &T) -> Answer,
@@ -1556,6 +1575,7 @@ fn saves_survive_outages<T>(
                 assert_eq!(answer.code(), "service_unavailable", "step {steps}");
                 h.ports().reset_throttles();
             };
+            h.cron();
             let at = format!("failed once: {once}, step {steps}");
             assert!(steps > 1, "the outage never reached the store");
 
@@ -1567,8 +1587,9 @@ fn saves_survive_outages<T>(
                 .map(|m| m.text.clone())
                 .collect();
             let mailed = |text: &&&str| sent.iter().filter(|m| m.contains(**text)).count();
-            if answer.status == 200 || once {
-                assert_eq!(answer.status, 200, "{at}: {}", answer.body);
+            let ok = matches!(answer.status, 200 | 204);
+            if ok || once {
+                assert!(ok, "{at}: {}", answer.body);
                 assert!(notices.iter().all(|n| mailed(&n) == 1), "{at}: {sent:?}");
                 // The log is best effort: a lasting outage also refuses it.
                 let expected = usize::from(once);
@@ -1576,11 +1597,46 @@ fn saves_survive_outages<T>(
             }
             assert!(sent.len() <= notices.len(), "{at}: {sent:?}");
             check(&h, &input, &answer);
-            if answer.status == 200 {
+            if ok {
                 break;
             }
         }
     }
+}
+
+fn totp_removal(session: &SessionRecord) -> SecurityEvent {
+    SecurityEvent {
+        id: "sev_1".into(),
+        user_id: session.user_id.clone(),
+        kind: EventKind::TotpDisabled,
+        at: T0,
+        ip: None,
+        country: None,
+        user_agent: String::new(),
+    }
+}
+
+/// Adds the passkey `pk_1` without its ceremony.
+fn add_passkey(h: &Harness, s: &str) {
+    let session = h.stored_session(s);
+    let passkey = PasskeyRecord {
+        id: "pk_1".into(),
+        user_id: session.user_id,
+        credential_id: vec![1; 16],
+        public_key: Vec::new(),
+        alg: -7,
+        sign_count: 0,
+        backup_eligible: false,
+        backed_up: false,
+        name: "Laptop".into(),
+        created_at: T0,
+        last_used_at: None,
+    };
+    let store = &h.ports().store;
+    let codes = [[1; 32]];
+    let added = store.insert_passkey(&passkey, &codes, session.epoch, &session.id, T0);
+    let added = pollster::block_on(added).unwrap();
+    assert!(matches!(added, InsertPasskey::Created { .. }), "{added:?}");
 }
 
 fn codes_left(h: &Harness) -> u32 {
@@ -1817,6 +1873,209 @@ fn a_password_change_is_all_or_nothing_in_an_outage() {
             assert_eq!(start_sign_in(h, NEW_PW).body["state"], "signed_in");
         },
     );
+}
+
+#[test]
+fn removing_a_factor_is_all_or_nothing_in_an_outage() {
+    const APP: &str = "totp";
+    const PASSKEY: &str = "passkeys/pk_1";
+    for (path, other_left, event, notice) in [
+        (APP, false, "totp_disabled", "Two-step verification was turned off"),
+        (APP, true, "totp_disabled", "The authenticator app was removed"),
+        (PASSKEY, false, "passkey_removed", "A passkey was removed"),
+        (PASSKEY, true, "passkey_removed", "A passkey was removed"),
+    ] {
+        saves_survive_outages(
+            || {
+                let h = Harness::new(SignupMode::Invite);
+                let s = h.signed_up("ada");
+                let app = path == APP || other_left;
+                let secret = app.then(|| h.enable_totp(&s).0);
+                if path == PASSKEY || other_left {
+                    add_passkey(&h, &s);
+                }
+                h.advance(30_000);
+                let mut other = start_sign_in(&h, PW).token();
+                if let Some(secret) = &secret {
+                    let code = json!({"code": h.totp_code(secret, 0)});
+                    other = h.call("POST", "login/totp", Some(&other), Some(code)).token();
+                }
+                let link = reset_link(&h);
+                (h, (s, other, link, secret))
+            },
+            |h, (s, ..)| h.call("DELETE", path, Some(s), None),
+            &[],
+            &[notice],
+            |h, (s, other, link, secret), _| {
+                let logged = security_log(h);
+                let logged = logged.iter().filter(|e| e.kind.as_str() == event);
+                assert_eq!(logged.count(), 1, "a removal is recorded once");
+                let sessions = h.ports().store.all_sessions();
+                assert_eq!(sessions.len(), 1, "only this device stays signed in");
+                assert_eq!(h.stored_session(s), sessions[0]);
+                assert_eq!(sessions[0].level, if other_left { 2 } else { 1 });
+                let theirs = h.call("POST", "session/resolve", Some(other), None);
+                assert_eq!(theirs.code(), "session_invalid");
+                let now = h.ports().env.now.get();
+                let hash = crypto::token_hash(link);
+                let live = h.ports().store.email_token(&hash, Purpose::Reset, now);
+                assert_eq!(pollster::block_on(live).unwrap(), None, "links are void");
+
+                let removed = account_state(h);
+                assert_eq!(h.call("DELETE", path, Some(s), None).code(), "not_found");
+                assert!(account_state(h) == removed, "a repeat changes nothing");
+
+                let me = h.call("POST", "session/resolve", Some(s), None);
+                let user = &me.body["user"];
+                let app_left = other_left && path == PASSKEY;
+                assert_eq!(user["totp"], app_left);
+                assert_eq!(user["passkeys"], u32::from(other_left && path == APP));
+                assert_eq!(codes_left(h), if other_left { 10 } else { 0 });
+                let half = start_sign_in(h, PW);
+                let state = if other_left { "second_step" } else { "signed_in" };
+                assert_eq!(half.body["state"], state);
+                if let Some(secret) = secret.as_ref().filter(|_| app_left) {
+                    h.advance(30_000);
+                    let code = json!({"code": h.totp_code(secret, 0)});
+                    let full = h.call("POST", "login/totp", Some(&half.token()), Some(code));
+                    assert_eq!(full.status, 200, "{}", full.body);
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn a_removal_notice_outlives_an_outage() {
+    for once in [false, true] {
+        let mut step = 0;
+        loop {
+            let h = Harness::new(SignupMode::Invite);
+            let s = h.signed_up("ada");
+            h.enable_totp(&s);
+            let store = &h.ports().store;
+            let mailed = h.ports().mailer.sent.borrow().len();
+            let notices = || h.ports().mailer.sent.borrow().len() - mailed;
+            let logged = || {
+                let log = security_log(&h);
+                log.iter().filter(|e| e.kind == EventKind::TotpDisabled).count()
+            };
+            if once {
+                store.fail_once_after(step);
+            } else {
+                store.set_outage_after(Some(step));
+            }
+            let answer = h.call("DELETE", "totp", Some(&s), None);
+            store.set_outage_after(None);
+            let at = format!("failed once: {once}, step {step}, {}", answer.status);
+            if !store.outage_hit() {
+                assert_eq!((answer.status, logged(), notices()), (204, 1, 1), "{at}");
+                assert_eq!(h.cron(), 0, "{at}");
+                break;
+            }
+            let in_request = notices();
+
+            h.advance(MINUTE);
+            let first = h.cron();
+            assert_eq!(h.cron(), 0, "{at}: a second worker finds nothing");
+            h.advance(NOTICE_RETRY_MS);
+            let late = h.cron();
+            assert_eq!(h.cron(), 0, "{at}");
+            h.advance(DAY_MS);
+            assert_eq!(h.cron(), 0, "{at}");
+
+            let saved = usize::from(store.totp_row(&h.stored_session(&s).user_id).is_none());
+            assert_eq!(logged(), saved, "{at}");
+            // Only a mail that was accepted and could not be marked goes out
+            // again: a second notice is better than none.
+            let unmarked = usize::from(in_request == 1 && late == 1);
+            assert_eq!(notices(), saved + unmarked, "{at}");
+            assert_eq!(first + late, saved + unmarked - in_request, "{at}");
+            step += 1;
+        }
+        assert!(step > 3, "the outage never reached the notice");
+    }
+}
+
+#[test]
+fn a_late_removal_notice_tells_what_happened_and_when() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    h.enable_totp(&s);
+    add_passkey(&h, &s);
+    let mailer = &h.ports().mailer;
+    let mailed = mailer.sent.borrow().len();
+    mailer.fail.set(true);
+    assert_eq!(h.call("DELETE", "totp", Some(&s), None).status, 204);
+    mailer.fail.set(false);
+    h.advance(5 * MINUTE);
+    let passkey = h.call("DELETE", "passkeys/pk_1", Some(&s), None);
+    assert_eq!(passkey.status, 204);
+    h.advance(DAY_MS);
+    assert_eq!(h.cron(), 1);
+    let sent = mailer.sent.borrow();
+    let told = |i: usize| sent[mailed + i].text.split("\n\n").nth(1).unwrap().to_owned();
+    assert_eq!(sent.len(), mailed + 2);
+    assert_eq!(
+        told(0),
+        "A passkey was removed from your account on 2025-11-19 at 10:05:00 UTC."
+    );
+    assert_eq!(
+        told(1),
+        "The authenticator app was removed from your account on 2025-11-19 at 10:00:00 UTC, \
+         and your other devices were signed out."
+    );
+}
+
+#[test]
+fn a_removal_notice_is_not_mailed_once_its_record_expired() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    let mailer = &h.ports().mailer;
+    let mailed = mailer.sent.borrow().len();
+    let remove = |path| assert_eq!(h.call("DELETE", path, Some(&s), None).status, 204);
+    mailer.fail.set(true);
+    h.enable_totp(&s);
+    add_passkey(&h, &s);
+    remove("totp");
+    remove("passkeys/pk_1");
+    // More than one cron handles at once, and all due before the last one.
+    for _ in 0..10 {
+        add_passkey(&h, &s);
+        remove("passkeys/pk_1");
+    }
+    h.advance(1);
+    h.enable_totp(&s);
+    remove("totp");
+    mailer.fail.set(false);
+
+    h.advance(400 * DAY_MS);
+    assert_eq!(h.cron(), 1, "only the record of exactly 400 days is kept");
+    let sent = mailer.sent.borrow();
+    assert_eq!(sent.len(), mailed + 1);
+    assert!(sent[mailed].text.contains("Two-step verification was turned off"));
+}
+
+#[test]
+fn a_refused_removal_notice_is_tried_again_at_growing_intervals() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    h.enable_totp(&s);
+    let mailer = &h.ports().mailer;
+    let mailed = mailer.sent.borrow().len();
+    mailer.fail.set(true);
+    assert_eq!(h.call("DELETE", "totp", Some(&s), None).status, 204);
+    let quarter = |_| {
+        h.advance(NOTICE_RETRY_MS);
+        h.cron()
+    };
+    let tries: Vec<usize> = (1..=8).map(quarter).collect();
+    assert_eq!(tries, [1, 1, 0, 1, 0, 0, 0, 1]);
+    mailer.fail.set(false);
+    let tries: Vec<usize> = (9..=40).map(quarter).collect();
+    assert_eq!(tries.iter().sum::<usize>(), 1, "an accepted notice is over");
+    assert_eq!(mailer.sent.borrow().len(), mailed + 1);
+    assert_eq!(mailer.sent.borrow()[mailed].to, addr("ada"));
 }
 
 #[test]
@@ -3191,7 +3450,7 @@ fn credential_writes_reject_stale_foreign_and_missing_keep_sessions() {
             );
             assert_eq!(
                 store
-                    .disable_totp(&old.user_id, epoch, keep, T0 + 1)
+                    .disable_totp(epoch, keep, &totp_removal(&old))
                     .await
                     .unwrap(),
                 None,
@@ -3258,11 +3517,12 @@ fn disabling_totp_in_the_store_removes_the_record_and_all_codes() {
     let token = h.signed_up("ada");
     h.enable_totp(&token);
     let session = h.stored_session(&token);
+    let removed = totp_removal(&session);
     let store = &h.ports().store;
     pollster::block_on(async {
         assert_eq!(
             store
-                .disable_totp(&session.user_id, session.epoch - 1, &session.id, T0)
+                .disable_totp(session.epoch - 1, &session.id, &removed)
                 .await
                 .unwrap(),
             None
@@ -3274,7 +3534,7 @@ fn disabling_totp_in_the_store_removes_the_record_and_all_codes() {
         );
         assert_eq!(
             store
-                .disable_totp(&session.user_id, session.epoch, &session.id, T0)
+                .disable_totp(session.epoch, &session.id, &removed)
                 .await
                 .unwrap(),
             Some((session.epoch + 1, true))
@@ -3401,7 +3661,8 @@ fn a_stale_session_copy_cannot_put_back_a_level_it_lost() {
     let read = h.stored_session(&s);
     assert_eq!(read.level, 2);
     let store = &h.ports().store;
-    pollster::block_on(store.disable_totp(&read.user_id, read.epoch, &read.id, T0))
+    let removed = totp_removal(&read);
+    pollster::block_on(store.disable_totp(read.epoch, &read.id, &removed))
         .unwrap()
         .unwrap();
     let mut stale = read.clone();

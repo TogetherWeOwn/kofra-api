@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use hmac::{Hmac, Mac};
-use kofra_account::ports::{Mail, Mailer};
-use kofra_store::{Db, Stmt, params};
+use kofra_account::ports::{Mail, Mailer, Store as _};
+use kofra_store::{Db, Stmt, account::SqlStore, params};
 use sha2::Sha256;
 use worker::{Context, Env, ScheduleContext};
 
@@ -82,16 +82,15 @@ impl WorkerMailer {
             db,
         }
     }
-}
 
-impl Mailer for WorkerMailer {
-    fn send(&self, mail: &Mail) {
+    fn hand_off(&self, mail: &Mail, notice: Option<&str>) {
         let mode = self.settings.mode_for(&mail.to).clone();
         let mail = mail.clone();
         let tag = address_tag(&self.tag_key, &mail.to);
         let settings = self.settings.clone();
         let env = self.env.clone();
         let db = Rc::clone(&self.db);
+        let notice = notice.map(str::to_owned);
         let work = async move {
             let outcome = deliver(&mode, &settings, &env, &db, &mail).await;
             let label = match &mode {
@@ -108,8 +107,24 @@ impl Mailer for WorkerMailer {
                     kind(&mail)
                 ),
             }
+            if outcome.is_ok()
+                && let Some(event_id) = notice
+                && SqlStore::new(db).finish_notice(&event_id).await.is_err()
+            {
+                worker::console_error!("mail: notice not cleared, it will be sent again");
+            }
         };
         self.ctx.hand_off(work);
+    }
+}
+
+impl Mailer for WorkerMailer {
+    fn send(&self, mail: &Mail) {
+        self.hand_off(mail, None);
+    }
+
+    fn send_notice(&self, mail: &Mail, event_id: &str) {
+        self.hand_off(mail, Some(event_id));
     }
 }
 
