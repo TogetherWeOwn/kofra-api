@@ -200,6 +200,115 @@ test('short prefixes in generated IDs do not exempt other response text', () => 
 	);
 });
 
+test('short prefixes in generated values do not exempt other response text', () => {
+	const spell = (seed, alphabet, length) =>
+		Array.from(
+			createHash('sha512').update(`synthetic-${seed}`).digest().subarray(0, length),
+			(b) => alphabet[b % alphabet.length]
+		).join('');
+	const digits = '0123456789';
+	const lower = 'abcdefghijklmnopqrstuvwxyz';
+	const upper = lower.toUpperCase();
+	const crockford = '0123456789abcdefghjkmnpqrstvwxyz';
+	const timed = '0' + spell(78, crockford, 25);
+	const [usr, tok, aud, req, ses] = ['usr', 'tok', 'aud', 'req', 'ses'].map((p) => `${p}_${timed}`);
+	const inv = `inv_smoke_${timed}`;
+	const ws = `ws_${spell(78, crockford, 26)}`;
+	const secret = spell(921, `${upper}${lower}${digits}-_`, 43);
+	const token = `kofra_${tok}_${spell(4461, digits + upper + lower, 46)}`;
+	const totp = spell(5197, `${upper}234567`, 32);
+	const code = spell(13049, crockford, 10).replace(/^.{5}/, '$&-');
+	const classes = (value) => scanLine(value).map((h) => h.cls);
+	for (const value of [usr, tok, aud, req, ses, inv, ws, secret, token, totp, code])
+		assert.deepEqual(classes(value), ['short']);
+	assert.match(ws, /^ws_[^0-7]/, 'a workspace ID has no time in front');
+
+	const neutral = (body, status, path) =>
+		neutralResponse(JSON.stringify(body), new Response(null, { status }), path);
+	const issued = { session: { token: secret }, state: 'signed_in' };
+	const created = { created_by: usr, id: tok, name: 'ci', token };
+	const erased = { user_id: usr, workspaces: [ws] };
+	const roll = `/public/v1/tokens/${tok}/roll`;
+	const cases = [
+		[
+			201,
+			'/operator/v1/invites',
+			{ id: inv, url: `http://localhost:4176/signup?invite=${secret}` }
+		],
+		[200, '/operator/v1/fixtures/erase', erased],
+		[202, '/operator/v1/fixtures/erase', erased],
+		[200, '/account/v1/login/password', issued],
+		[200, '/account/v1/login/totp', issued],
+		[200, '/account/v1/login/recovery', issued],
+		[
+			200,
+			'/account/v1/session/resolve',
+			{ csrf: secret, session: { id: ses }, user: { id: usr }, workspaces: [{ id: ws }] }
+		],
+		[200, '/account/v1/sessions', { data: [{ id: ses, user_agent: 'e2e' }] }],
+		[201, '/account/v1/workspaces', { id: ws, name: 'Owner' }],
+		[
+			200,
+			'/account/v1/totp/begin',
+			{
+				secret: totp,
+				uri: `otpauth://totp/Kofra%3Aowner?secret=${totp}&issuer=Kofra&algorithm=SHA1&digits=6&period=30`
+			}
+		],
+		[200, '/account/v1/totp/confirm', { recovery_codes: [code, code] }],
+		[200, '/v1/account', { id: ws, state: 'active' }],
+		[201, '/v1/tokens', created],
+		[200, '/v1/tokens', { data: [{ created_by: usr, id: tok, name: 'ci' }] }],
+		[201, roll, created],
+		[200, '/public/v1/tokens/verify', { id: tok, workspace_id: ws }],
+		[
+			200,
+			'/v1/audit',
+			{ data: [{ actor_id: usr, credential_id: tok, id: aud, request_id: req, target: tok }] }
+		]
+	];
+	const strings = (value, at = []) =>
+		typeof value === 'string'
+			? [[at, value]]
+			: Object.entries(value).flatMap(([key, v]) => strings(v, [...at, key]));
+	for (const [status, path, body] of cases) {
+		const name = `${status} ${path}`;
+		assert.ok(neutral(body, status, path), name);
+		assert.ok(!neutral(body, 400, path), `${name}: another status`);
+		assert.ok(!neutral(body, status, '/other'), `${name}: another route`);
+		assert.ok(!neutral({ nested: body }, status, path), `${name}: another place`);
+		assert.ok(
+			!neutralResponse(`${JSON.stringify(body)} `, new Response(null, { status }), path),
+			`${name}: raw text`
+		);
+		for (const [at, value] of strings(body)) {
+			if (!classes(value).length) continue;
+			const field = `${name} ${at.join('.')}`;
+			assert.ok(!neutral({ ...body, detail: value }, status, path), `${field}: repeated in text`);
+			for (const malformed of [`x${value}`, `${value}0`, [value], { value }]) {
+				const changed = structuredClone(body);
+				at.slice(0, -1).reduce((o, key) => o[key], changed)[at.at(-1)] = malformed;
+				assert.ok(!neutral(changed, status, path), `${field}: malformed`);
+			}
+		}
+	}
+	for (const [status, path, body] of [
+		[201, '/v1/tokens', { ...created, created_by: tok }],
+		[201, '/v1/tokens', { ...created, name: tok }],
+		[201, '/v1/tokens', { data: [created] }],
+		[201, '/public/v1/tokens/other/roll', created],
+		[200, '/v1/tokens', { data: { 0: { id: tok } } }],
+		[200, '/account/v1/login/password', { session: [{ token: secret }] }],
+		[200, '/operator/v1/fixtures/erase', { user_id: usr, workspaces: ws }]
+	])
+		assert.ok(!neutral(body, status, path), `${status} ${path}: misplaced`);
+
+	const strict = spell(1114525, `${upper}${lower}${digits}-_`, 43);
+	assert.ok(classes(strict).includes('strict'));
+	const login = { session: { token: strict }, state: 'signed_in' };
+	assert.ok(!neutral(login, 200, '/account/v1/login/password'), 'a strict match always counts');
+});
+
 async function operatorCall(method, { body, token, path = '/operator/v1/invites' } = {}) {
 	let answer;
 	try {
