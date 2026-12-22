@@ -86,6 +86,27 @@ const storageFixture = {
 	STORAGE_MGMT_TOKEN_CONFIRMED: 'e'.repeat(64)
 };
 
+// Stands in for the built Worker. Its verdicts are fixed, and it refuses the last
+// host although it is valid, so only a release that asks the Worker gets them right.
+const refusedByWorker = [
+	'https://xn--a.example',
+	'https://xn--q-ueb39q.example',
+	'https://xn--a-ccb52s.example',
+	'https://xn--fiqs8s.example'
+];
+const failsInWorker = 'https://xn--p1ai.example';
+const workerFixture = `export default {
+	fetch(_request, env) {
+		const origins = ['CONSOLE_ORIGIN', 'S3_ENDPOINT'];
+		const refused =
+			['CURSOR_KEY', 'SELLER_LEGAL_NAME'].find((name) => !env[name]) ??
+			origins.find((name) => ${JSON.stringify(refusedByWorker)}.includes(env[name]));
+		if (refused) console.error('config: refused setting ' + refused);
+		const failed = refused || origins.some((name) => env[name] === '${failsInWorker}');
+		return new Response(null, { status: failed ? 500 : 401 });
+	}
+};`;
+
 function release(
 	t,
 	target,
@@ -144,6 +165,7 @@ function release(
 	mkdirSync(join(dir, 'release-bundle/console/worker'), { recursive: true });
 	mkdirSync(join(dir, 'workers/kofra-api/node_modules/.bin'), { recursive: true });
 	writeFileSync(join(dir, 'commands'), '');
+	writeFileSync(join(dir, 'release-bundle/api/entry.mjs'), workerFixture);
 	writeFileSync(join(dir, 'release-bundle/console/worker/index.js'), consoleScript);
 	writeFileSync(join(dir, 'migrations/0001_fixture.sql'), '-- fixture\n');
 	for (const file of ['0006_billing.sql', '0010_funnel_first_put.sql'])
@@ -743,12 +765,7 @@ test('a release refuses keys and hosts that the Worker refuses, before it change
 		...['CONSOLE_ORIGIN', 'S3_ENDPOINT'].flatMap((name) => [
 			[name, 'https://1.2.3.999'],
 			[name, 'https://1.2.3.999', publicHost],
-			[name, 'https://xn--a.example.com'],
-			[name, 'https://console.xn--a', publicHost],
-			[name, 'https://a.xn--gyb.example', publicHost],
-			[name, 'https://1.xn--4db'],
-			[name, 'https://xn--ab-m1t.example', publicHost],
-			[name, `https://xn--td${'a'.repeat(1001)}`]
+			...refusedByWorker.map((value, i) => [name, value, i % 2 ? publicHost : {}])
 		])
 	]) {
 		const { result, commands } = release(t, 'staging', [], { ...settings, [name]: value });
@@ -771,6 +788,10 @@ test('a release refuses keys and hosts that the Worker refuses, before it change
 		assert.equal(run.api.vars.CONSOLE_ORIGIN, CONSOLE_ORIGIN);
 		assert.equal(run.api.vars.S3_ENDPOINT, S3_ENDPOINT);
 	}
+	const unexplained = release(t, 'staging', [], { S3_ENDPOINT: failsInWorker });
+	assert.equal(unexplained.result.status, 1);
+	assert.match(unexplained.result.stderr, /^The API Worker answered 500/);
+	assert.equal(unexplained.commands(), '');
 });
 
 test('production snapshots, applies every pending migration and deploys, on an existing schema too', (t) => {
