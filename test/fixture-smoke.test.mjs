@@ -203,6 +203,22 @@ test('a re-run also erases the fixtures of its earlier attempts', async (t) => {
 	assert.deepEqual(third.slice(1), second);
 });
 
+test('an erase that fails for one attempt still reaches the earlier ones, then fails', async (t) => {
+	const env = { ...(await environment(t)), GITHUB_RUN_ATTEMPT: '2' };
+	const lines = [];
+	t.mock.method(console, 'error', (line) => lines.push(line));
+	const asked = [];
+	const fetch = async (_, init) => {
+		asked.push(JSON.parse(init.body).email);
+		return asked.length === 1
+			? Response.json({ error: 'fixture_erase_incomplete' }, { status: 409 })
+			: Response.json({ error: 'fixture_not_found' }, { status: 404 });
+	};
+	await assert.rejects(runFixtureSmoke(env, '--erase', fetch), /fixture_erase_incomplete/);
+	assert.equal(new Set(asked).size, 2);
+	assert.deepEqual(lines, ['The erase of run 123:2 is not confirmed']);
+});
+
 test('the shutdown check rejects an erased account that retained a storage tenant', async (t) => {
 	const env = await environment(t);
 	await assert.rejects(

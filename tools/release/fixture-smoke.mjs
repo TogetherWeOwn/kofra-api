@@ -342,7 +342,16 @@ export async function eraseFixture(settings, email, fetch, signal) {
 export async function runFixtureSmoke(env, mode, fetch = globalThis.fetch) {
 	const settings = config(env);
 	if (mode === '--erase') {
-		for (const run of settings.runs) await erase(settings, run, fetch);
+		let failed;
+		for (const run of settings.runs) {
+			try {
+				await erase(settings, run, fetch);
+			} catch (error) {
+				failed ??= error;
+				console.error(`The erase of run ${run} is not confirmed`);
+			}
+		}
+		if (failed) throw failed;
 		return;
 	}
 	assert(
