@@ -5,7 +5,10 @@ use crate::{
     codec,
     error::{AccountError, Code, Result},
     mail,
-    model::{ChallengePurpose, ChallengeRecord, EventKind, PasskeyRecord, Stage},
+    model::{
+        ChallengePurpose, ChallengeRecord, EventKind, PasskeyRecord, PasskeyUse, SessionRecord,
+        Stage,
+    },
     ports::{DeletePasskey, InsertPasskey, Ports, Store},
     service::{Accounts, Client, Issued, Want, clean_name},
     webauthn::{self, Rp},
@@ -327,7 +330,7 @@ impl<P: Ports> Accounts<P> {
         c: &ChallengeRecord,
         credential: &AuthenticationCredential,
         client: &Client,
-    ) -> Result<String> {
+    ) -> Result<PasskeyUse> {
         let raw = credential_id(&credential.id, &credential.raw_id, &credential.kind)?;
         let store = self.ports.store();
         let pk = store
@@ -364,19 +367,38 @@ impl<P: Ports> Accounts<P> {
                 .await;
             return Err(refused());
         }
-        if !store
-            .record_passkey_use(
-                &pk.id,
-                pk.sign_count,
-                got.sign_count,
-                got.backed_up,
-                self.now(),
-            )
-            .await?
-        {
-            return Err(refused());
+        Ok(PasskeyUse {
+            id: pk.id,
+            user_id: pk.user_id,
+            expected_count: pk.sign_count,
+            sign_count: got.sign_count,
+            backed_up: got.backed_up,
+        })
+    }
+
+    async fn second_step_failed(&self, session: Option<&SessionRecord>, client: &Client) {
+        if let Some(s) = session {
+            self.log_event_best_effort(&s.user_id, EventKind::SecondStepFailed, client)
+                .await;
         }
-        Ok(pk.user_id)
+    }
+
+    /// Records `used` to turn session `from`, or none, into `to`.
+    async fn step_up_with_passkey(
+        &self,
+        from: Option<&SessionRecord>,
+        to: &SessionRecord,
+        used: &PasskeyUse,
+        client: &Client,
+    ) -> Result<()> {
+        let receipt = self.step_receipt(&used.user_id);
+        let store = self.ports.store();
+        let answer = store.step_up_with_passkey(from, to, used, &receipt).await;
+        if self.step_was_saved(answer, &receipt).await? {
+            return Ok(());
+        }
+        self.second_step_failed(from, client).await;
+        Err(refused())
     }
 
     pub async fn passkey_login_finish(
@@ -395,26 +417,21 @@ impl<P: Ports> Accounts<P> {
         {
             return Err(refused());
         }
-        let user_id = match self.assert(&c, credential, client).await {
-            Ok(u) => u,
+        let used = match self.assert(&c, credential, client).await {
+            Ok(used) => used,
             Err(e) => {
-                if let Some(h) = &half {
-                    self.log_event_best_effort(&h.user_id, EventKind::SecondStepFailed, client)
-                        .await;
-                }
+                self.second_step_failed(half.as_ref(), client).await;
                 return Err(e);
             }
         };
-        let store = self.ports.store();
-        let user = store.user(&user_id).await?.ok_or_else(refused)?;
-        if let Some(h) = half
-            && !store.delete_session(&h.user_id, &h.id).await?
-        {
-            return Err(Code::SessionInvalid.into());
-        }
+        let user = self.ports.store().user(&used.user_id).await?;
+        let user = user.ok_or_else(refused)?;
+        let (issued, full) = self.new_session(&user, Stage::Full, 2, None, client);
+        self.step_up_with_passkey(half.as_ref(), &full, &used, client)
+            .await?;
         self.log_event_best_effort(&user.id, EventKind::SignIn, client)
             .await;
-        self.issue(&user, Stage::Full, 2, None, client).await
+        Ok(issued)
     }
 
     pub async fn passkey_reauth_begin(&self, token: Option<&str>) -> Result<(String, Value)> {
@@ -438,23 +455,28 @@ impl<P: Ports> Accounts<P> {
         credential: &AuthenticationCredential,
         client: &Client,
     ) -> Result<u64> {
-        let (mut s, user) = self.session(token, Want::Full).await?;
+        let (s, user) = self.session(token, Want::Full).await?;
         let c = self.take(challenge_id, ChallengePurpose::Reauth).await?;
         if c.user_id.as_deref() != Some(user.id.as_str()) {
             return Err(refused());
         }
-        if let Err(e) = self.assert(&c, credential, client).await {
-            self.log_event_best_effort(&user.id, EventKind::SecondStepFailed, client)
-                .await;
-            return Err(e);
-        }
-        s.level = 2;
-        s.step_at = self.now();
-        s.last_seen_at = s.step_at;
-        if !self.ports.store().update_session(&s).await? {
-            return Err(Code::SessionInvalid.into());
-        }
-        Ok(s.step_at)
+        let used = match self.assert(&c, credential, client).await {
+            Ok(used) => used,
+            Err(e) => {
+                self.second_step_failed(Some(&s), client).await;
+                return Err(e);
+            }
+        };
+        let now = self.now();
+        let stepped = SessionRecord {
+            level: 2,
+            step_at: now,
+            last_seen_at: now,
+            ..s.clone()
+        };
+        self.step_up_with_passkey(Some(&s), &stepped, &used, client)
+            .await?;
+        Ok(now)
     }
 
     pub async fn passkey_list(&self, token: Option<&str>) -> Result<Vec<PasskeyRecord>> {

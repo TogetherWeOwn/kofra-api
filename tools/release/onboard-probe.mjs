@@ -233,10 +233,9 @@ export async function runOnboardProbe(env, mode, fetch = globalThis.fetch) {
 	const settings = config(env);
 	if (mode === '--erase') {
 		const previous = env.ONBOARD_PROBE_RECOVER_RUN;
-		const recover = previous && releaseRun.test(previous) && previous !== settings.run;
-		const [id, attempt] = settings.run.split(':');
-		const runs = [settings.run, ...(recover ? [previous] : [])];
-		for (let a = Number(attempt) - 1; a >= 1; a--) runs.push(`${id}:${a}`);
+		const [current, ...earlier] = settings.runs;
+		const recover = previous && releaseRun.test(previous) && previous !== current;
+		const runs = [current, ...(recover ? [previous] : []), ...earlier];
 		const addresses = [];
 		for (const run of runs)
 			for (let i = 0; i < MAX_SAMPLES; i++) addresses.push(probeAddress(run, i));
@@ -247,7 +246,7 @@ export async function runOnboardProbe(env, mode, fetch = globalThis.fetch) {
 	assert(mode === '--run', 'Invalid probe mode');
 	const previous = env.ONBOARD_PROBE_RECOVER_RUN;
 	assert(
-		!previous || (releaseRun.test(previous) && previous !== settings.run),
+		!previous || (releaseRun.test(previous) && previous !== settings.runs[0]),
 		'Invalid earlier probe run'
 	);
 	const n = samples(env);
@@ -264,7 +263,7 @@ export async function runOnboardProbe(env, mode, fetch = globalThis.fetch) {
 	try {
 		for (let i = 0; i < n && Date.now() - started < START_BUDGET_MS; i++) {
 			stopped = { reason: 'journey', sample: i + 1, last_completed: 'none' };
-			const email = probeAddress(settings.run, i);
+			const email = probeAddress(settings.runs[0], i);
 			const deadline = AbortSignal.timeout(JOURNEY_TIMEOUT_MS);
 			const journeyFetch = withRequestSignal(fetch, deadline);
 			let at;

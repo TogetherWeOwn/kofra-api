@@ -5,9 +5,9 @@ use crate::{
     error::{AccountError, Code, Result},
     mail,
     model::{
-        ChallengePurpose, EmailToken, EventKind, FactorCode, MemberRecord, Purpose, Role,
-        SecurityEvent, SessionRecord, Stage, TotpRecord, UserRecord, WorkspaceRecord,
-        WorkspaceState,
+        ChallengePurpose, ChallengeRecord, EmailToken, EventKind, FactorCode, MemberRecord,
+        Purpose, Role, SecurityEvent, SessionRecord, Stage, TotpRecord, UserRecord,
+        WorkspaceRecord, WorkspaceState,
     },
     password,
     ports::{
@@ -372,14 +372,18 @@ impl<P: Ports> Accounts<P> {
         Ok(self.ports.store().equalise().await?)
     }
 
-    async fn same_work_as_a_new_account(&self, pw: &str) -> Result<()> {
+    async fn same_work_as_a_new_account(&self, pw: &str, confirmed: bool) -> Result<()> {
         let _ = self.hash_password(pw)?;
         let store = self.ports.store();
         store.equalise().await?;
-        Ok(store.equalise().await?)
+        if confirmed {
+            // A confirmed address is also logged.
+            store.equalise().await?;
+        }
+        Ok(())
     }
 
-    fn new_session(
+    pub(crate) fn new_session(
         &self,
         user: &UserRecord,
         stage: Stage,
@@ -561,28 +565,43 @@ impl<P: Ports> Accounts<P> {
         let Some(code) = self.read_code(user, code).await? else {
             return Ok(false);
         };
-        let store = self.ports.store();
-        // Only the answer may be lost, and another request can leave the same
-        // session and code behind. This receipt proves who saved: its ID never
-        // leaves the service, and it expires and is purged like a challenge.
-        let receipt = self.challenge(ChallengePurpose::Reauth, Some(&user.id));
-        let outcome = match store.step_up(from, to, &code, &receipt).await {
-            Ok(outcome) => outcome,
-            Err(e) => match store
-                .take_challenge(&receipt.id, receipt.purpose, self.now())
-                .await
-            {
-                Ok(Some(_)) => StepUp::Done,
-                _ => return Err(e.into()),
-            },
-        };
-        match outcome {
-            StepUp::Done => {}
-            StepUp::CodeRefused => return Ok(false),
-            StepUp::SessionEnded => return Err(Code::SessionInvalid.into()),
+        let receipt = self.step_receipt(&user.id);
+        let answer = self.ports.store().step_up(from, to, &code, &receipt).await;
+        if !self.step_was_saved(answer, &receipt).await? {
+            return Ok(false);
         }
         self.report_code_use(user, &code, client).await;
         Ok(true)
+    }
+
+    /// Proves which request saved a step when its answer is lost: another
+    /// request can leave the same session and code behind. Its ID never leaves
+    /// the service, and it expires and is purged like a challenge.
+    pub(crate) fn step_receipt(&self, user_id: &str) -> ChallengeRecord {
+        self.challenge(ChallengePurpose::Reauth, Some(user_id))
+    }
+
+    /// Whether the step the store `answered` is saved. `false` is a code or
+    /// passkey use that it refused.
+    pub(crate) async fn step_was_saved(
+        &self,
+        answered: PortResult<StepUp>,
+        receipt: &ChallengeRecord,
+    ) -> Result<bool> {
+        match answered {
+            Ok(StepUp::Done) => Ok(true),
+            Ok(StepUp::CodeRefused) => Ok(false),
+            Ok(StepUp::SessionEnded) => Err(Code::SessionInvalid.into()),
+            Err(e) => match self
+                .ports
+                .store()
+                .take_challenge(&receipt.id, receipt.purpose, self.now())
+                .await
+            {
+                Ok(Some(_)) => Ok(true),
+                _ => Err(e.into()),
+            },
+        }
     }
 
     async fn report_code_use(&self, user: &UserRecord, code: &FactorCode, client: &Client) {
@@ -621,6 +640,14 @@ impl<P: Ports> Accounts<P> {
     }
 
     async fn send_link(&self, user: &UserRecord, purpose: Purpose, to: &str) -> Result<()> {
+        let (token, link) = self.new_link(user, purpose, to);
+        self.ports.store().insert_email_token(&link).await?;
+        self.mail_link(user, &link, &token).await;
+        Ok(())
+    }
+
+    /// A link that is not saved yet, and the token its mail carries.
+    fn new_link(&self, user: &UserRecord, purpose: Purpose, to: &str) -> (String, EmailToken) {
         let now = self.now();
         let (token, hash) = crypto::new_token(self.random());
         let ttl = match purpose {
@@ -628,28 +655,29 @@ impl<P: Ports> Accounts<P> {
             Purpose::Reset => RESET_TTL_MS,
             Purpose::EmailChange => EMAIL_CHANGE_TTL_MS,
         };
-        self.ports
-            .store()
-            .insert_email_token(&EmailToken {
-                token_hash: hash,
-                purpose,
-                user_id: user.id.clone(),
-                email: to.to_owned(),
-                epoch: user.epoch,
-                created_at: now,
-                expires_at: now + ttl,
-                used_at: None,
-            })
-            .await?;
-        let m = match purpose {
-            Purpose::Verify => mail::verify(to, &user.name, &self.link("/verify", &token)),
-            Purpose::Reset => mail::reset(to, &user.name, &self.link("/reset/new", &token)),
+        let link = EmailToken {
+            token_hash: hash,
+            purpose,
+            user_id: user.id.clone(),
+            email: to.to_owned(),
+            epoch: user.epoch,
+            created_at: now,
+            expires_at: now + ttl,
+            used_at: None,
+        };
+        (token, link)
+    }
+
+    async fn mail_link(&self, user: &UserRecord, link: &EmailToken, token: &str) {
+        let to = &link.email;
+        let m = match link.purpose {
+            Purpose::Verify => mail::verify(to, &user.name, &self.link("/verify", token)),
+            Purpose::Reset => mail::reset(to, &user.name, &self.link("/reset/new", token)),
             Purpose::EmailChange => {
-                mail::email_change(to, &user.name, &self.link("/verify", &token))
+                mail::email_change(to, &user.name, &self.link("/verify", token))
             }
         };
         self.send(m).await;
-        Ok(())
     }
 
     /// The throttle key of a client address: the address itself for IPv4,
@@ -773,7 +801,7 @@ impl<P: Ports> Accounts<P> {
             .within(&format!("signup:mail:{}", email.key), 3, HOUR)
             .await?;
         if let Some(existing) = store.user_by_email(&email.key).await? {
-            self.same_work_as_a_new_account(pw).await?;
+            self.same_work_as_a_new_account(pw, invite_confirms).await?;
             if mail_allowed {
                 let url = format!("{}/sign-in", self.config.console_origin);
                 self.send(mail::already_registered(
@@ -796,10 +824,25 @@ impl<P: Ports> Accounts<P> {
             created_at: now,
             updated_at: now,
         };
-        match store
-            .insert_user(&user, invite_hash.as_ref(), self.now(), legal_version)
-            .await?
-        {
+        let link = (!invite_confirms).then(|| self.new_link(&user, Purpose::Verify, &user.email));
+        let saved = store
+            .insert_user(
+                &user,
+                invite_hash.as_ref(),
+                link.as_ref().map(|(_, link)| link),
+                self.now(),
+                legal_version,
+            )
+            .await;
+        // Only the answer may be lost: the user's ID is new to this request.
+        let created = match saved {
+            Ok(created) => created,
+            Err(e) => match store.user(&user.id).await {
+                Ok(Some(_)) => InsertUser::Created,
+                _ => return Err(e.into()),
+            },
+        };
+        match created {
             InsertUser::Created => {}
             InsertUser::AddressTaken => return Ok(()),
             InsertUser::InviteUnusable => return Err(Code::InviteInvalid.into()),
@@ -807,12 +850,14 @@ impl<P: Ports> Accounts<P> {
         if fixture {
             return Ok(());
         }
-        if user.email_verified_at.is_some() {
-            self.log_event_best_effort(&user.id, EventKind::EmailVerified, client)
-                .await;
-            return Ok(());
+        match link {
+            Some((token, link)) => self.mail_link(&user, &link, &token).await,
+            None => {
+                self.log_event_best_effort(&user.id, EventKind::EmailVerified, client)
+                    .await;
+            }
         }
-        self.send_link(&user, Purpose::Verify, &user.email).await
+        Ok(())
     }
 
     pub async fn resend_verification(&self, email_in: &str, client: &Client) -> Result<()> {
@@ -933,9 +978,10 @@ impl<P: Ports> Accounts<P> {
         if self.has_second_factor(&user.id).await? {
             return self.issue(&user, Stage::SecondStep, 1, None, client).await;
         }
+        let issued = self.issue(&user, Stage::Full, 1, None, client).await?;
         self.log_event_best_effort(&user.id, EventKind::SignIn, client)
             .await;
-        self.issue(&user, Stage::Full, 1, None, client).await
+        Ok(issued)
     }
 
     async fn finish_second_step(

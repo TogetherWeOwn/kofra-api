@@ -2,6 +2,6 @@
 
 mod common;
 
-use common::ports::TestPorts;
+use common::ports::{TestPorts, handle};
 
 include!("../../kofra-account/tests/suites/flows.rs");

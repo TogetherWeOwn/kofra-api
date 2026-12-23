@@ -5,8 +5,8 @@
 
 use crate::model::{
     ChallengePurpose, ChallengeRecord, EmailToken, EventKind, FactorCode, InviteRecord,
-    MemberRecord, PasskeyRecord, Purpose, SecurityEvent, SessionRecord, TotpRecord, UserRecord,
-    WorkspaceRecord,
+    MemberRecord, PasskeyRecord, PasskeyUse, Purpose, SecurityEvent, SessionRecord, TotpRecord,
+    UserRecord, WorkspaceRecord,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,10 +27,13 @@ pub struct UserSecuritySummary {
 pub trait Store {
     async fn user(&self, id: &str) -> PortResult<Option<UserRecord>>;
     async fn user_by_email(&self, email_key: &str) -> PortResult<Option<UserRecord>>;
+    /// Adds `user`, spends `invite` and saves the confirmation `link` in one
+    /// transaction. Any answer but `Created` writes nothing.
     async fn insert_user(
         &self,
         user: &UserRecord,
         invite: Option<&[u8; 32]>,
+        link: Option<&EmailToken>,
         now_ms: u64,
         legal_version: Option<&str>,
     ) -> PortResult<InsertUser>;
@@ -90,6 +93,15 @@ pub trait Store {
         from: &SessionRecord,
         to: &SessionRecord,
         code: &FactorCode,
+        receipt: &ChallengeRecord,
+    ) -> PortResult<StepUp>;
+    /// Records the passkey use `used` and saves `to`, in place of session
+    /// `from` or as a new one, the way `step_up` does for a code.
+    async fn step_up_with_passkey(
+        &self,
+        from: Option<&SessionRecord>,
+        to: &SessionRecord,
+        used: &PasskeyUse,
         receipt: &ChallengeRecord,
     ) -> PortResult<StepUp>;
     async fn touch_session(&self, id: &str, epoch: u64, last_seen_at: u64) -> PortResult<bool>;
@@ -212,14 +224,6 @@ pub trait Store {
         credential_id: &[u8],
     ) -> PortResult<Option<PasskeyRecord>>;
     async fn passkeys(&self, user_id: &str) -> PortResult<Vec<PasskeyRecord>>;
-    async fn record_passkey_use(
-        &self,
-        id: &str,
-        expected_count: u32,
-        sign_count: u32,
-        backed_up: bool,
-        now_ms: u64,
-    ) -> PortResult<bool>;
     async fn rename_passkey(&self, user_id: &str, id: &str, name: &str) -> PortResult<bool>;
     /// Removes passkey `id` of `removed`'s user as `disable_totp` removes an
     /// authenticator app. Any answer but `Deleted` writes nothing.

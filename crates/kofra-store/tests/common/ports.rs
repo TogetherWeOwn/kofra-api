@@ -3,16 +3,19 @@
 use std::{cell::Cell, rc::Rc};
 
 use kofra_account::{
+    Accounts,
+    handler::{Request, Response},
     memory::{MemoryBreach, MemoryMailer, StubTenancy, TestEnv},
     model::{
         ChallengePurpose, ChallengeRecord, EmailToken, FactorCode, InviteRecord, MemberRecord,
-        PasskeyRecord, Purpose, SecurityEvent, SessionRecord, Stage, TotpRecord, UserRecord,
-        WorkspaceRecord, WorkspaceState,
+        PasskeyRecord, PasskeyUse, Purpose, SecurityEvent, SessionRecord, Stage, TotpRecord,
+        UserRecord, WorkspaceRecord, WorkspaceState,
     },
     ports::{
         DeletePasskey, InsertPasskey, InsertUser, PortError, PortResult, Ports, RemovalNotice,
         ResetPassword, StepUp, Store, UserSecuritySummary,
     },
+    service::SESSION_IDLE_MS,
 };
 use kofra_store::{
     Value,
@@ -233,19 +236,28 @@ impl Store for SqlTestStore {
         &self,
         user: &UserRecord,
         invite: Option<&[u8; 32]>,
+        link: Option<&EmailToken>,
         now_ms: u64,
         legal_version: Option<&str>,
     ) -> PortResult<InsertUser> {
         self.check()?;
         if self.race_next_sign_up.replace(false) {
-            let other = UserRecord {
-                id: format!("{}x", user.id),
-                ..user.clone()
-            };
-            self.inner.insert_user(&other, None, now_ms, None).await?;
+            self.db.exec(
+                "INSERT INTO account_users (id, email, email_key, name, password_hash, epoch,
+                                            created_at, updated_at)
+                 VALUES (?1 || 'x', ?2, ?3, ?4, ?5, 0, ?6, ?6)",
+                &[
+                    Value::from(&user.id),
+                    Value::from(&user.email),
+                    Value::from(&user.email_key),
+                    Value::from(&user.name),
+                    Value::from(&user.password_hash),
+                    Value::from(now_ms),
+                ],
+            );
         }
         self.inner
-            .insert_user(user, invite, now_ms, legal_version)
+            .insert_user(user, invite, link, now_ms, legal_version)
             .await
     }
 
@@ -347,6 +359,29 @@ impl Store for SqlTestStore {
         }
         self.check()?;
         self.inner.step_up(from, to, code, receipt).await
+    }
+
+    async fn step_up_with_passkey(
+        &self,
+        from: Option<&SessionRecord>,
+        to: &SessionRecord,
+        used: &PasskeyUse,
+        receipt: &ChallengeRecord,
+    ) -> PortResult<StepUp> {
+        self.race_session_write(&used.user_id);
+        if let Some(from) = from {
+            self.race_restamp(from, receipt.created_at);
+        }
+        if self.race_next_passkey_use.replace(false) {
+            self.db.exec(
+                "UPDATE account_passkeys SET sign_count = ?2 WHERE id = ?1",
+                &[Value::from(&used.id), Value::from(used.sign_count)],
+            );
+        }
+        self.check()?;
+        self.inner
+            .step_up_with_passkey(from, to, used, receipt)
+            .await
     }
 
     async fn touch_session(&self, id: &str, epoch: u64, last_seen_at: u64) -> PortResult<bool> {
@@ -580,25 +615,6 @@ impl Store for SqlTestStore {
         self.inner.passkeys(user_id).await
     }
 
-    async fn record_passkey_use(
-        &self,
-        id: &str,
-        expected_count: u32,
-        sign_count: u32,
-        backed_up: bool,
-        now_ms: u64,
-    ) -> PortResult<bool> {
-        self.check()?;
-        if self.race_next_passkey_use.replace(false) {
-            self.inner
-                .record_passkey_use(id, expected_count, sign_count, backed_up, now_ms)
-                .await?;
-        }
-        self.inner
-            .record_passkey_use(id, expected_count, sign_count, backed_up, now_ms)
-            .await
-    }
-
     async fn rename_passkey(&self, user_id: &str, id: &str, name: &str) -> PortResult<bool> {
         self.check()?;
         self.inner.rename_passkey(user_id, id, name).await
@@ -680,6 +696,77 @@ impl TestPorts {
     pub fn reset_throttles(&self) {
         self.store.db.exec("DELETE FROM account_throttle", &[]);
     }
+}
+
+const LOG: &str = "INSERT INTO account_security_events ";
+
+/// How the writes start that a request may commit apart from its change. All
+/// others belong in one transaction.
+const APART: [&str; 10] = [
+    LOG,
+    // Counts that stay when the request fails.
+    "INSERT INTO account_throttle ",
+    // A single-use challenge, spent before what it allows, or a step's receipt.
+    "DELETE FROM account_challenges ",
+    // Notices, which the cron sends again.
+    "UPDATE account_notices ",
+    "DELETE FROM account_notices ",
+    // The writes that hide whether an address has an account.
+    "UPDATE account_equalise ",
+    // The steps around the call that creates a tenant, which the cron resumes.
+    "INSERT INTO account_provisioning ",
+    "UPDATE api_workspaces SET tenant_id ",
+    "UPDATE api_workspaces SET state = 'closed' ",
+    // When a session was last used.
+    "UPDATE account_sessions SET last_seen_at = max(last_seen_at, ?3) WHERE ",
+];
+
+/// Drops the request's own session. That is no change when it had expired.
+const DROP_SESSION: &str = "DELETE FROM account_sessions WHERE user_id = ?1 AND id = ?2";
+
+/// Checks that one request, which made these `commits`, changed the account in
+/// one transaction at most and logged only what was saved. `expired` says whether
+/// a session had expired before it.
+fn assert_one_change(commits: &[Vec<String>], expired: bool) {
+    let is_change = |commit: &&Vec<String>| {
+        let apart = |sql: &String| APART.iter().any(|start| sql.starts_with(start));
+        !commit.iter().all(apart)
+    };
+    let mut changes: Vec<_> = commits.iter().filter(is_change).collect();
+    if expired && changes.len() > 1 && *changes[0] == [DROP_SESSION] {
+        changes.remove(0);
+    }
+    assert!(
+        changes.len() <= 1,
+        "one request changed the account in {} transactions, so an outage between them saves \
+         half of it: give `Store` one operation that writes them in one batch, as `step_up` \
+         does:\n{changes:#?}",
+        changes.len()
+    );
+    let log = commits.iter().position(|c| c[0].starts_with(LOG));
+    let change = commits.iter().position(|c| is_change(&c));
+    assert!(
+        change.is_none() || log.is_none() || log > change,
+        "one request logged an event before the change it is about, so an outage between them \
+         logs what never happened: call `log_event_best_effort` after the save:\n{commits:#?}"
+    );
+}
+
+/// Answers `req` and checks how it saved what it changed.
+pub async fn handle(acc: &Accounts<TestPorts>, req: &Request) -> Response {
+    let db = &acc.ports().store.db;
+    let now = acc.ports().env.now.get();
+    let ended = db.rows(
+        "SELECT id FROM account_sessions WHERE expires_at <= ?1 OR last_seen_at <= ?2",
+        &[
+            Value::from(now),
+            Value::from(now.saturating_sub(SESSION_IDLE_MS)),
+        ],
+    );
+    db.commits.take();
+    let response = kofra_account::handler::handle(acc, req).await;
+    assert_one_change(&db.commits.take(), !ended.is_empty());
+    response
 }
 
 impl Ports for TestPorts {

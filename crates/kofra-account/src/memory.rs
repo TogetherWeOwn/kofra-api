@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     model::{
         ChallengePurpose, ChallengeRecord, EmailToken, FactorCode, InviteRecord, MemberRecord,
-        PasskeyRecord, Purpose, SecurityEvent, SessionRecord, TotpRecord, UserRecord,
+        PasskeyRecord, PasskeyUse, Purpose, SecurityEvent, SessionRecord, TotpRecord, UserRecord,
         WorkspaceRecord, WorkspaceState,
     },
     ports::{
@@ -174,6 +174,51 @@ impl MemoryStore {
         }
     }
 
+    fn race_passkey_use(&self, used: &PasskeyUse) {
+        if self.race_next_passkey_use.replace(false)
+            && let Some(p) = self
+                .passkeys
+                .borrow_mut()
+                .iter_mut()
+                .find(|p| p.id == used.id)
+        {
+            p.sign_count = used.sign_count;
+        }
+    }
+
+    /// Stores `receipt` and saves `to`, in place of `from` or as a new
+    /// session. `false` writes nothing: `from` or its epoch is gone.
+    fn save_step(
+        &self,
+        from: Option<&SessionRecord>,
+        to: &SessionRecord,
+        receipt: &ChallengeRecord,
+    ) -> bool {
+        let before = from.unwrap_or(to);
+        let is_current = |u: &UserRecord| u.id == before.user_id && u.epoch == before.epoch;
+        if !self.users.borrow().iter().any(is_current) {
+            return false;
+        }
+        let mut sessions = self.sessions.borrow_mut();
+        if let Some(from) = from {
+            let Some(s) = sessions
+                .iter_mut()
+                .find(|s| s.id == from.id && s.user_id == from.user_id && s.epoch == from.epoch)
+            else {
+                return false;
+            };
+            let last_seen_at = s.last_seen_at.max(to.last_seen_at);
+            *s = SessionRecord {
+                last_seen_at,
+                ..to.clone()
+            };
+        } else {
+            sessions.push(to.clone());
+        }
+        self.challenges.borrow_mut().push(receipt.clone());
+        true
+    }
+
     fn save_first_codes(&self, user_id: &str, hashes: &[[u8; 32]]) -> bool {
         let mut codes = self.recovery.borrow_mut();
         if hashes.is_empty()
@@ -300,6 +345,7 @@ impl Store for MemoryStore {
         &self,
         user: &UserRecord,
         invite: Option<&[u8; 32]>,
+        link: Option<&EmailToken>,
         now_ms: u64,
         legal_version: Option<&str>,
     ) -> PortResult<InsertUser> {
@@ -330,6 +376,9 @@ impl Store for MemoryStore {
                 .borrow_mut()
                 .insert(user.id.clone(), version.to_owned());
         }
+        self.email_tokens.borrow_mut().extend(link.cloned());
+        // An outage here loses the answer of a sign-up that was saved.
+        self.check()?;
         Ok(InsertUser::Created)
     }
 
@@ -552,26 +601,43 @@ impl Store for MemoryStore {
         if !self.code_is_unspent(&from.user_id, code) {
             return Ok(StepUp::CodeRefused);
         }
-        let current = self
-            .users
-            .borrow()
-            .iter()
-            .any(|u| u.id == from.user_id && u.epoch == from.epoch);
-        let mut sessions = self.sessions.borrow_mut();
-        let Some(s) = sessions
-            .iter_mut()
-            .find(|s| s.id == from.id && s.user_id == from.user_id && s.epoch == from.epoch)
-            .filter(|_| current)
-        else {
+        if !self.save_step(Some(from), to, receipt) {
             return Ok(StepUp::SessionEnded);
-        };
-        let last_seen_at = s.last_seen_at.max(to.last_seen_at);
-        *s = SessionRecord {
-            last_seen_at,
-            ..to.clone()
-        };
+        }
         self.spend_code(&from.user_id, code, now_ms);
-        self.challenges.borrow_mut().push(receipt.clone());
+        // An outage here loses the answer of a step that was saved.
+        self.check()?;
+        Ok(StepUp::Done)
+    }
+
+    async fn step_up_with_passkey(
+        &self,
+        from: Option<&SessionRecord>,
+        to: &SessionRecord,
+        used: &PasskeyUse,
+        receipt: &ChallengeRecord,
+    ) -> PortResult<StepUp> {
+        let now_ms = receipt.created_at;
+        self.race_session_write(&used.user_id);
+        if let Some(from) = from {
+            self.race_restamp(from, now_ms);
+        }
+        self.race_passkey_use(used);
+        self.check()?;
+        let unused = |p: &PasskeyRecord| {
+            p.id == used.id && p.user_id == used.user_id && p.sign_count == used.expected_count
+        };
+        if !self.passkeys.borrow().iter().any(unused) {
+            return Ok(StepUp::CodeRefused);
+        }
+        if !self.save_step(from, to, receipt) {
+            return Ok(StepUp::SessionEnded);
+        }
+        for p in self.passkeys.borrow_mut().iter_mut().filter(|p| unused(p)) {
+            p.sign_count = used.sign_count;
+            p.backed_up = used.backed_up;
+            p.last_used_at = Some(now_ms);
+        }
         // An outage here loses the answer of a step that was saved.
         self.check()?;
         Ok(StepUp::Done)
@@ -1059,33 +1125,6 @@ impl Store for MemoryStore {
             .filter(|p| p.user_id == user_id)
             .cloned()
             .collect())
-    }
-
-    async fn record_passkey_use(
-        &self,
-        id: &str,
-        expected_count: u32,
-        sign_count: u32,
-        backed_up: bool,
-        now_ms: u64,
-    ) -> PortResult<bool> {
-        self.check()?;
-        let mut all = self.passkeys.borrow_mut();
-        if self.race_next_passkey_use.replace(false)
-            && let Some(p) = all.iter_mut().find(|p| p.id == id)
-        {
-            p.sign_count = sign_count;
-        }
-        let Some(p) = all
-            .iter_mut()
-            .find(|p| p.id == id && p.sign_count == expected_count)
-        else {
-            return Ok(false);
-        };
-        p.sign_count = sign_count;
-        p.backed_up = backed_up;
-        p.last_used_at = Some(now_ms);
-        Ok(true)
     }
 
     async fn rename_passkey(&self, user_id: &str, id: &str, name: &str) -> PortResult<bool> {

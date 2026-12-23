@@ -12,6 +12,8 @@ pub struct SqliteDb {
     pub outage_after: Cell<Option<u32>>,
     pub outage_once: Cell<bool>,
     pub outage_hit: Cell<bool>,
+    /// The statements of each transaction that wrote rows.
+    pub commits: RefCell<Vec<Vec<String>>>,
 }
 
 impl SqliteDb {
@@ -34,6 +36,7 @@ impl SqliteDb {
             outage_after: Cell::new(None),
             outage_once: Cell::new(false),
             outage_hit: Cell::new(false),
+            commits: RefCell::default(),
         }
     }
 
@@ -184,10 +187,21 @@ fn assert_epoch_guarded(stmts: &[Stmt]) {
     }
 }
 
+impl SqliteDb {
+    fn committed(&self, stmts: &[Stmt], done: &[Done]) {
+        let wrote = stmts.iter().zip(done).filter(|(_, d)| d.changes > 0);
+        let commit: Vec<String> = wrote.map(|(s, _)| s.sql.clone()).collect();
+        if !commit.is_empty() {
+            self.commits.borrow_mut().push(commit);
+        }
+    }
+}
+
 impl Db for SqliteDb {
     async fn run(&self, stmt: &Stmt) -> Result<Done, DbError> {
         self.step()?;
         let done = one(&self.conn.borrow(), stmt)?;
+        self.committed(std::slice::from_ref(stmt), std::slice::from_ref(&done));
         self.step()?;
         Ok(done)
     }
@@ -203,6 +217,7 @@ impl Db for SqliteDb {
         }
         self.step()?;
         tx.commit().map_err(error)?;
+        self.committed(stmts, &out);
         self.step()?;
         Ok(out)
     }

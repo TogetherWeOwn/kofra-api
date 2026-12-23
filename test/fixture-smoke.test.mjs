@@ -184,6 +184,41 @@ test('a usage day without a measured flag fails the fixture smoke after the toke
 	}
 });
 
+test('a re-run also erases the fixtures of its earlier attempts', async (t) => {
+	const env = await environment(t);
+	const erasedAt = async (attempt) => {
+		const asked = [];
+		const fetch = async (_, init) => {
+			asked.push(JSON.parse(init.body).email);
+			return Response.json({ error: 'fixture_not_found' }, { status: 404 });
+		};
+		await runFixtureSmoke({ ...env, GITHUB_RUN_ATTEMPT: attempt }, '--erase', fetch);
+		return asked;
+	};
+	const first = await erasedAt('1');
+	const second = await erasedAt('2');
+	const third = await erasedAt('3');
+	assert.deepEqual([first.length, second.length, new Set(third).size], [1, 2, 3]);
+	assert.deepEqual(second.slice(1), first);
+	assert.deepEqual(third.slice(1), second);
+});
+
+test('an erase that fails for one attempt still reaches the earlier ones, then fails', async (t) => {
+	const env = { ...(await environment(t)), GITHUB_RUN_ATTEMPT: '2' };
+	const lines = [];
+	t.mock.method(console, 'error', (line) => lines.push(line));
+	const asked = [];
+	const fetch = async (_, init) => {
+		asked.push(JSON.parse(init.body).email);
+		return asked.length === 1
+			? Response.json({ error: 'fixture_erase_incomplete' }, { status: 409 })
+			: Response.json({ error: 'fixture_not_found' }, { status: 404 });
+	};
+	await assert.rejects(runFixtureSmoke(env, '--erase', fetch), /fixture_erase_incomplete/);
+	assert.equal(new Set(asked).size, 2);
+	assert.deepEqual(lines, ['The erase of run 123:2 is not confirmed']);
+});
+
 test('the shutdown check rejects an erased account that retained a storage tenant', async (t) => {
 	const env = await environment(t);
 	await assert.rejects(

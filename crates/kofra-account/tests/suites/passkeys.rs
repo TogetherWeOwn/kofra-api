@@ -2,13 +2,14 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ciborium::Value;
 use kofra_account::{
     Accounts, Config, SignupMode, crypto,
-    handler::{Request, handle},
+    handler::Request,
     model::{
         ChallengePurpose, ChallengeRecord, EventKind, FactorCode, InviteRecord, PasskeyRecord,
-        SecurityEvent, SessionRecord, TotpRecord,
+        SecurityEvent, SessionRecord, Stage, TotpRecord,
     },
     ports::{DeletePasskey, InsertPasskey, StepUp, Store},
     recovery,
+    service::SESSION_ABSOLUTE_MS,
     webauthn::{self, Refused, Rp},
 };
 use serde_json::{Value as Json, json};
@@ -766,6 +767,117 @@ fn a_passkey_completes_the_second_step_after_a_password() {
     );
 }
 
+/// Finishes the passkey ceremony at `path` while the store fails at each of its
+/// steps in turn, for good or for that step only, until a save goes through.
+/// `start` answers the session it runs in. A save that fails must leave the
+/// account as it was, so the next try uses the same session. `check` then sees
+/// the whole save, also when only its answer was lost.
+fn passkey_use_survives_outages(
+    path: &str,
+    start: impl Fn(&Harness, &str) -> Option<String>,
+    sign_ins: usize,
+    check: impl Fn(&Harness, Option<&str>, &Answer),
+) {
+    for once in [false, true] {
+        let mut steps = 0;
+        loop {
+            let h = Harness::new();
+            let s = h.signed_up("ada");
+            let user_id = h.stored_session(&s).user_id;
+            let mut a = Authenticator::es256(11);
+            assert_eq!(h.register(&s, &mut a).status, 201);
+            let session = start(&h, &s);
+            let store = &h.acc.ports().store;
+            let state = || {
+                let events = pollster::block_on(store.events(&user_id, 100)).unwrap();
+                let logged = events.iter().filter(|e| e.kind == EventKind::SignIn);
+                let passkeys = pollster::block_on(store.passkeys(&user_id)).unwrap();
+                (passkeys, store.all_sessions(), logged.count())
+            };
+            let before = state();
+            let answer = loop {
+                let begin = h.call("POST", &format!("{path}/begin"), session.as_deref(), None);
+                assert_eq!(begin.status, 200, "{}", begin.body);
+                let credential = a.assertion_json(&begin.body["options"]);
+                let body = json!({
+                    "challenge_id": begin.body["challenge_id"],
+                    "credential": credential,
+                });
+                if once {
+                    store.fail_once_after(steps);
+                } else {
+                    store.set_outage_after(Some(steps));
+                }
+                let finish = format!("{path}/finish");
+                let answer = h.call("POST", &finish, session.as_deref(), Some(body));
+                store.set_outage_after(None);
+                steps += 1;
+                if state() != before {
+                    break answer;
+                }
+                assert_eq!(answer.code(), "service_unavailable", "step {steps}");
+                h.acc.ports().reset_throttles();
+            };
+            let at = format!("failed once: {once}, step {steps}");
+            assert!(steps > 1, "the outage never reached the store");
+            let (passkeys, _, logged) = state();
+            assert_eq!(passkeys[0].sign_count, a.count, "{at}");
+            if once {
+                assert_eq!(answer.status, 200, "{at}: {}", answer.body);
+                assert_eq!(logged - before.2, sign_ins, "{at}");
+            }
+            check(&h, session.as_deref(), &answer);
+            if answer.status == 200 {
+                break;
+            }
+        }
+    }
+}
+
+fn assert_signed_in_once(h: &Harness, half: Option<&str>, answer: &Answer) {
+    let sessions = h.acc.ports().store.all_sessions();
+    let full = sessions.iter().filter(|s| s.stage == Stage::Full).count();
+    assert_eq!((sessions.len(), full), (2, 2), "{sessions:?}");
+    if let Some(half) = half {
+        let used = h.call("POST", "session/resolve", Some(half), None);
+        assert_eq!(used.code(), "session_invalid");
+    }
+    if answer.status == 200 {
+        let new = h.call("POST", "session/resolve", Some(&answer.token()), None);
+        assert_eq!(new.body["session"]["level"], 2);
+    }
+}
+
+#[test]
+fn a_passkey_second_step_is_all_or_nothing_in_an_outage() {
+    let half_session = |h: &Harness, _: &str| {
+        let body = json!({"email": addr("ada"), "password": PW});
+        let half = h.call("POST", "login/password", None, Some(body));
+        assert_eq!(half.body["state"], "second_step");
+        Some(half.token())
+    };
+    passkey_use_survives_outages("passkeys/login", half_session, 1, assert_signed_in_once);
+}
+
+#[test]
+fn a_passkey_sign_in_is_all_or_nothing_in_an_outage() {
+    passkey_use_survives_outages("passkeys/login", |_, _| None, 1, assert_signed_in_once);
+}
+
+#[test]
+fn a_passkey_reauth_is_all_or_nothing_in_an_outage() {
+    let stale_session = |h: &Harness, s: &str| {
+        h.acc.ports().env.advance(11 * 60_000);
+        let stale = h.call("POST", "passkeys/register/begin", Some(s), None);
+        assert_eq!(stale.code(), "step_required");
+        Some(s.to_owned())
+    };
+    passkey_use_survives_outages("reauth/passkey", stale_session, 0, |h, s, _| {
+        let fresh = h.call("POST", "passkeys/register/begin", s, None);
+        assert_eq!(fresh.status, 200, "{}", fresh.body);
+    });
+}
+
 #[test]
 fn challenges_work_once_and_belong_to_their_purpose() {
     let h = Harness::new();
@@ -1115,6 +1227,9 @@ fn a_stale_cookie_does_not_block_passkey_sign_in() {
     h.register(&s, &mut a);
     let l = h.login(Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), &mut a);
     assert_eq!(l.status, 200, "{}", l.body);
+    h.acc.ports().env.advance(SESSION_ABSOLUTE_MS);
+    let l = h.login(Some(&s), &mut a);
+    assert_eq!(l.status, 200, "an expired session: {}", l.body);
 }
 
 #[test]
@@ -1212,7 +1327,6 @@ fn a_second_step_without_passkeys_offers_none() {
 
 #[test]
 fn removing_the_last_passkey_ends_sign_ins_in_flight() {
-    use kofra_account::model::Stage;
     let h = Harness::new();
     let s = h.signed_up("ada");
     let mut a = Authenticator::es256(40);

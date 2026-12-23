@@ -43,9 +43,11 @@ management service supports smoke tenants. Set the dedicated console Access serv
 and `CONSOLE_SMOKE_OPERATOR_TOKEN` to the bearer that matches `OPERATOR_TOKEN_SHA256`.
 The deploy mints a test invite, signs up through the console, creates a read-only workspace,
 loads the signed-in pages, and verifies a scoped API token before and after revocation.
-Cleanup runs even when a check fails and verifies the account and storage counts. To retry
-an interrupted cleanup, pass the previous Actions run ID and attempt as `smoke_recover`
-on a manual `Deploy production` run, with the same operator token.
+Cleanup runs even when a check fails and verifies the account and storage counts. A re-run also
+erases what its earlier attempts left. To retry the interrupted cleanup of another run, pass its
+Actions run ID and attempt as `smoke_recover` on a manual `Deploy production` run. Both need the
+operator token of the attempt that left the account, because its address depends on the token. With
+another token, erase that account by its address with `workers/kofra-api/tools/fixture-erase.mjs`.
 
 For a deploy using the standing fixture configuration, use a new, empty workspace with an active synthetic Owner and no storage keys or billing account.
 Set `CONSOLE_SMOKE_WORKSPACE` to its ID in the environment's secrets. The API

@@ -101,6 +101,19 @@ pub enum FactorCode {
     Recovery { hash: [u8; 32] },
 }
 
+/// A passkey assertion that was verified but not recorded. The store records
+/// it in the transaction that saves what the assertion allows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasskeyUse {
+    pub id: String,
+    pub user_id: String,
+    /// The passkey's count when the assertion was verified: another use in
+    /// between moves it, and this one is then refused.
+    pub expected_count: u32,
+    pub sign_count: u32,
+    pub backed_up: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceState {
     SettingUp,
