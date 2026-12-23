@@ -203,7 +203,9 @@ pub fn usage_day(d: &w::UsageDay) -> t::UsageDay {
             w::DayStatus::UnderReview => t::UsageDayStatus::UnderReview,
         },
         peak_stored_bytes: int(d.peak_stored_bytes),
+        peak_stored_bytes_measured: d.peak_stored_bytes_measured,
         uploaded_bytes: int(d.uploaded_bytes),
+        uploaded_bytes_measured: d.uploaded_bytes_measured,
         downloaded_bytes: int(d.downloaded_bytes),
         requests_approx: int(d.requests_approx),
     }

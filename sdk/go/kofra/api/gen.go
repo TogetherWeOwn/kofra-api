@@ -1165,10 +1165,16 @@ type UsageDay struct {
 	DownloadedBytes int64              `json:"downloaded_bytes"`
 	PeakStoredBytes int64              `json:"peak_stored_bytes"`
 
+	// PeakStoredBytesMeasured If false, `peak_stored_bytes` is a placeholder. An omitted flag means measurement availability is unknown.
+	PeakStoredBytesMeasured *bool `json:"peak_stored_bytes_measured,omitempty"`
+
 	// RequestsApprox Approximate number of S3 requests that day.
 	RequestsApprox int64          `json:"requests_approx"`
 	Status         UsageDayStatus `json:"status"`
 	UploadedBytes  int64          `json:"uploaded_bytes"`
+
+	// UploadedBytesMeasured If false, `uploaded_bytes` is a placeholder. An omitted flag means measurement availability is unknown.
+	UploadedBytesMeasured *bool `json:"uploaded_bytes_measured,omitempty"`
 }
 
 // UsageDayStatus defines model for UsageDay.Status.

@@ -2864,10 +2864,16 @@ pub struct UsageDay {
     pub day: ::std::string::String,
     pub downloaded_bytes: i64,
     pub peak_stored_bytes: i64,
+    ///If false, `peak_stored_bytes` is a placeholder. An omitted flag means measurement availability is unknown.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub peak_stored_bytes_measured: ::std::option::Option<bool>,
     ///Approximate number of S3 requests that day.
     pub requests_approx: i64,
     pub status: UsageDayStatus,
     pub uploaded_bytes: i64,
+    ///If false, `uploaded_bytes` is a placeholder. An omitted flag means measurement availability is unknown.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub uploaded_bytes_measured: ::std::option::Option<bool>,
 }
 ///`UsageDayList`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]

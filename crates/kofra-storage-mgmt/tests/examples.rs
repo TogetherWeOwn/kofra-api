@@ -312,7 +312,7 @@ fn usage_marks_unavailable_counters_without_changing_their_placeholders() {
 #[test]
 fn usage_days() {
     let p = run(vec![step("usage_days")], async |s| {
-        s.usage_days(TENANT, Some("2026-11-01"), None, 1).await
+        s.usage_days(TENANT, Some("2026-11-20"), None, 1).await
     })
     .unwrap();
     assert_eq!(p.next.as_deref(), Some("d2026-11-21"));

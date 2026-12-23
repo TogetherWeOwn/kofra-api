@@ -428,6 +428,45 @@ fn usage_marks_a_reported_zero_open_upload_count_as_measured() {
 }
 
 #[test]
+fn usage_days_keep_each_measured_flag_as_the_plane_sent_it() {
+    let (fake, _) = plane();
+    let rows: Vec<_> = [
+        (None, None),
+        (Some(false), Some(false)),
+        (Some(true), Some(true)),
+        (Some(true), Some(false)),
+        (Some(false), None),
+        (None, Some(true)),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (peak, uploaded))| {
+        let mut row = json!({
+            "day": format!("2026-11-{:02}", i + 1), "status": "final",
+            "peak_stored_bytes": 0, "uploaded_bytes": 0,
+            "downloaded_bytes": 23, "requests_approx": 2,
+        });
+        for (flag, sent) in [
+            ("peak_stored_bytes_measured", peak),
+            ("uploaded_bytes_measured", uploaded),
+        ] {
+            if let Some(sent) = sent {
+                row[flag] = sent.into();
+            }
+        }
+        row
+    })
+    .collect();
+    fake.answer_next(Response {
+        status: 200,
+        retry_after: None,
+        body: serde_json::to_vec(&json!({ "items": rows, "next": null })).unwrap(),
+    });
+    let got = block_on(with(&fake).usage_days(TENANT, None, None, 100)).unwrap();
+    assert_eq!(serde_json::to_value(got.items).unwrap(), json!(rows));
+}
+
+#[test]
 fn usage_parts_that_are_built_map_with_their_limits() {
     let (fake, _) = plane();
     let s = with(&fake);

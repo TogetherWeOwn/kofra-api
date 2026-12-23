@@ -9,6 +9,7 @@ from attrs import field as _attrs_field
 from ..types import UNSET, Unset
 
 from ..models.usage_day_status import UsageDayStatus
+from ..types import UNSET, Unset
 from typing import cast
 import datetime
 
@@ -31,6 +32,10 @@ class UsageDay:
             uploaded_bytes (int):
             downloaded_bytes (int):
             requests_approx (int): Approximate number of S3 requests that day.
+            peak_stored_bytes_measured (bool | Unset): If false, `peak_stored_bytes` is a placeholder. An omitted flag means
+                measurement availability is unknown.
+            uploaded_bytes_measured (bool | Unset): If false, `uploaded_bytes` is a placeholder. An omitted flag means
+                measurement availability is unknown.
      """
 
     day: datetime.date
@@ -39,6 +44,8 @@ class UsageDay:
     uploaded_bytes: int
     downloaded_bytes: int
     requests_approx: int
+    peak_stored_bytes_measured: bool | Unset = UNSET
+    uploaded_bytes_measured: bool | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
 
@@ -58,6 +65,10 @@ class UsageDay:
 
         requests_approx = self.requests_approx
 
+        peak_stored_bytes_measured = self.peak_stored_bytes_measured
+
+        uploaded_bytes_measured = self.uploaded_bytes_measured
+
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
@@ -69,6 +80,10 @@ class UsageDay:
             "downloaded_bytes": downloaded_bytes,
             "requests_approx": requests_approx,
         })
+        if peak_stored_bytes_measured is not UNSET:
+            field_dict["peak_stored_bytes_measured"] = peak_stored_bytes_measured
+        if uploaded_bytes_measured is not UNSET:
+            field_dict["uploaded_bytes_measured"] = uploaded_bytes_measured
 
         return field_dict
 
@@ -95,6 +110,10 @@ class UsageDay:
 
         requests_approx = d.pop("requests_approx")
 
+        peak_stored_bytes_measured = d.pop("peak_stored_bytes_measured", UNSET)
+
+        uploaded_bytes_measured = d.pop("uploaded_bytes_measured", UNSET)
+
         usage_day = cls(
             day=day,
             status=status,
@@ -102,6 +121,8 @@ class UsageDay:
             uploaded_bytes=uploaded_bytes,
             downloaded_bytes=downloaded_bytes,
             requests_approx=requests_approx,
+            peak_stored_bytes_measured=peak_stored_bytes_measured,
+            uploaded_bytes_measured=uploaded_bytes_measured,
         )
 
 
