@@ -60,17 +60,7 @@ fn check(seen: &[Seen], days: i64) -> bool {
         change(&mut rows[i]);
         total(&rows, days)
     };
-    let mut counted = vec![false; rows.len()];
-    for i in 0..rows.len() {
-        let after = changed(i, |row| {
-            row.requests_approx += 1;
-            row.downloaded_bytes += 2;
-        });
-        counted[i] = after != Some(before);
-        if counted[i] {
-            let once = Some((before.0 + 1, before.1 + 2));
-            assert_eq!(after, once, "row {i} does not count once: {case:?}");
-        }
+    let counts = |i: usize| {
         for unmeasured in [
             changed(i, |row| row.peak_stored_bytes = 0),
             changed(i, |row| row.uploaded_bytes = 0),
@@ -81,7 +71,18 @@ fn check(seen: &[Seen], days: i64) -> bool {
                 "a field that nobody measured is in the total: {case:?}"
             );
         }
-    }
+        let after = changed(i, |row| {
+            row.requests_approx += 1;
+            row.downloaded_bytes += 2;
+        });
+        let once = Some((before.0 + 1, before.1 + 2));
+        assert!(
+            after == Some(before) || after == once,
+            "row {i} does not count once: {case:?}"
+        );
+        after == once
+    };
+    let counted: Vec<bool> = (0..rows.len()).map(counts).collect();
     for day in 0..=days + 1 {
         let rows: Vec<_> = (0..seen.len())
             .filter(|i| counted[*i] && seen[*i].day == day)
