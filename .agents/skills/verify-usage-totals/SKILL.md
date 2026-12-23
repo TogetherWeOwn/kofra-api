@@ -62,7 +62,7 @@ git diff 0c7a294568b5b0a3f65ff721eff424e950ad2352 -- workers/kofra-api/src/billi
 - **Traffic, every case:** periods of 1 to 3 days with 0 to 4 rows, in any order, with gaps and repeats. A row can fall on the day before the period, on each day in it, or on the day after, with each of the three statuses.
 - **Traffic, one bad day:** periods of 28 to 31 days, with each day in turn missing, repeated, `provisional` or `under_review`.
 - **Storage samples:** every set of sampled days for periods of 1 to 8 days, and each single missing day for 28 to 31 days.
-- **Counts:** downloads and requests are 0, 1 or 2. The two unmeasured fields are 0 or one other value. The code decides whether there is a total from days and statuses, and from counts only by refusing negative or too large ones. This check does not try every number.
+- **Counts:** downloads and requests are 0, 1 or 2. `peak_stored_bytes` is 0 or 7,000,000,000, and `uploaded_bytes` is 0 or 5,000,000,000. The check fails if a bill adds either one to downloads in bytes, whole MB or whole GB. It passes for whole TB, because both values round down to 0. The code decides whether there is a total from days and statuses, and from counts only by refusing negative or too large ones. This check does not try every number.
 - **Database:** a stand-in returns the samples inside the window that `measure` asks for. The SQL itself does not run.
 - **Storage plane:** `final` is taken at its word. If the plane marks a day `final` with a `downloaded_bytes` that it did not measure, the bill counts it.
 
