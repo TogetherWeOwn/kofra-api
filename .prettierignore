@@ -25,7 +25,6 @@ sdk/go/
 .github/workflows/issue-labels.yml
 .github/workflows/issue-vouch.yml
 .github/workflows/pr-limits.yml
-.github/workflows/pr-size.yml
 .github/workflows/pr-vouch.yml
 .github/workflows/release.yml
 .github/workflows/stale-needs-more-info.yml
