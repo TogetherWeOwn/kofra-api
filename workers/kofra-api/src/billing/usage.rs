@@ -721,6 +721,9 @@ async fn leave_for_reconciliation(
 }
 
 #[cfg(test)]
+mod totals;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use kofra_api_core::{memory::Memory, ports::StorageError};
