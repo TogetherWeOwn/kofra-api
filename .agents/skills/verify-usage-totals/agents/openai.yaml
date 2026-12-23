@@ -1,0 +1,4 @@
+interface:
+  display_name: "Kofra Usage Totals Check"
+  short_description: "Prove a bill never counts a missing day as zero"
+  default_prompt: "Use $verify-usage-totals to check that a billed total never counts a missing measurement as zero."
