@@ -203,6 +203,20 @@ async function canary(client, settings, password, fetch) {
 			totals.stored_bytes === 0 && totals.object_count === 0,
 			'The fixture reported nonzero stored usage'
 		);
+		const daily = expect(await signed('/v1/usage/days'), 200, 'Signed daily usage read');
+		const { data: days } = await daily.json();
+		const flags = ['peak_stored_bytes_measured', 'uploaded_bytes_measured'];
+		assert(
+			Array.isArray(days) &&
+				days.length > 0 &&
+				days.every((day) => flags.every((flag) => typeof day?.[flag] === 'boolean')),
+			'A usage day did not say whether its storage and uploads were measured'
+		);
+		const [stored, uploaded] = flags.map((flag) => days.filter((day) => day[flag]).length);
+		const final = days.filter(({ status }) => status === 'final').length;
+		console.log(
+			`Daily usage checked: ${days.length} days, ${final} final; storage measured on ${stored}, uploads on ${uploaded}.`
+		);
 		expect(await signed('/v1/keys'), 403, 'Out-of-scope API request');
 	} finally {
 		const _csrf = await formToken(client, revoke, 'Revoke scoped API token form');
