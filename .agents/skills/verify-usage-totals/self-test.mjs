@@ -26,9 +26,9 @@ const BREAKS = [
 		says: 'is there twice'
 	},
 	{
-		name: 'an unmeasured field is billed',
+		name: 'two unmeasured fields are billed, and can cancel out',
 		from: 'u128::try_from(row.downloaded_bytes).ok()?,',
-		to: 'u128::try_from(row.downloaded_bytes + row.uploaded_bytes).ok()?,',
+		to: 'u128::try_from(row.downloaded_bytes + row.peak_stored_bytes - row.uploaded_bytes).ok()?,',
 		says: 'a field that nobody measured is in the total'
 	},
 	{
@@ -45,7 +45,7 @@ const tree = join(work, 'tree');
 
 function check(source) {
 	writeFileSync(join(tree, SOURCE), source);
-	const args = ['test', '--locked', '-p', 'kofra-api-worker', '--lib', 'billing::usage::totals'];
+	const args = ['test', '--locked', '-p', 'kofra-api-worker', '--lib', 'billing::usage::tests::totals'];
 	const run = spawnSync('cargo', args, {
 		cwd: tree,
 		encoding: 'utf8',

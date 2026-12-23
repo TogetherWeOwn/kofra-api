@@ -1,7 +1,7 @@
 //! Checks every combination of present, missing, repeated and unfinished days
 //! up to a bound. `.agents/skills/verify-usage-totals` says what this proves.
 
-use super::*;
+use super::super::*;
 use pollster::block_on;
 
 const START: i64 = 1_793_491_200;
@@ -29,8 +29,8 @@ fn row(seen: Seen) -> UsageDay {
         status: seen.status,
         downloaded_bytes: 0,
         requests_approx: 0,
-        peak_stored_bytes: 0,
-        uploaded_bytes: 0,
+        peak_stored_bytes: 7,
+        uploaded_bytes: 5,
     }
 }
 
@@ -50,29 +50,37 @@ fn total(rows: &[UsageDay], days: i64) -> Option<(u64, u128)> {
 /// Whether the rows have a total. If they do, each day must be in it once,
 /// through a final row. A row is in the total when a change to it moves the total.
 fn check(seen: &[Seen], days: i64) -> bool {
-    let mut rows: Vec<UsageDay> = seen.iter().copied().map(row).collect();
+    let rows: Vec<UsageDay> = seen.iter().copied().map(row).collect();
     let Some(before) = total(&rows, days) else {
         return false;
     };
     let case: Vec<_> = seen.iter().map(|s| (s.day, s.status)).collect();
+    let changed = |i: usize, change: fn(&mut UsageDay)| {
+        let mut rows = rows.clone();
+        change(&mut rows[i]);
+        total(&rows, days)
+    };
     let mut counted = vec![false; rows.len()];
     for i in 0..rows.len() {
-        rows[i].downloaded_bytes += 1;
-        rows[i].requests_approx += 1;
-        let after = total(&rows, days);
+        let after = changed(i, |row| {
+            row.requests_approx += 1;
+            row.downloaded_bytes += 2;
+        });
         counted[i] = after != Some(before);
         if counted[i] {
-            let once = Some((before.0 + 1, before.1 + 1));
-            assert_eq!(after, once, "row {i} counts more than once: {case:?}");
+            let once = Some((before.0 + 1, before.1 + 2));
+            assert_eq!(after, once, "row {i} does not count once: {case:?}");
         }
-        rows[i].peak_stored_bytes += 1;
-        rows[i].uploaded_bytes += 1;
-        assert_eq!(
-            total(&rows, days),
-            after,
-            "a field that nobody measured is in the total: {case:?}"
-        );
-        rows[i] = row(seen[i]);
+        for unmeasured in [
+            changed(i, |row| row.peak_stored_bytes = 0),
+            changed(i, |row| row.uploaded_bytes = 0),
+        ] {
+            assert_eq!(
+                unmeasured,
+                Some(before),
+                "a field that nobody measured is in the total: {case:?}"
+            );
+        }
     }
     for day in 0..=days + 1 {
         let rows: Vec<_> = (0..seen.len())

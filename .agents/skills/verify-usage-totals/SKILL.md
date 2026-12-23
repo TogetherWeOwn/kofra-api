@@ -5,7 +5,7 @@ description: Check every combination of missing, repeated and unfinished days, t
 
 **The promise:** a period gets a billed total only when every UTC day in it has one `final` traffic row and one storage sample. If it breaks, a day that nobody measured counts as zero, and the customer's bill is wrong.
 
-`workers/kofra-api/src/billing/usage/totals.rs` runs the real billing functions on every case up to the [bounds](#bounds-and-assumptions). It holds no second copy of the billing arithmetic: to see whether a row is in a total, it changes the row and looks whether the total moves.
+`workers/kofra-api/src/billing/usage/tests/totals.rs` runs the real billing functions on every case up to the [bounds](#bounds-and-assumptions). It holds no second copy of the billing arithmetic: to see whether a row is in a total, it changes the row and looks whether the total moves.
 
 **This covers bills, not the daily usage API.** `GET /v1/usage/days` breaks the same promise today, see [the open finding](#open-finding-the-daily-usage-api). A pass here says nothing about it.
 
@@ -14,8 +14,8 @@ description: Check every combination of missing, repeated and unfinished days, t
 Your change matters here if it touches a row of the [coverage table](#coverage).
 
 ```sh
-cargo test --locked -p kofra-api-worker --lib billing::usage::totals   # the check, also part of CI
-node .agents/skills/verify-usage-totals/self-test.mjs                  # breaks a copy in five ways, about 80 seconds
+cargo test --locked -p kofra-api-worker --lib billing::usage::tests::totals   # the check, also part of CI
+node .agents/skills/verify-usage-totals/self-test.mjs                         # breaks a copy in five ways, about 80 seconds
 ```
 
 A failure names the case: the length of the period and the rows as `(day, status)`. Day 1 is the first day of the period, and day 0 is the day before it.
@@ -40,7 +40,7 @@ Sync commit: `0c7a294568b5b0a3f65ff721eff424e950ad2352`.
 
 | Test | Code it runs | What it shows |
 | --- | --- | --- |
-| `a_total_needs_one_final_row_for_every_day` | `Days::traffic`, `full_days`, `utc_day` in `usage.rs`, `UsageDay` in `crates/kofra-api-types/src/generated.rs` | Each day is in a total once, through a `final` row. `peak_stored_bytes` and `uploaded_bytes` change nothing |
+| `a_total_needs_one_final_row_for_every_day` | `Days::traffic`, `full_days`, `utc_day` in `usage.rs`, `UsageDay` in `crates/kofra-api-types/src/generated.rs` | Each day is in a total once, through a `final` row. Setting `peak_stored_bytes` or `uploaded_bytes` to 0 does not move the total |
 | `one_bad_day_in_a_month_leaves_no_total` | The same | One missing, repeated or unfinished day in a whole month leaves no total |
 | `a_measured_period_needs_a_storage_sample_for_every_day` | `measure`, `full_days` in `usage.rs` | A period is measured exactly when each day has a storage sample |
 
@@ -62,7 +62,7 @@ git diff 0c7a294568b5b0a3f65ff721eff424e950ad2352 -- workers/kofra-api/src/billi
 - **Traffic, every case:** periods of 1 to 3 days with 0 to 4 rows, in any order, with gaps and repeats. A row can fall on the day before the period, on each day in it, or on the day after, with each of the three statuses.
 - **Traffic, one bad day:** periods of 28 to 31 days, with each day in turn missing, repeated, `provisional` or `under_review`.
 - **Storage samples:** every set of sampled days for periods of 1 to 8 days, and each single missing day for 28 to 31 days.
-- **Counts:** the rows carry 0 and 1. The code decides whether there is a total from days and statuses, and from counts only by refusing negative or too large ones. This check does not try every number.
+- **Counts:** downloads and requests are 0, 1 or 2. The two unmeasured fields are 0 or one other value. The code decides whether there is a total from days and statuses, and from counts only by refusing negative or too large ones. This check does not try every number.
 - **Database:** a stand-in returns the samples inside the window that `measure` asks for. The SQL itself does not run.
 - **Storage plane:** `final` is taken at its word. If the plane marks a day `final` with a `downloaded_bytes` that it did not measure, the bill counts it.
 

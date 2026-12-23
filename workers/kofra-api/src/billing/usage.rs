@@ -721,12 +721,11 @@ async fn leave_for_reconciliation(
 }
 
 #[cfg(test)]
-mod totals;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use kofra_api_core::{memory::Memory, ports::StorageError};
+
+    mod totals;
 
     const NOV_1: i64 = 1_793_491_200;
     const NOV_5: i64 = NOV_1 + 4 * DAY;
