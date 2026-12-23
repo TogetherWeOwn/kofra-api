@@ -242,7 +242,7 @@ fn accounts<'a>(fake: &'a Fake, pages: &'a Pages) -> Accounts<AccountPorts<'a>> 
         created_at: T0,
         updated_at: T0,
     };
-    block_on(ports.store.insert_user(&user, None, T0, None)).unwrap();
+    block_on(ports.store.insert_user(&user, None, None, T0, None)).unwrap();
     assert!(block_on(ports.store.insert_workspace(&ws, &owner, 2)).unwrap());
     Accounts::new(ports, &[7; 32], Config::new("https://console.kofra.app"))
 }

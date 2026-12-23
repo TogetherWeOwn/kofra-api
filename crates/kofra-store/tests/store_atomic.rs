@@ -8,8 +8,8 @@ use std::rc::Rc;
 use kofra_account::{
     model::{
         ChallengePurpose, ChallengeRecord, EmailToken, EventKind, FactorCode, InviteRecord,
-        MemberRecord, PasskeyRecord, Purpose, Role, SecurityEvent, SessionRecord, Stage,
-        TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
+        MemberRecord, PasskeyRecord, PasskeyUse, Purpose, Role, SecurityEvent, SessionRecord,
+        Stage, TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
     },
     ports::{
         DeletePasskey, InsertPasskey, InsertUser, ResetPassword, StepUp, Store, UserSecuritySummary,
@@ -132,7 +132,7 @@ fn setup() -> S {
     let store = SqlStore::new(Rc::clone(&db));
     for (u, e) in [("usr_a", "a@example.com"), ("usr_b", "b@example.com")] {
         assert_eq!(
-            block_on(store.insert_user(&user(u, e), None, T0, None)).unwrap(),
+            block_on(store.insert_user(&user(u, e), None, None, T0, None)).unwrap(),
             InsertUser::Created
         );
     }
@@ -549,11 +549,13 @@ fn sign_up_with_an_invite_is_all_or_nothing() {
     block_on(s.store.insert_invite(&invite(1, T0 + 10, None))).unwrap();
     block_on(s.store.insert_invite(&invite(2, T0, None))).unwrap();
     block_on(s.store.insert_invite(&invite(3, T0 + 10, Some(T0)))).unwrap();
+    let confirm = |user| link(1, user, Purpose::Verify, 3);
     for hash in [2, 3, 9] {
         assert_eq!(
             s.unchanged(|| block_on(s.store.insert_user(
                 &user("usr_c", "c@example.com"),
                 Some(&[hash; 32]),
+                Some(&confirm("usr_c")),
                 T0,
                 version,
             ))
@@ -565,6 +567,7 @@ fn sign_up_with_an_invite_is_all_or_nothing() {
         s.unchanged(|| block_on(s.store.insert_user(
             &user("usr_x", "a@example.com"),
             Some(&[1; 32]),
+            Some(&confirm("usr_x")),
             T0,
             version,
         ))
@@ -572,10 +575,13 @@ fn sign_up_with_an_invite_is_all_or_nothing() {
         InsertUser::AddressTaken
     );
     assert_eq!(
-        block_on(
-            s.store
-                .insert_user(&user("usr_c", "c@example.com"), Some(&[1; 32]), T0, version)
-        )
+        block_on(s.store.insert_user(
+            &user("usr_c", "c@example.com"),
+            Some(&[1; 32]),
+            Some(&confirm("usr_c")),
+            T0,
+            version
+        ))
         .unwrap(),
         InsertUser::Created
     );
@@ -589,6 +595,10 @@ fn sign_up_with_an_invite_is_all_or_nothing() {
     );
     assert_eq!(rows[0].u64("created_at").unwrap(), T0);
     assert_eq!(
+        block_on(s.store.email_token(&[1; 32], Purpose::Verify, T0)).unwrap(),
+        Some(confirm("usr_c"))
+    );
+    assert_eq!(
         block_on(s.store.invite(&[1; 32])).unwrap().unwrap().used_at,
         Some(T0)
     );
@@ -596,6 +606,7 @@ fn sign_up_with_an_invite_is_all_or_nothing() {
         s.unchanged(|| block_on(s.store.insert_user(
             &user("usr_d", "d@example.com"),
             Some(&[1; 32]),
+            Some(&confirm("usr_d")),
             T0,
             version,
         ))
@@ -833,6 +844,68 @@ fn a_confirmation_applies_once_or_writes_nothing() {
     for l in [&good, &link(2, "usr_a", Purpose::Verify, 3)] {
         assert!(!s.unchanged(|| confirm(l, T0 + 1)));
     }
+}
+
+#[test]
+fn a_refused_passkey_step_writes_nothing() {
+    let s = setup();
+    let add = |user, keep| {
+        let (id, credential) = if user == "usr_a" {
+            ("pk_a", 1)
+        } else {
+            ("pk_b", 2)
+        };
+        let passkey = passkey(id, user, credential);
+        let added = s.store.insert_passkey(&passkey, &[], 3, keep, T0);
+        let created = InsertPasskey::Created {
+            epoch: 4,
+            codes_saved: false,
+        };
+        assert_eq!(block_on(added).unwrap(), created);
+    };
+    add("usr_a", "ses_a");
+    add("usr_b", "ses_b");
+    let used = |id: &str, expected_count| PasskeyUse {
+        id: id.into(),
+        user_id: "usr_a".into(),
+        expected_count,
+        sign_count: 7,
+        backed_up: true,
+    };
+    let receipt = ChallengeRecord {
+        id: "chl_1".into(),
+        purpose: ChallengePurpose::Reauth,
+        user_id: Some("usr_a".into()),
+        challenge: [7; 32],
+        created_at: T0 + 1,
+        expires_at: T0 + 2,
+    };
+    let step = |from: Option<&SessionRecord>, to: &SessionRecord, used: &PasskeyUse| {
+        block_on(s.store.step_up_with_passkey(from, to, used, &receipt)).unwrap()
+    };
+    let (from, good) = (session("ses_a", "usr_a", 4, 2), used("pk_a", 0));
+    let full = |epoch| session("ses_new", "usr_a", epoch, 2);
+    for bad in [used("pk_a", 1), used("pk_b", 0), used("pk_x", 0)] {
+        for from in [Some(&from), None] {
+            let refused = s.unchanged(|| step(from, &full(4), &bad));
+            assert_eq!(refused, StepUp::CodeRefused, "{bad:?}");
+        }
+    }
+    let ended = session("ses_a2", "usr_a", 3, 1);
+    let theirs = session("ses_b", "usr_a", 4, 2);
+    for (from, epoch) in [(Some(&ended), 3), (Some(&theirs), 4), (None, 3), (None, 5)] {
+        let refused = s.unchanged(|| step(from, &full(epoch), &good));
+        assert_eq!(refused, StepUp::SessionEnded, "{from:?}");
+    }
+
+    assert_eq!(step(None, &full(4), &good), StepUp::Done);
+    let saved = block_on(s.store.passkeys("usr_a")).unwrap().remove(0);
+    let recorded = (saved.sign_count, saved.backed_up, saved.last_used_at);
+    assert_eq!(recorded, (7, true, Some(T0 + 1)));
+    let theirs = block_on(s.store.passkeys("usr_b")).unwrap().remove(0);
+    assert_eq!((theirs.sign_count, theirs.last_used_at), (0, None));
+    let mine = block_on(s.store.sessions("usr_a", T0)).unwrap();
+    assert!(mine.contains(&from) && mine.contains(&full(4)), "{mine:?}");
 }
 
 #[test]

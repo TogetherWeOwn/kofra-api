@@ -1,6 +1,6 @@
 use kofra_account::{
     Accounts, Config, SignupMode, crypto,
-    handler::{Request, handle},
+    handler::Request,
     memory::StubTenancy,
     model::{
         ChallengePurpose, ChallengeRecord, EventKind, FactorCode, InviteRecord, PasskeyRecord,
@@ -1449,6 +1449,53 @@ fn verify_survives_outages(
     }
 }
 
+/// Signs up while the store fails at each of its steps in turn, for good or for
+/// that step only. A sign-up that fails must save nothing, so the next try is
+/// the caller's retry with the same invite.
+#[test]
+fn signing_up_is_all_or_nothing_in_an_outage() {
+    let email = addr("ada");
+    for once in [false, true] {
+        let mut steps = 0;
+        loop {
+            let h = Harness::new(SignupMode::Invite);
+            let store = &h.ports().store;
+            let invite = h.invite_with_id(&email, "inv_0123456789abcdef0123456789abcdef");
+            let body = json!({"invite": invite, "email": email, "name": "Ada", "password": PW});
+            let answer = loop {
+                if once {
+                    store.fail_once_after(steps);
+                } else {
+                    store.set_outage_after(Some(steps));
+                }
+                let answer = h.call("POST", "signup", None, Some(body.clone()));
+                store.set_outage_after(None);
+                steps += 1;
+                let user = pollster::block_on(store.user_by_email(&email)).unwrap();
+                if user.is_some() {
+                    break answer;
+                }
+                assert_eq!(answer.code(), "service_unavailable", "step {steps}");
+                h.ports().reset_throttles();
+            };
+            let at = format!("failed once: {once}, step {steps}");
+            assert!(steps > 1, "the outage never reached the store");
+            let ok = answer.status == 202;
+            assert!(ok || !once, "{at}: the account needs its link: {}", answer.body);
+            if !ok {
+                assert_eq!(answer.code(), "service_unavailable", "{at}");
+                h.call("POST", "email/resend", None, Some(json!({"email": email})));
+            }
+            let link = json!({"token": h.mailed_token(&email), "password": PW});
+            let confirmed = h.call("POST", "email/verify", None, Some(link));
+            assert_eq!(confirmed.status, 200, "{at}: {}", confirmed.body);
+            if ok {
+                break;
+            }
+        }
+    }
+}
+
 #[test]
 fn confirming_an_address_is_all_or_nothing_in_an_outage() {
     let email = addr("ada");
@@ -2807,7 +2854,12 @@ fn unknown_addresses_cost_the_same_work() {
         "signup",
         json!({"email": addr("ada"), "name": "Ada Example", "password": PW}),
     );
-    assert_eq!((forgot, resend, login, signup), (1, 1, 1, 2));
+    let (invited, _) = post(
+        "signup",
+        json!({"invite": h.invite(&addr("ada")), "email": addr("ada"), "name": "Ada Example", "password": PW}),
+    );
+    // A confirming invite also logs the address it confirms.
+    assert_eq!((forgot, resend, login, signup, invited), (1, 1, 1, 1, 2));
     assert!(
         unknown * 10 > known,
         "sign-in took {unknown:?} for an unknown address and {known:?} for a known one: \
@@ -3777,6 +3829,8 @@ fn a_smoke_fixture_needs_its_invite_in_every_mode_is_verified_and_gets_no_mail()
         assert_eq!(w.status, 201, "{}", w.body);
         let forgot = h.call("POST", "password/forgot", None, Some(json!({"email": email})));
         assert_eq!(forgot.status, 202, "{}", forgot.body);
+        h.enable_totp(&s);
+        assert_eq!(h.call("DELETE", "totp", Some(&s), None).status, 204);
         assert!(
             h.ports().mailer.sent.borrow().is_empty(),
             "{mode:?}: no mail at all"

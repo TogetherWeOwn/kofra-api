@@ -4,8 +4,8 @@ use hmac::{Hmac, Mac};
 use kofra_account::{
     model::{
         ChallengePurpose, ChallengeRecord, EmailToken, EventKind, FactorCode, InviteRecord,
-        MemberRecord, PasskeyRecord, Purpose, Role, SecurityEvent, SessionRecord, Stage,
-        TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
+        MemberRecord, PasskeyRecord, PasskeyUse, Purpose, Role, SecurityEvent, SessionRecord,
+        Stage, TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
     },
     ports::{
         DeletePasskey, EVENT_RETENTION_MS, InsertPasskey, InsertUser, NOTICE_RETRY_MS, PortError,
@@ -319,9 +319,31 @@ fn code_value(code: &FactorCode) -> Value {
     }
 }
 
-/// Turns session ?3 of user ?1 at epoch ?2 into `to`, whose values follow the
-/// batch's own six parameters.
-fn replace_session(mut params: Vec<Value>, to: &SessionRecord, guard: &str) -> Stmt {
+/// The values of `TOKEN_COLS`.
+fn token_values(t: &EmailToken) -> Vec<Value> {
+    params![
+        &t.token_hash,
+        t.purpose.as_str(),
+        &t.user_id,
+        &t.email,
+        t.epoch,
+        t.created_at,
+        t.expires_at,
+        t.used_at
+    ]
+}
+
+/// What a step spends: the parameters ?5 and ?10 on, whether they are unspent,
+/// and the write that spends them at ?4.
+struct Spend<'a> {
+    what: Value,
+    more: Vec<Value>,
+    unspent: &'a str,
+    write: &'a str,
+}
+
+/// The values of session `to` after the batch's own six parameters.
+fn with_session(mut params: Vec<Value>, to: &SessionRecord) -> Vec<Value> {
     params.extend(params![
         &to.id,
         to.epoch,
@@ -336,6 +358,23 @@ fn replace_session(mut params: Vec<Value>, to: &SessionRecord, guard: &str) -> S
         to.country.as_deref(),
         &to.user_agent
     ]);
+    params
+}
+
+/// Saves `to` as a new session of user ?1 at epoch ?2.
+fn add_session(params: Vec<Value>, to: &SessionRecord, guard: &str) -> Stmt {
+    Stmt::new(
+        format!(
+            "INSERT INTO account_sessions ({SESSION_COLS}) \
+             SELECT ?7, ?1, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18 \
+             WHERE {USER_AT_E} AND {guard}"
+        ),
+        with_session(params, to),
+    )
+}
+
+/// Turns session ?3 of user ?1 at epoch ?2 into `to`.
+fn replace_session(params: Vec<Value>, to: &SessionRecord, guard: &str) -> Stmt {
     Stmt::new(
         format!(
             "UPDATE account_sessions SET id = ?7, epoch = ?8, token_hash = ?9, stage = ?10, \
@@ -343,7 +382,7 @@ fn replace_session(mut params: Vec<Value>, to: &SessionRecord, guard: &str) -> S
              last_seen_at = max(last_seen_at, ?14), expires_at = ?15, ip = ?16, country = ?17, \
              user_agent = ?18 WHERE id = ?3 AND user_id = ?1 AND epoch = ?2 AND {guard}"
         ),
-        params,
+        with_session(params, to),
     )
 }
 
@@ -461,6 +500,72 @@ impl<D: Db> SqlStore<D> {
         self.db.batch(stmts).await.map_err(port_error)
     }
 
+    /// Saves `to`, in place of session `from` or as a new one, stores `receipt`
+    /// and spends `spend`, in one transaction.
+    async fn save_step(
+        &self,
+        from: Option<&SessionRecord>,
+        to: &SessionRecord,
+        spend: Spend<'_>,
+        receipt: &ChallengeRecord,
+    ) -> PortResult<StepUp> {
+        let Spend {
+            what,
+            more,
+            unspent,
+            write,
+        } = spend;
+        let before = from.unwrap_or(to);
+        let own = params![
+            &before.user_id,
+            before.epoch,
+            &before.id,
+            receipt.created_at,
+            what,
+            &receipt.id
+        ];
+        let mut all = own.clone();
+        all.extend(params![
+            receipt.purpose.as_str(),
+            &receipt.challenge,
+            receipt.expires_at
+        ]);
+        all.extend(more);
+        let allowed = "EXISTS (SELECT 1 FROM account_challenges WHERE id = ?6)";
+        let (still_there, session) = match from {
+            Some(_) => (KEEP_AT_E, replace_session(own, to, allowed)),
+            None => (USER_AT_E, add_session(own, to, allowed)),
+        };
+        let done = self
+            .batch(&[
+                Stmt::new(
+                    format!(
+                        "INSERT INTO account_challenges \
+                         (id, purpose, user_id, challenge, created_at, expires_at) \
+                         SELECT ?6, ?7, ?1, ?8, ?4, ?9 \
+                         WHERE {USER_AT_E} AND {still_there} AND {unspent}"
+                    ),
+                    all.clone(),
+                ),
+                session,
+                Stmt::new(
+                    format!("{write} AND {USER_AT_E} AND {allowed}"),
+                    all.clone(),
+                ),
+                Stmt::new(format!("SELECT {unspent} AS unspent"), all),
+            ])
+            .await?;
+        if done.first().is_some_and(|d| d.changes == 1) {
+            return Ok(StepUp::Done);
+        }
+        let unspent = one(last(&done)?, |r| r.bool("unspent"))?.unwrap_or(false);
+        Ok(if unspent {
+            StepUp::SessionEnded
+        } else {
+            StepUp::CodeRefused
+        })
+    }
+
     pub async fn insert_invite(&self, invite: &InviteRecord) -> PortResult<()> {
         self.run(
             "INSERT INTO account_invites (id, token_hash, email_key, created_at, expires_at, used_at) \
@@ -504,6 +609,7 @@ impl<D: Db> Store for SqlStore<D> {
         &self,
         u: &UserRecord,
         invite: Option<&[u8; 32]>,
+        link: Option<&EmailToken>,
         now_ms: u64,
         legal_version: Option<&str>,
     ) -> PortResult<InsertUser> {
@@ -524,44 +630,46 @@ impl<D: Db> Store for SqlStore<D> {
         } else {
             ("", "")
         };
-        let insert = format!(
+        let mut insert = format!(
             "INSERT INTO account_users ({USER_COLS}{extra_column}) \
              SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9{extra_value} \
              WHERE NOT EXISTS (SELECT 1 FROM account_users WHERE email_key = ?3)"
         );
-        let Some(hash) = invite else {
-            let d = self.run(&insert, p).await?;
-            return Ok(if d.changes == 1 {
-                InsertUser::Created
-            } else {
-                InsertUser::AddressTaken
-            });
-        };
-        let token_param = p.len() + 1;
-        let expiry_param = token_param + 1;
-        p.push(hash.into());
-        p.push(now_ms.into());
-        let done = self
-            .batch(&[
-                Stmt::new(
-                    format!(
-                        "{insert} AND EXISTS (SELECT 1 FROM account_invites \
-                         WHERE token_hash = ?{token_param} AND used_at IS NULL AND expires_at > ?{expiry_param})"
-                    ),
-                    p,
+        let mut stmts = Vec::with_capacity(4);
+        if let Some(hash) = invite {
+            let token_param = p.len() + 1;
+            let expiry_param = token_param + 1;
+            p.push(hash.into());
+            p.push(now_ms.into());
+            insert.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM account_invites WHERE token_hash = ?{token_param} \
+                 AND used_at IS NULL AND expires_at > ?{expiry_param})"
+            ));
+            stmts.push(Stmt::new(
+                "UPDATE account_invites SET used_at = ?2 \
+                 WHERE token_hash = ?1 AND used_at IS NULL \
+                 AND EXISTS (SELECT 1 FROM account_users WHERE id = ?3 AND password_hash = ?4)",
+                params![hash, now_ms, &u.id, &u.password_hash],
+            ));
+        }
+        if let Some(link) = link {
+            let mut p = token_values(link);
+            p.push((&u.password_hash).into());
+            stmts.push(Stmt::new(
+                format!(
+                    "INSERT INTO account_email_tokens ({TOKEN_COLS}) \
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE EXISTS \
+                     (SELECT 1 FROM account_users WHERE id = ?3 AND password_hash = ?9)"
                 ),
-                Stmt::new(
-                    "UPDATE account_invites SET used_at = ?2 \
-                     WHERE token_hash = ?1 AND used_at IS NULL \
-                     AND EXISTS (SELECT 1 FROM account_users WHERE id = ?3 AND password_hash = ?4)",
-                    params![hash, now_ms, &u.id, &u.password_hash],
-                ),
-                Stmt::new(
-                    "SELECT EXISTS (SELECT 1 FROM account_users WHERE email_key = ?1) AS taken",
-                    params![&u.email_key],
-                ),
-            ])
-            .await?;
+                p,
+            ));
+        }
+        stmts.push(Stmt::new(
+            "SELECT EXISTS (SELECT 1 FROM account_users WHERE email_key = ?1) AS taken",
+            params![&u.email_key],
+        ));
+        stmts.insert(0, Stmt::new(insert, p));
+        let done = self.batch(&stmts).await?;
         if done.first().is_some_and(|d| d.changes == 1) {
             return Ok(InsertUser::Created);
         }
@@ -856,49 +964,32 @@ impl<D: Db> Store for SqlStore<D> {
         code: &FactorCode,
         receipt: &ChallengeRecord,
     ) -> PortResult<StepUp> {
-        let p = || {
-            params![
-                &from.user_id,
-                from.epoch,
-                &from.id,
-                receipt.created_at,
-                code_value(code),
-                &receipt.id
-            ]
+        let (unspent, write) = code_sql(code);
+        let spend = Spend {
+            what: code_value(code),
+            more: Vec::new(),
+            unspent,
+            write,
         };
-        let (unspent, spend) = code_sql(code);
-        let allowed = "EXISTS (SELECT 1 FROM account_challenges WHERE id = ?6)";
-        let mut stored = p();
-        stored.extend(params![
-            receipt.purpose.as_str(),
-            &receipt.challenge,
-            receipt.expires_at
-        ]);
-        let done = self
-            .batch(&[
-                Stmt::new(
-                    format!(
-                        "INSERT INTO account_challenges \
-                         (id, purpose, user_id, challenge, created_at, expires_at) \
-                         SELECT ?6, ?7, ?1, ?8, ?4, ?9 \
-                         WHERE {USER_AT_E} AND {KEEP_AT_E} AND {unspent}"
-                    ),
-                    stored,
-                ),
-                replace_session(p(), to, allowed),
-                Stmt::new(format!("{spend} AND {USER_AT_E} AND {allowed}"), p()),
-                Stmt::new(format!("SELECT {unspent} AS unspent"), p()),
-            ])
-            .await?;
-        if done.first().is_some_and(|d| d.changes == 1) {
-            return Ok(StepUp::Done);
-        }
-        let unspent = one(last(&done)?, |r| r.bool("unspent"))?.unwrap_or(false);
-        Ok(if unspent {
-            StepUp::SessionEnded
-        } else {
-            StepUp::CodeRefused
-        })
+        self.save_step(Some(from), to, spend, receipt).await
+    }
+
+    async fn step_up_with_passkey(
+        &self,
+        from: Option<&SessionRecord>,
+        to: &SessionRecord,
+        used: &PasskeyUse,
+        receipt: &ChallengeRecord,
+    ) -> PortResult<StepUp> {
+        let spend = Spend {
+            what: (&used.id).into(),
+            more: params![used.expected_count, used.sign_count, used.backed_up],
+            unspent: "EXISTS (SELECT 1 FROM account_passkeys \
+                      WHERE user_id = ?1 AND id = ?5 AND sign_count = ?10)",
+            write: "UPDATE account_passkeys SET sign_count = ?11, backed_up = ?12, \
+                    last_used_at = ?4 WHERE user_id = ?1 AND id = ?5 AND sign_count = ?10",
+        };
+        self.save_step(from, to, spend, receipt).await
     }
 
     async fn touch_session(&self, id: &str, epoch: u64, last_seen_at: u64) -> PortResult<bool> {
@@ -951,16 +1042,7 @@ impl<D: Db> Store for SqlStore<D> {
                 "INSERT INTO account_email_tokens ({TOKEN_COLS}) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
             ),
-            params![
-                &t.token_hash,
-                t.purpose.as_str(),
-                &t.user_id,
-                &t.email,
-                t.epoch,
-                t.created_at,
-                t.expires_at,
-                t.used_at
-            ],
+            token_values(t),
         )
         .await
         .map(drop)
@@ -1591,24 +1673,6 @@ impl<D: Db> Store for SqlStore<D> {
             )
             .await?;
         all(&d, passkey)
-    }
-
-    async fn record_passkey_use(
-        &self,
-        id: &str,
-        expected_count: u32,
-        sign_count: u32,
-        backed_up: bool,
-        now_ms: u64,
-    ) -> PortResult<bool> {
-        let d = self
-            .run(
-                "UPDATE account_passkeys SET sign_count = ?3, backed_up = ?4, last_used_at = ?5 \
-                 WHERE id = ?1 AND sign_count = ?2",
-                params![id, expected_count, sign_count, backed_up, now_ms],
-            )
-            .await?;
-        Ok(d.changes == 1)
     }
 
     async fn rename_passkey(&self, user_id: &str, id: &str, name: &str) -> PortResult<bool> {
