@@ -470,6 +470,7 @@ impl Fake {
             201,
             &w::KeyCreated {
                 key,
+                scope: None,
                 secret_access_key: Some("fake-secret-0000000000000000000000000000".into()),
             },
         )

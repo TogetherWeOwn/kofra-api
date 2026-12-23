@@ -76,10 +76,10 @@ Kani 0.69.0, a model checker for Rust, compiles this code but did not finish one
 
 1. A workspace stores 52,428,800 bytes, and `GET /v1/usage` reports them.
 2. The storage plane, which is not in this repository, sends the constant 0 for both fields and marks the closed day `final`.
-3. `usage_day` in `crates/kofra-storage-mgmt/src/shape.rs` copies both zeros. `UsageDay` has no field that says "not measured".
-4. The client reads a final day with no stored bytes.
+3. `usage_day` in `crates/kofra-storage-mgmt/src/shape.rs` copies both zeros. It also copies `peak_stored_bytes_measured` and `uploaded_bytes_measured`, but only when the plane sends them.
+4. Without the flags, the client reads a final day with no stored bytes.
 
-No check can pass for that path until the storage plane measures the values or says that it did not. Do not add one that accepts 0. Bills do not read either field, so this finding does not change a bill.
+The finding stays open until the storage plane sends `false` for each value it did not measure. Do not add a check that accepts 0 without a flag. Bills do not read either field, so this finding does not change a bill.
 
 ## Update the check
 

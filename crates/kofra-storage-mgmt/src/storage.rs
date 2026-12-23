@@ -485,6 +485,7 @@ impl<T: Transport, E: Env> Storage for MgmtStorage<T, E> {
                     .into_iter()
                     .map(|(id, access)| w::GrantIn::new(id, access))
                     .collect(),
+                scope: None,
             })?),
         };
         let created: w::KeyCreated = self.answer(call).await?;

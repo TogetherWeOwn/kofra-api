@@ -1498,7 +1498,13 @@ components:
           type: string
           enum: [provisional, final, under_review]
         peak_stored_bytes: { type: integer, minimum: 0 }
+        peak_stored_bytes_measured:
+          type: boolean
+          description: If false, `peak_stored_bytes` is a placeholder. An omitted flag means measurement availability is unknown.
         uploaded_bytes: { type: integer, minimum: 0 }
+        uploaded_bytes_measured:
+          type: boolean
+          description: If false, `uploaded_bytes` is a placeholder. An omitted flag means measurement availability is unknown.
         downloaded_bytes: { type: integer, minimum: 0 }
         requests_approx:
           type: integer

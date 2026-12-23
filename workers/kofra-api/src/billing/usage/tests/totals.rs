@@ -30,7 +30,9 @@ fn row(seen: Seen) -> UsageDay {
         downloaded_bytes: 0,
         requests_approx: 0,
         peak_stored_bytes: 7_000_000_000,
+        peak_stored_bytes_measured: Some(false),
         uploaded_bytes: 5_000_000_000,
+        uploaded_bytes_measured: Some(false),
     }
 }
 

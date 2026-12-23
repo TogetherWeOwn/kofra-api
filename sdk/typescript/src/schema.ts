@@ -891,8 +891,12 @@ export interface components {
             status: "provisional" | "final" | "under_review";
             /** Format: int64 */
             peak_stored_bytes: number;
+            /** @description If false, `peak_stored_bytes` is a placeholder. An omitted flag means measurement availability is unknown. */
+            peak_stored_bytes_measured?: boolean;
             /** Format: int64 */
             uploaded_bytes: number;
+            /** @description If false, `uploaded_bytes` is a placeholder. An omitted flag means measurement availability is unknown. */
+            uploaded_bytes_measured?: boolean;
             /** Format: int64 */
             downloaded_bytes: number;
             /**
