@@ -3,6 +3,7 @@ import { appendFile, readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { approvedCatalog } from './billing.mjs';
+import { runAttempts } from './fixture-smoke.mjs';
 import { termPrices } from './pricing.mjs';
 
 export class ProbeError extends Error {}
@@ -117,7 +118,7 @@ export function baseSettings(env) {
 		host: env.PUBLIC_API_HOST,
 		stripeKey: stripeKey(env),
 		cloudflare: { account, database, token },
-		run: `${env.GITHUB_RUN_ID}:${env.GITHUB_RUN_ATTEMPT}`,
+		runs: runAttempts(`${env.GITHUB_RUN_ID}:${env.GITHUB_RUN_ATTEMPT}`),
 		recover
 	};
 }
@@ -252,7 +253,7 @@ export async function runDunningProbe(env, deps = {}) {
 	const sleep = deps.sleep ?? ((ms) => delay(ms));
 	const log = deps.log ?? console.log;
 	const settings = runSettings(env);
-	const ids = probeIds(settings.run);
+	const ids = probeIds(settings.runs[0]);
 	const stripe = stripeClient(settings.stripeKey, fetch, sleep);
 	const d1 = d1Client(settings.cloudflare, fetch);
 	const currentSql = await readFile(
@@ -779,20 +780,14 @@ export async function cleanupDunningProbe(env, deps = {}) {
 	const settings = baseSettings(env);
 	const stripe = stripeClient(settings.stripeKey, fetch, sleep);
 	const d1 = d1Client(settings.cloudflare, fetch);
-	const [runId, attempt] = settings.run.split(':');
-	const earlier = [];
-	for (let a = Number(attempt) - 1; a >= 1; a--) earlier.push(`${runId}:${a}`);
-	const runs = [...new Set([settings.run, settings.recover, ...earlier].filter(Boolean))];
+	const [current, ...earlier] = settings.runs;
+	const runs = [...new Set([current, settings.recover, ...earlier].filter(Boolean))];
 	let failures = 0;
 	const totals = { stripe_clocks: 0, rows_left: 0 };
 	for (const run of runs) {
 		const ids = probeIds(run);
 		const label =
-			run === settings.run
-				? 'this run'
-				: run === settings.recover
-					? 'recovered run'
-					: 'earlier attempt';
+			run === current ? 'this run' : run === settings.recover ? 'recovered run' : 'earlier attempt';
 		let linked;
 		try {
 			linked = (

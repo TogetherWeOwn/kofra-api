@@ -27,6 +27,12 @@ export function expect(response, status, step) {
 	return response;
 }
 
+/** This attempt, then the earlier ones: a re-run must also erase what they left. */
+export function runAttempts(run) {
+	const [id, attempt] = run.split(':');
+	return Array.from({ length: Number(attempt) }, (_, i) => `${id}:${attempt - i}`);
+}
+
 export function config(env) {
 	const api = `https://${env.PUBLIC_API_HOST}`;
 	const origin = env.CONSOLE_ORIGIN?.replace(/\/$/, '');
@@ -48,7 +54,7 @@ export function config(env) {
 	);
 	assert(bearer.test(token ?? ''), 'The release fixture operator token is missing or invalid');
 	assert(releaseRun.test(run), 'The release run identity is missing or invalid');
-	return { api, origin, token, run };
+	return { api, origin, token, runs: runAttempts(run) };
 }
 
 function fixtureAddress(token, run) {
@@ -232,7 +238,7 @@ async function canary(client, settings, password, fetch) {
 }
 
 async function smoke(env, settings, pages, fetch) {
-	const email = fixtureAddress(settings.token, settings.run);
+	const email = fixtureAddress(settings.token, settings.runs[0]);
 	const password = `A9!${randomBytes(30).toString('base64url')}`;
 	const minted = expect(
 		await operator(settings, fetch, '/operator/v1/invites', {
@@ -336,7 +342,7 @@ export async function eraseFixture(settings, email, fetch, signal) {
 export async function runFixtureSmoke(env, mode, fetch = globalThis.fetch) {
 	const settings = config(env);
 	if (mode === '--erase') {
-		await erase(settings, settings.run, fetch);
+		for (const run of settings.runs) await erase(settings, run, fetch);
 		return;
 	}
 	assert(
@@ -351,7 +357,7 @@ export async function runFixtureSmoke(env, mode, fetch = globalThis.fetch) {
 	);
 	const previous = env.CONSOLE_SMOKE_RECOVER_RUN;
 	assert(
-		!previous || (releaseRun.test(previous) && previous !== settings.run),
+		!previous || (releaseRun.test(previous) && previous !== settings.runs[0]),
 		'Invalid earlier fixture run'
 	);
 	if (mode === '--check-config') {
