@@ -29,8 +29,8 @@ fn row(seen: Seen) -> UsageDay {
         status: seen.status,
         downloaded_bytes: 0,
         requests_approx: 0,
-        peak_stored_bytes: 7,
-        uploaded_bytes: 5,
+        peak_stored_bytes: 7_000_000_000,
+        uploaded_bytes: 5_000_000_000,
     }
 }
 
