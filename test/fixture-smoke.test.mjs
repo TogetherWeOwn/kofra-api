@@ -34,8 +34,21 @@ async function environment(t) {
 	};
 }
 
-test('the fixture smoke signs in, checks pages, reads with limited scopes, revokes and verifies erase', async (t) => {
+const usageDay = (day, status) => ({
+	day,
+	status,
+	peak_stored_bytes: 0,
+	peak_stored_bytes_measured: false,
+	uploaded_bytes: 0,
+	uploaded_bytes_measured: false,
+	downloaded_bytes: 0,
+	requests_approx: 0
+});
+
+async function journey(t, days) {
 	const env = await environment(t);
+	const lines = [];
+	t.mock.method(console, 'log', (line) => lines.push(line));
 	const invite = `/signup?invite=${'x'.repeat(43)}`;
 	const session = { 'set-cookie': '__Host-kofra_session=synthetic-session; Secure' };
 	const response = (data, status = 200) => Response.json(data, { status });
@@ -97,6 +110,7 @@ test('the fixture smoke signs in, checks pages, reads with limited scopes, revok
 		],
 		['GET', api, '/v1/buckets?limit=1', () => response({ data: [] })],
 		['GET', api, '/v1/usage', () => response({ stored_bytes: 0, object_count: 0 })],
+		['GET', api, '/v1/usage/days', () => response({ data: days, next_cursor: null })],
 		['GET', api, '/v1/keys', () => response({ code: 'insufficient_scope' }, 403)],
 		['GET', consoleOrigin, `/tokens/${tokenId}/revoke`, () => new Response(csrf)],
 		['POST', consoleOrigin, `/tokens/${tokenId}/revoke`, () => redirect('/tokens')],
@@ -134,11 +148,40 @@ test('the fixture smoke signs in, checks pages, reads with limited scopes, revok
 		}
 		return send(init);
 	};
+	return { env, calls, fetch, lines, erased: () => erased };
+}
+
+test('the fixture smoke signs in, checks pages, reads with limited scopes, revokes and verifies erase', async (t) => {
+	const days = [usageDay('2026-11-20', 'final'), usageDay('2026-11-21', 'provisional')];
+	const { env, calls, fetch, lines, erased } = await journey(t, days);
 	await runFixtureSmoke(env, '--check-config', fetch);
 	await runFixtureSmoke(env, '--run', fetch);
 	assert.equal(calls.length, 0);
+	assert.deepEqual(
+		lines.filter((line) => line.startsWith('Daily')),
+		['Daily usage checked: 2 days, 1 final; storage measured on 0, uploads on 0.']
+	);
 	await runFixtureSmoke(env, '--erase', fetch);
-	assert.equal(erased, true);
+	assert.equal(erased(), true);
+});
+
+test('a usage day without a measured flag fails the fixture smoke after the token is revoked', async (t) => {
+	for (const flag of ['peak_stored_bytes_measured', 'uploaded_bytes_measured']) {
+		const day = usageDay('2026-11-21', 'provisional');
+		delete day[flag];
+		const { env, calls, fetch } = await journey(t, [usageDay('2026-11-20', 'final'), day]);
+		calls.splice(
+			calls.findIndex(([, , path]) => path === '/v1/keys'),
+			1
+		);
+		await assert.rejects(runFixtureSmoke(env, '--run', fetch), {
+			message: 'A usage day did not say whether its storage and uploads were measured'
+		});
+		assert.deepEqual(
+			calls.map(([, , path]) => path),
+			['/v1/buckets?limit=1']
+		);
+	}
 });
 
 test('the shutdown check rejects an erased account that retained a storage tenant', async (t) => {
