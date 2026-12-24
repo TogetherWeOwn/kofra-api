@@ -5,7 +5,7 @@ description: Verify Kofra API invariants across accounts, keys, tokens, usage an
 
 **The promise:** Kofra API never bills a missing or unsafe measurement, never lets a half-saved or stale-session write bypass account or key isolation, and never silently accepts broken plan, webhook, token or fixture states. Breaking these rules causes a wrong bill, exposes another tenant's or bucket's data, locks out a user, or shows a wrong number on a page.
 
-This skill extends the original usage-totals verification to cover every silent rule across all four domains (**bills, usage, keys/tokens, accounts/fixtures**). The [catalog](#rule-catalog-ranked-by-cost) lists 89 rules: 45 proven, 20 broken and 24 not settled. The self-test breaks 41 of the guards behind the proven rules, one at a time, and expects a test to fail each time.
+This skill extends the original usage-totals verification to cover every silent rule across all four domains (**bills, usage, keys/tokens, accounts/fixtures**). The [catalog](#rule-catalog-ranked-by-cost) lists 89 rules: 45 proven, 19 broken and 25 not settled. The self-test breaks 41 of the guards behind the proven rules, one at a time, and expects a test to fail each time.
 
 ## Check a change
 
@@ -40,7 +40,7 @@ It exits with 0 when every suite passes and all 41 breaks are caught, 1 when you
 Every rule is one falsifiable sentence, ranked by harm (**wrong bill**, **someone else's data**, **lost access**, **wrong number on a page**) and has one status:
 
 - **`proven`**: a check in this repository fails when the rule breaks.
-- **`broken`**: the rule is false today, and an issue tracks it. A test shows it, except for P4b and P5, whose rows say why not.
+- **`broken`**: the rule is false today, a test shows it, and an issue tracks it.
 - **`not settled`**: it needs a decision or a fact from outside this repository, or the code keeps it but no check would notice a change. The row says what is missing.
 
 A letter after the number (`A17a`) means that the rule was split from a broader one. Issues may use the number alone.
@@ -146,9 +146,9 @@ A letter after the number (`A17a`) means that the rule was split from a broader 
 | P2 | bills | Permanently ineligible billing notices retire instead of retrying forever, and `apply_status` persists `cancel_at` / `cancel_at_period_end` to `cancellation_scheduled_at` so already-queued renewal reminders retire too. | proven | `NoticeAction` + `notice_action()` (`notices.rs`), `should_queue_renewal_reminder`, `scheduled_cancellation` (`webhook.rs`) + `permanently_ineligible_notices_are_retired_from_the_queue` (`notices.rs`), `contract_start_preserves_exact_start_date_within_skew_and_cancel_at_persists` (`webhook.rs`), `test/billing.test.mjs`. |
 | P3a | accounts | `fixture::finish_audit` updates a `pending` audit row to `succeeded`, `refused`, or `failed` in place instead of leaving it `pending`. | proven | `fixture::finish_audit` (`fixture.rs`) + `a_finished_audit_row_replaces_its_pending_state` (`fixture_erase.rs`). |
 | P3b | accounts | `journey-teardown` finishes its `pending` audit row via `fixture::finish_audit` instead of inserting a second row. | not settled | `workers/kofra-api/src/journey_teardown.rs` calls `finish_audit`, but no check runs `journey_teardown::handle`. Missing: a Worker end-to-end test; PR #238 currently expects two rows. |
-| P4a | usage | `GET /v1/usage/days` passes on every `*_measured` flag the storage plane sends. | proven | `usage_days_keep_each_measured_flag_as_the_plane_sent_it` (`plane.rs`). |
-| P4b | usage | The storage plane flags `peak_stored_bytes` and `uploaded_bytes` when it did not measure them. | broken | It sends 0 with no flag. The defect is in the storage plane, so no test here can show it; [#216](https://github.com/TogetherWeOwn/kofra-api/issues/216) has the reproduction. |
-| P5 | usage | `GET /v1/usage` sets `over_limit` while stored bytes are above the limit, as the OpenAPI text says. | broken | It is always `null` (`shape.rs`, `memory.rs`). No failing test yet: [#239](https://github.com/TogetherWeOwn/kofra-api/pull/239) covers the values around it and leaves this open, because the storage plane does not send the `since` time the contract requires. [#235](https://github.com/TogetherWeOwn/kofra-api/issues/235). |
+| P4a | usage | `GET /v1/usage/days` passes on every `*_measured` flag the storage plane sends. | proven | `shape::usage_day` (`shape.rs`) + `usage_days_keep_each_measured_flag_as_the_plane_sent_it` (`plane.rs`), plus deploy smoke in `tools/release/fixture-smoke.mjs` (`test/fixture-smoke.test.mjs`). |
+| P4b | usage | The external storage plane flags `peak_stored_bytes` and `uploaded_bytes` as unmeasured (or measures them) on every closed day. | not settled | The pinned wire contract (`crates/mgmt-types`, synced to `23ed5d6f` in #225) adds `*_measured: false`, `kofra-api` passes flags through and accepts omitted flags as unknown per OpenAPI (`P4a`), and `fixture-smoke.mjs` (#227) checks for boolean flags on deploy. Unknown from this repository: the external storage plane's runtime code and deployed revision, and whether it truthfully marks days with stored data or uploads. [#216](https://github.com/TogetherWeOwn/kofra-api/issues/216). |
+| P5 | usage | `GET /v1/usage` sets `over_limit` while stored bytes are above the limit, as the OpenAPI text says. | broken | Both `MemoryStorage` (`memory.rs`) and `MgmtStorage` (`shape.rs`) hardcode `over_limit: None` and `handlers::usage::get` returns `over_limit: null` above `storage_limit_bytes`: `usage_sets_over_limit_when_stored_bytes_exceed_the_storage_limit` (`kofra-api-core/tests/known_broken.rs`) and `mgmt_usage_sets_over_limit_when_stored_bytes_exceed_the_storage_limit` (`kofra-storage-mgmt/tests/known_broken.rs`). Fixing it is also blocked on the external storage plane, because `mgmt_types::wire::Usage` sends no `over_limit`, `since`, or `deadline_at` field; [#239](https://github.com/TogetherWeOwn/kofra-api/pull/239) covers adjacent storage-limit values without asserting `over_limit` above the limit. [#235](https://github.com/TogetherWeOwn/kofra-api/issues/235). |
 | P6a | usage | The daily storage cost sample covers every active workspace. | broken | 8 a minute for 2 hours stops at 960: "P6a" (`test/billing.test.mjs`) samples 960 of 1000. The job is off by default. [#234](https://github.com/TogetherWeOwn/kofra-api/issues/234). |
 | P6b | usage | The daily storage cost total stays exact above `2^53 - 1` bytes. | not settled | Migration `0007` is still pending and no check here covers it. [#234](https://github.com/TogetherWeOwn/kofra-api/issues/234). |
 | P6c | keys | A dry run of `DELETE /v1/buckets/{name}` counts every key that loses access. | not settled | It reads one page of 200 keys, and the default limit is 20 active keys. Missing: whether a tenant can ever have more than 200. [#235](https://github.com/TogetherWeOwn/kofra-api/issues/235). |
@@ -158,14 +158,14 @@ A letter after the number (`A17a`) means that the rule was split from a broader 
 
 ## Coverage
 
-Sync commit: `9925a27562efe9dde0e92e3cfa573a9f36655028`.
+Sync commit: `80ed981e22fdd7048f4d6a2212090d46c49c0132`.
 
 | Suite / test | Code it runs | What it proves |
 | --- | --- | --- |
 | `billing::usage::tests::totals` | `Days::traffic`, `full_days`, `utc_day`, `measure`, `measure_for_plan`, `plan_delivery`, `Meter::valid`, `sample_at`, `Plan::from_row`, `UsageDay` | Exact UTC day coverage (1..=3 exhaustive, 28..=32 single-fault), `MAX_SAFE_INT` bounds, request and quantity overflow checks, unmeasured-field exclusion, fixed vs PAYG storage rules, Stripe delivery window re-dating, sample fault isolation, plan snapshot validation. |
 | `billing::` unit tests | `webhook.rs`, `funding.rs`, `sessions.rs`, `notices.rs`, `db.rs`, `catalog.rs`, `stripe.rs` | PAYG period alignment, truncated invoice line rejection, exact coupon discount rounding (`1..=1000` cents) and USD `amount_off`, notice retirement vs deferral, lost-lease guard on `queue_job`/`queue_notice`, `failure_timestamp` skew clamping, `cancel_at` reminder suppression, checkout and consent in one batch, retry of an early subscription event, test-mode-only deletes. |
 | `test/billing.test.mjs` | Real D1 migrations + scraped SQL from `workers/kofra-api/src/billing/*.rs` | Shortened cycle-reset effective close, out-of-order period 2 `first = 0`, unpaid canceled Founders seat release, duplicate-event missing-row reconciliation upsert, checkout consent guard, lease fencing, funnel marks, dunning notices, journey teardown guard. |
-| Tests for broken rules (`known_broken.rs` in three crates, one test each in `webhook.rs` and `flows.rs`, `broken(...)` in `test/billing.test.mjs`) | The same handlers, SQL and storage plane adapter | 18 of the 20 broken rules are false today. |
+| Tests for broken rules (`known_broken.rs` in three crates, one test each in `webhook.rs` and `flows.rs`, `broken(...)` in `test/billing.test.mjs`) | The same handlers, SQL and storage plane adapter | All 19 broken rules are false today. |
 | `kofra-api-core` (`storage_rules`, `regressions`, `idempotency`, `pipeline`) | `handlers/{keys,tokens,account}.rs`, `pipeline.rs`, `validate.rs`, `memory.rs` | Empty-grant key isolation, `ASVL` update refusal, `cancel_deletion` ordering, transient `account_read_only`/`account_unavailable` idempotency exemption, creation-quota order, rotate/roll audit targets, comma `Content-Type` refusal. |
 | `kofra-store` (`store_atomic`, `api_ports`, `fixture_erase`, `operator`) | `crates/kofra-store/src/{account,api,fixture,operator}.rs` + all D1 migrations | `disable_totp` `enabled = 1`, `USER_AT_E AND KEEP_AT_E` on all session-bound writes, stale-epoch refusal on `insert_session`/`update_session`/`touch_session`, atomic sibling-invite retirement, 24h token idempotency preservation on `insert_token`/`roll_token`, erased smoke-tenant key skip, atomic reserve mark, finished audit rows, `LEFT JOIN` `fixture_kind`. |
 | `kofra-account` + `kofra-store` (`flows`, `passkeys`, `account_flows`, `account_passkeys`) | `service.rs`, `passkeys.rs`, `SqlStore`, `MemoryStore` | End-to-end race and outage sweeps across signup, login, reauth, TOTP, passkeys, recovery codes, profile, email change, and workspace provisioning. |
@@ -173,7 +173,7 @@ Sync commit: `9925a27562efe9dde0e92e3cfa573a9f36655028`.
 To see what changed since the last confirmation:
 
 ```sh
-git diff 9925a27562efe9dde0e92e3cfa573a9f36655028 -- workers/kofra-api/src/billing/ workers/kofra-api/src/config.rs workers/kofra-api/src/journey_teardown.rs workers/kofra-api/src/lib.rs crates/kofra-api-core/src/ crates/kofra-account/src/ crates/kofra-store/src/ crates/kofra-storage-mgmt/src/ crates/kofra-api-types/src/generated.rs migrations/
+git diff 80ed981e22fdd7048f4d6a2212090d46c49c0132 -- workers/kofra-api/src/billing/ workers/kofra-api/src/config.rs workers/kofra-api/src/journey_teardown.rs workers/kofra-api/src/lib.rs crates/kofra-api-core/src/ crates/kofra-account/src/ crates/kofra-store/src/ crates/kofra-storage-mgmt/src/ crates/kofra-api-types/src/generated.rs migrations/
 ```
 
 ## Bounds and assumptions
