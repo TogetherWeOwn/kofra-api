@@ -425,7 +425,9 @@ impl<P: Ports> Accounts<P> {
             }
         };
         let user = self.ports.store().user(&used.user_id).await?;
-        let user = user.ok_or_else(refused)?;
+        let user = user
+            .filter(|u| u.email_verified_at.is_some())
+            .ok_or_else(refused)?;
         let (issued, full) = self.new_session(&user, Stage::Full, 2, None, client);
         self.step_up_with_passkey(half.as_ref(), &full, &used, client)
             .await?;
@@ -490,11 +492,16 @@ impl<P: Ports> Accounts<P> {
         id: &str,
         name: &str,
     ) -> Result<PasskeyRecord> {
-        let (_, user) = self.full_verified(token).await?;
+        let (s, user) = self.full_verified(token).await?;
         let name = clean_name(name)?;
         let store = self.ports.store();
-        if !store.rename_passkey(&user.id, id, &name).await? {
-            return Err(Code::NotFound.into());
+        match store
+            .rename_passkey(&user.id, id, &name, s.epoch, &s.id)
+            .await?
+        {
+            crate::ports::RenamePasskey::Renamed => {}
+            crate::ports::RenamePasskey::NotFound => return Err(Code::NotFound.into()),
+            crate::ports::RenamePasskey::Stale => return Err(Code::SessionInvalid.into()),
         }
         store
             .passkeys(&user.id)

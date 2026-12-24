@@ -12,7 +12,8 @@ use kofra_account::{
         Stage, TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
     },
     ports::{
-        DeletePasskey, InsertPasskey, InsertUser, ResetPassword, StepUp, Store, UserSecuritySummary,
+        DeletePasskey, InsertPasskey, InsertUser, InsertWorkspace, RenamePasskey, ResetPassword,
+        StepUp, Store, UserSecuritySummary,
     },
     service::{PROVISION_RETRY_MAX_MS, PROVISION_RETRY_MS, provision_backoff_ms},
 };
@@ -161,10 +162,11 @@ impl S {
         )
     }
     fn pending_totp(&self, user: &str, sealed: &[u8]) {
+        let keep = if user == "usr_a" { "ses_a" } else { "ses_b" };
         assert!(
             block_on(
                 self.store
-                    .begin_totp(&pending(user, sealed), self.epoch(user))
+                    .begin_totp(&pending(user, sealed), self.epoch(user), keep)
             )
             .unwrap()
         );
@@ -222,7 +224,7 @@ fn user_security_summary_counts_only_the_requested_users_current_factors() {
     assert!(
         block_on(
             s.store
-                .replace_recovery_codes("usr_a", &[[1; 32], [2; 32]], 5, T0)
+                .replace_recovery_codes("usr_a", &[[1; 32], [2; 32]], 5, "ses_a", T0)
         )
         .unwrap()
     );
@@ -296,7 +298,7 @@ fn disabling_totp_voids_codes_only_without_a_passkey() {
     assert!(
         block_on(
             s.store
-                .replace_recovery_codes("usr_a", &[[1; 32], [2; 32]], 4, T0)
+                .replace_recovery_codes("usr_a", &[[1; 32], [2; 32]], 4, "ses_a", T0)
         )
         .unwrap()
     );
@@ -329,7 +331,13 @@ fn disabling_totp_voids_codes_only_without_a_passkey() {
     );
     s.pending_totp("usr_a", b"y");
     assert_eq!(s.enable_totp(b"y", &[], 4, "ses_a"), Some((5, false)));
-    assert!(block_on(s.store.replace_recovery_codes("usr_a", &[[3; 32]], 5, T0)).unwrap());
+    assert!(
+        block_on(
+            s.store
+                .replace_recovery_codes("usr_a", &[[3; 32]], 5, "ses_a", T0)
+        )
+        .unwrap()
+    );
     assert_eq!(s.disable_totp(5, "ses_a"), Some((6, false)));
     assert_eq!(s.session("ses_a"), (6, 2));
     assert_eq!(block_on(s.store.recovery_codes_left("usr_a")).unwrap(), 1);
@@ -401,7 +409,13 @@ fn passkey_deletes_tell_not_found_from_stale_and_keep_factors() {
             codes_saved: false
         }
     );
-    assert!(block_on(s.store.replace_recovery_codes("usr_a", &[[1; 32]], 5, T0)).unwrap());
+    assert!(
+        block_on(
+            s.store
+                .replace_recovery_codes("usr_a", &[[1; 32]], 5, "ses_a", T0)
+        )
+        .unwrap()
+    );
     assert_eq!(
         s.unchanged(|| s.delete_passkey("usr_a", "pk_9", 5, "ses_a")),
         DeletePasskey::NotFound
@@ -461,12 +475,16 @@ fn epoch_bumps_and_code_sets_refuse_stale_epochs() {
     assert_eq!(s.session("ses_a2"), (3, 1));
 
     assert!(!s.unchanged(|| {
-        block_on(s.store.replace_recovery_codes("usr_a", &[[1; 32]], 3, T0)).unwrap()
+        block_on(
+            s.store
+                .replace_recovery_codes("usr_a", &[[1; 32]], 3, "ses_a", T0),
+        )
+        .unwrap()
     }));
     assert!(
         block_on(
             s.store
-                .replace_recovery_codes("usr_a", &[[1; 32], [2; 32]], 4, T0)
+                .replace_recovery_codes("usr_a", &[[1; 32], [2; 32]], 4, "ses_a", T0)
         )
         .unwrap()
     );
@@ -499,8 +517,10 @@ fn a_new_factor_saves_first_codes_unless_one_is_unused() {
         for (new, old) in candidates.iter().flat_map(|n| old_sets.map(|o| (*n, o))) {
             let s = setup();
             let rows: Vec<[u8; 32]> = old.iter().map(|(id, _)| [*id; 32]).collect();
-            for user in ["usr_a", "usr_b"] {
-                assert!(block_on(s.store.replace_recovery_codes(user, &rows, 3, T0)).unwrap());
+            for (user, keep) in [("usr_a", "ses_a"), ("usr_b", "ses_b")] {
+                assert!(
+                    block_on(s.store.replace_recovery_codes(user, &rows, 3, keep, T0)).unwrap()
+                );
             }
             for (id, _) in old.iter().filter(|(_, used)| *used) {
                 s.use_code("usr_a", [*id; 32]);
@@ -633,15 +653,39 @@ fn workspace_creation_respects_the_owner_cap_in_one_statement() {
         active: true,
         created_at: T0,
     };
-    assert!(block_on(s.store.insert_workspace(&ws("ws_1"), &owner("ws_1"), 2)).unwrap());
-    assert!(block_on(s.store.insert_workspace(&ws("ws_2"), &owner("ws_2"), 2)).unwrap());
-    assert!(
-        !s.unchanged(
-            || block_on(s.store.insert_workspace(&ws("ws_3"), &owner("ws_3"), 2)).unwrap()
+    assert_eq!(
+        block_on(
+            s.store
+                .insert_workspace(&ws("ws_1"), &owner("ws_1"), 2, None)
         )
+        .unwrap(),
+        InsertWorkspace::Created
+    );
+    assert_eq!(
+        block_on(
+            s.store
+                .insert_workspace(&ws("ws_2"), &owner("ws_2"), 2, None)
+        )
+        .unwrap(),
+        InsertWorkspace::Created
+    );
+    assert_eq!(
+        s.unchanged(|| block_on(
+            s.store
+                .insert_workspace(&ws("ws_3"), &owner("ws_3"), 2, None)
+        )
+        .unwrap()),
+        InsertWorkspace::LimitReached
     );
     block_on(s.store.close_workspace("ws_1")).unwrap();
-    assert!(block_on(s.store.insert_workspace(&ws("ws_3"), &owner("ws_3"), 2)).unwrap());
+    assert_eq!(
+        block_on(
+            s.store
+                .insert_workspace(&ws("ws_3"), &owner("ws_3"), 2, None)
+        )
+        .unwrap(),
+        InsertWorkspace::Created
+    );
     assert_eq!(block_on(s.store.owned_workspaces("usr_a")).unwrap(), 2);
     assert!(block_on(s.store.claim_provisioning("ws_2", T0)).unwrap());
     assert!(
@@ -734,7 +778,21 @@ fn link(hash: u8, user: &str, purpose: Purpose, epoch: u64) -> EmailToken {
 impl S {
     fn add_links(&self, links: &[EmailToken]) {
         for l in links {
-            block_on(self.store.insert_email_token(l)).unwrap();
+            self.db.exec(
+                "INSERT INTO account_email_tokens \
+                 (token_hash, purpose, user_id, email, epoch, created_at, expires_at, used_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                &[
+                    (&l.token_hash).into(),
+                    l.purpose.as_str().into(),
+                    l.user_id.as_str().into(),
+                    l.email.as_str().into(),
+                    l.epoch.into(),
+                    l.created_at.into(),
+                    l.expires_at.into(),
+                    l.used_at.into(),
+                ],
+            );
         }
     }
     fn unused_links(&self) -> Vec<u8> {
@@ -915,9 +973,9 @@ fn a_code_or_password_write_stays_with_its_user_and_a_refused_one_writes_nothing
     let reset = link(1, "usr_a", Purpose::Reset, 3);
     let setup = || {
         let s = setup();
-        for (user, first) in [("usr_a", 1), ("usr_b", 11)] {
+        for (user, keep, first) in [("usr_a", "ses_a", 1), ("usr_b", "ses_b", 11)] {
             let set = [[1; 32], [2; 32]];
-            assert!(block_on(s.store.replace_recovery_codes(user, &set, 3, T0)).unwrap());
+            assert!(block_on(s.store.replace_recovery_codes(user, &set, 3, keep, T0)).unwrap());
             s.add_links(&[
                 link(first, user, Purpose::Reset, 3),
                 link(first + 1, user, Purpose::Verify, 3),
@@ -1031,7 +1089,10 @@ fn add_setting_up(s: &S, id: &str, at: u64) {
         active: true,
         created_at: at,
     };
-    assert!(block_on(s.store.insert_workspace(&ws, &owner, 100)).unwrap());
+    assert_eq!(
+        block_on(s.store.insert_workspace(&ws, &owner, 100, None)).unwrap(),
+        InsertWorkspace::Created
+    );
 }
 
 fn due(s: &S, now: u64, limit: usize) -> Vec<(String, Option<u64>)> {
@@ -1124,7 +1185,10 @@ fn a_refused_workspace_insert_never_adds_to_an_existing_workspace() {
         active: true,
         created_at: T0,
     };
-    assert!(block_on(s.store.insert_workspace(&ws, &owner("usr_a"), 1)).unwrap());
+    assert_eq!(
+        block_on(s.store.insert_workspace(&ws, &owner("usr_a"), 1, None)).unwrap(),
+        InsertWorkspace::Created
+    );
     let p = s.db.rows(
         "SELECT tried_at FROM account_provisioning WHERE workspace_id = 'ws_1'",
         &[],
@@ -1133,17 +1197,18 @@ fn a_refused_workspace_insert_never_adds_to_an_existing_workspace() {
     for tried in [None, Some(T0 + 5)] {
         let mut again = ws.clone();
         again.provision_tried_at = tried;
-        assert!(
-            !s.unchanged(
-                || block_on(s.store.insert_workspace(&again, &owner("usr_b"), 0)).unwrap()
-            )
+        assert_eq!(
+            s.unchanged(
+                || block_on(s.store.insert_workspace(&again, &owner("usr_b"), 0, None)).unwrap()
+            ),
+            InsertWorkspace::LimitReached
         );
     }
     s.db.exec("DELETE FROM account_provisioning", &[]);
     let mut again = ws.clone();
     again.provision_tried_at = Some(T0 + 6);
     s.unchanged(|| {
-        assert!(block_on(s.store.insert_workspace(&again, &owner("usr_b"), 5)).is_err());
+        assert!(block_on(s.store.insert_workspace(&again, &owner("usr_b"), 5, None)).is_err());
     });
 }
 
@@ -1203,4 +1268,186 @@ fn a_saturated_retry_queue_still_serves_the_longest_overdue() {
     assert_eq!(two.len(), 2);
     assert_eq!(two[0].0, "ws_new11");
     assert_eq!(two[1].0, "ws_old");
+}
+
+#[test]
+fn disabling_a_pending_totp_setup_refuses_without_writing() {
+    let s = setup();
+    s.pending_totp("usr_a", b"pending-only");
+    assert_eq!(s.unchanged(|| s.disable_totp(3, "ses_a")), None);
+    let row = block_on(s.store.totp("usr_a")).unwrap().unwrap();
+    assert!(!row.enabled);
+}
+
+#[test]
+fn revoked_or_stale_sessions_refuse_all_session_bound_writes() {
+    let s = setup();
+    assert_eq!(
+        block_on(
+            s.store
+                .insert_passkey(&passkey("pk_1", "usr_a", 1), &[], 3, "ses_a", T0)
+        )
+        .unwrap(),
+        InsertPasskey::Created {
+            epoch: 4,
+            codes_saved: false,
+        }
+    );
+    let ws = WorkspaceRecord {
+        id: "ws_raced".into(),
+        name: "W".into(),
+        tenant_id: None,
+        state: WorkspaceState::SettingUp,
+        provision_tried_at: None,
+        created_at: T0,
+    };
+    let owner = MemberRecord {
+        workspace_id: "ws_raced".into(),
+        user_id: "usr_a".into(),
+        role: Role::Owner,
+        active: true,
+        created_at: T0,
+    };
+    let change_link = link(77, "usr_a", Purpose::EmailChange, 4);
+
+    for (epoch, keep) in [(4, "ses_gone"), (4, "ses_b"), (4, "ses_a2"), (3, "ses_a")] {
+        assert!(!s.unchanged(|| {
+            block_on(s.store.set_name("usr_a", "Moved", epoch, keep, T0 + 1)).unwrap()
+        }));
+        assert!(!s.unchanged(|| {
+            block_on(
+                s.store
+                    .insert_email_token(&change_link, Some((keep, epoch))),
+            )
+            .unwrap()
+        }));
+        assert!(!s.unchanged(|| {
+            block_on(s.store.begin_totp(&pending("usr_a", b"s"), epoch, keep)).unwrap()
+        }));
+        assert!(!s.unchanged(|| {
+            block_on(
+                s.store
+                    .replace_recovery_codes("usr_a", &[[8; 32]], epoch, keep, T0 + 1),
+            )
+            .unwrap()
+        }));
+        assert_eq!(
+            s.unchanged(|| {
+                block_on(
+                    s.store
+                        .insert_workspace(&ws, &owner, 5, Some((keep, epoch))),
+                )
+                .unwrap()
+            }),
+            InsertWorkspace::Stale
+        );
+        assert_eq!(
+            s.unchanged(|| {
+                block_on(s.store.rename_passkey("usr_a", "pk_1", "New", epoch, keep)).unwrap()
+            }),
+            RenamePasskey::Stale
+        );
+    }
+
+    assert!(block_on(s.store.set_name("usr_a", "Renamed", 4, "ses_a", T0 + 1)).unwrap());
+    assert_eq!(
+        block_on(s.store.rename_passkey("usr_a", "pk_1", "New", 4, "ses_a")).unwrap(),
+        RenamePasskey::Renamed
+    );
+    assert_eq!(
+        s.unchanged(|| {
+            block_on(
+                s.store
+                    .rename_passkey("usr_a", "pk_missing", "New", 4, "ses_a"),
+            )
+            .unwrap()
+        }),
+        RenamePasskey::NotFound
+    );
+}
+
+#[test]
+fn stale_user_epoch_refuses_session_insert_update_and_touch() {
+    let s = setup();
+    let stale_new = session("ses_stale", "usr_a", 2, 1);
+    assert!(!s.unchanged(|| block_on(s.store.insert_session(&stale_new)).unwrap()));
+
+    let mut ses_a = session("ses_a", "usr_a", 3, 2);
+    ses_a.last_seen_at = T0 + 100;
+    s.db.exec("UPDATE account_users SET epoch = 4 WHERE id = 'usr_a'", &[]);
+    assert!(!s.unchanged(|| block_on(s.store.update_session(&ses_a)).unwrap()));
+    assert!(!s.unchanged(|| block_on(s.store.touch_session("ses_a", 3, T0 + 200)).unwrap()));
+    assert!(!s.unchanged(|| {
+        block_on(
+            s.store
+                .insert_email_token(&link(88, "usr_a", Purpose::Reset, 3), None),
+        )
+        .unwrap()
+    }));
+}
+
+#[test]
+fn sign_up_retires_every_unused_invite_for_that_email() {
+    let s = setup();
+    let make = |id: &str, h: u8| InviteRecord {
+        id: id.into(),
+        token_hash: [h; 32],
+        email_key: "dup@example.com".into(),
+        created_at: T0,
+        expires_at: T0 + 100,
+        used_at: None,
+    };
+    block_on(s.store.insert_invite(&make("inv_1", 11))).unwrap();
+    block_on(s.store.insert_invite(&make("inv_2", 12))).unwrap();
+    assert_eq!(
+        block_on(s.store.insert_user(
+            &user("usr_dup", "dup@example.com"),
+            Some(&[11; 32]),
+            None,
+            T0,
+            None,
+        ))
+        .unwrap(),
+        InsertUser::Created
+    );
+    assert_eq!(
+        block_on(s.store.invite(&[11; 32]))
+            .unwrap()
+            .unwrap()
+            .used_at,
+        Some(T0)
+    );
+    assert_eq!(
+        block_on(s.store.invite(&[12; 32]))
+            .unwrap()
+            .unwrap()
+            .used_at,
+        Some(T0)
+    );
+}
+
+#[test]
+fn step_up_refuses_pending_totp_without_writing() {
+    let s = setup();
+    s.pending_totp("usr_a", b"not-enabled");
+    let from = session("ses_a", "usr_a", 3, 1);
+    let to = session("ses_step", "usr_a", 3, 2);
+    let receipt = ChallengeRecord {
+        id: "chl_pending".into(),
+        purpose: ChallengePurpose::Reauth,
+        user_id: Some("usr_a".into()),
+        challenge: [3; 32],
+        created_at: T0 + 1,
+        expires_at: T0 + 2,
+    };
+    assert_eq!(
+        s.unchanged(|| {
+            block_on(
+                s.store
+                    .step_up(&from, &to, &FactorCode::Totp { step: 1 }, &receipt),
+            )
+            .unwrap()
+        }),
+        StepUp::CodeRefused
+    );
 }

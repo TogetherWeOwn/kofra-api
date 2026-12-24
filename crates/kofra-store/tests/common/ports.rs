@@ -12,8 +12,8 @@ use kofra_account::{
         UserRecord, WorkspaceRecord, WorkspaceState,
     },
     ports::{
-        DeletePasskey, InsertPasskey, InsertUser, PortError, PortResult, Ports, RemovalNotice,
-        ResetPassword, StepUp, Store, UserSecuritySummary,
+        DeletePasskey, InsertPasskey, InsertUser, InsertWorkspace, PortError, PortResult, Ports,
+        RemovalNotice, RenamePasskey, ResetPassword, StepUp, Store, UserSecuritySummary,
     },
     service::SESSION_IDLE_MS,
 };
@@ -261,9 +261,20 @@ impl Store for SqlTestStore {
             .await
     }
 
-    async fn set_name(&self, user_id: &str, name: &str, now_ms: u64) -> PortResult<()> {
+    async fn set_name(
+        &self,
+        user_id: &str,
+        name: &str,
+        expected_epoch: u64,
+        keep: &str,
+        now_ms: u64,
+    ) -> PortResult<bool> {
+        self.race_credential_write(user_id, now_ms);
+        self.race_session_write(user_id);
         self.check()?;
-        self.inner.set_name(user_id, name, now_ms).await
+        self.inner
+            .set_name(user_id, name, expected_epoch, keep, now_ms)
+            .await
     }
 
     async fn change_password(
@@ -327,7 +338,8 @@ impl Store for SqlTestStore {
         self.inner.change_email(link, display, key, now_ms).await
     }
 
-    async fn insert_session(&self, session: &SessionRecord) -> PortResult<()> {
+    async fn insert_session(&self, session: &SessionRecord) -> PortResult<bool> {
+        self.race_credential_write(&session.user_id, session.created_at);
         self.check()?;
         self.inner.insert_session(session).await
     }
@@ -338,6 +350,7 @@ impl Store for SqlTestStore {
     }
 
     async fn update_session(&self, session: &SessionRecord) -> PortResult<bool> {
+        self.race_credential_write(&session.user_id, session.last_seen_at);
         self.race_restamp(session, session.last_seen_at);
         self.check()?;
         self.inner.update_session(session).await
@@ -405,9 +418,17 @@ impl Store for SqlTestStore {
         self.inner.sessions(user_id, now_ms).await
     }
 
-    async fn insert_email_token(&self, token: &EmailToken) -> PortResult<()> {
+    async fn insert_email_token(
+        &self,
+        token: &EmailToken,
+        session: Option<(&str, u64)>,
+    ) -> PortResult<bool> {
+        if session.is_some() {
+            self.race_credential_write(&token.user_id, token.created_at);
+            self.race_session_write(&token.user_id);
+        }
         self.check()?;
-        self.inner.insert_email_token(token).await
+        self.inner.insert_email_token(token, session).await
     }
 
     async fn email_token(
@@ -441,10 +462,16 @@ impl Store for SqlTestStore {
         self.inner.totp(user_id).await
     }
 
-    async fn begin_totp(&self, record: &TotpRecord, expected_epoch: u64) -> PortResult<bool> {
+    async fn begin_totp(
+        &self,
+        record: &TotpRecord,
+        expected_epoch: u64,
+        keep: &str,
+    ) -> PortResult<bool> {
         self.race_credential_write(&record.user_id, record.created_at);
+        self.race_session_write(&record.user_id);
         self.check()?;
-        self.inner.begin_totp(record, expected_epoch).await
+        self.inner.begin_totp(record, expected_epoch, keep).await
     }
 
     async fn enable_totp(
@@ -479,12 +506,14 @@ impl Store for SqlTestStore {
         user_id: &str,
         hashes: &[[u8; 32]],
         expected_epoch: u64,
+        keep: &str,
         now_ms: u64,
     ) -> PortResult<bool> {
         self.race_credential_write(user_id, now_ms);
+        self.race_session_write(user_id);
         self.check()?;
         self.inner
-            .replace_recovery_codes(user_id, hashes, expected_epoch, now_ms)
+            .replace_recovery_codes(user_id, hashes, expected_epoch, keep, now_ms)
             .await
     }
 
@@ -513,10 +542,15 @@ impl Store for SqlTestStore {
         workspace: &WorkspaceRecord,
         owner: &MemberRecord,
         max_owned: u32,
-    ) -> PortResult<bool> {
+        session: Option<(&str, u64)>,
+    ) -> PortResult<InsertWorkspace> {
+        if session.is_some() {
+            self.race_credential_write(&owner.user_id, workspace.created_at);
+            self.race_session_write(&owner.user_id);
+        }
         self.check()?;
         self.inner
-            .insert_workspace(workspace, owner, max_owned)
+            .insert_workspace(workspace, owner, max_owned, session)
             .await
     }
 
@@ -615,9 +649,20 @@ impl Store for SqlTestStore {
         self.inner.passkeys(user_id).await
     }
 
-    async fn rename_passkey(&self, user_id: &str, id: &str, name: &str) -> PortResult<bool> {
+    async fn rename_passkey(
+        &self,
+        user_id: &str,
+        id: &str,
+        name: &str,
+        expected_epoch: u64,
+        keep: &str,
+    ) -> PortResult<RenamePasskey> {
+        self.race_credential_write(user_id, 0);
+        self.race_session_write(user_id);
         self.check()?;
-        self.inner.rename_passkey(user_id, id, name).await
+        self.inner
+            .rename_passkey(user_id, id, name, expected_epoch, keep)
+            .await
     }
 
     async fn delete_passkey(

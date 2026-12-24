@@ -159,3 +159,38 @@ fn a_workspace_is_marked_by_any_fixture_member() {
     );
     assert_eq!(kind("ws_mixed"), operator::Fixture::Smoke);
 }
+
+#[test]
+fn a_journey_workspace_with_an_orphan_member_is_not_classified_as_journey() {
+    let db = SqliteDb::new();
+    let journey = at("journey-orphan", FIXTURE_DOMAIN);
+    db.exec(
+        "INSERT INTO account_users (id, email, email_key, name, password_hash, \
+         email_verified_at, epoch, created_at, updated_at) \
+         VALUES ('usr_j', ?1, ?1, 'N', 'x', ?2, 0, ?2, ?2)",
+        &[Value::from(&journey), Value::from(T0)],
+    );
+    db.exec(
+        "INSERT INTO api_workspaces (id, name, tenant_id, state, created_at) \
+         VALUES ('ws_orphan', '', NULL, 'setting_up', ?1)",
+        &[Value::from(T0)],
+    );
+    db.exec(
+        "INSERT INTO api_members (workspace_id, user_id, role, status, created_at) \
+         VALUES ('ws_orphan', 'usr_j', 'owner', 'active', ?1)",
+        &[Value::from(T0)],
+    );
+    assert_eq!(
+        block_on(operator::fixture_kind(&db, "ws_orphan")).unwrap(),
+        operator::Fixture::Journey
+    );
+    db.exec(
+        "INSERT INTO api_members (workspace_id, user_id, role, status, created_at) \
+         VALUES ('ws_orphan', 'usr_missing', 'viewer', 'active', ?1)",
+        &[Value::from(T0)],
+    );
+    assert_eq!(
+        block_on(operator::fixture_kind(&db, "ws_orphan")).unwrap(),
+        operator::Fixture::Smoke
+    );
+}

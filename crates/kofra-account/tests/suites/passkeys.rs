@@ -562,8 +562,14 @@ fn registration_survives_outages(unused: &[[u8; 32]]) {
         let session = h.stored_session(&s);
         let user_id = &session.user_id;
         let store = &h.acc.ports().store;
-        pollster::block_on(store.replace_recovery_codes(user_id, unused, session.epoch, T0))
-            .unwrap();
+        pollster::block_on(store.replace_recovery_codes(
+            user_id,
+            unused,
+            session.epoch,
+            &session.id,
+            T0,
+        ))
+        .unwrap();
         let mut a = Authenticator::es256(11);
         let begin = h.call("POST", "passkeys/register/begin", Some(&s), None);
         let finish = json!({
@@ -640,7 +646,14 @@ fn passkey_setup_shows_and_logs_only_codes_it_saved() {
         let id = session.user_id;
         let store = &h.acc.ports().store;
         let hashes: Vec<[u8; 32]> = old.iter().map(|(c, _)| *c).collect();
-        pollster::block_on(store.replace_recovery_codes(&id, &hashes, session.epoch, T0)).unwrap();
+        pollster::block_on(store.replace_recovery_codes(
+            &id,
+            &hashes,
+            session.epoch,
+            &session.id,
+            T0,
+        ))
+        .unwrap();
         for (code, _) in old.iter().filter(|(_, used)| *used) {
             assert!(use_code(store, &id, code));
         }
@@ -1348,25 +1361,27 @@ fn removing_the_last_passkey_ends_sign_ins_in_flight() {
         "this device stays signed in"
     );
     let (late, hash) = crypto::new_token([4; 32]);
-    pollster::block_on(kofra_account::ports::Store::insert_session(
-        &h.acc.ports().store,
-        &SessionRecord {
-            id: "ses_late".into(),
-            user_id,
-            epoch: 0,
-            token_hash: hash,
-            stage: Stage::Full,
-            level: 2,
-            step_at: T0,
-            created_at: T0,
-            last_seen_at: T0,
-            expires_at: T0 + 86_400_000,
-            ip: None,
-            country: None,
-            user_agent: String::new(),
-        },
-    ))
-    .unwrap();
+    assert!(
+        !pollster::block_on(kofra_account::ports::Store::insert_session(
+            &h.acc.ports().store,
+            &SessionRecord {
+                id: "ses_late".into(),
+                user_id,
+                epoch: 0,
+                token_hash: hash,
+                stage: Stage::Full,
+                level: 2,
+                step_at: T0,
+                created_at: T0,
+                last_seen_at: T0,
+                expires_at: T0 + 86_400_000,
+                ip: None,
+                country: None,
+                user_agent: String::new(),
+            },
+        ))
+        .unwrap()
+    );
     assert_eq!(
         h.call("POST", "session/resolve", Some(&late), None).code(),
         "session_invalid"
@@ -1770,4 +1785,107 @@ fn a_passkey_reauth_that_loses_to_a_factor_removal_answers_session_invalid() {
     let after = h.stored_session(&s);
     assert_eq!(after.level, 1);
     assert_eq!(after.step_at, before.step_at);
+}
+
+#[test]
+fn renaming_a_passkey_loses_to_a_revoked_session() {
+    let h = Harness::new();
+    let s = h.signed_up("ada");
+    let mut a = Authenticator::es256(61);
+    assert_eq!(h.register(&s, &mut a).status, 201);
+    let id = h.call("GET", "passkeys", Some(&s), None).body["data"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let user_id = h.stored_session(&s).user_id;
+    h.acc.ports().store.race_next_session_delete.set(true);
+    let r = h.call(
+        "PATCH",
+        &format!("passkeys/{id}"),
+        Some(&s),
+        Some(json!({"name": "Hijacked"})),
+    );
+    assert_eq!(r.code(), "session_invalid", "{}", r.body);
+    let kept = pollster::block_on(h.acc.ports().store.passkeys(&user_id)).unwrap();
+    assert_eq!(kept[0].name, "Laptop");
+}
+
+#[test]
+fn an_unverified_account_cannot_sign_in_with_a_passkey() {
+    let h = Harness::new();
+    let mut a = Authenticator::es256(62);
+    let user_id = "usr_unverified_pk";
+    let user = kofra_account::model::UserRecord {
+        id: user_id.into(),
+        email: addr("unverified"),
+        email_key: addr("unverified"),
+        name: "Unverified".into(),
+        password_hash: "$argon2id$x".into(),
+        email_verified_at: None,
+        epoch: 0,
+        created_at: T0,
+        updated_at: T0,
+    };
+    let (_, hash) = crypto::new_token([62; 32]);
+    let ses = SessionRecord {
+        id: "ses_seed".into(),
+        user_id: user_id.into(),
+        epoch: 0,
+        token_hash: hash,
+        stage: Stage::Full,
+        level: 1,
+        step_at: T0,
+        created_at: T0,
+        last_seen_at: T0,
+        expires_at: T0 + 86_400_000,
+        ip: None,
+        country: None,
+        user_agent: String::new(),
+    };
+    let pk = PasskeyRecord {
+        id: "pk_unv".into(),
+        user_id: user_id.into(),
+        credential_id: a.cred_id.clone(),
+        public_key: a.cose(),
+        alg: -7,
+        sign_count: 0,
+        backup_eligible: true,
+        backed_up: true,
+        name: "Key".into(),
+        created_at: T0,
+        last_used_at: None,
+    };
+    pollster::block_on(async {
+        let store = &h.acc.ports().store;
+        store
+            .insert_user(&user, None, None, T0, None)
+            .await
+            .unwrap();
+        assert!(store.insert_session(&ses).await.unwrap());
+        assert_eq!(
+            store
+                .insert_passkey(&pk, &[], 0, &ses.id, T0)
+                .await
+                .unwrap(),
+            InsertPasskey::Created {
+                epoch: 1,
+                codes_saved: false,
+            }
+        );
+    });
+    a.handle = Some(
+        kofra_account::crypto::Keys::derive(&[42; 32])
+            .user_handle(user_id)
+            .to_vec(),
+    );
+    let b = h.call("POST", "passkeys/login/begin", None, None);
+    assert_eq!(b.status, 200, "{}", b.body);
+    let cred = a.assertion_json(&b.body["options"]);
+    let f = h.call(
+        "POST",
+        "passkeys/login/finish",
+        None,
+        Some(json!({"challenge_id": b.body["challenge_id"], "credential": cred})),
+    );
+    assert_eq!(f.code(), "passkey_invalid", "{}", f.body);
 }

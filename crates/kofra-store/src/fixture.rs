@@ -274,6 +274,21 @@ pub async fn counts<D: Db>(db: &D, f: &Fixture) -> Result<Vec<(&'static str, u64
     TABLES.iter().map(|t| Ok((*t, row.u64(t)?))).collect()
 }
 
+pub async fn finish_audit<D: Db>(
+    db: &D,
+    id: &str,
+    outcome: &str,
+    status: u16,
+    code: Option<&str>,
+) -> Result<(), DbError> {
+    db.run(&Stmt::new(
+        "UPDATE api_audit SET outcome = ?2, status = ?3, code = ?4 WHERE id = ?1",
+        params![id, outcome, status, code],
+    ))
+    .await
+    .map(drop)
+}
+
 fn audit_stmt(a: &AuditRow) -> Stmt {
     Stmt::new(
         "INSERT INTO api_audit (id, workspace_id, created_at, actor_type, actor_id, \
@@ -385,8 +400,14 @@ const KEY_OPERATIONS: [&str; 4] = ["keys.create", "keys.update", "keys.rotate", 
 pub async fn logged_keys<D: Db>(
     db: &D,
     f: &Fixture,
+    erased: &std::collections::BTreeSet<&str>,
 ) -> Result<(Vec<(String, String)>, Vec<(String, String)>), DbError> {
-    let list = json_list(f.workspaces.iter().map(|w| w.id.clone()));
+    let list = json_list(
+        f.workspaces
+            .iter()
+            .filter(|w| !erased.contains(w.id.as_str()))
+            .map(|w| w.id.clone()),
+    );
     let ws = each(1);
     let pairs = |done: &crate::Done| -> Result<Vec<(String, String)>, DbError> {
         done.rows
@@ -784,11 +805,6 @@ pub async fn run<D: Db, S: Storage, E: Env>(
             return waiting("draining", (at + DRAIN_MS - now).div_ceil(1000));
         }
         _ => {
-            match reserve(db, &f, now, None).await {
-                Ok(()) => {}
-                Err(DbError::Constraint(_)) => return refuse(Some(user), not_erasable).await,
-                Err(_) => return unavailable(),
-            }
             let mark = row(
                 AUDIT_WORKSPACE,
                 RESERVE,
@@ -797,8 +813,9 @@ pub async fn run<D: Db, S: Storage, E: Env>(
                 Some(202),
                 None,
             );
-            return match record(db, &mark).await {
+            return match reserve(db, &f, now, Some(&mark)).await {
                 Ok(()) => waiting("draining", DRAIN_MS.div_ceil(1000)),
+                Err(DbError::Constraint(_)) => refuse(Some(user), not_erasable).await,
                 Err(_) => unavailable(),
             };
         }
@@ -838,7 +855,7 @@ pub async fn run<D: Db, S: Storage, E: Env>(
         Err(Some(r)) => return refuse(Some(user), r).await,
         Err(None) => return unavailable(),
     };
-    let Ok((logged, recorded)) = logged_keys(db, &f).await else {
+    let Ok((logged, recorded)) = logged_keys(db, &f, &erased).await else {
         return unavailable();
     };
     let more_logged = logged.len() >= LOGGED_PAGE;
@@ -848,20 +865,19 @@ pub async fn run<D: Db, S: Storage, E: Env>(
         .iter()
         .map(|(ws, _, key)| (ws.clone(), key.clone()))
         .chain(logged)
+        .filter(|(ws, _)| !erased.contains(ws.as_str()))
         .filter(|pair| !recorded.contains(pair))
         .collect();
     let rows: Vec<AuditRow> = candidates
         .iter()
         .map(|(ws, key)| row(ws, REVOKE_KEY, Some(key), "pending", None, None))
         .collect();
-    let Ok(pending) = pending_keys(db, &f, &rows).await else {
+    let Ok(mut pending) = pending_keys(db, &f, &rows).await else {
         return unavailable();
     };
+    pending.retain(|(ws, _)| !erased.contains(ws.as_str()));
     let mut keys_revoked = 0;
     for (ws, key) in pending.iter().take(REVOKES_PER_REQUEST) {
-        if erased.contains(ws.as_str()) {
-            return unavailable();
-        }
         let Some(tenant) = tenants(&f).find(|(w, _)| w == ws).map(|(_, t)| t) else {
             continue;
         };

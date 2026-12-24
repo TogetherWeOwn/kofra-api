@@ -24,6 +24,20 @@ pub struct UserSecuritySummary {
     pub passkeys: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertWorkspace {
+    Created,
+    LimitReached,
+    Stale,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenamePasskey {
+    Renamed,
+    NotFound,
+    Stale,
+}
+
 pub trait Store {
     async fn user(&self, id: &str) -> PortResult<Option<UserRecord>>;
     async fn user_by_email(&self, email_key: &str) -> PortResult<Option<UserRecord>>;
@@ -37,7 +51,14 @@ pub trait Store {
         now_ms: u64,
         legal_version: Option<&str>,
     ) -> PortResult<InsertUser>;
-    async fn set_name(&self, user_id: &str, name: &str, now_ms: u64) -> PortResult<()>;
+    async fn set_name(
+        &self,
+        user_id: &str,
+        name: &str,
+        expected_epoch: u64,
+        keep: &str,
+        now_ms: u64,
+    ) -> PortResult<bool>;
     /// Sets the password and replaces session `from` with `to`, which is of the
     /// next epoch, in one transaction, which also ends the user's other
     /// sessions and voids their links. `false` writes nothing: `from` ended or
@@ -82,7 +103,7 @@ pub trait Store {
         now_ms: u64,
     ) -> PortResult<bool>;
 
-    async fn insert_session(&self, session: &SessionRecord) -> PortResult<()>;
+    async fn insert_session(&self, session: &SessionRecord) -> PortResult<bool>;
     async fn session_by_hash(&self, hash: &[u8; 32]) -> PortResult<Option<SessionRecord>>;
     async fn update_session(&self, session: &SessionRecord) -> PortResult<bool>;
     /// Spends `code` and replaces session `from` with `to` at
@@ -109,7 +130,11 @@ pub trait Store {
     async fn delete_sessions(&self, user_id: &str, keep: Option<&str>) -> PortResult<u32>;
     async fn sessions(&self, user_id: &str, now_ms: u64) -> PortResult<Vec<SessionRecord>>;
 
-    async fn insert_email_token(&self, token: &EmailToken) -> PortResult<()>;
+    async fn insert_email_token(
+        &self,
+        token: &EmailToken,
+        session: Option<(&str, u64)>,
+    ) -> PortResult<bool>;
     async fn email_token(
         &self,
         hash: &[u8; 32],
@@ -126,7 +151,12 @@ pub trait Store {
     async fn invite(&self, hash: &[u8; 32]) -> PortResult<Option<InviteRecord>>;
 
     async fn totp(&self, user_id: &str) -> PortResult<Option<TotpRecord>>;
-    async fn begin_totp(&self, record: &TotpRecord, expected_epoch: u64) -> PortResult<bool>;
+    async fn begin_totp(
+        &self,
+        record: &TotpRecord,
+        expected_epoch: u64,
+        keep: &str,
+    ) -> PortResult<bool>;
     /// Turns on the `pending` setup and, when the user has no unused recovery
     /// code, saves `first_codes`, in one transaction. Answers the new epoch and
     /// whether the codes were saved. `None` writes nothing.
@@ -155,6 +185,7 @@ pub trait Store {
         user_id: &str,
         hashes: &[[u8; 32]],
         expected_epoch: u64,
+        keep: &str,
         now_ms: u64,
     ) -> PortResult<bool>;
     async fn recovery_codes_left(&self, user_id: &str) -> PortResult<u32>;
@@ -180,7 +211,8 @@ pub trait Store {
         workspace: &WorkspaceRecord,
         owner: &MemberRecord,
         max_owned: u32,
-    ) -> PortResult<bool>;
+        session: Option<(&str, u64)>,
+    ) -> PortResult<InsertWorkspace>;
     async fn claim_provisioning(&self, workspace_id: &str, now_ms: u64) -> PortResult<bool>;
     async fn set_tenant(&self, workspace_id: &str, tenant_id: &str) -> PortResult<()>;
     async fn close_workspace(&self, workspace_id: &str) -> PortResult<()>;
@@ -224,7 +256,14 @@ pub trait Store {
         credential_id: &[u8],
     ) -> PortResult<Option<PasskeyRecord>>;
     async fn passkeys(&self, user_id: &str) -> PortResult<Vec<PasskeyRecord>>;
-    async fn rename_passkey(&self, user_id: &str, id: &str, name: &str) -> PortResult<bool>;
+    async fn rename_passkey(
+        &self,
+        user_id: &str,
+        id: &str,
+        name: &str,
+        expected_epoch: u64,
+        keep: &str,
+    ) -> PortResult<RenamePasskey>;
     /// Removes passkey `id` of `removed`'s user as `disable_totp` removes an
     /// authenticator app. Any answer but `Deleted` writes nothing.
     async fn delete_passkey(

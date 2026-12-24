@@ -1014,6 +1014,41 @@ mod operator_request {
         }
         assert_eq!(now, before);
     }
+
+    #[test]
+    fn an_erased_smoke_tenant_skips_logged_and_pending_key_revocations() {
+        let (db, m) = setup();
+        let (_, ws) = account(&db, 2, &fixture_address());
+        m.storage.smoke_erased.set(Some(1));
+        for n in 0..250 {
+            db.exec(
+                "INSERT INTO api_audit (id, workspace_id, created_at, actor_type, operation, \
+                   target, dry_run, outcome, request_id) \
+                 VALUES (?1, ?2, 1, 'user', 'keys.create', ?3, 0, 'succeeded', 'req_x')",
+                &[
+                    t(&format!("aud_smoke{n}")),
+                    t(&ws),
+                    t(&format!("AKsmoke{n}")),
+                ],
+            );
+        }
+        db.exec(
+            "INSERT INTO api_audit (id, workspace_id, created_at, actor_type, operation, \
+               target, dry_run, outcome, request_id) \
+             VALUES ('aud_prior_rev', ?1, 1, 'token', ?2, 'AKprior', 0, 'pending', 'req_x')",
+            &[t(&ws), t(fixture::REVOKE_KEY)],
+        );
+        assert_eq!(call(&db, &m, &fixture_address()).status, 202);
+        m.env.advance(fixture::DRAIN_MS);
+        let done = call(&db, &m, &fixture_address());
+        assert_eq!(done.status, 200, "{}", done.body);
+        assert_eq!(done.body["storage"]["keys_revoked"], json!(0));
+        assert_eq!(
+            done.body["storage"]["smoke_tenants"],
+            json!({ "before": 1, "after": 0 })
+        );
+        assert_eq!(done.body["complete"], json!(true));
+    }
 }
 
 #[test]
@@ -1044,7 +1079,10 @@ fn a_request_under_way_cannot_give_an_erased_fixture_a_workspace() {
         active: true,
         created_at: 1,
     };
-    assert!(!block_on(store.insert_workspace(&ws, &owner, 5)).unwrap());
+    assert_eq!(
+        block_on(store.insert_workspace(&ws, &owner, 5, None)).unwrap(),
+        kofra_account::ports::InsertWorkspace::LimitReached
+    );
     let n = db.rows("SELECT COUNT(*) AS n FROM api_workspaces", &[])[0]
         .u64("n")
         .unwrap();
@@ -1123,4 +1161,35 @@ fn a_token_made_after_the_lookup_stops_the_erase_until_a_repeat() {
             .unwrap();
         assert_eq!(n, 0, "{table}");
     }
+}
+
+#[test]
+fn reserve_writes_the_audit_mark_atomically_or_leaves_nothing() {
+    let db = SqliteDb::new();
+    let (usr, _) = account(&db, 2, &fixture_address());
+    let f = the_fixture(&db);
+    let mut mark = audit(Some(usr.clone()));
+    mark.id = "aud_reserve_mark".into();
+    mark.operation = fixture::RESERVE;
+    mark.status = Some(202);
+
+    db.exec(
+        "UPDATE account_users SET email_key = 'moved@example.com' WHERE id = ?1",
+        &[t(&usr)],
+    );
+    let before = whole(&db);
+    assert!(block_on(fixture::reserve(&db, &f, 1, Some(&mark))).is_err());
+    assert_eq!(whole(&db), before);
+
+    db.exec(
+        "UPDATE account_users SET email_key = ?2 WHERE id = ?1",
+        &[t(&usr), t(&f.email_key)],
+    );
+    block_on(fixture::reserve(&db, &f, 1, Some(&mark))).unwrap();
+    assert_eq!(block_on(fixture::reserved_at(&db, &f)).unwrap(), Some(1));
+    let marks = db.rows(
+        "SELECT id FROM api_audit WHERE id = 'aud_reserve_mark' AND operation = ?1",
+        &[t(fixture::RESERVE)],
+    );
+    assert_eq!(marks.len(), 1);
 }
