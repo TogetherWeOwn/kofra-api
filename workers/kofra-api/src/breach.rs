@@ -12,6 +12,9 @@ use crate::outbound::{self, Miss};
 
 fn entry(line: &str) -> Option<(&str, u64)> {
     let (suffix, count) = line.trim().split_once(':')?;
+    if suffix.len() != 35 || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     Some((suffix, count.trim().parse().ok()?))
 }
 
@@ -101,14 +104,27 @@ mod tests {
         assert!(!listed("garbage", &suffix));
         let verdict = |body: &str| verdict(Ok(body.to_owned()), &suffix);
         assert_eq!(verdict(body), Ok(true));
-        assert_eq!(verdict(&format!("garbage\n{body}")), Ok(true));
         assert_eq!(
             verdict("0018A45C4D1DEF81644B54AB7F969B88D65:0\r\n"),
             Ok(false)
         );
-        for broken in ["", "garbage", "0018A45C4D1DEF81644B54AB7F969B88D65:many"] {
+        let not_hex = format!("{}:1", "Z".repeat(35));
+        assert_eq!(verdict(""), Err(Miss::Invalid));
+        for broken in [
+            "garbage",
+            "0018A45C4D1DEF81644B54AB7F969B88D65:many",
+            "garbage:1",
+            ":1",
+            &not_hex,
+            "0018A45C4D1DEF81644B54AB7F969B88D6:1",
+            "0018A45C4D1DEF81644B54AB7F969B88D655:1",
+        ] {
             assert_eq!(verdict(broken), Err(Miss::Invalid), "{broken}");
+            let mixed = format!("0018A45C4D1DEF81644B54AB7F969B88D65:1\r\n{broken}\r\n");
+            assert_eq!(verdict(&mixed), Err(Miss::Invalid), "{mixed}");
+            assert_eq!(verdict(&format!("{broken}\n{body}")), Ok(true), "{broken}");
         }
+        assert_eq!(verdict(&body.to_lowercase()), Ok(true));
         for miss in [Miss::Timeout, Miss::Failed] {
             assert_eq!(super::verdict(Err(miss), &suffix), Err(miss));
         }

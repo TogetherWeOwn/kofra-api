@@ -2,7 +2,6 @@ use std::{fmt, future::Future, pin::pin, time::Duration};
 
 use futures_util::future::{Either, select};
 
-/// Why an outbound check gave no usable answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Miss {
     Timeout,
@@ -20,7 +19,6 @@ impl fmt::Display for Miss {
     }
 }
 
-/// The body of a 200 answer that arrives in full before the deadline.
 pub(crate) async fn text(
     env: &worker::Env,
     request: worker::Result<worker::Request>,

@@ -62,8 +62,7 @@ fn request(body: String) -> worker::Result<worker::Request> {
     let headers = worker::Headers::new();
     headers.set("Content-Type", "application/json")?;
     let mut init = worker::RequestInit::new();
-    // The pinned Worker runtime supports manual redirects. Only a 200 answer
-    // is read, so a redirect never sends the secret to a new URL.
+    // The pinned Worker runtime supports manual redirects.
     init.with_redirect(worker::RequestRedirect::Manual)
         .with_method(worker::Method::Post)
         .with_headers(headers)
