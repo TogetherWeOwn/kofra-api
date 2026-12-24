@@ -254,7 +254,11 @@ if [ "$1" = deploy ] && [ "$5" = --secrets-file ]; then
   tr -d '\\n' < uploaded-secrets >> uploaded-secrets-each
   echo >> uploaded-secrets-each
 fi
-if [ "$1" = secret ]; then cat; fi
+if [ "$1" = secret ]; then
+  printf '%s %s ' "$5" "$3" >> put-secrets
+  tee -a put-secrets
+  echo >> put-secrets
+fi
 if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '${snapshot}'; fi
 `,
 		{ mode: 0o700 }
@@ -306,7 +310,16 @@ if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '${snapshot}'; fi
 			readFileSync(join(dir, 'uploaded-secrets-each'), 'utf8')
 				.trim()
 				.split('\n')
-				.map((line) => JSON.parse(line))
+				.map((line) => JSON.parse(line)),
+		readPutSecrets: (worker) =>
+			Object.fromEntries(
+				readFileSync(join(dir, 'put-secrets'), 'utf8')
+					.trim()
+					.split('\n')
+					.map((line) => line.split(' '))
+					.filter(([path]) => path.includes(`/release-bundle/${worker}/`))
+					.map(([, name, value]) => [name, value])
+			)
 	};
 }
 
@@ -1087,11 +1100,13 @@ const openSignupStaging = {
 	SIGNUP_DAILY_CAP: '200',
 	TURNSTILE_SITE_KEY: `0x${'A'.repeat(22)}`
 };
+const openSignupConsole =
+	'export const widget = `<div class="cf-turnstile" data-action="signup"></div>`;';
 
 test('staging deploys billing, self-serve and open sign-up with API-only secrets', (t) => {
 	const stage = release(t, 'staging', [], openSignupStaging, false, {
 		billingApplied: false,
-		consoleScript: 'export const widget = `<div class="cf-turnstile" data-action="signup"></div>`;'
+		consoleScript: openSignupConsole
 	});
 	assert.equal(stage.result.status, 0);
 	const { api, console } = stage;
@@ -1100,6 +1115,16 @@ test('staging deploys billing, self-serve and open sign-up with API-only secrets
 	assert.equal(api.vars.SIGNUP_MODE, 'open');
 	assert.equal(api.vars.SIGNUP_DAILY_CAP, '200');
 	assert.equal(api.vars.MAIL_OTHERS, 'outbox');
+	assert.equal(api.vars.STORAGE_PLANE, 'mgmt');
+	assert.deepEqual(api.services, [
+		{
+			binding: 'STORAGE_MGMT',
+			service: storageFixture.STORAGE_SERVICE,
+			entrypoint: storageFixture.STORAGE_ENTRYPOINT
+		}
+	]);
+	for (const [name, value] of Object.entries(JSON.parse(billingSettings.STRIPE_PRICE_IDS)))
+		assert.equal(api.vars[name], value, name);
 	assert.equal(console.vars.BILLING_ENABLED, 'true');
 	assert.equal(console.vars.SELF_SERVE, 'on');
 	assert.equal(console.vars.TURNSTILE_SITE_KEY, openSignupStaging.TURNSTILE_SITE_KEY);
@@ -1128,20 +1153,67 @@ test('staging deploys billing, self-serve and open sign-up with API-only secrets
 			`${name} must stay private`
 		);
 	}
+	assert.deepEqual(stage.readPutSecrets('api'), {
+		ACCOUNT_SECRET_KEY: 'a'.repeat(64),
+		ASSERTION_KEY: 'b'.repeat(64),
+		CURSOR_KEY: 'c'.repeat(64),
+		MAIL_ALLOW: 'operator@example.com',
+		STORAGE_MGMT_TOKEN: storageFixture.STORAGE_MGMT_TOKEN,
+		STORAGE_MGMT_TOKEN_CONFIRMED: storageFixture.STORAGE_MGMT_TOKEN_CONFIRMED
+	});
+	assert.deepEqual(stage.readPutSecrets('console'), { ASSERTION_KEY: 'b'.repeat(64) });
 });
 
-test('staging refuses open sign-up with an invite-only console before deployment', (t) => {
-	const stage = release(t, 'staging', [], openSignupStaging);
-	assert.equal(stage.result.status, 1);
-	assert.equal(stage.commands(), '');
-	for (const [name, value] of Object.entries(openSignupSecrets)) {
-		assert.ok(!stage.result.stdout.includes(value), `${name} must stay out of stdout`);
-		assert.ok(!stage.result.stderr.includes(value), `${name} must stay out of stderr`);
+test('staging with billing deploys self-serve only when its flag is on, without opening sign-up', (t) => {
+	for (const [flag, consoleFlag] of [
+		['true', 'on'],
+		['false', 'off']
+	]) {
+		// The Turnstile settings and cap stay set, as when open sign-up is turned back off.
+		const stage = release(t, 'staging', [], {
+			...openSignupStaging,
+			SELF_SERVE_ENABLED: flag,
+			SIGNUP_MODE: 'invite'
+		});
+		assert.equal(stage.result.status, 0, stage.result.stderr);
+		const { api, console } = stage;
+		assert.equal(api.vars.BILLING_ENABLED, 'true');
+		assert.equal(console.vars.BILLING_ENABLED, 'true');
+		assert.equal(api.vars.SELF_SERVE_ENABLED, flag);
+		assert.equal(console.vars.SELF_SERVE, consoleFlag);
+		assert.equal(api.vars.SIGNUP_MODE, 'invite');
+		assert.equal(api.vars.SIGNUP_DAILY_CAP, undefined);
+		assert.equal(console.vars.TURNSTILE_SITE_KEY, '');
+		const upload = stage.readUploadedSecrets();
+		assert.equal(upload.STRIPE_SECRET_KEY, openSignupSecrets.STRIPE_SECRET_KEY);
+		assert.equal(upload.STRIPE_WEBHOOK_SECRET, openSignupSecrets.STRIPE_WEBHOOK_SECRET);
+		assert.equal(upload.TURNSTILE_SECRET, undefined);
 	}
-	assert.match(
-		stage.result.stderr,
-		/SIGNUP_MODE=open requires a console bundle with the open sign-up form/
-	);
+});
+
+test('staging refuses open sign-up until the console bundle has the whole sign-up widget', (t) => {
+	for (const consoleScript of [
+		'export const inviteOnly = true;',
+		'export const widget = `<div class="cf-turnstile" data-action="login"></div>`;',
+		'export const form = `<form data-action="signup"></form>`;'
+	]) {
+		const stage = release(t, 'staging', [], openSignupStaging, false, { consoleScript });
+		assert.equal(stage.result.status, 1, consoleScript);
+		assert.equal(stage.commands(), '');
+		for (const [name, value] of Object.entries(openSignupSecrets)) {
+			assert.ok(!stage.result.stdout.includes(value), `${name} must stay out of stdout`);
+			assert.ok(!stage.result.stderr.includes(value), `${name} must stay out of stderr`);
+		}
+		assert.match(
+			stage.result.stderr,
+			/SIGNUP_MODE=open requires a console bundle with the open sign-up form/
+		);
+	}
+	const accepted = release(t, 'staging', [], openSignupStaging, false, {
+		consoleScript: openSignupConsole
+	});
+	assert.equal(accepted.result.status, 0, accepted.result.stderr);
+	assert.match(accepted.commands(), /^deploy .*\/console\/worker\/wrangler\.release\.json$/m);
 });
 
 test('sign-up release binds the site and applies the acceptance schema', (t) => {
