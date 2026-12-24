@@ -214,6 +214,24 @@ fn stored_bytes_the_plane_did_not_measure_fail_instead_of_reading_as_zero() {
 }
 
 #[test]
+fn a_missing_object_count_or_measurement_time_fails_but_zero_is_reported() {
+    for (sent, reported, zero) in [
+        ("object_count", "object_count", json!(0)),
+        ("as_of_ms", "as_of", json!("1970-01-01T00:00:00Z")),
+    ] {
+        let mut answer = plane_answer(0, Some(10));
+        answer[sent] = json!(0);
+        let body = usage_body(&from_plane(answer.clone()));
+        assert_eq!(body[reported], zero, "{sent} is zero");
+
+        answer.as_object_mut().unwrap().remove(sent);
+        let r = from_plane(answer);
+        assert_eq!(r.status, 500, "{sent} is missing");
+        assert_eq!(r.json_body()["code"], "internal_error", "{sent} is missing");
+    }
+}
+
+#[test]
 fn a_plane_answer_without_a_limit_field_reports_no_limit_and_omits_remaining() {
     let mut answer = plane_answer(11, None);
     answer
