@@ -1,0 +1,316 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHmac, randomBytes } from 'node:crypto';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { unstable_splitSqlQuery as splitSql } from 'wrangler';
+import {
+	billingDefaults,
+	billingSettings,
+	billingTerms
+} from '../../../../test/fixtures/billing.mjs';
+import { billingConfig } from '../../../../tools/release/billing.mjs';
+import { storageBindingVariables } from './storage-tokens.mjs';
+
+const root = fileURLToPath(new URL('../../', import.meta.url));
+const migrations = path.join(root, '../../migrations');
+const compatibilityDate = /^compatibility_date = "(.+)"$/m.exec(
+	readFileSync(path.join(root, 'wrangler.toml'), 'utf8')
+)[1];
+const assertionKey = randomBytes(32).toString('hex');
+const text = (values) =>
+	Object.fromEntries(
+		Object.entries(values).map(([name, value]) => [name, { type: 'text', value }])
+	);
+
+function modules() {
+	const types = { '.js': 'esm', '.mjs': 'esm', '.json': 'json', '.wasm': 'wasm' };
+	const nested = ['build', 'cost-telemetry'].flatMap((dir) =>
+		readdirSync(path.join(root, dir), { recursive: true }).map((file) => path.join(dir, file))
+	);
+	return Object.fromEntries(
+		['entry.mjs', 'private-fetch.mjs', 'request-log.mjs', ...nested]
+			.filter((file) => types[path.extname(file)])
+			.map((file) => {
+				const type = types[path.extname(file)];
+				const contents = readFileSync(path.join(root, file), type === 'wasm' ? undefined : 'utf8');
+				return [file, { type, contents }];
+			})
+	);
+}
+
+function billingVariables(t) {
+	const dir = mkdtempSync(path.join(tmpdir(), 'kofra-checkout-guard-'));
+	t.after(() => rmSync(dir, { recursive: true }));
+	writeFileSync(path.join(dir, 'defaults.json'), JSON.stringify(billingDefaults));
+	writeFileSync(path.join(dir, 'terms.json'), JSON.stringify(billingTerms));
+	const { api, secrets } = billingConfig(
+		'staging',
+		{
+			...billingSettings,
+			STORAGE_SERVICE: 'fixture',
+			STRIPE_SECRET_KEY: `rk_test_${'x'.repeat(12)}`,
+			SELLER_LEGAL_NAME: 'Test Seller',
+			SELLER_ADDRESS: 'Temporary Fixture Address',
+			SELLER_JURISDICTION: 'Fixture Jurisdiction',
+			SUPPORT_EMAIL: `support${'@'}example.com`,
+			BACKUP_PURGE_DAYS: '30'
+		},
+		dir
+	);
+	return { ...api, ...secrets };
+}
+
+// Every tenant is open, limited and measured, so only the guard can refuse a checkout.
+function storage(request) {
+	const url = new URL(request.url);
+	const [, tenant, route = ''] = /^\/v1\/tenants\/(t_[0-9a-f]{16})(\/.*)?$/.exec(url.pathname);
+	const limit = 1_000_000_000_000;
+	if (route === '/usage')
+		return Response.json({
+			as_of_ms: Date.now(),
+			stored_bytes: 0,
+			object_count: 0,
+			storage_limit_bytes: limit,
+			upload_24h: null,
+			downloads: null,
+			open_uploads: null
+		});
+	if (route === '/usage/days') {
+		const after = Date.parse(url.searchParams.get('after_day'));
+		const day = new Date(after + 86_400_000).toISOString().slice(0, 10);
+		const measured = { peak_stored_bytes: 0, uploaded_bytes: 0, downloaded_bytes: 0 };
+		return Response.json({
+			items: [{ day, status: 'final', requests_approx: 0, ...measured }],
+			next: null
+		});
+	}
+	assert.equal(route, '');
+	return Response.json({
+		id: tenant,
+		state: 'active',
+		access: 'full',
+		created_at_ms: 1763800000000,
+		limits: {
+			storage_bytes: limit,
+			upload_24h_bytes: null,
+			download_allowance_bytes: null,
+			active_keys: 20
+		},
+		suspension: null,
+		deletion: null
+	});
+}
+
+const checkoutUrl = 'https://checkout.stripe.com/c/pay/fixture';
+
+function stripe(variables) {
+	const price = (id, unit_amount_decimal, recurring) => ({
+		id,
+		active: true,
+		livemode: false,
+		currency: 'usd',
+		product: 'prod_fixture',
+		billing_scheme: 'per_unit',
+		unit_amount_decimal,
+		tax_behavior: 'exclusive',
+		recurring: { interval_count: 1, ...recurring }
+	});
+	const plan = price(variables.STRIPE_PRICE_PLAN_12M, '6000', {
+		interval: 'year',
+		usage_type: 'licensed'
+	});
+	const overage = price(variables.STRIPE_PRICE_DOWNLOAD_OVERAGE, '0.001', {
+		interval: 'month',
+		usage_type: 'metered',
+		meter: variables.STRIPE_METER_DOWNLOAD
+	});
+	const customer = { id: 'cus_fixture', livemode: false };
+	const answers = {
+		[`GET /v1/prices/${plan.id}`]: () => plan,
+		[`GET /v1/prices/${overage.id}`]: () => overage,
+		'POST /v1/customers': () => customer,
+		'POST /v1/customers/cus_fixture': (form) => ({
+			...customer,
+			invoice_settings: { footer: form.get('invoice_settings[footer]') }
+		}),
+		'POST /v1/checkout/sessions': (form) => ({
+			id: 'cs_test_fixture',
+			livemode: false,
+			status: 'open',
+			customer: form.get('customer'),
+			subscription: null,
+			client_reference_id: form.get('client_reference_id'),
+			metadata: { kofra_attempt: form.get('metadata[kofra_attempt]') },
+			url: checkoutUrl
+		})
+	};
+	const calls = [];
+	return {
+		calls,
+		async handler(request) {
+			const { origin, pathname } = new URL(request.url);
+			calls.push(`${request.method} ${origin}${pathname}`);
+			const answer =
+				origin === 'https://api.stripe.com' && answers[`${request.method} ${pathname}`];
+			if (!answer) return new Response(null, { status: 500 });
+			return Response.json(answer(new URLSearchParams(await request.text())));
+		}
+	};
+}
+
+async function start(t) {
+	const wrangler = createRequire(import.meta.url).resolve('wrangler');
+	const { Miniflare } = await import(pathToFileURL(createRequire(wrangler).resolve('miniflare')));
+	const variables = {
+		KOFRA_ENV: 'local',
+		CONSOLE_ORIGIN: 'http://localhost:4176',
+		S3_ENDPOINT: 'http://localhost:4178',
+		SIGNUP_MODE: 'invite',
+		MAIL_MODE: 'outbox',
+		MAIL_FROM: 'noreply@example.com',
+		ACCOUNT_SECRET_KEY: randomBytes(32).toString('hex'),
+		ASSERTION_KEY: assertionKey,
+		CURSOR_KEY: randomBytes(32).toString('hex'),
+		...storageBindingVariables,
+		...billingVariables(t)
+	};
+	const outbound = stripe(variables);
+	const dev = { outboundService: { type: 'fetcher', handler: outbound.handler } };
+	const mf = new Miniflare({
+		workers: [
+			{
+				config: {
+					name: 'caller',
+					compatibilityDate,
+					manifest: {
+						mainModule: 'caller.mjs',
+						modulesRoot: '/',
+						modules: {
+							'caller.mjs': {
+								type: 'esm',
+								contents: readFileSync(path.join(root, 'e2e/caller.mjs'), 'utf8')
+							}
+						}
+					},
+					env: { CONSOLE: { type: 'worker', worker: 'api', exportName: 'Console' } }
+				},
+				dev
+			},
+			{
+				config: {
+					name: 'api',
+					compatibilityDate,
+					manifest: { mainModule: 'entry.mjs', modulesRoot: '/', modules: modules() },
+					env: {
+						DB: { type: 'd1', id: 'DB' },
+						STORAGE_MGMT: { type: 'fetcher', handler: storage },
+						...text(variables)
+					}
+				},
+				dev
+			}
+		],
+		cf: false,
+		logRequests: false,
+		handleStructuredLogs() {}
+	});
+	t.after(() => mf.dispose());
+	const db = await mf.getD1Database('DB', 'api');
+	for (const file of readdirSync(migrations)
+		.filter((file) => file.endsWith('.sql'))
+		.sort())
+		await db.batch(
+			splitSql(readFileSync(path.join(migrations, file), 'utf8')).map((sql) => db.prepare(sql))
+		);
+	return { mf, db, calls: outbound.calls };
+}
+
+function assertion(workspace, user) {
+	const exp = Math.floor(Date.now() / 1000) + 50;
+	const payload = Buffer.from(`v1|${workspace}|${user}|ses_fixture|${exp}`).toString('base64url');
+	const tag = createHmac('sha256', Buffer.from(assertionKey, 'hex'))
+		.update(`kofra-console-assertion-v1\n${payload}`)
+		.digest('base64url');
+	return `kofra_cs_${payload}.${tag}`;
+}
+
+export function checkoutGuard(options) {
+	test('a release smoke fixture never reaches Stripe through checkout', options, async (t) => {
+		const { mf, db, calls } = await start(t);
+		const now = Date.now();
+		const user = (id, email) =>
+			db
+				.prepare(
+					`INSERT INTO account_users
+					   (id, email, email_key, name, password_hash, email_verified_at, created_at, updated_at)
+					 VALUES (?1, ?2, ?2, 'Fixture', 'x', ?3, ?3, ?3)`
+				)
+				.bind(id, email, now)
+				.run();
+		const workspace = (id, tenant) =>
+			db
+				.prepare(
+					`INSERT INTO api_workspaces (id, tenant_id, state, created_at)
+					 VALUES (?1, ?2, 'active', ?3)`
+				)
+				.bind(id, tenant, now)
+				.run();
+		const member = (id, userId, role) =>
+			db
+				.prepare(
+					`INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
+					 VALUES (?1, ?2, ?3, 'active', ?4)`
+				)
+				.bind(id, userId, role, now)
+				.run();
+		await user('usr_person', `person${'@'}example.com`);
+		await user('usr_smoke', `smoke-1${'@'}fixtures.kofra.invalid`);
+		await workspace('ws_person', `t_${'1'.repeat(16)}`);
+		await workspace('ws_smoke', `t_${'2'.repeat(16)}`);
+		await member('ws_person', 'usr_person', 'owner');
+		await member('ws_smoke', 'usr_smoke', 'owner');
+
+		const call = async (method, route, id, userId, body) => {
+			const response = await mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
+				method,
+				headers: { Authorization: `Bearer ${assertion(id, userId)}` },
+				body: body && JSON.stringify(body)
+			});
+			return { status: response.status, json: await response.json() };
+		};
+		const state = await call('GET', 'state', 'ws_person', 'usr_person');
+		assert.equal(state.status, 200, JSON.stringify(state.json));
+		const checkout = (id, userId) =>
+			call('POST', 'checkout', id, userId, {
+				plan: state.json.preferred_plan,
+				auto_renew_consent: true,
+				terms_revision: state.json.terms.revision,
+				start_now: true,
+				tax_region: 'other'
+			});
+		const refused = async (id, userId) => {
+			const { status, json } = await checkout(id, userId);
+			assert.deepEqual([status, json.code, calls], [403, 'account_read_only', []]);
+			const { n } = await db.prepare('SELECT COUNT(*) AS n FROM billing_accounts').first();
+			assert.equal(n, 0, 'a refused checkout leaves no billing account');
+		};
+
+		await t.test('refused when the fixture owns the workspace', () =>
+			refused('ws_smoke', 'usr_smoke')
+		);
+		await t.test('refused when the fixture is one member of a real workspace', async () => {
+			await member('ws_person', 'usr_smoke', 'viewer');
+			await refused('ws_person', 'usr_person');
+		});
+		await t.test('allowed for the same workspace and request without the fixture', async () => {
+			await db.prepare("DELETE FROM api_members WHERE user_id = 'usr_smoke'").run();
+			const { status, json } = await checkout('ws_person', 'usr_person');
+			assert.deepEqual([status, json], [200, { url: checkoutUrl }], calls.join('\n'));
+			assert.equal(calls.at(-1), 'POST https://api.stripe.com/v1/checkout/sessions');
+		});
+	});
+}
