@@ -1193,3 +1193,31 @@ fn reserve_writes_the_audit_mark_atomically_or_leaves_nothing() {
     );
     assert_eq!(marks.len(), 1);
 }
+
+#[test]
+fn a_finished_audit_row_replaces_its_pending_state() {
+    let db = SqliteDb::new();
+    let mut pending = audit(None);
+    pending.id = "aud_teardown".into();
+    pending.outcome = "pending";
+    pending.status = Some(202);
+    block_on(fixture::record(&db, &pending)).unwrap();
+    block_on(fixture::finish_audit(
+        &db,
+        "aud_teardown",
+        "refused",
+        409,
+        Some("live_billing"),
+    ))
+    .unwrap();
+    let left = |filter: &str| {
+        let sql = format!("SELECT id FROM api_audit WHERE {filter}");
+        db.rows(&sql, &[]).len()
+    };
+    assert_eq!(left("outcome = 'pending'"), 0);
+    assert_eq!(
+        left("outcome = 'refused' AND status = 409 AND code = 'live_billing'"),
+        1
+    );
+    assert_eq!(left("1"), 1);
+}

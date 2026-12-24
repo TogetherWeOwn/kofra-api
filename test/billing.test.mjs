@@ -1006,3 +1006,199 @@ test('unpaid canceled founders reservation releases its seat and satisfies schem
 		'released seat is immediately available for the next buyer'
 	);
 });
+
+// Rules of the `verify-usage-totals` catalog that are false today. Each test
+// states the rule and passes only while it fails, so a fix turns the test red:
+// replace `broken` with `test` then, and mark the rule proven. `message` is the
+// failure of the rule itself, so a broken setup cannot pass for it.
+function broken(name, message, rule) {
+	test(`false today: ${name}`, () =>
+		assert.throws(
+			rule,
+			(error) => error instanceof assert.AssertionError && error.message.startsWith(message)
+		));
+}
+
+const hoursOf = (day) => Array.from({ length: 24 }, (_, hour) => day + hour * 3600);
+
+broken(
+	'B20a (#234) every billed workspace is sampled each day, however many there are',
+	'384 of 400 sampled',
+	() => {
+		const db = database();
+		const day = 20_000 * 86400;
+		const count = 400;
+		for (let i = 0; i < count; i++)
+			db.exec(`
+			INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES ('ws_n${i}', 't_n${i}', 'active', 1);
+			INSERT INTO billing_accounts (workspace_id) VALUES ('ws_n${i}');
+		`);
+		const due = db.prepare(rustSql('usage.rs', 'SELECT a.workspace_id, w.tenant_id FROM'));
+		const next = db.prepare(rustSql('usage.rs', 'SET next_sample_at = max(next_sample_at, ?2)'));
+		const sampled = new Set();
+		for (const time of hoursOf(day))
+			for (const row of due.all(time)) {
+				sampled.add(row.workspace_id);
+				next.run(row.workspace_id, day + 86400);
+			}
+		assert.ok(sampled.size >= count, `${sampled.size} of ${count} sampled`);
+	}
+);
+
+broken(
+	'B20b (#234) every period that closes on one day is reported that day',
+	'192 of 200 reported',
+	() => {
+		const db = database();
+		const day = 20_000 * 86400;
+		const count = 200;
+		const period = db.prepare(
+			`INSERT INTO billing_usage_periods (workspace_id, start_at, end_at, customer_id, subscription_id, plan, plan_snapshot, download_meter_id)
+		 VALUES (?, ?, ?, 'cus_fixture', 'sub_a', 'payg', '{}', 'mtr')`
+		);
+		for (let i = 0; i < count; i++) {
+			db.exec(`
+			INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES ('ws_n${i}', 't_n${i}', 'active', 1);
+			INSERT INTO billing_accounts (workspace_id) VALUES ('ws_n${i}');
+		`);
+			period.run(`ws_n${i}`, day - 30 * 86400, day);
+		}
+		const due = db.prepare(reporterQuery('"SELECT w.tenant_id, p.*'));
+		const report = db.prepare(
+			`INSERT INTO billing_meter_reports VALUES ('kofra-' || ?1, ?1, ?2, 'download', 'e', 1, ?3, 'cus_fixture')`
+		);
+		let reported = 0;
+		for (const time of hoursOf(day))
+			for (const row of due.all(time, time - 34 * 86400, day + 86400))
+				reported += report.run(row.workspace_id, row.start_at, time).changes;
+		assert.ok(reported >= count, `${reported} of ${count} reported`);
+	}
+);
+
+broken(
+	'P6a (#234) the daily storage cost sample covers every active workspace',
+	'960 of 1000 sampled',
+	() => {
+		const source = readFileSync('workers/kofra-api/src/cost_samples.rs', 'utf8');
+		const pageSize = Number(source.match(/const PAGE_SIZE: usize = (\d+);/)[1]);
+		const hours = Number(source.match(/const SAMPLE_WINDOW_MS: u64 = (\d+) \* 3_600_000;/)[1]);
+		const cron = readFileSync('workers/kofra-api/wrangler.toml', 'utf8');
+		assert.match(cron, /crons = \["\* \* \* \* \*"\]/, 'one run a minute');
+		const db = database();
+		const count = 1000;
+		for (let i = 0; i < count; i++)
+			db.exec(
+				`INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES ('ws_n${i}', 't_n${i}', 'active', 1)`
+			);
+		db.exec("UPDATE api_workspaces SET state = 'closed' WHERE id NOT LIKE 'ws_n%'");
+		const page = db.prepare(rustSql('../cost_samples.rs', 'SELECT id, tenant_id, created_at'));
+		let sampled = 0;
+		let last = { id: '', created_at: 0 };
+		for (let run = 0; run < hours * 60; run++) {
+			const rows = page.all(last.created_at, last.id, 86400, pageSize + 1).slice(0, pageSize);
+			sampled += rows.length;
+			last = rows.at(-1) ?? last;
+		}
+		assert.ok(sampled >= count, `${sampled} of ${count} sampled`);
+	}
+);
+
+broken(
+	'B22a (#234) something carries out the cancellations and withdrawals customers ask for',
+	'only the `pending` flag reads the queue',
+	() => {
+		const folder = 'workers/kofra-api/src/billing';
+		const readers = readdirSync(folder)
+			.filter((file) => /\.(rs|sql)$/.test(file))
+			.filter((file) =>
+				/SELECT(?:(?!DELETE)[^;"])*FROM billing_customer_actions/.test(
+					readFileSync(`${folder}/${file}`, 'utf8')
+				)
+			);
+		assert.ok(
+			readers.includes('actions.rs'),
+			'the check no longer finds the read behind `pending`'
+		);
+		assert.ok(readers.length > 1, 'only the `pending` flag reads the queue');
+	}
+);
+
+broken(
+	'B22b (#234) a lifecycle job that is due gets picked up',
+	'0 of 4 due jobs picked up',
+	() => {
+		const db = database();
+		const job = db.prepare(
+			`INSERT INTO billing_lifecycle_jobs (workspace_id, subscription_id, kind, due_at) VALUES ('ws_one', 'sub_a', ?, 100)`
+		);
+		const kinds = ['read_only', 'end_subscription', 'deletion_warning', 'delete_data'];
+		for (const kind of kinds) job.run(kind);
+		const due = db.prepare(rustSql('notices.rs', 'SELECT workspace_id, subscription_id, kind'));
+		const picked = due.all(10_000, 10_000).length;
+		assert.ok(picked === kinds.length, `${picked} of ${kinds.length} due jobs picked up`);
+	}
+);
+
+broken(
+	'B22c (#68) a prepaid period can be reconciled with Stripe',
+	'the period is not found',
+	() => {
+		const db = database();
+		db.exec(
+			`INSERT INTO billing_usage_periods (workspace_id, start_at, end_at, customer_id, subscription_id, plan, plan_snapshot, download_meter_id)
+		 VALUES ('ws_one', 100, 200, 'cus_fixture', 'sub_a', 'vault-12m', '{}', 'mtr')`
+		);
+		const period = db.prepare(rustSql('reconcile.rs', 'SELECT p.customer_id, p.download_meter_id'));
+		assert.equal(period.all('ws_one', 100, 32 * 86400).length, 1, 'the period is not found');
+	}
+);
+
+broken(
+	'A16a (#234) a customer can subscribe again after a subscription ended',
+	'the ended subscription blocks a new checkout',
+	() => {
+		const db = database();
+		db.exec(
+			`UPDATE billing_accounts SET lease_token = 'l', lease_until = 300, subscription_id = 'sub_a', status = 'active' WHERE workspace_id = 'ws_one'`
+		);
+		const status = rustSql('webhook.rs', 'founding_state = CASE WHEN founding_state = 1');
+		const ended = db.prepare(
+			`UPDATE billing_accounts SET ${status} WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3`
+		);
+		assert.equal(ended.run('ws_one', 'l', 200, 'canceled', 1, null, 200, 200, 1, null).changes, 1);
+		const reserve = db.prepare(
+			readFileSync('workers/kofra-api/src/billing/reserve-checkout.sql', 'utf8')
+		);
+		const again = [
+			'vault-12m',
+			'price_base',
+			'price_overage',
+			'att_2',
+			200,
+			0,
+			1,
+			null,
+			null,
+			'{}'
+		];
+		const reserved = reserve.run('ws_one', 'l', 200, ...again).changes;
+		assert.equal(reserved, 1, 'the ended subscription blocks a new checkout');
+	}
+);
+
+broken(
+	'A16d (#234) a period whose end Stripe moved is recorded again',
+	'the moved end is refused',
+	() => {
+		const db = database();
+		db.exec(
+			`UPDATE billing_accounts SET lease_token = 'l', lease_until = 300 WHERE workspace_id = 'ws_one'`
+		);
+		const record = db.prepare(rustSql('db.rs', 'INSERT INTO billing_usage_periods'));
+		const save = (end) =>
+			record.run('ws_one', 'l', 200, 100, end, 'cus_fixture', 'sub_a', 'payg', 'mtr', null, '{}')
+				.changes;
+		assert.equal(save(1000), 1);
+		assert.equal(save(900), 1, 'the moved end is refused');
+	}
+);

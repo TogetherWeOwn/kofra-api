@@ -2192,6 +2192,29 @@ fn a_refused_removal_notice_is_tried_again_at_growing_intervals() {
     assert_eq!(mailer.sent.borrow()[mailed].to, addr("ada"));
 }
 
+/// A18a in the `verify-usage-totals` catalog, issue 236: false today. Drop
+/// `should_panic` once a fix makes it hold.
+#[test]
+#[should_panic(expected = "nobody was told about the password change")]
+fn a_password_change_notice_survives_a_mail_outage() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    let mailer = &h.ports().mailer;
+    let mailed = mailer.sent.borrow().len();
+    mailer.fail.set(true);
+    let change = json!({"current": PW, "password": NEW_PW});
+    let changed = h.call("POST", "password/change", Some(&s), Some(change));
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    mailer.fail.set(false);
+    h.advance(DAY_MS);
+    h.cron();
+    assert_eq!(
+        mailer.sent.borrow().len(),
+        mailed + 1,
+        "nobody was told about the password change"
+    );
+}
+
 #[test]
 fn a_wrong_code_spends_the_reset_link_and_nothing_else() {
     let used = "used";

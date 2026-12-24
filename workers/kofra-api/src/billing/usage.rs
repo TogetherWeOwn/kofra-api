@@ -839,6 +839,7 @@ mod tests {
     use super::*;
     use kofra_api_core::{memory::Memory, ports::StorageError};
 
+    mod known_broken;
     mod totals;
 
     const NOV_1: i64 = 1_793_491_200;

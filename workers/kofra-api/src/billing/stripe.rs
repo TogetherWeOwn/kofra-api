@@ -52,6 +52,18 @@ impl ReadOnly<'_> {
 }
 
 impl Stripe {
+    #[cfg(test)]
+    pub(super) fn offline(live: bool) -> Self {
+        use worker::wasm_bindgen::{JsCast, JsValue};
+
+        Self {
+            key: String::new(),
+            webhook_secret: String::new(),
+            live,
+            env: JsValue::NULL.unchecked_into(),
+        }
+    }
+
     pub(super) fn test_mode(&self) -> BillingResult<TestMode<'_>> {
         if self.live {
             return Err(Fault::BadConfig("test-mode Stripe keys"));
@@ -283,6 +295,12 @@ pub(super) fn verify(secret: &[u8], header: &str, body: &[u8], now: i64) -> bool
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_test_keys_open_the_client_that_can_delete() {
+        assert!(Stripe::offline(false).test_mode().is_ok());
+        assert!(Stripe::offline(true).test_mode().is_err());
+    }
 
     #[test]
     fn stripe_v1_duplicate_must_name_the_exact_meter_identifier() {

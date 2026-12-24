@@ -199,6 +199,15 @@ impl<'a, D: Db> Lease<'a, D> {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn held(db: &'a D, workspace: &'a str) -> Self {
+        Self {
+            db,
+            workspace,
+            token: "lease_1".into(),
+        }
+    }
+
     pub(super) fn token(&self) -> &str {
         &self.token
     }
@@ -329,11 +338,38 @@ mod tests {
     }
 
     fn lease(db: &Changes) -> Lease<'_, Changes> {
-        Lease {
-            db,
-            workspace: "ws_1",
-            token: "lease_1".into(),
+        Lease::held(db, "ws_1")
+    }
+
+    #[test]
+    fn a_checkout_and_its_consent_are_saved_in_one_batch() {
+        struct Batches(RefCell<Vec<Vec<String>>>);
+
+        impl Db for Batches {
+            async fn run(&self, stmt: &Stmt) -> Result<Done, DbError> {
+                panic!("written outside the batch: {}", stmt.sql);
+            }
+
+            async fn batch(&self, stmts: &[Stmt]) -> Result<Vec<Done>, DbError> {
+                let sql = stmts.iter().map(|stmt| stmt.sql.clone()).collect();
+                self.0.borrow_mut().push(sql);
+                Err(DbError::Other)
+            }
         }
+
+        let db = Batches(RefCell::default());
+        let lease = Lease::held(&db, "ws_1");
+        assert!(block_on(lease.reserve_checkout_with_consent(vec![], vec![])).is_err());
+        let batches = db.0.borrow();
+        let [batch] = &batches[..] else {
+            panic!("{} batches", batches.len());
+        };
+        assert!(batch[0].contains("attempt_id"), "{}", batch[0]);
+        assert!(
+            batch[1].contains("INSERT INTO billing_checkout_consent"),
+            "{}",
+            batch[1]
+        );
     }
 
     #[test]

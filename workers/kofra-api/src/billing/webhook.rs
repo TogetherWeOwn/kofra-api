@@ -880,6 +880,77 @@ mod tests {
     }
 
     #[test]
+    fn a_subscription_event_before_its_checkout_is_linked_is_retried() {
+        struct Account(Vec<(String, kofra_store::Value)>);
+
+        impl Db for Account {
+            async fn run(
+                &self,
+                _: &kofra_store::Stmt,
+            ) -> Result<kofra_store::Done, kofra_store::DbError> {
+                Ok(kofra_store::Done {
+                    rows: vec![Row(self.0.clone())],
+                    changes: 0,
+                })
+            }
+
+            async fn batch(
+                &self,
+                _: &[kofra_store::Stmt],
+            ) -> Result<Vec<kofra_store::Done>, kofra_store::DbError> {
+                Err(kofra_store::DbError::Other)
+            }
+        }
+
+        let stripe = stripe::Stripe::offline(false);
+        let policy = super::super::tests::test_policy();
+        let event = Event::parse(KEY, &sign(INVOICE, CLOCK), INVOICE, false, CLOCK).unwrap();
+        let handled = |subscription: Option<&str>, attempt: Option<&str>| {
+            let text = |value: Option<&str>| value.map_or(kofra_store::Value::Null, Into::into);
+            let db = Account(vec![
+                ("subscription_id".into(), text(subscription)),
+                ("checkout_id".into(), kofra_store::Value::Null),
+                ("attempt_id".into(), text(attempt)),
+            ]);
+            pollster::block_on(reconcile(
+                &db::Lease::held(&db, "ws_1"),
+                &stripe,
+                "cus_fixture",
+                Signal::Subscription("sub_fixture"),
+                &policy,
+                &event,
+            ))
+        };
+        assert!(matches!(
+            handled(None, Some("att_1")),
+            Err(Fault::Unavailable)
+        ));
+        assert!(handled(None, None).is_ok(), "no checkout to wait for");
+        assert!(
+            handled(Some("sub_other"), Some("att_1")).is_ok(),
+            "another subscription is linked"
+        );
+    }
+
+    /// A16c in the `verify-usage-totals` catalog, issue 234: false today. Drop
+    /// `should_panic` once a fix makes it hold.
+    #[test]
+    #[should_panic(expected = "a paid renewal behind a newer invoice is lost")]
+    fn a_paid_renewal_counts_even_when_a_newer_invoice_is_the_latest() {
+        let vault = Plan::find(&super::super::tests::test_policy(), "vault-12m").unwrap();
+        let newer = receipt("price_over", "paid", 60_000, 200);
+        let sub = subscription(
+            Some(newer),
+            serde_json::json!([item("price_base", None, Some(1), 200)]),
+        );
+        assert_eq!(
+            licensed_payment(&sub, &account(Some(100)), &vault, "price_base").unwrap(),
+            200,
+            "a paid renewal behind a newer invoice is lost"
+        );
+    }
+
+    #[test]
     fn a_malformed_or_edited_price_is_not_a_usable_subscription() {
         let policy = super::super::tests::test_policy();
         let vault = Plan::find(&policy, "vault-12m").unwrap();

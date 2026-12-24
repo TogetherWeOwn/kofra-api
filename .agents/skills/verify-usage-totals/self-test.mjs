@@ -131,6 +131,20 @@ const SUITES = [
 				from: 'None | Some("stub") if deployment != Deployment::Production => StorageSetting::Stub,',
 				to: 'None | Some("stub") => StorageSetting::Stub,',
 				says: 'test_only_mail_modes_never_reach_production'
+			},
+			{
+				name: 'consent is saved outside the checkout batch',
+				file: 'workers/kofra-api/src/billing/db.rs',
+				from: '            .batch(&[\n                Stmt::new(include_str!("reserve-checkout.sql"), reserve),',
+				to: '            .batch(&[Stmt::new(include_str!("reserve-checkout.sql"), reserve)])\n            .await?;\n        let done = self\n            .db\n            .batch(&[',
+				says: 'a_checkout_and_its_consent_are_saved_in_one_batch'
+			},
+			{
+				name: 'subscription event before its checkout link is dropped',
+				file: 'workers/kofra-api/src/billing/webhook.rs',
+				from: 'Signal::Subscription(_) if linked_sub.is_none() && attempt.is_some() => {',
+				to: 'Signal::Subscription(_) if false => {',
+				says: 'a_subscription_event_before_its_checkout_is_linked_is_retried'
 			}
 		]
 	},
@@ -283,6 +297,13 @@ const SUITES = [
 				from: '.filter(|w| !erased.contains(w.id.as_str()))',
 				to: '.filter(|_| true)',
 				says: 'an_erased_smoke_tenant_skips_logged_and_pending_key_revocations'
+			},
+			{
+				name: 'finished audit row stays pending',
+				file: 'crates/kofra-store/src/fixture.rs',
+				from: 'SET outcome = ?2, status = ?3, code = ?4 WHERE id = ?1"',
+				to: 'SET status = ?3, code = ?4 WHERE id = ?1 AND ?2 IS NOT NULL"',
+				says: 'a_finished_audit_row_replaces_its_pending_state'
 			},
 			{
 				name: 'orphan workspace member misclassified as Journey fixture',
