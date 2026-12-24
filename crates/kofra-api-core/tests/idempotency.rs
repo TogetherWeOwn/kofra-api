@@ -343,6 +343,70 @@ fn a_replay_returns_the_first_answer_whatever_the_account_state_is_now() {
     let r = h.send(presign);
     assert_eq!(code(&r), "account_read_only");
     assert_eq!(h.api.ports.idempotency.len(), 1);
+
+    h.api.ports.storage.set_access(
+        "t_a",
+        kofra_api_types::AccountState::Suspended,
+        kofra_api_types::AccountAccess::None,
+    );
+    let r = keyed(
+        &h,
+        "POST",
+        "/v1/buckets",
+        &owner,
+        "k-unavail",
+        json!({ "name": "after-unavail" }),
+    );
+    assert_eq!(code(&r), "account_unavailable");
+    assert_eq!(h.api.ports.idempotency.len(), 1);
+
+    h.api.ports.storage.set_access(
+        "t_a",
+        kofra_api_types::AccountState::Active,
+        kofra_api_types::AccountAccess::Full,
+    );
+    let retried_ro = keyed(
+        &h,
+        "POST",
+        "/v1/buckets",
+        &owner,
+        "k9",
+        json!({ "name": "later" }),
+    );
+    assert_eq!(retried_ro.status, 201);
+    let retried_unavail = keyed(
+        &h,
+        "POST",
+        "/v1/buckets",
+        &owner,
+        "k-unavail",
+        json!({ "name": "after-unavail" }),
+    );
+    assert_eq!(retried_unavail.status, 201);
+
+    h.api.ports.storage.fail_skip.set(1);
+    h.api.ports.storage.fail_next.set(Some(
+        kofra_api_core::ports::StorageError::AccountUnavailable,
+    ));
+    let raced = keyed(
+        &h,
+        "POST",
+        "/v1/buckets",
+        &owner,
+        "k-unavail-race",
+        json!({ "name": "after-race" }),
+    );
+    assert_eq!(code(&raced), "account_unavailable");
+    assert_eq!(h.api.ports.idempotency.len(), 3);
+    let retried_race = keyed(
+        &h,
+        "POST",
+        "/v1/buckets",
+        &owner,
+        "k-unavail-race",
+        json!({ "name": "after-race" }),
+    );
+    assert_eq!(retried_race.status, 201);
 }
 
 #[test]

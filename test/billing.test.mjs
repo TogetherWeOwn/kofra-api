@@ -857,16 +857,25 @@ test('a duplicate meter event leaves the queue without confirming delivery', () 
 	db.exec(`
 		INSERT INTO billing_usage_periods
 		  (workspace_id, start_at, end_at, customer_id, subscription_id, plan, plan_snapshot, download_meter_id)
-		VALUES ('ws_one', ${now - 3600}, ${now + 3600}, 'cus_fixture', 'sub_a', 'payg', '{}', 'mtr');
+		VALUES
+		  ('ws_one', ${now - 3600}, ${now + 3600}, 'cus_fixture', 'sub_a', 'payg', '{}', 'mtr'),
+		  ('ws_one', ${now - 7200}, ${now + 3600}, 'cus_fixture', 'sub_a', 'payg', '{}', 'mtr');
 		INSERT INTO billing_meter_reports VALUES
 		  ('kofra-download', 'ws_one', ${now - 3600}, 'download', 'e', 10, ${now}, 'cus_fixture'),
-		  ('kofra-storage', 'ws_one', ${now - 3600}, 'storage', 'e', 10, ${now}, 'cus_fixture');
+		  ('kofra-storage', 'ws_one', ${now - 3600}, 'storage', 'e', 10, ${now}, 'cus_fixture'),
+		  ('kofra-unseen', 'ws_one', ${now - 7200}, 'download', 'e', 10, ${now}, 'cus_fixture');
 		INSERT INTO billing_meter_delivery VALUES
 		  ('kofra-download', ${now - 100}, ${now}, NULL),
 		  ('kofra-storage', ${now - 100}, ${now}, NULL);
 	`);
 	const delivery = db.prepare(
 		'SELECT first_attempt_at, last_attempt_at, accepted_at FROM billing_meter_delivery WHERE identifier = ?'
+	);
+	assert.equal(pending.all(0, cutoff, now).length, 3);
+	assert.equal(retire.run('kofra-unseen', cutoff).changes, 1);
+	assert.deepEqual(
+		{ ...delivery.get('kofra-unseen') },
+		{ first_attempt_at: cutoff, last_attempt_at: cutoff, accepted_at: null }
 	);
 	assert.equal(pending.all(0, cutoff, now).length, 2);
 	assert.equal(retire.run('kofra-download', cutoff).changes, 1);
@@ -885,6 +894,55 @@ test('a duplicate meter event leaves the queue without confirming delivery', () 
 	assert.equal(delivery.get('kofra-download').accepted_at, now + 1);
 	assert.equal(delivery.get('kofra-storage').accepted_at, now + 1);
 	assert.equal(pending.all(0, cutoff, now).length, 0);
+});
+
+test('checkout consent SQL writes only when the checkout reservation and lease match', () => {
+	const db = database();
+	const reserve = db.prepare(
+		readFileSync('workers/kofra-api/src/billing/reserve-checkout.sql', 'utf8')
+	);
+	const consent = db.prepare(rustSql('db.rs', 'INSERT INTO billing_checkout_consent'));
+	db.exec(
+		"UPDATE billing_accounts SET lease_token = 'lease_a', lease_until = 500 WHERE workspace_id = 'ws_one'"
+	);
+	const attempt = (leaseToken, attemptId, now) => {
+		const reserved = reserve.run(
+			'ws_one',
+			leaseToken,
+			now,
+			'vault-12m',
+			'price_base',
+			'price_over',
+			attemptId,
+			now,
+			0,
+			50,
+			null,
+			null,
+			'{"id":"vault-12m"}'
+		).changes;
+		const consented = consent.run(
+			'ws_one',
+			attemptId,
+			'usr_one',
+			'vault-12m',
+			'rev_1',
+			1,
+			'US',
+			'{"revision":"rev_1"}',
+			now,
+			leaseToken
+		).changes;
+		return { reserved, consented };
+	};
+	assert.deepEqual(attempt('lease_wrong', 'att_wrong', 200), { reserved: 0, consented: 0 });
+	assert.deepEqual(attempt('lease_a', 'att_ok', 200), { reserved: 1, consented: 1 });
+	assert.deepEqual(attempt('lease_a', 'att_second', 201), { reserved: 0, consented: 0 });
+	const rows = db
+		.prepare('SELECT attempt_id FROM billing_checkout_consent ORDER BY attempt_id')
+		.all()
+		.map((r) => r.attempt_id);
+	assert.deepEqual(rows, ['att_ok']);
 });
 
 test('a shortened cycle-reset period is due at its effective close and out-of-order period 2 is not first', () => {

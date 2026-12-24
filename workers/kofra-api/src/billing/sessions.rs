@@ -830,6 +830,26 @@ mod tests {
     }
 
     #[test]
+    fn first_term_amount_off_requires_exact_usd_difference() {
+        assert!(first_term_matches(1000, 750, None, Some(250), Some("usd")));
+        assert!(first_term_matches(1000, 0, None, Some(1000), Some("usd")));
+        assert!(!first_term_matches(1000, 749, None, Some(250), Some("usd")));
+        assert!(!first_term_matches(1000, 751, None, Some(250), Some("usd")));
+        assert!(!first_term_matches(1000, 750, None, Some(250), Some("eur")));
+        assert!(!first_term_matches(1000, 750, None, Some(250), Some("USD")));
+        assert!(!first_term_matches(1000, 750, None, Some(250), None));
+        assert!(!first_term_matches(1000, 0, None, Some(1001), Some("usd")));
+        assert!(!first_term_matches(
+            1000,
+            750,
+            Some(25.0),
+            Some(250),
+            Some("usd")
+        ));
+        assert!(!first_term_matches(1000, 1000, None, None, Some("usd")));
+    }
+
+    #[test]
     fn customer_recovery_past_retry_window_is_not_blocked_by_old_consent_revision() {
         let started = 1_795_000_000;
         assert!(needs_consent_before_recovery(started, started + 25 * 60));

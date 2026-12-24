@@ -70,6 +70,13 @@ const SUITES = [
 				says: 'must not produce a billable total'
 			},
 			{
+				name: 'request sum above MAX_SAFE_INT enters a billable total',
+				file: 'workers/kofra-api/src/billing/usage.rs',
+				from: '(total.requests <= MAX_SAFE_INT).then_some(total)',
+				to: 'Some(total)',
+				says: 'overflowing_request_and_quantity_sums_are_refused'
+			},
+			{
 				name: 'zero-cent plan snapshot is accepted',
 				file: 'workers/kofra-api/src/billing/catalog.rs',
 				from: 'if plan.cents == 0',
@@ -110,6 +117,13 @@ const SUITES = [
 				from: 'actual == Some(expected_cents)',
 				to: 'actual.is_some_and(|a| a.abs_diff(expected_cents) <= 1)',
 				says: 'first_term_percent_off_matches_catalog_rounding_on_half_cents'
+			},
+			{
+				name: 'amount_off coupon ignores USD currency requirement',
+				file: 'workers/kofra-api/src/billing/sessions.rs',
+				from: '(None, Some(amount)) if currency == Some("usd") => full_cents.checked_sub(amount),',
+				to: '(None, Some(amount)) => full_cents.checked_sub(amount),',
+				says: 'first_term_amount_off_requires_exact_usd_difference'
 			},
 			{
 				name: 'stuck checkout past 23h stays blocked behind old consent revision',
@@ -166,6 +180,13 @@ const SUITES = [
 				from: "WHEN founding_state = 1 AND ?4 = 'canceled' THEN 0 ELSE founding_state END",
 				to: 'ELSE founding_state END',
 				says: 'unpaid canceled founders reservation'
+			},
+			{
+				name: 'duplicate meter event without delivery row fails to record retirement',
+				file: 'workers/kofra-api/src/billing/usage.rs',
+				from: '"INSERT INTO billing_meter_delivery (identifier, first_attempt_at, last_attempt_at)\n         VALUES (?1, ?2, ?2)\n         ON CONFLICT(identifier) DO UPDATE SET first_attempt_at = min(first_attempt_at, ?2)\n         WHERE accepted_at IS NULL",',
+				to: '"UPDATE billing_meter_delivery SET first_attempt_at = min(first_attempt_at, ?2)\n         WHERE identifier = ?1 AND accepted_at IS NULL",',
+				says: 'a duplicate meter event leaves the queue without confirming delivery'
 			}
 		]
 	},
@@ -212,6 +233,13 @@ const SUITES = [
 				name: 'transient account_read_only cached in api_idempotency',
 				file: 'crates/kofra-api-core/src/pipeline.rs',
 				from: '&& code != Some("account_read_only")',
+				to: '&& true',
+				says: 'a_replay_returns_the_first_answer_whatever_the_account_state_is_now'
+			},
+			{
+				name: 'transient account_unavailable cached in api_idempotency',
+				file: 'crates/kofra-api-core/src/pipeline.rs',
+				from: '&& code != Some("account_unavailable")',
 				to: '&& true',
 				says: 'a_replay_returns_the_first_answer_whatever_the_account_state_is_now'
 			},

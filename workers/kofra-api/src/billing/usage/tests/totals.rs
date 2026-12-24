@@ -195,6 +195,71 @@ fn clamped_or_unsafe_downloads_never_produce_a_total() {
 }
 
 #[test]
+fn overflowing_request_and_quantity_sums_are_refused() {
+    let half_plus_one = (MAX_SAFE_INT / 2 + 1) as i64;
+    let mut day1 = row(Seen {
+        day: 1,
+        status: UsageDayStatus::Final,
+    });
+    day1.requests_approx = half_plus_one;
+    let mut day2 = row(Seen {
+        day: 2,
+        status: UsageDayStatus::Final,
+    });
+    day2.requests_approx = half_plus_one;
+    assert!(
+        total(&[day1, day2], 2).is_none(),
+        "request sum exceeding MAX_SAFE_INT must not produce a total"
+    );
+
+    let big_days: Vec<_> = (1..=3)
+        .map(|day| {
+            let mut r = row(Seen {
+                day,
+                status: UsageDayStatus::Final,
+            });
+            r.requests_approx = i64::MAX;
+            r
+        })
+        .collect();
+    assert!(
+        total(&big_days, 3).is_none(),
+        "request sum overflowing u64 must not produce a total"
+    );
+
+    assert!(rounded(u128::MAX, 2).is_err());
+    assert!(rounded((u128::from(MAX_SAFE_INT) + 1) * MB, MB).is_err());
+
+    let policy = super::super::super::tests::test_policy();
+    let prepaid = Plan::find(&policy, "vault-12m").unwrap();
+    let payg = Plan::find(&policy, "storage-1m").unwrap();
+    assert!(
+        quantities(
+            &Billable::Fixed {
+                downloads: u128::MAX,
+                days: 2,
+            },
+            prepaid,
+            &policy
+        )
+        .is_err()
+    );
+    assert!(
+        quantities(
+            &Billable::Metered(Measured {
+                storage_mb: 1,
+                storage_bytes: u128::MAX,
+                downloads: 0,
+                days: 1,
+            }),
+            payg,
+            &policy
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn corrupted_zero_cent_plan_snapshot_is_refused() {
     let raw = serde_json::json!({
         "id": "storage-1m",
