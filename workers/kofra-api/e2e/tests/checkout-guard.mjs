@@ -162,7 +162,7 @@ function stripe(variables) {
 	};
 }
 
-async function start(t) {
+export async function startBillingWorker(t, { outbound, settings } = {}) {
 	const wrangler = createRequire(import.meta.url).resolve('wrangler');
 	const { Miniflare } = await import(pathToFileURL(createRequire(wrangler).resolve('miniflare')));
 	const variables = {
@@ -176,9 +176,10 @@ async function start(t) {
 		ASSERTION_KEY: assertionKey,
 		CURSOR_KEY: randomBytes(32).toString('hex'),
 		...storageBindingVariables,
-		...billingVariables(t)
+		...billingVariables(t),
+		...settings
 	};
-	const outbound = stripe(variables);
+	outbound ??= stripe(variables);
 	const dev = { outboundService: { type: 'fetcher', handler: outbound.handler } };
 	const mf = new Miniflare({
 		workers: [
@@ -240,7 +241,7 @@ function assertion(workspace, user) {
 
 export function checkoutGuard(options) {
 	test('a release smoke fixture never reaches Stripe through checkout', options, async (t) => {
-		const { mf, db, calls } = await start(t);
+		const { mf, db, calls } = await startBillingWorker(t);
 		const now = Date.now();
 		const user = (id, email) =>
 			db
