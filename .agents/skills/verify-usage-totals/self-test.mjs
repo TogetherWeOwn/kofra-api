@@ -187,6 +187,13 @@ const SUITES = [
 				from: 'if row.opt_u64("contract_started_at")?.is_none()\n        && let Some(attempt) = row.opt_text("attempt_id")?\n    {',
 				to: 'if row.opt_u64("contract_started_at")?.is_some() && false\n        && let Some(attempt) = row.opt_text("attempt_id")?\n    {',
 				says: 'purchase_confirmation_queues_once_on_first_activation_even_after_out_of_order_status'
+			},
+			{
+				name: 'reconcile_row treats accepted_at at period close as accepted before close',
+				file: 'workers/kofra-api/src/billing/reconcile.rs',
+				from: '.is_some_and(|at| at < window.end);',
+				to: '.is_some_and(|at| at <= window.end);',
+				says: 'reconcile_row_reports_event_in_period_and_accepted_before_close_flags'
 			}
 		]
 	},
