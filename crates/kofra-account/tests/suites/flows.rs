@@ -4288,6 +4288,71 @@ fn workspace_creation_returns_setting_up_when_provisioning_hits_transient_outage
 }
 
 #[test]
+fn rejected_tenant_whose_close_fails_or_loses_reply_never_returns_setting_up() {
+    let mut saw_rejected_close_outage = 0;
+    for once in [true, false] {
+        for steps in 0.. {
+            let h = Harness::new(SignupMode::Invite);
+            let s = h.signed_up("cat");
+            h.ports().tenancy.gone.set(true);
+            if once {
+                h.ports().store.fail_once_after(steps);
+            } else {
+                h.ports().store.set_outage_after(Some(steps));
+            }
+            let res = h.call(
+                "POST",
+                "workspaces",
+                Some(&s),
+                Some(json!({"name": "Rejected"})),
+            );
+            let hit = h.ports().store.outage_hit();
+            let rejected = h.ports().tenancy.rejected.get() > 0;
+            h.ports().store.set_outage_after(None);
+            if rejected {
+                assert_eq!(
+                    res.status, 503,
+                    "rejected tenant must never return 201 setting_up (once={once}, steps={steps}): {}",
+                    res.body
+                );
+                assert_eq!(res.code(), "service_unavailable");
+                if hit {
+                    saw_rejected_close_outage += 1;
+                } else {
+                    assert!(
+                        h.ports()
+                            .store
+                            .all_workspaces()
+                            .into_iter()
+                            .any(|w| w.state == WorkspaceState::Closed),
+                        "without outage the rejected workspace closes"
+                    );
+                    break;
+                }
+            } else {
+                assert!(hit, "create_tenant must run when no outage occurred");
+                let saved = h.ports().store.all_workspaces();
+                if saved.is_empty() {
+                    assert_eq!(res.status, 503);
+                    assert_eq!(res.code(), "service_unavailable");
+                } else {
+                    assert!(
+                        res.status == 503
+                            || (res.status == 201 && res.body["state"] == "setting_up"),
+                        "pre-tenancy transient outage must keep 503 or 201 setting_up (once={once}, steps={steps}): {}",
+                        res.body
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        saw_rejected_close_outage >= 2,
+        "must hit close_workspace outages for both single-fault and persistent modes"
+    );
+}
+
+#[test]
 fn revoked_session_loses_race_on_session_revocation_and_taken_email_change() {
     let h = Harness::new(SignupMode::Invite);
     let s1 = h.signed_up("ada");

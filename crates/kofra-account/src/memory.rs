@@ -1456,6 +1456,7 @@ pub struct StubTenancy {
     pub tenants: RefCell<HashMap<String, String>>,
     pub fail_next: Cell<u32>,
     pub gone: Cell<bool>,
+    pub rejected: Cell<u32>,
 }
 
 impl StubTenancy {
@@ -1468,6 +1469,7 @@ impl StubTenancy {
 impl Tenancy for StubTenancy {
     async fn create_tenant(&self, req: &CreateTenant) -> Result<String, TenancyError> {
         if self.gone.get() {
+            self.rejected.set(self.rejected.get() + 1);
             return Err(TenancyError::Gone);
         }
         if self.fail_next.get() > 0 {

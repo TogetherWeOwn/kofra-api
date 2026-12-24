@@ -247,7 +247,7 @@ async fn reconcile(
             now(),
         );
         apply_status(lease, &sub, &row, status, failed_at).await?;
-        if let Some(at) = failed_at {
+        if let Some(at) = payment_failure_notice_at(status, failed_at, existing_failed) {
             lease
                 .queue_payment_failure_notice(&subscription_id, at)
                 .await?;
@@ -451,6 +451,17 @@ fn failure_timestamp(
         return Some(fallback.min(clock));
     }
     None
+}
+
+fn payment_failure_notice_at(
+    status: &str,
+    failed_at: Option<i64>,
+    existing_failed_at: Option<i64>,
+) -> Option<i64> {
+    if !matches!(status, "past_due" | "unpaid") {
+        return None;
+    }
+    existing_failed_at.into_iter().chain(failed_at).min()
 }
 
 fn should_queue_renewal_reminder(sub: &Subscription) -> bool {
@@ -1372,5 +1383,94 @@ mod tests {
             .unwrap();
         }
         assert_eq!(db.notices.borrow().len(), 1);
+    }
+
+    #[test]
+    fn payment_failure_notice_retries_from_stored_timestamp_without_shifting_billing_state() {
+        use std::cell::RefCell;
+
+        let invoice_json = serde_json::json!({
+            "id": "in_unpaid",
+            "status": "open",
+            "amount_paid": 0,
+            "created": 1_795_000_000,
+            "collection_method": "charge_automatically",
+            "total_taxes": [],
+            "payments": { "has_more": false, "data": [] },
+            "lines": { "data": [] }
+        });
+        let invoice: Invoice = serde_json::from_value(invoice_json.clone()).unwrap();
+        let clock = 1_795_000_600;
+        let stored_failed = Some(1_795_000_000);
+        let new_failed = failure_timestamp(
+            "customer.subscription.updated",
+            clock,
+            Some("sub_1"),
+            "past_due",
+            Some(&invoice),
+            stored_failed,
+            clock,
+        );
+        assert_eq!(new_failed, None);
+        assert_eq!(
+            payment_failure_notice_at("past_due", new_failed, stored_failed),
+            stored_failed
+        );
+        assert_eq!(
+            payment_failure_notice_at("unpaid", None, stored_failed),
+            stored_failed
+        );
+        assert_eq!(
+            payment_failure_notice_at("past_due", Some(1_795_000_300), stored_failed),
+            stored_failed
+        );
+        assert_eq!(
+            payment_failure_notice_at("past_due", Some(1_794_999_500), stored_failed),
+            Some(1_794_999_500)
+        );
+        assert_eq!(
+            payment_failure_notice_at("canceled", None, stored_failed),
+            None
+        );
+        assert_eq!(
+            payment_failure_notice_at("suspended", None, stored_failed),
+            None
+        );
+
+        // Verify apply_status preserves the stored payment_failed_at verbatim on retry.
+        struct CaptureUpdate(RefCell<Vec<kofra_store::Value>>);
+        impl Db for CaptureUpdate {
+            async fn run(
+                &self,
+                stmt: &kofra_store::Stmt,
+            ) -> Result<kofra_store::Done, kofra_store::DbError> {
+                *self.0.borrow_mut() = stmt.params.clone();
+                Ok(kofra_store::Done {
+                    rows: Vec::new(),
+                    changes: 1,
+                })
+            }
+
+            async fn batch(
+                &self,
+                _: &[kofra_store::Stmt],
+            ) -> Result<Vec<kofra_store::Done>, kofra_store::DbError> {
+                Err(kofra_store::DbError::Other)
+            }
+        }
+        let db = CaptureUpdate(RefCell::new(Vec::new()));
+        let lease = db::Lease::held(&db, "ws_1");
+        let sub = subscription(
+            Some(invoice_json),
+            serde_json::json!([item("price_base", None, Some(1), 200)]),
+        );
+        let row = Row(vec![
+            ("ever_billed".into(), 1_i64.into()),
+            ("payment_failed_at".into(), 1_795_000_000_i64.into()),
+            ("billing_ended_at".into(), kofra_store::Value::Null),
+        ]);
+        pollster::block_on(apply_status(&lease, &sub, &row, "past_due", new_failed)).unwrap();
+        // Param 5 (SQL ?6) is payment_failed_at; it stays at the original 1_795_000_000.
+        assert_eq!(db.0.borrow()[5], kofra_store::Value::Int(1_795_000_000));
     }
 }

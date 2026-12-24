@@ -11,7 +11,7 @@ import {
 	statSync,
 	writeFileSync
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SUITES = [
@@ -145,6 +145,20 @@ const SUITES = [
 				from: 'if account_subscription != Some(job_subscription) || status == "canceled" {\n        return NoticeAction::Retire;\n    }',
 				to: 'if account_subscription != Some(job_subscription) || status == "canceled" {\n        return NoticeAction::Defer;\n    }',
 				says: 'permanently_ineligible_notices_are_retired_from_the_queue'
+			},
+			{
+				name: 'reversible cancellation retires renewal reminder before expiry',
+				file: 'workers/kofra-api/src/billing/notices.rs',
+				from: '"renewal_reminder" if clock >= due_at + 86_400 => NoticeAction::Retire,',
+				to: '"renewal_reminder" if cancellation_scheduled_at.is_some() || clock >= due_at + 86_400 => NoticeAction::Retire,',
+				says: 'reversible_cancellation_defers_renewal_reminder_until_expiry'
+			},
+			{
+				name: 'past_due webhook retry skips payment failure notice once timestamp is stored',
+				file: 'workers/kofra-api/src/billing/webhook.rs',
+				from: '    existing_failed_at.into_iter().chain(failed_at).min()',
+				to: '    failed_at',
+				says: 'payment_failure_notice_retries_from_stored_timestamp_without_shifting_billing_state'
 			},
 			{
 				name: 'production worker allows omitted or stub STORAGE_PLANE',
@@ -402,125 +416,190 @@ const SUITES = [
 			'kofra-account',
 			'--test',
 			'flows',
-			'workspace_creation_returns_setting_up_when_provisioning_hits_transient_outage'
+			'--',
+			'workspace_creation_returns_setting_up_when_provisioning_hits_transient_outage',
+			'rejected_tenant_whose_close_fails_or_loses_reply_never_returns_setting_up'
 		],
 		breaks: [
 			{
 				name: 'transient provisioning outage returns 503 after workspace commit',
 				file: 'crates/kofra-account/src/service.rs',
-				from: 'if matches!(self.provision(&ws.id).await, Ok(Provisioned::Closed)) {',
-				to: 'if self.provision(&ws.id).await? == Provisioned::Closed {',
+				from: 'let rejected = matches!(\n            self.provision_attempt(&ws.id).await,\n            Ok(Provisioned::Closed) | Err(ProvisionFailure::CloseFailed(_))\n        );',
+				to: 'let rejected = matches!(\n            self.provision_attempt(&ws.id).await,\n            Ok(Provisioned::Closed) | Err(_)\n        );',
 				says: 'workspace_creation_returns_setting_up_when_provisioning_hits_transient_outage'
+			},
+			{
+				name: 'rejected tenant whose close fails or loses reply returns 201 setting_up',
+				file: 'crates/kofra-account/src/service.rs',
+				from: 'Ok(Provisioned::Closed) | Err(ProvisionFailure::CloseFailed(_))',
+				to: 'Ok(Provisioned::Closed)',
+				says: 'rejected_tenant_whose_close_fails_or_loses_reply_never_returns_setting_up'
 			}
 		]
 	}
 ];
 
-const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
-const work = join(root, 'target', 'verify-usage-totals');
-const tree = join(work, 'tree');
-
-function runSuite(suite) {
-	const run = spawnSync(suite.cmd, suite.args, {
-		cwd: tree,
-		encoding: 'utf8',
-		maxBuffer: 1 << 28,
-		env: { ...process.env, CARGO_TARGET_DIR: join(work, 'build') }
-	});
-	return { passed: run.status === 0, text: `${run.stdout}\n${run.stderr}` };
-}
-
-rmSync(tree, { recursive: true, force: true });
-const dirs = [
-	'Cargo.toml',
-	'Cargo.lock',
-	'rust-toolchain.toml',
-	'crates',
-	'workers',
-	'xtask',
-	'generated',
-	'migrations',
-	'test',
-	'tools'
-];
-function listFiles(rootDir, entries) {
-	if (existsSync(join(rootDir, '.git'))) {
-		const raw = execFileSync('git', ['ls-files', '-z', '-co', '--exclude-standard', '--', ...entries], {
-			cwd: rootDir,
-			encoding: 'utf8'
-		});
-		return raw.split('\0').filter((file) => file && existsSync(join(rootDir, file)));
-	}
-	const out = [];
-	const walk = (rel) => {
-		const full = join(rootDir, rel);
-		if (!existsSync(full)) return;
-		const st = statSync(full);
-		if (st.isFile()) {
-			out.push(rel);
-			return;
-		}
-		if (!st.isDirectory()) return;
-		for (const ent of readdirSync(full, { withFileTypes: true })) {
-			if (ent.name === 'target' || ent.name === 'node_modules' || ent.name === '.git') continue;
-			walk(join(rel, ent.name));
-		}
-	};
-	for (const entry of entries) walk(entry);
-	return out;
-}
-
-for (const file of listFiles(root, dirs)) {
-	mkdirSync(dirname(join(tree, file)), { recursive: true });
-	cpSync(join(root, file), join(tree, file));
-}
-
-const originals = new Map();
-for (const suite of SUITES) {
-	for (const b of suite.breaks) {
-		if (!originals.has(b.file)) {
-			originals.set(b.file, readFileSync(join(tree, b.file), 'utf8'));
-		}
-	}
-}
-
-for (const suite of SUITES) {
-	const real = runSuite(suite);
-	if (!real.passed) {
-		console.log(`BROKEN  ${suite.name}\n${real.text}`);
-		process.exit(1);
-	}
-	console.log(`ok      ${suite.name}`);
-}
-
-let failed = false;
-let caughtCount = 0;
-let totalCount = 0;
-for (const suite of SUITES) {
-	for (const { name, file, from, to, says } of suite.breaks) {
-		totalCount += 1;
-		const source = originals.get(file);
-		const found = source.split(from).length === 2;
-		let run = null;
-		if (found) {
-			writeFileSync(join(tree, file), source.replace(from, to));
-			try {
-				run = runSuite(suite);
-			} finally {
-				writeFileSync(join(tree, file), source);
+export function failureLines(cmd, text) {
+	const lines = text.split('\n');
+	if (cmd === 'cargo') {
+		if (!text.includes('test result: FAILED.')) return [];
+		const out = [];
+		let inFailureBlock = false;
+		for (const line of lines) {
+			if (/^test .+ \.\.\. FAILED$/.test(line)) {
+				out.push(line);
+			} else if (/^---- .+ stdout ----$/.test(line)) {
+				inFailureBlock = true;
+				out.push(line);
+			} else if (inFailureBlock) {
+				if (line === 'failures:') {
+					inFailureBlock = false;
+				} else {
+					out.push(line);
+				}
 			}
 		}
-		const caught = run !== null && !run.passed && run.text.includes(says);
-		if (caught) caughtCount += 1;
-		console.log(`${caught ? 'caught ' : found ? 'MISSED ' : 'GONE   '} ${name}`);
-		if (caught) {
-			const line = run.text.split('\n').find((l) => l.includes(says));
-			if (line) console.log(`        ${line.trim()}`);
-		} else if (found) {
-			console.log(run.text);
-		}
-		failed ||= !caught;
+		return out;
 	}
+	if (cmd === 'node') {
+		if (!/^ℹ fail [1-9]\d*/m.test(text)) return [];
+		const out = [];
+		let inSummary = false;
+		for (const line of lines) {
+			if (/^✖ failing tests:\s*$/.test(line)) {
+				inSummary = true;
+				continue;
+			}
+			if (inSummary || /^\s*✖ /.test(line)) {
+				out.push(line);
+			}
+		}
+		return out;
+	}
+	return [];
 }
-console.log(`summary ${caughtCount}/${totalCount} breaks caught across ${SUITES.length} suites`);
-process.exit(failed ? 2 : 0);
+
+export function matchFailure(suite, run, says) {
+	if (run === null || run.passed) return null;
+	return failureLines(suite.cmd, run.text).find((line) => line.includes(says)) ?? null;
+}
+
+function main() {
+	const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+	const work = join(root, 'target', 'verify-usage-totals');
+	const tree = join(work, 'tree');
+
+	function runSuite(suite) {
+		const run = spawnSync(suite.cmd, suite.args, {
+			cwd: tree,
+			encoding: 'utf8',
+			maxBuffer: 1 << 28,
+			env: { ...process.env, CARGO_TARGET_DIR: join(work, 'build') }
+		});
+		return { passed: run.status === 0, text: `${run.stdout}\n${run.stderr}` };
+	}
+
+	rmSync(tree, { recursive: true, force: true });
+	const dirs = [
+		'.agents/skills/verify-usage-totals/self-test.mjs',
+		'Cargo.toml',
+		'Cargo.lock',
+		'rust-toolchain.toml',
+		'crates',
+		'workers',
+		'xtask',
+		'generated',
+		'migrations',
+		'test',
+		'tools'
+	];
+	function listFiles(rootDir, entries) {
+		if (existsSync(join(rootDir, '.git'))) {
+			const raw = execFileSync(
+				'git',
+				['ls-files', '-z', '-co', '--exclude-standard', '--', ...entries],
+				{
+					cwd: rootDir,
+					encoding: 'utf8'
+				}
+			);
+			return raw.split('\0').filter((file) => file && existsSync(join(rootDir, file)));
+		}
+		const out = [];
+		const walk = (rel) => {
+			const full = join(rootDir, rel);
+			if (!existsSync(full)) return;
+			const st = statSync(full);
+			if (st.isFile()) {
+				out.push(rel);
+				return;
+			}
+			if (!st.isDirectory()) return;
+			for (const ent of readdirSync(full, { withFileTypes: true })) {
+				if (ent.name === 'target' || ent.name === 'node_modules' || ent.name === '.git') continue;
+				walk(join(rel, ent.name));
+			}
+		};
+		for (const entry of entries) walk(entry);
+		return out;
+	}
+
+	for (const file of listFiles(root, dirs)) {
+		mkdirSync(dirname(join(tree, file)), { recursive: true });
+		cpSync(join(root, file), join(tree, file));
+	}
+
+	const originals = new Map();
+	for (const suite of SUITES) {
+		for (const b of suite.breaks) {
+			if (!originals.has(b.file)) {
+				originals.set(b.file, readFileSync(join(tree, b.file), 'utf8'));
+			}
+		}
+	}
+
+	for (const suite of SUITES) {
+		const real = runSuite(suite);
+		if (!real.passed) {
+			console.log(`BROKEN  ${suite.name}\n${real.text}`);
+			process.exit(1);
+		}
+		console.log(`ok      ${suite.name}`);
+	}
+
+	let failed = false;
+	let caughtCount = 0;
+	let totalCount = 0;
+	for (const suite of SUITES) {
+		for (const { name, file, from, to, says } of suite.breaks) {
+			totalCount += 1;
+			const source = originals.get(file);
+			const found = source.split(from).length === 2;
+			let run = null;
+			if (found) {
+				writeFileSync(join(tree, file), source.replace(from, to));
+				try {
+					run = runSuite(suite);
+				} finally {
+					writeFileSync(join(tree, file), source);
+				}
+			}
+			const matched = matchFailure(suite, run, says);
+			const caught = matched !== null;
+			if (caught) caughtCount += 1;
+			console.log(`${caught ? 'caught ' : found ? 'MISSED ' : 'GONE   '} ${name}`);
+			if (caught) {
+				console.log(`        ${matched.trim()}`);
+			} else if (found) {
+				console.log(run.text);
+			}
+			failed ||= !caught;
+		}
+	}
+	console.log(`summary ${caughtCount}/${totalCount} breaks caught across ${SUITES.length} suites`);
+	process.exit(failed ? 2 : 0);
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+	main();
+}

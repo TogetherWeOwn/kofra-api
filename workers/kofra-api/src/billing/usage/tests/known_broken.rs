@@ -5,18 +5,60 @@
 use super::super::super::tests::test_policy;
 use super::*;
 
-/// B19, issue 234.
+/// B19 (positive after-midnight offsets 1..=CLOSE_HOLD_SECS), issue 234.
 #[test]
-#[should_panic(expected = "leaves no second to report it in")]
+#[should_panic(expected = "closes after midnight leave no sendable second")]
 fn a_period_closing_just_after_midnight_can_be_reported_before_it_closes() {
-    for after_midnight in 0..3600 {
-        let end = NOV_1 + after_midnight;
-        let window = end - 30 * DAY..end;
-        assert!(
-            (NOV_1..end).any(|time| sendable(&window, time)),
-            "a close {after_midnight}s after midnight leaves no second to report it in"
-        );
-    }
+    let unsendable: Vec<i64> = (1..=CLOSE_HOLD_SECS)
+        .filter(|&after_midnight| {
+            let end = NOV_1 + after_midnight;
+            let window = end - 30 * DAY..end;
+            let mut seconds = NOV_1..end;
+            assert!(!seconds.is_empty());
+            !seconds.any(|time| sendable(&window, time))
+        })
+        .collect();
+    assert!(
+        unsendable.is_empty(),
+        "closes after midnight leave no sendable second: {}..={}",
+        unsendable[0],
+        unsendable[unsendable.len() - 1]
+    );
+}
+
+/// B19 (exact-midnight close through report_window and plan_delivery), issue 234.
+#[test]
+#[should_panic(
+    expected = "an exact-midnight close cannot be generated and delivered before the period closes"
+)]
+fn a_period_closing_at_exact_midnight_can_be_reported_before_it_closes() {
+    let start = NOV_1 - 30 * DAY;
+    let end = NOV_1;
+    let window = start..end;
+    let reportable_before_close = ((end - 3600)..end).any(|time| {
+        matches!(
+            report_window(start, end, false, None, None, time),
+            ReportWindow::Days(_, _)
+        ) && matches!(
+            plan_delivery(time, Some(end), &window, time),
+            DeliveryPlan::Send(_)
+        )
+    });
+    assert!(
+        matches!(
+            report_window(start, end, false, None, None, end),
+            ReportWindow::Days(_, _)
+        ),
+        "report generation unlocks only at midnight"
+    );
+    let deliverable_at_midnight = matches!(
+        plan_delivery(end, Some(end), &window, end),
+        DeliveryPlan::Send(_)
+    );
+    assert!(
+        reportable_before_close || deliverable_at_midnight,
+        "an exact-midnight close cannot be generated and delivered before the period closes"
+    );
 }
 
 /// B21a, issue 234.

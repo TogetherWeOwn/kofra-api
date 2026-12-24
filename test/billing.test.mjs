@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { matchFailure } from '../.agents/skills/verify-usage-totals/self-test.mjs';
 import {
 	approvedCatalog,
 	billingConfig,
@@ -894,6 +895,137 @@ test('a duplicate meter event leaves the queue without confirming delivery', () 
 	assert.equal(delivery.get('kofra-download').accepted_at, now + 1);
 	assert.equal(delivery.get('kofra-storage').accepted_at, now + 1);
 	assert.equal(pending.all(0, cutoff, now).length, 0);
+});
+
+test('retrying a failed payment notice enqueue uses the stored timestamp without duplicates', () => {
+	const db = database();
+	const queue = db.prepare(
+		readFileSync('workers/kofra-api/src/billing/queue-payment-failure.sql', 'utf8')
+	);
+	const failedAt = 1_795_000_000;
+	db.prepare(
+		`UPDATE billing_accounts
+		 SET lease_token = 'lease_1', lease_until = ?, subscription_id = 'sub_a',
+		     status = 'past_due', payment_failed_at = ?
+		 WHERE workspace_id = 'ws_one'`
+	).run(failedAt + 3600, failedAt);
+	// First retry after payment_failed_at was saved queues one notice at the original timestamp.
+	assert.equal(
+		queue.run('ws_one', 'lease_1', failedAt + 600, 'sub_a', failedAt, 'Payment failed').changes,
+		1
+	);
+	// Re-running with the stored timestamp while still queued inserts zero duplicates.
+	assert.equal(
+		queue.run('ws_one', 'lease_1', failedAt + 900, 'sub_a', failedAt, 'Payment failed').changes,
+		0
+	);
+	// Once delivered (notified_at set), retrying still inserts zero duplicates and keeps payment_failed_at.
+	db.prepare(
+		`UPDATE billing_lifecycle_jobs SET notified_at = ? WHERE workspace_id = 'ws_one' AND kind = 'payment_failed'`
+	).run(failedAt + 1200);
+	assert.equal(
+		queue.run('ws_one', 'lease_1', failedAt + 1500, 'sub_a', failedAt, 'Payment failed').changes,
+		0
+	);
+	assert.equal(
+		db
+			.prepare(`SELECT count(*) AS n FROM billing_lifecycle_jobs WHERE kind = 'payment_failed'`)
+			.get().n,
+		1
+	);
+	assert.equal(
+		db.prepare(`SELECT payment_failed_at FROM billing_accounts WHERE workspace_id = 'ws_one'`).get()
+			.payment_failed_at,
+		failedAt
+	);
+});
+
+test('self-test mutation matcher requires the expected test to fail and rejects unrelated errors', () => {
+	const cargo = { cmd: 'cargo' };
+	const node = { cmd: 'node' };
+	assert.equal(
+		matchFailure(
+			cargo,
+			{
+				passed: false,
+				text: [
+					'test billing::catalog::tests::corrupted_zero_cent_plan_snapshot_is_refused ... ok',
+					'test billing::other ... FAILED',
+					'failures:',
+					'---- billing::other stdout ----',
+					'Error: ENOENT',
+					'failures:',
+					'test result: FAILED. 1 passed; 1 failed; 0 ignored'
+				].join('\n')
+			},
+			'corrupted_zero_cent_plan_snapshot_is_refused'
+		),
+		null
+	);
+	assert.equal(
+		matchFailure(
+			cargo,
+			{
+				passed: false,
+				text: 'error: could not compile `kofra-api-worker`\ncorrupted_zero_cent_plan_snapshot_is_refused'
+			},
+			'corrupted_zero_cent_plan_snapshot_is_refused'
+		),
+		null
+	);
+	assert.ok(
+		matchFailure(
+			cargo,
+			{
+				passed: false,
+				text: [
+					'test billing::catalog::tests::corrupted_zero_cent_plan_snapshot_is_refused ... FAILED',
+					'test result: FAILED. 0 passed; 1 failed; 0 ignored'
+				].join('\n')
+			},
+			'corrupted_zero_cent_plan_snapshot_is_refused'
+		)
+	);
+	assert.equal(
+		matchFailure(
+			node,
+			{
+				passed: false,
+				text: [
+					'✔ a shortened cycle-reset period (3ms)',
+					'✖ unrelated test (1ms)',
+					'ℹ tests 2',
+					'ℹ pass 1',
+					'ℹ fail 1',
+					'✖ failing tests:',
+					'✖ unrelated test (1ms)',
+					'  Error: ENOENT'
+				].join('\n')
+			},
+			'shortened cycle-reset period'
+		),
+		null
+	);
+	assert.equal(
+		matchFailure(
+			node,
+			{ passed: false, text: 'Error: ENOENT: no such file shortened cycle-reset period' },
+			'shortened cycle-reset period'
+		),
+		null
+	);
+	assert.ok(
+		matchFailure(
+			node,
+			{
+				passed: false,
+				text: ['✖ a shortened cycle-reset period (3ms)', 'ℹ tests 1', 'ℹ pass 0', 'ℹ fail 1'].join(
+					'\n'
+				)
+			},
+			'shortened cycle-reset period'
+		)
+	);
 });
 
 test('eight attempted failing reports yield to an unattempted ninth report and expire after 23h', () => {

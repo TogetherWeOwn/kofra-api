@@ -1570,33 +1570,57 @@ impl<P: Ports> Accounts<P> {
             }
             crate::ports::InsertWorkspace::Stale => return Err(Code::SessionInvalid.into()),
         }
-        if matches!(self.provision(&ws.id).await, Ok(Provisioned::Closed)) {
+        let rejected = matches!(
+            self.provision_attempt(&ws.id).await,
+            Ok(Provisioned::Closed) | Err(ProvisionFailure::CloseFailed(_))
+        );
+        if rejected {
             let mut e = AccountError::new(Code::ServiceUnavailable)
                 .detail("The workspace could not be set up. Try again.");
             e.retry_after = Some(5);
             return Err(e);
         }
-        let found = store
-            .memberships(&user.id)
-            .await
-            .ok()
-            .and_then(|all| all.into_iter().find(|(w, _)| w.id == ws.id))
-            .unwrap_or((ws, member));
+        let found = match store.memberships(&user.id).await {
+            Ok(all) => match all.into_iter().find(|(w, _)| w.id == ws.id) {
+                Some(found) => found,
+                None => {
+                    let mut e = AccountError::new(Code::ServiceUnavailable)
+                        .detail("The workspace could not be set up. Try again.");
+                    e.retry_after = Some(5);
+                    return Err(e);
+                }
+            },
+            Err(_) => (ws, member),
+        };
         Ok(found)
     }
 
-    pub async fn provision(&self, workspace_id: &str) -> Result<Provisioned> {
+    async fn provision_attempt(
+        &self,
+        workspace_id: &str,
+    ) -> std::result::Result<Provisioned, ProvisionFailure> {
         let store = self.ports.store();
-        if !store.claim_provisioning(workspace_id, self.now()).await? {
+        if !store
+            .claim_provisioning(workspace_id, self.now())
+            .await
+            .map_err(|e| ProvisionFailure::Transient(e.into()))?
+        {
             return Ok(Provisioned::Pending);
         }
-        let owners = store.owners(workspace_id).await?;
+        let owners = store
+            .owners(workspace_id)
+            .await
+            .map_err(|e| ProvisionFailure::Transient(e.into()))?;
         if owners.is_empty() {
             return Ok(Provisioned::Pending);
         }
         let mut smoke_fixture = false;
         for owner in owners {
-            let Some(user) = store.user(&owner).await? else {
+            let Some(user) = store
+                .user(&owner)
+                .await
+                .map_err(|e| ProvisionFailure::Transient(e.into()))?
+            else {
                 return Ok(Provisioned::Pending);
             };
             smoke_fixture |= email::is_fixture(&user.email_key);
@@ -1616,12 +1640,26 @@ impl<P: Ports> Accounts<P> {
             Ok(t) => t,
             Err(TenancyError::Retry) => return Ok(Provisioned::Pending),
             Err(TenancyError::Gone) => {
-                store.close_workspace(workspace_id).await?;
+                store
+                    .close_workspace(workspace_id)
+                    .await
+                    .map_err(|e| ProvisionFailure::CloseFailed(e.into()))?;
                 return Ok(Provisioned::Closed);
             }
         };
-        store.set_tenant(workspace_id, &tenant_id).await?;
+        store
+            .set_tenant(workspace_id, &tenant_id)
+            .await
+            .map_err(|e| ProvisionFailure::Transient(e.into()))?;
         Ok(Provisioned::Active)
+    }
+
+    pub async fn provision(&self, workspace_id: &str) -> Result<Provisioned> {
+        self.provision_attempt(workspace_id)
+            .await
+            .map_err(|e| match e {
+                ProvisionFailure::Transient(e) | ProvisionFailure::CloseFailed(e) => e,
+            })
     }
 
     pub async fn retry_provisioning(&self, limit: usize) -> Result<ProvisioningRetries> {
@@ -1645,4 +1683,9 @@ impl<P: Ports> Accounts<P> {
         let (_, user) = self.session(token, Want::Full).await?;
         Ok(self.ports.store().events(&user.id, 50).await?)
     }
+}
+
+enum ProvisionFailure {
+    Transient(AccountError),
+    CloseFailed(AccountError),
 }

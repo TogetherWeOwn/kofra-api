@@ -48,15 +48,9 @@ fn notice_action(
         "subscription_confirmation" if status == "active" => {
             NoticeAction::Send("Your Kofra subscription")
         }
-        "renewal_reminder"
-            if status == "active"
-                && cancellation_scheduled_at.is_none()
-                && clock < due_at + 86_400 =>
-        {
+        "renewal_reminder" if clock >= due_at + 86_400 => NoticeAction::Retire,
+        "renewal_reminder" if status == "active" && cancellation_scheduled_at.is_none() => {
             NoticeAction::Send("Your Kofra subscription renews soon")
-        }
-        "renewal_reminder" if cancellation_scheduled_at.is_some() || clock >= due_at + 86_400 => {
-            NoticeAction::Retire
         }
         "payment_failed" if matches!(status, "past_due" | "unpaid") => {
             NoticeAction::Send("Kofra payment failed")
@@ -195,18 +189,6 @@ mod tests {
                 Some("sub_1"),
                 "sub_1",
                 "active",
-                Some(99),
-                100,
-                110
-            ),
-            NoticeAction::Retire
-        );
-        assert_eq!(
-            notice_action(
-                "renewal_reminder",
-                Some("sub_1"),
-                "sub_1",
-                "active",
                 None,
                 100,
                 100 + 86_400
@@ -260,6 +242,47 @@ mod tests {
                 110
             ),
             NoticeAction::Defer
+        );
+    }
+
+    #[test]
+    fn reversible_cancellation_defers_renewal_reminder_until_expiry() {
+        use super::{NoticeAction, notice_action};
+        assert_eq!(
+            notice_action(
+                "renewal_reminder",
+                Some("sub_1"),
+                "sub_1",
+                "active",
+                Some(99),
+                100,
+                110
+            ),
+            NoticeAction::Defer
+        );
+        assert_eq!(
+            notice_action(
+                "renewal_reminder",
+                Some("sub_1"),
+                "sub_1",
+                "active",
+                Some(99),
+                100,
+                100 + 86_400
+            ),
+            NoticeAction::Retire
+        );
+        assert_eq!(
+            notice_action(
+                "renewal_reminder",
+                Some("sub_1"),
+                "sub_1",
+                "active",
+                None,
+                100,
+                100 + 86_399
+            ),
+            NoticeAction::Send("Your Kofra subscription renews soon")
         );
     }
 }
