@@ -131,17 +131,25 @@ resolve_basedpyright() {
   lock_dir="$cache_root/.basedpyright-${BASEDPYRIGHT_VERSION}.lock"
   if mkdir "$lock_dir" 2>/dev/null; then
     if [[ ! -f "$entry" ]]; then
-      rm -rf "$dir"
+      rm -rf -- "$dir"
       mv "$tmp_dir" "$dir"
     else
-      rm -rf "$tmp_dir"
+      rm -rf -- "$tmp_dir"
     fi
     rmdir "$lock_dir" 2>/dev/null || true
     printf '%s\n' "$entry"
     return 0
   fi
+  for _ in 1 2 3 4 5; do
+    if [[ -f "$entry" ]]; then
+      rm -rf -- "$tmp_dir"
+      printf '%s\n' "$entry"
+      return 0
+    fi
+    sleep 0.05
+  done
   if [[ -f "$entry" ]]; then
-    rm -rf "$tmp_dir"
+    rm -rf -- "$tmp_dir"
     printf '%s\n' "$entry"
   else
     printf '%s\n' "$tmp_dir/package/index.js"
@@ -150,19 +158,43 @@ resolve_basedpyright() {
 
 ensure_stdlib_venv() {
   local venv="$cache_root/stdlib-venv-3.11-bp"
-  if [[ ! -x "$venv/bin/python" || ! -f "$venv/pyvenv.cfg" ]]; then
-    mkdir -p "$cache_root"
-    local tmp_venv
-    tmp_venv=$(mktemp -d "$cache_root/stdlib-venv-tmp.XXXXXX")
-    python3 -m venv --without-pip "$tmp_venv"
-    if [[ ! -x "$venv/bin/python" ]]; then
-      rm -rf "$venv"
+  local tmp_venv lock_dir
+  if [[ -x "$venv/bin/python" && -f "$venv/pyvenv.cfg" ]]; then
+    printf '%s\n' "$venv/bin/python"
+    return 0
+  fi
+  mkdir -p "$cache_root"
+  tmp_venv=$(mktemp -d "$cache_root/stdlib-venv-tmp.XXXXXX")
+  if ! python3 -m venv --without-pip "$tmp_venv"; then
+    rm -rf -- "$tmp_venv"
+    exit 1
+  fi
+  lock_dir="$cache_root/.stdlib-venv-3.11-bp.lock"
+  if mkdir "$lock_dir" 2>/dev/null; then
+    if [[ ! -x "$venv/bin/python" || ! -f "$venv/pyvenv.cfg" ]]; then
+      rm -rf -- "$venv"
       mv "$tmp_venv" "$venv"
     else
-      rm -rf "$tmp_venv"
+      rm -rf -- "$tmp_venv"
     fi
+    rmdir "$lock_dir" 2>/dev/null || true
+    printf '%s\n' "$venv/bin/python"
+    return 0
   fi
-  printf '%s\n' "$venv/bin/python"
+  for _ in 1 2 3 4 5; do
+    if [[ -x "$venv/bin/python" && -f "$venv/pyvenv.cfg" ]]; then
+      rm -rf -- "$tmp_venv"
+      printf '%s\n' "$venv/bin/python"
+      return 0
+    fi
+    sleep 0.05
+  done
+  if [[ -x "$venv/bin/python" && -f "$venv/pyvenv.cfg" ]]; then
+    rm -rf -- "$tmp_venv"
+    printf '%s\n' "$venv/bin/python"
+  else
+    printf '%s\n' "$tmp_venv/bin/python"
+  fi
 }
 
 ensure_sdk_venv() {
@@ -179,24 +211,32 @@ ensure_sdk_venv() {
   mkdir -p "$cache_root"
   tmp_venv=$(mktemp -d "$cache_root/sdk-venv-tmp.XXXXXX")
   if ! UV_PROJECT_ENVIRONMENT="$tmp_venv" "$uv_bin" sync --locked --no-install-project --quiet --project "$workdir/sdk/python" >/dev/null; then
-    rm -rf "$tmp_venv"
+    rm -rf -- "$tmp_venv"
     exit 1
   fi
   : > "$tmp_venv/.ready"
   lock_dir="$cache_root/.sdk-venv-${hash}.lock"
   if mkdir "$lock_dir" 2>/dev/null; then
-    if [[ ! -f "$venv/.ready" ]]; then
-      rm -rf "$venv"
+    if [[ ! -f "$venv/.ready" || ! -x "$venv/bin/python" ]]; then
+      rm -rf -- "$venv"
       mv "$tmp_venv" "$venv"
     else
-      rm -rf "$tmp_venv"
+      rm -rf -- "$tmp_venv"
     fi
     rmdir "$lock_dir" 2>/dev/null || true
     printf '%s\n' "$venv/bin/python"
     return 0
   fi
-  if [[ -f "$venv/.ready" ]]; then
-    rm -rf "$tmp_venv"
+  for _ in 1 2 3 4 5; do
+    if [[ -f "$venv/.ready" && -x "$venv/bin/python" ]]; then
+      rm -rf -- "$tmp_venv"
+      printf '%s\n' "$venv/bin/python"
+      return 0
+    fi
+    sleep 0.05
+  done
+  if [[ -f "$venv/.ready" && -x "$venv/bin/python" ]]; then
+    rm -rf -- "$tmp_venv"
     printf '%s\n' "$venv/bin/python"
   else
     printf '%s\n' "$tmp_venv/bin/python"
@@ -350,23 +390,48 @@ run_checks() {
   fi
 }
 
-if [[ "$staged" -eq 0 ]]; then
+if [[ "$staged" -eq 0 && -z "$tree" ]]; then
   run_checks "$root" .
   exit 0
 fi
 
+git_dir=$(git rev-parse --absolute-git-dir)
+tmp_base="${TMPDIR:-/tmp}"
+tmp_base="${tmp_base%/}"
+scratch=""
+cleanup() {
+  local dir="$scratch"
+  scratch=""
+  if [[ -n "$dir" ]]; then
+    rm -rf -- "$dir"
+  fi
+}
+trap cleanup EXIT
+trap 'cleanup; trap - INT; kill -INT $$' INT
+trap 'cleanup; trap - TERM; kill -TERM $$' TERM
+trap 'cleanup; trap - HUP; kill -HUP $$' HUP
+
+scratch=$(mktemp -d "${tmp_base}/python-lint-staged.XXXXXX")
+
 if [[ -z "$tree" ]]; then
-  tree=$(git write-tree)
+  snapshot_index="$scratch/snapshot.index"
+  src_index=$(git rev-parse --git-path index)
+  if [[ -e "$src_index" || -L "$src_index" ]]; then
+    cp -- "$src_index" "$snapshot_index"
+  fi
+  tree=$(GIT_DIR="$git_dir" GIT_INDEX_FILE="$snapshot_index" git write-tree)
+else
+  tree=$(GIT_DIR="$git_dir" git rev-parse --verify -q "${tree}^{tree}")
 fi
 
 changed_py=()
 config_changed=0
 
 collect_changed() {
-  if git rev-parse --verify -q HEAD >/dev/null 2>&1; then
-    git diff-tree -r --no-commit-id --name-only --diff-filter=ACMR -z HEAD "$tree"
+  if GIT_DIR="$git_dir" git rev-parse --verify -q HEAD >/dev/null 2>&1; then
+    GIT_DIR="$git_dir" git diff-tree -r --no-commit-id --name-only --diff-filter=ACMR -z HEAD "$tree"
   else
-    git ls-tree -r --name-only -z "$tree"
+    GIT_DIR="$git_dir" git ls-tree -r --name-only -z "$tree"
   fi
 }
 
@@ -385,9 +450,10 @@ if [[ "$config_changed" -eq 0 && "${#changed_py[@]}" -eq 0 ]]; then
   exit 0
 fi
 
-copy=$(git rev-parse --absolute-git-dir)/python-lint-staged
+copy="$scratch/work"
+read_index="$scratch/read-tree.index"
 mkdir -p "$copy"
-GIT_INDEX_FILE="$copy.index" git --work-tree="$copy" read-tree --reset -u "$tree"
+GIT_DIR="$git_dir" GIT_INDEX_FILE="$read_index" git --work-tree="$copy" read-tree --reset -u "$tree"
 
 if [[ "$config_changed" -eq 1 ]]; then
   run_checks "$copy" .
