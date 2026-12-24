@@ -885,6 +885,20 @@ impl MemoryStorage {
         }
     }
 
+    /// Adds an active key with this ID, such as one the storage plane made
+    /// with limits that `/v1` cannot set.
+    pub fn add_key(&self, tenant: &str, id: t::AccessKeyId, grants: &[t::GrantInput]) {
+        if let Some(data) = self.tenants.borrow_mut().get_mut(tenant) {
+            data.keys.push(t::AccessKey {
+                id,
+                created_at: self.timestamp(),
+                last_used_at: None,
+                name: None,
+                grants: grants.iter().map(grant).collect(),
+            });
+        }
+    }
+
     pub fn add_object(&self, tenant: &str, bucket: &str, key: &str, size_bytes: i64) {
         let mut tenants = self.tenants.borrow_mut();
         let Some(b) = tenants

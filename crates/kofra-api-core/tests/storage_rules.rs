@@ -172,6 +172,33 @@ fn key_rotation_keeps_grants_and_cannot_bypass_console_confirmation() {
 }
 
 #[test]
+fn a_limited_key_is_not_replaced_by_one_without_its_limits() {
+    let h = setup();
+    let id = "ASVLEXAMPLE000000001";
+    h.api.ports.storage.add_key(
+        "t_a",
+        id.parse().unwrap(),
+        &[grant("photos", t::GrantInputAccess::Read)],
+    );
+    let path = format!("/v1/keys/{id}/rotate");
+    let refused = h.call("POST", &path, &h.owner(), None);
+    assert_eq!(refused.status, 400);
+    assert_eq!(code(&refused), "validation_failed");
+    let detail = refused.json_body()["detail"].to_string();
+    assert!(detail.contains("limits"), "{detail}");
+    assert_eq!(h.api.ports.storage.key_count("t_a"), 1);
+    let (other_bucket, _) = h.token(Tok {
+        scopes: &["keys:write"],
+        buckets: Some(&["backups"]),
+        ..Tok::default()
+    });
+    assert_eq!(
+        code(&h.call("POST", &path, &other_bucket, None)),
+        "key_not_found"
+    );
+}
+
+#[test]
 fn new_errors_have_catalogue_codes_and_not_now_ones_pass_retry_after() {
     let cases = [
         (
