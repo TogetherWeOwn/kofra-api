@@ -70,8 +70,6 @@ function seed() {
 	];
 }
 
-/** Keeps the Stripe state of every workspace. `before` runs ahead of each call and
- * `fault` breaks one: a refused call has no effect, a lost answer has already had it. */
 function fakeStripe() {
 	const stripe = { before: async () => {}, fault: undefined, calls: [], state: {} };
 	const list = (data) => ({ data, has_more: false });
@@ -129,7 +127,6 @@ function fakeStripe() {
 const UNAVAILABLE = [503, { error: 'service_unavailable' }];
 const CHANGED = [409, { error: 'fixture_changed' }];
 
-/** Each stage in the order teardown reaches it. `trigger` breaks a local D1 write. */
 function failures(stripe) {
 	const write = (name, trigger, more) => ({ name, trigger, answer: UNAVAILABLE, ...more });
 	const calls = (ws) =>
@@ -243,7 +240,16 @@ export function journeyTeardown(options) {
 		const activeTargets = () =>
 			BILLED.filter((ws) => stripe.state[ws].subscription === 'active').length;
 
-		// While Stripe cleanup runs, the reservation is the only change to any record.
+		const withLease = (rows, workspaces, lease) => ({
+			...rows,
+			billing_accounts: rows.billing_accounts
+				.map((row) => {
+					const account = JSON.parse(row);
+					if (workspaces.includes(account.workspace_id)) Object.assign(account, lease);
+					return JSON.stringify(account);
+				})
+				.sort()
+		});
 		const reservedOnly = async (ws) => {
 			const held = await db
 				.prepare(
@@ -252,16 +258,10 @@ export function journeyTeardown(options) {
 				.bind(ws)
 				.first('n');
 			assert.equal(held, 1, `${ws} is reserved before its first Stripe call`);
-			const unreserved = (rows) => {
-				const accounts = rows.billing_accounts.map((row) => {
-					const account = JSON.parse(row);
-					if (BILLED.includes(account.workspace_id))
-						Object.assign(account, { lease_token: null, lease_until: 0 });
-					return JSON.stringify(account);
-				});
-				return { ...rows, billing_accounts: accounts.sort() };
-			};
-			assert.deepEqual(unreserved(await dump()), seeded);
+			assert.deepEqual(
+				withLease(await dump(), BILLED, { lease_token: null, lease_until: 0 }),
+				seeded
+			);
 		};
 		const reset = async () => {
 			stripe.reset();
@@ -328,15 +328,28 @@ export function journeyTeardown(options) {
 				}
 				stripe.fault = undefined;
 				stripe.before = async () => {};
+				let expected = failure.finished ? finished : seeded;
 				if (failure.stuck) {
 					assert.deepEqual(await teardown(), UNAVAILABLE, 'the reservation still holds');
-					const [expired] = await run(
-						`UPDATE billing_accounts SET lease_token = NULL, lease_until = 0
-						 WHERE workspace_id = '${failure.stuck}' AND lease_token IS NOT NULL`
+					const lease = () =>
+						db
+							.prepare(
+								'SELECT lease_token, lease_until FROM billing_accounts WHERE workspace_id = ?1'
+							)
+							.bind(failure.stuck)
+							.first();
+					const held = await lease();
+					assert.ok(held.lease_token, 'the stuck workspace still holds a token');
+					await run(
+						`UPDATE billing_accounts SET lease_until = unixepoch() - 1
+						 WHERE workspace_id = '${failure.stuck}'`
 					);
-					assert.equal(expired.meta.changes, 1);
+					const expired = await lease();
+					assert.equal(expired.lease_token, held.lease_token);
+					assert.ok(expired.lease_until < held.lease_until);
+					expected = withLease(seeded, [failure.stuck], expired);
 				}
-				assert.deepEqual(await dump(), failure.finished ? finished : seeded);
+				assert.deepEqual(await dump(), expected);
 				await succeeds();
 			});
 	});
