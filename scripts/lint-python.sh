@@ -435,6 +435,9 @@ collect_changed() {
   fi
 }
 
+changed_list="$scratch/changed.nul"
+collect_changed > "$changed_list"
+
 while IFS= read -r -d '' path; do
   case "$path" in
     ruff.toml|pyrightconfig.json|.github/scripts/pyrightconfig.json|.basedpyright/*.json|scripts/lint-python.sh|sdk/python/pyproject.toml|sdk/python/uv.lock)
@@ -444,7 +447,7 @@ while IFS= read -r -d '' path; do
       changed_py+=("$path")
       ;;
   esac
-done < <(collect_changed)
+done < "$changed_list"
 
 if [[ "$config_changed" -eq 0 && "${#changed_py[@]}" -eq 0 ]]; then
   exit 0

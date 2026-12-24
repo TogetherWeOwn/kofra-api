@@ -16,6 +16,7 @@ import urllib.request
 
 from json_boundary import (
     JsonObject,
+    JsonValue,
     canonical_json,
     decode_json,
     expect_list,
@@ -130,11 +131,10 @@ class Cloudflare:
                 raise RuntimeError(f"GET {path}: Cloudflare returned success=false: {str(payload)[:200]}")
             raw_result = optional_value(payload, "result")
             if raw_result is None:
-                raw_items: list[object] = []
-            elif isinstance(raw_result, (dict, JsonObject)):
-                result_obj = expect_object(raw_result, label=f"GET {path}.result")
+                raw_items: list[JsonValue] = []
+            elif isinstance(raw_result, JsonObject):
                 nested_key = key or "buckets"
-                nested = optional_value(result_obj, nested_key)
+                nested = optional_value(raw_result, nested_key)
                 raw_items = [] if nested is None else expect_list(nested, label=f"GET {path}.result.{nested_key}")
             else:
                 raw_items = expect_list(raw_result, label=f"GET {path}.result")

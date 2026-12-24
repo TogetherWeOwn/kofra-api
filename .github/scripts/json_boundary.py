@@ -5,28 +5,49 @@ from __future__ import annotations
 from collections.abc import Mapping
 import json
 import math
-from typing import IO
+from typing import IO, Any, TypeAlias, final
 
 
+def _wrap_json_value(value: Any) -> JsonValue:
+    if isinstance(value, JsonObject):
+        return value
+    if isinstance(value, dict):
+        return JsonObject(value)
+    if isinstance(value, list):
+        return [_wrap_json_value(item) for item in value]
+    return value
+
+
+@final
 class JsonObject:
     """Opaque validated JSON object; fields must be read through typed accessors."""
 
     __slots__ = ("_data",)
 
-    def __init__(self, data: Mapping[str, object]) -> None:
-        self._data: dict[str, object] = dict(data)
+    def __init__(self, data: Mapping[str, Any]) -> None:
+        self._data: dict[str, JsonValue] = {
+            str(key): _wrap_json_value(value) for key, value in data.items()
+        }
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, JsonObject):
+            return self._data == other._data
+        return NotImplemented
 
     def __repr__(self) -> str:
         return f"JsonObject({self._data!r})"
 
 
-def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+JsonValue: TypeAlias = None | bool | int | float | str | JsonObject | list["JsonValue"]
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> JsonObject:
     out: dict[str, object] = {}
     for key, value in pairs:
         if key in out:
             raise ValueError(f"duplicate JSON object key {key!r}")
         out[key] = value
-    return out
+    return JsonObject(out)
 
 
 def _reject_constant(token: str) -> object:
@@ -41,16 +62,18 @@ def _check_finite(value: object) -> None:
             raise ValueError("non-finite JSON number")
         if isinstance(current, list):
             stack.extend(current)
+        elif isinstance(current, JsonObject):
+            stack.extend(current._data.values())
         elif isinstance(current, dict):
             stack.extend(current.values())
 
 
-def decode_json(raw: str | bytes | bytearray) -> object:
+def decode_json(raw: str | bytes | bytearray) -> JsonValue:
     if isinstance(raw, (bytes, bytearray)):
         text = bytes(raw).decode("utf-8")
     else:
         text = raw
-    value: object = json.loads(
+    value = json.loads(
         text,
         object_pairs_hook=_unique_object,
         parse_constant=_reject_constant,
@@ -59,12 +82,18 @@ def decode_json(raw: str | bytes | bytearray) -> object:
     return value
 
 
-def load_json_stream(stream: IO[str] | IO[bytes]) -> object:
+def load_json_stream(stream: IO[str] | IO[bytes]) -> JsonValue:
     return decode_json(stream.read())
 
 
+def _json_default(value: object) -> object:
+    if isinstance(value, JsonObject):
+        return value._data
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 def canonical_json(obj: JsonObject) -> str:
-    return json.dumps(obj._data, sort_keys=True)
+    return json.dumps(obj._data, sort_keys=True, default=_json_default)
 
 
 def expect_object(value: object, *, label: str = "JSON payload") -> JsonObject:
@@ -75,7 +104,7 @@ def expect_object(value: object, *, label: str = "JSON payload") -> JsonObject:
     return JsonObject(value)
 
 
-def expect_list(value: object, *, label: str = "JSON payload") -> list[object]:
+def expect_list(value: object, *, label: str = "JSON payload") -> list[JsonValue]:
     if not isinstance(value, list):
         raise ValueError(f"{label} must be a JSON array")
     return list(value)
@@ -85,7 +114,7 @@ def has_field(obj: JsonObject, key: str) -> bool:
     return key in obj._data
 
 
-def optional_value(obj: JsonObject, key: str) -> object:
+def optional_value(obj: JsonObject, key: str) -> JsonValue:
     return obj._data.get(key)
 
 
@@ -197,7 +226,7 @@ def optional_list(
     key: str,
     *,
     label: str = "JSON object",
-) -> list[object] | None:
+) -> list[JsonValue] | None:
     if key not in obj._data or obj._data[key] is None:
         return None
     return expect_list(obj._data[key], label=f"{label}.{key}")
