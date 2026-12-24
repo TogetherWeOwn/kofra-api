@@ -269,3 +269,54 @@ def test_every_generated_enum_but_the_request_only_ones_tolerates_new_values():
                 assert member.name == "OTHER" and str(member) == "value_added_later", obj.__name__
     assert request_only <= seen
     assert len(seen) >= 13
+
+
+@pytest.mark.parametrize("bad_status", [None, True, "422", "oops", 422.5])
+def test_kofra_error_status_falls_back_on_missing_or_invalid_status(bad_status):
+    script = Script((422, {"code": "validation_failed", "status": bad_status, "detail": "bad"}, {}))
+    with pytest.raises(KofraError) as err:
+        client(script, max_retries=0).buckets.list()
+    assert err.value.status == 422
+    assert err.value.code == "validation_failed"
+
+
+def test_kofra_error_status_falls_back_when_omitted_and_handles_direct_null():
+    script = Script((403, {"code": "insufficient_scope", "detail": "denied"}, {}))
+    with pytest.raises(KofraError) as err:
+        client(script, max_retries=0).buckets.list()
+    assert err.value.status == 403
+    assert err.value.code == "insufficient_scope"
+    direct = KofraError({"code": "bad", "status": None})
+    assert direct.status == 0
+    explicit = KofraError({"code": "bad", "status": 409}, status=500)
+    assert explicit.status == 409
+
+
+def test_2xx_response_missing_required_field_raises_clear_value_error():
+    incomplete = {k: v for k, v in BUCKET.items() if k != "object_count"}
+    with pytest.raises(ValueError, match=r"buckets\.get.*missing required field 'object_count'"):
+        client(Script((200, incomplete, {}))).buckets.get("backups")
+
+
+def test_2xx_non_json_malformed_and_unexpected_status_raise_clear_value_error():
+    with pytest.raises(ValueError, match=r"buckets\.get.*invalid JSON.*200"):
+        client(Script((200, b"<html>ok</html>", {"content-type": "text/html"}))).buckets.get("backups")
+
+    bad_ts = {**BUCKET, "created_at": "not-a-timestamp"}
+    with pytest.raises(ValueError, match=r"buckets\.get.*malformed response.*200"):
+        client(Script((200, bad_ts, {}))).buckets.get("backups")
+
+    with pytest.raises(ValueError, match=r"buckets\.get.*unexpected HTTP 202"):
+        client(Script((202, BUCKET, {}))).buckets.get("backups")
+
+
+def test_kofra_annotations_cover_all_resources():
+    import typing
+
+    from kofra import _operations
+
+    hints = typing.get_type_hints(Kofra)
+    assert hints == _operations.RESOURCES
+    k = client(Script())
+    assert isinstance(k.tokens, _operations.TokensApi)
+    assert isinstance(k.audit, _operations.AuditApi)
