@@ -541,3 +541,455 @@ fn one_failing_storage_sample_write_does_not_halt_other_workspaces() {
             .any(|sql| sql.contains("UPDATE billing_accounts SET next_sample_at"))
     );
 }
+
+#[derive(Clone)]
+struct QueuedReport {
+    identifier: String,
+    subscription_id: String,
+    customer_id: String,
+    meter_id: String,
+    event_name: String,
+    quantity: i64,
+    event_at: i64,
+    dated_end: Option<i64>,
+    current_end: Option<i64>,
+    live: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeliveryState {
+    first_attempt_at: i64,
+    last_attempt_at: i64,
+    accepted_at: Option<i64>,
+}
+
+struct MeterQueueDb {
+    reports: std::cell::RefCell<Vec<QueuedReport>>,
+    deliveries: std::cell::RefCell<BTreeMap<String, DeliveryState>>,
+}
+
+impl MeterQueueDb {
+    fn new(reports: Vec<QueuedReport>) -> Self {
+        Self {
+            reports: std::cell::RefCell::new(reports),
+            deliveries: std::cell::RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    fn report_row(r: &QueuedReport) -> Row {
+        let opt = |v: Option<i64>| v.map_or(kofra_store::Value::Null, kofra_store::Value::Int);
+        Row(vec![
+            ("identifier".into(), r.identifier.clone().into()),
+            ("subscription_id".into(), r.subscription_id.clone().into()),
+            ("customer_id".into(), r.customer_id.clone().into()),
+            ("meter_id".into(), r.meter_id.clone().into()),
+            ("event_name".into(), r.event_name.clone().into()),
+            ("quantity".into(), r.quantity.into()),
+            ("event_at".into(), r.event_at.into()),
+            ("dated_end".into(), opt(r.dated_end)),
+            ("current_end".into(), opt(r.current_end)),
+            ("live".into(), i64::from(r.live).into()),
+        ])
+    }
+}
+
+impl Db for MeterQueueDb {
+    async fn run(&self, stmt: &Stmt) -> Result<kofra_store::Done, kofra_store::DbError> {
+        let int = |idx: usize| match stmt.params[idx] {
+            kofra_store::Value::Int(v) => v,
+            _ => panic!("expected int param at {idx} in {}", stmt.sql),
+        };
+        let text = |idx: usize| match &stmt.params[idx] {
+            kofra_store::Value::Text(v) => v.clone(),
+            _ => panic!("expected text param at {idx} in {}", stmt.sql),
+        };
+
+        if stmt.sql.starts_with("SELECT r.*, p.subscription_id") {
+            let min_event = int(0);
+            let min_first = int(1);
+            let reports = self.reports.borrow();
+            let deliveries = self.deliveries.borrow();
+            let mut due: Vec<(&QueuedReport, i64)> = reports
+                .iter()
+                .filter_map(|r| {
+                    let d = deliveries.get(&r.identifier);
+                    let accepted = d.and_then(|d| d.accepted_at).is_some();
+                    let expired = d.is_some_and(|d| d.first_attempt_at <= min_first);
+                    (r.event_at > min_event && !accepted && !expired)
+                        .then_some((r, d.map_or(0, |d| d.last_attempt_at)))
+                })
+                .collect();
+            due.sort_by(|(a, a_last), (b, b_last)| {
+                a_last
+                    .cmp(b_last)
+                    .then(a.event_at.cmp(&b.event_at))
+                    .then(a.identifier.cmp(&b.identifier))
+            });
+            let rows = due
+                .into_iter()
+                .take(8)
+                .map(|(r, _)| Self::report_row(r))
+                .collect();
+            return Ok(kofra_store::Done { rows, changes: 0 });
+        }
+
+        if stmt.sql.contains("RETURNING first_attempt_at, accepted_at") {
+            let id = text(0);
+            let at = int(1);
+            let mut deliveries = self.deliveries.borrow_mut();
+            let entry = deliveries.entry(id).or_insert(DeliveryState {
+                first_attempt_at: at,
+                last_attempt_at: at,
+                accepted_at: None,
+            });
+            entry.last_attempt_at = at;
+            let row = Row(vec![
+                ("first_attempt_at".into(), entry.first_attempt_at.into()),
+                (
+                    "accepted_at".into(),
+                    entry
+                        .accepted_at
+                        .map_or(kofra_store::Value::Null, kofra_store::Value::Int),
+                ),
+            ]);
+            return Ok(kofra_store::Done {
+                rows: vec![row],
+                changes: 1,
+            });
+        }
+
+        if stmt
+            .sql
+            .contains("SET first_attempt_at = min(first_attempt_at, ?2)")
+        {
+            let id = text(0);
+            let cutoff = int(1);
+            let mut deliveries = self.deliveries.borrow_mut();
+            let changes = match deliveries.get_mut(&id) {
+                None => {
+                    deliveries.insert(
+                        id,
+                        DeliveryState {
+                            first_attempt_at: cutoff,
+                            last_attempt_at: cutoff,
+                            accepted_at: None,
+                        },
+                    );
+                    1
+                }
+                Some(entry) if entry.accepted_at.is_none() => {
+                    entry.first_attempt_at = entry.first_attempt_at.min(cutoff);
+                    1
+                }
+                Some(_) => 0,
+            };
+            return Ok(kofra_store::Done {
+                rows: Vec::new(),
+                changes,
+            });
+        }
+
+        if stmt
+            .sql
+            .starts_with("UPDATE billing_meter_reports SET event_at = ?2")
+        {
+            let id = text(0);
+            let new_at = int(1);
+            let old_at = int(2);
+            let unaccepted = self
+                .deliveries
+                .borrow()
+                .get(&id)
+                .is_some_and(|d| d.accepted_at.is_none());
+            let mut reports = self.reports.borrow_mut();
+            let mut changes = 0;
+            if unaccepted
+                && let Some(r) = reports
+                    .iter_mut()
+                    .find(|r| r.identifier == id && r.event_at == old_at)
+            {
+                r.event_at = new_at;
+                changes = 1;
+            }
+            return Ok(kofra_store::Done {
+                rows: Vec::new(),
+                changes,
+            });
+        }
+
+        if stmt
+            .sql
+            .starts_with("UPDATE billing_meter_delivery SET accepted_at = ?2")
+        {
+            let id = text(0);
+            let accepted_at = int(1);
+            let expected_event_at = int(2);
+            let report_matches = self
+                .reports
+                .borrow()
+                .iter()
+                .any(|r| r.identifier == id && r.event_at == expected_event_at);
+            let mut deliveries = self.deliveries.borrow_mut();
+            let mut changes = 0;
+            if report_matches
+                && let Some(d) = deliveries.get_mut(&id)
+                && d.accepted_at.is_none()
+            {
+                d.accepted_at = Some(accepted_at);
+                changes = 1;
+            }
+            return Ok(kofra_store::Done {
+                rows: Vec::new(),
+                changes,
+            });
+        }
+
+        panic!("unexpected SQL in MeterQueueDb: {}", stmt.sql);
+    }
+
+    async fn batch(&self, _: &[Stmt]) -> Result<Vec<kofra_store::Done>, kofra_store::DbError> {
+        Err(kofra_store::DbError::Other)
+    }
+}
+
+struct FakeStripe {
+    windows: std::cell::RefCell<BTreeMap<String, BillingResult<std::ops::Range<i64>>>>,
+    outcomes: std::cell::RefCell<BTreeMap<String, stripe::MeterEventDelivery>>,
+    reads: std::cell::RefCell<Vec<String>>,
+    sent: std::cell::RefCell<Vec<(String, String)>>,
+    advance_on_read: Option<Box<dyn Fn()>>,
+}
+
+impl FakeStripe {
+    fn new(windows: BTreeMap<String, BillingResult<std::ops::Range<i64>>>) -> Self {
+        Self {
+            windows: std::cell::RefCell::new(windows),
+            outcomes: std::cell::RefCell::new(BTreeMap::new()),
+            reads: std::cell::RefCell::new(Vec::new()),
+            sent: std::cell::RefCell::new(Vec::new()),
+            advance_on_read: None,
+        }
+    }
+}
+
+impl MeterClient for FakeStripe {
+    async fn meter_window(
+        &self,
+        subscription_id: &str,
+        _customer_id: &str,
+        _meter_id: &str,
+    ) -> BillingResult<std::ops::Range<i64>> {
+        self.reads.borrow_mut().push(subscription_id.to_owned());
+        if let Some(advance) = &self.advance_on_read {
+            advance();
+        }
+        match self.windows.borrow().get(subscription_id) {
+            Some(Ok(range)) => Ok(range.clone()),
+            Some(Err(_)) | None => Err(Fault::Unavailable),
+        }
+    }
+
+    async fn send_meter_event(
+        &self,
+        identifier: &str,
+        fields: &[(&str, &str)],
+        _idempotency_key: &str,
+    ) -> BillingResult<stripe::MeterEventDelivery> {
+        let ts = fields
+            .iter()
+            .find(|(k, _)| *k == "timestamp")
+            .map(|(_, v)| (*v).to_owned())
+            .unwrap_or_default();
+        self.sent.borrow_mut().push((identifier.to_owned(), ts));
+        Ok(match self.outcomes.borrow().get(identifier) {
+            Some(stripe::MeterEventDelivery::Duplicate) => stripe::MeterEventDelivery::Duplicate,
+            _ => stripe::MeterEventDelivery::Acknowledged,
+        })
+    }
+}
+
+#[test]
+fn failing_stripe_reads_do_not_starve_healthy_reports_and_expire_after_retry_window() {
+    let start = START - 5 * DAY;
+    let end = START + 25 * DAY;
+    let t0 = START;
+
+    for scenario in ["missing_meter_item", "event_outside_stripe_period"] {
+        let mut reports = Vec::new();
+        let mut windows = BTreeMap::new();
+        for i in 0..8 {
+            let sub = format!("sub_bad{i}");
+            reports.push(QueuedReport {
+                identifier: format!("rep-bad{i}"),
+                subscription_id: sub.clone(),
+                customer_id: format!("cus_bad{i}"),
+                meter_id: "mtr_dl".into(),
+                event_name: "dl".into(),
+                quantity: 1000,
+                event_at: t0 - DAY + i,
+                dated_end: Some(end),
+                current_end: Some(end),
+                live: true,
+            });
+            windows.insert(
+                sub,
+                if scenario == "missing_meter_item" {
+                    Err(Fault::Unavailable)
+                } else {
+                    Ok(start..(t0 - 2 * DAY))
+                },
+            );
+        }
+        reports.push(QueuedReport {
+            identifier: "rep-good".into(),
+            subscription_id: "sub_good".into(),
+            customer_id: "cus_good".into(),
+            meter_id: "mtr_dl".into(),
+            event_name: "dl".into(),
+            quantity: 1000,
+            event_at: t0 - DAY + 8,
+            dated_end: Some(end),
+            current_end: Some(end),
+            live: true,
+        });
+        windows.insert("sub_good".into(), Ok(start..end));
+
+        let db = MeterQueueDb::new(reports);
+        let stripe = FakeStripe::new(windows);
+        let clock = std::cell::Cell::new(t0);
+
+        // Run 1 picks the 8 earlier failing reports; none are sent, all record an attempt.
+        block_on(deliver_pending(&db, &stripe, || clock.get())).unwrap();
+        assert!(
+            stripe.sent.borrow().is_empty(),
+            "{scenario}: failing reports must not send"
+        );
+        assert_eq!(
+            db.deliveries.borrow().len(),
+            8,
+            "{scenario}: each failed attempt must record billing_meter_delivery"
+        );
+
+        // Run 2 (one hour later) must pick the unattempted healthy report ahead of the 8 failing ones.
+        clock.set(t0 + 3600);
+        block_on(deliver_pending(&db, &stripe, || clock.get())).unwrap();
+        assert_eq!(
+            stripe.sent.borrow().as_slice(),
+            &[("rep-good".to_owned(), (t0 - DAY + 8).to_string())],
+            "{scenario}: healthy report must be delivered on run 2"
+        );
+        assert_eq!(
+            db.deliveries
+                .borrow()
+                .get("rep-good")
+                .and_then(|d| d.accepted_at),
+            Some(t0 + 3600)
+        );
+
+        // Run 3 must not re-send the accepted healthy report.
+        clock.set(t0 + 7200);
+        block_on(deliver_pending(&db, &stripe, || clock.get())).unwrap();
+        assert_eq!(
+            stripe.sent.borrow().len(),
+            1,
+            "{scenario}: accepted report must never duplicate-send"
+        );
+
+        // At 23h (RETRY_WINDOW_SECS), all 8 failing reports expire and stop consuming Stripe reads.
+        let reads_before_expiry = stripe.reads.borrow().len();
+        clock.set(t0 + RETRY_WINDOW_SECS);
+        block_on(deliver_pending(&db, &stripe, || clock.get())).unwrap();
+        assert_eq!(
+            stripe.reads.borrow().len(),
+            reads_before_expiry,
+            "{scenario}: stuck reports must expire after RETRY_WINDOW_SECS"
+        );
+    }
+}
+
+#[test]
+fn deliver_preserves_send_time_guards_duplicate_reconciliation_and_no_duplicate_sends() {
+    let start = START - 5 * DAY;
+    let end = START + 25 * DAY;
+
+    // 1. Send-time guard: clock crossing into CLOSE_HOLD_SECS during meter_window aborts send.
+    let clock = std::rc::Rc::new(std::cell::Cell::new(end - CLOSE_HOLD_SECS - 10));
+    let report = QueuedReport {
+        identifier: "rep-hold".into(),
+        subscription_id: "sub_hold".into(),
+        customer_id: "cus_hold".into(),
+        meter_id: "mtr_dl".into(),
+        event_name: "dl".into(),
+        quantity: 500,
+        event_at: START,
+        dated_end: Some(end + 1000),
+        current_end: Some(end + 1000),
+        live: true,
+    };
+    let db = MeterQueueDb::new(vec![report.clone()]);
+    let mut stripe = FakeStripe::new(BTreeMap::from([("sub_hold".into(), Ok(start..end))]));
+    let tick = clock.clone();
+    stripe.advance_on_read = Some(Box::new(move || tick.set(end - CLOSE_HOLD_SECS)));
+    block_on(deliver_pending(&db, &stripe, || clock.get())).unwrap();
+    assert!(
+        stripe.sent.borrow().is_empty(),
+        "must not send once send_at enters CLOSE_HOLD_SECS"
+    );
+
+    // Once Stripe opens the next period, the report re-dates and sends once.
+    let next_start = end;
+    let next_end = end + 30 * DAY;
+    stripe
+        .windows
+        .borrow_mut()
+        .insert("sub_hold".into(), Ok(next_start..next_end));
+    stripe.advance_on_read = None;
+    clock.set(next_start + 600);
+    block_on(deliver_pending(&db, &stripe, || clock.get())).unwrap();
+    assert_eq!(
+        stripe.sent.borrow().as_slice(),
+        &[("rep-hold".to_owned(), (next_start + 600).to_string())]
+    );
+
+    // 2. Duplicate response leaves delivery unconfirmed and expires retries immediately.
+    let dup = QueuedReport {
+        identifier: "rep-dup".into(),
+        subscription_id: "sub_dup".into(),
+        ..report.clone()
+    };
+    let db_dup = MeterQueueDb::new(vec![dup]);
+    let stripe_dup = FakeStripe::new(BTreeMap::from([("sub_dup".into(), Ok(start..end))]));
+    stripe_dup
+        .outcomes
+        .borrow_mut()
+        .insert("rep-dup".into(), stripe::MeterEventDelivery::Duplicate);
+    block_on(deliver_pending(&db_dup, &stripe_dup, || START + 1000)).unwrap();
+    assert_eq!(stripe_dup.sent.borrow().len(), 1);
+    let dup_state = db_dup.deliveries.borrow().get("rep-dup").cloned().unwrap();
+    assert_eq!(dup_state.accepted_at, None);
+    assert!(dup_state.first_attempt_at <= START + 1000 - RETRY_WINDOW_SECS);
+    let reads_after_dup = stripe_dup.reads.borrow().len();
+    block_on(deliver_pending(&db_dup, &stripe_dup, || START + 4600)).unwrap();
+    assert_eq!(stripe_dup.reads.borrow().len(), reads_after_dup);
+
+    // 3. Non-live report retires for reconciliation without calling Stripe.
+    let dead = QueuedReport {
+        identifier: "rep-dead".into(),
+        subscription_id: "sub_dead".into(),
+        live: false,
+        ..report
+    };
+    let db_dead = MeterQueueDb::new(vec![dead]);
+    let stripe_dead = FakeStripe::new(BTreeMap::new());
+    block_on(deliver_pending(&db_dead, &stripe_dead, || START + 1000)).unwrap();
+    assert!(stripe_dead.reads.borrow().is_empty());
+    assert!(stripe_dead.sent.borrow().is_empty());
+    let dead_state = db_dead
+        .deliveries
+        .borrow()
+        .get("rep-dead")
+        .cloned()
+        .unwrap();
+    assert_eq!(dead_state.accepted_at, None);
+    assert!(dead_state.first_attempt_at <= START + 1000 - RETRY_WINDOW_SECS);
+}

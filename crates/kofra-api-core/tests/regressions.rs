@@ -944,6 +944,72 @@ fn handler_rejected_credential_calls_never_consume_the_workspace_creation_quota(
 }
 
 #[test]
+fn refused_credential_creations_write_refused_audit_rows_except_rate_limited() {
+    let h = setup();
+    let viewer = h.with_role("usr_viewer");
+    let owner = h.owner();
+
+    let start = h.api.ports.audit.rows().len();
+    let r = h.call(
+        "POST",
+        "/v1/tokens",
+        &viewer,
+        Some(json!({ "name": "nope", "scopes": ["buckets:write"] })),
+    );
+    assert_eq!((r.status, code(&r).as_str()), (403, "role_forbidden"));
+    let r = h.call(
+        "POST",
+        "/v1/tokens/tok_00000000000000000000000000/roll",
+        &viewer,
+        None,
+    );
+    assert_eq!((r.status, code(&r).as_str()), (404, "token_not_found"));
+    let r = h.call(
+        "POST",
+        "/v1/keys",
+        &owner,
+        Some(json!({ "grants": [{ "bucket": "missing", "access": "read" }] })),
+    );
+    assert_eq!((r.status, code(&r).as_str()), (404, "bucket_not_found"));
+
+    let rows = h.api.ports.audit.rows();
+    let added: Vec<_> = rows[start..]
+        .iter()
+        .map(|row| {
+            (
+                row.operation.as_str(),
+                row.outcome,
+                row.status,
+                row.code.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        added,
+        vec![
+            (
+                "tokens.create",
+                kofra_api_core::audit::Outcome::Refused,
+                Some(403),
+                Some("role_forbidden"),
+            ),
+            (
+                "tokens.roll",
+                kofra_api_core::audit::Outcome::Refused,
+                Some(404),
+                Some("token_not_found"),
+            ),
+            (
+                "keys.create",
+                kofra_api_core::audit::Outcome::Refused,
+                Some(404),
+                Some("bucket_not_found"),
+            ),
+        ]
+    );
+}
+
+#[test]
 fn comma_merged_content_type_header_is_refused() {
     let h = setup();
     let owner = h.owner();

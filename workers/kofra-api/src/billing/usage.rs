@@ -450,6 +450,56 @@ pub(super) async fn report(
         )
         .await?;
     }
+    deliver_pending(db, &stripe, now).await
+}
+
+trait MeterClient {
+    async fn meter_window(
+        &self,
+        subscription_id: &str,
+        customer_id: &str,
+        meter_id: &str,
+    ) -> BillingResult<std::ops::Range<i64>>;
+
+    async fn send_meter_event(
+        &self,
+        identifier: &str,
+        fields: &[(&str, &str)],
+        idempotency_key: &str,
+    ) -> BillingResult<stripe::MeterEventDelivery>;
+}
+
+impl MeterClient for stripe::Stripe {
+    async fn meter_window(
+        &self,
+        subscription_id: &str,
+        customer_id: &str,
+        meter_id: &str,
+    ) -> BillingResult<std::ops::Range<i64>> {
+        webhook::meter_window(self, subscription_id, customer_id, meter_id).await
+    }
+
+    async fn send_meter_event(
+        &self,
+        identifier: &str,
+        fields: &[(&str, &str)],
+        idempotency_key: &str,
+    ) -> BillingResult<stripe::MeterEventDelivery> {
+        let send = self.meter_event(identifier, fields, idempotency_key);
+        let timer = worker::Delay::from(std::time::Duration::from_secs(SEND_DEADLINE_SECS));
+        match futures_util::future::select(Box::pin(send), Box::pin(timer)).await {
+            futures_util::future::Either::Left((answer, _)) => answer,
+            futures_util::future::Either::Right(_) => Err(Fault::Unavailable),
+        }
+    }
+}
+
+async fn deliver_pending(
+    db: &impl Db,
+    client: &impl MeterClient,
+    clock: impl Fn() -> i64,
+) -> BillingResult<()> {
+    let time = clock();
     let pending = db::run(db,
         "SELECT r.*, p.subscription_id,
            CASE r.meter WHEN 'download' THEN p.download_meter_id
@@ -482,7 +532,8 @@ pub(super) async fn report(
          ORDER BY coalesce(d.last_attempt_at, 0), r.event_at, r.identifier LIMIT 8",
         vec![(time - 34 * DAY).into(), (time - RETRY_WINDOW_SECS).into(), time.into()]).await?.rows;
     for row in pending {
-        if deliver(db, &stripe, &row).await.is_err() {
+        if deliver_at(db, client, &row, &clock).await.is_err() {
+            #[cfg(target_arch = "wasm32")]
             worker::console_error!("cron: billing meter event delivery failed");
         }
     }
@@ -725,9 +776,14 @@ fn plan_delivery(
     DeliveryPlan::Send(event_at)
 }
 
-async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingResult<()> {
+async fn deliver_at(
+    db: &impl Db,
+    client: &impl MeterClient,
+    row: &Row,
+    clock: &impl Fn() -> i64,
+) -> BillingResult<()> {
     let identifier = row.text("identifier")?;
-    let time = now();
+    let time = clock();
     let dated_end = row
         .opt_u64("dated_end")?
         .and_then(|end| i64::try_from(end).ok());
@@ -737,38 +793,40 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
     if closing(dated_end, time) || closing(current_end, time) {
         return Ok(());
     }
-    if row.opt_u64("live")? != Some(1) {
-        return leave_for_reconciliation(db, identifier, time).await;
-    }
-    let original_at = row.i64("event_at")?;
-    let customer = row.text("customer_id")?;
-    let window = webhook::meter_window(
-        stripe,
-        &row.text("subscription_id")?,
-        &customer,
-        &row.text("meter_id")?,
-    )
-    .await?;
-    let send_at = now();
-    let event_at = match plan_delivery(original_at, dated_end, &window, send_at) {
-        DeliveryPlan::Hold => return Ok(()),
-        DeliveryPlan::Retry => return Err(Fault::Unavailable),
-        DeliveryPlan::Send(at) => at,
-    };
     let delivery = db::one(
         db,
         "INSERT INTO billing_meter_delivery (identifier, first_attempt_at, last_attempt_at) VALUES (?1, ?2, ?2)
          ON CONFLICT(identifier) DO UPDATE SET last_attempt_at = excluded.last_attempt_at
          RETURNING first_attempt_at, accepted_at",
-        vec![(&identifier).into(), send_at.into()],
+        vec![(&identifier).into(), time.into()],
     )
     .await?
     .ok_or(Fault::Unavailable)?;
-    if delivery.opt_u64("accepted_at")?.is_some()
-        || send_at >= delivery.i64("first_attempt_at")? + RETRY_WINDOW_SECS
-    {
+    let first_attempt_at = delivery.i64("first_attempt_at")?;
+    if delivery.opt_u64("accepted_at")?.is_some() || time >= first_attempt_at + RETRY_WINDOW_SECS {
         return Ok(());
     }
+    if row.opt_u64("live")? != Some(1) {
+        return leave_for_reconciliation(db, identifier, time).await;
+    }
+    let original_at = row.i64("event_at")?;
+    let customer = row.text("customer_id")?;
+    let window = client
+        .meter_window(
+            &row.text("subscription_id")?,
+            &customer,
+            &row.text("meter_id")?,
+        )
+        .await?;
+    let send_at = clock();
+    if send_at >= first_attempt_at + RETRY_WINDOW_SECS {
+        return Ok(());
+    }
+    let event_at = match plan_delivery(original_at, dated_end, &window, send_at) {
+        DeliveryPlan::Hold => return Ok(()),
+        DeliveryPlan::Retry => return Err(Fault::Unavailable),
+        DeliveryPlan::Send(at) => at,
+    };
     if event_at != original_at {
         let updated = db::run(
             db,
@@ -792,23 +850,18 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
         ("payload[stripe_customer_id]", &customer),
         ("payload[value]", &quantity),
     ];
-    if !sendable(&window, now()) {
+    if !sendable(&window, clock()) {
         return Ok(());
     }
-    let send = stripe.meter_event(&identifier, &fields, &key);
-    let timer = worker::Delay::from(std::time::Duration::from_secs(SEND_DEADLINE_SECS));
-    let answer = match futures_util::future::select(Box::pin(send), Box::pin(timer)).await {
-        futures_util::future::Either::Left((answer, _)) => answer?,
-        futures_util::future::Either::Right(_) => return Err(Fault::Unavailable),
-    };
+    let answer = client.send_meter_event(&identifier, &fields, &key).await?;
     if matches!(answer, stripe::MeterEventDelivery::Duplicate) {
-        return leave_for_reconciliation(db, identifier, send_at).await;
+        return leave_for_reconciliation(db, identifier, time).await;
     }
     db::run(
         db,
         "UPDATE billing_meter_delivery SET accepted_at = ?2 WHERE identifier = ?1 AND accepted_at IS NULL
          AND EXISTS (SELECT 1 FROM billing_meter_reports WHERE identifier = ?1 AND event_at = ?3)",
-        vec![identifier.into(), now().into(), event_at.into()],
+        vec![identifier.into(), clock().into(), event_at.into()],
     )
     .await?;
     Ok(())
@@ -829,6 +882,7 @@ async fn leave_for_reconciliation(
     )
     .await?;
     if retired.changes > 0 {
+        #[cfg(target_arch = "wasm32")]
         worker::console_error!("cron: billing usage left for reconciliation");
     }
     Ok(())

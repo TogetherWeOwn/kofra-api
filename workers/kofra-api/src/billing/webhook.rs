@@ -346,32 +346,15 @@ async fn reconcile(
     let renewal = time::OffsetDateTime::from_unix_timestamp(base.current_period_end)
         .map_err(|_| Fault::Unavailable)?
         .date();
-    if row.opt_u64("contract_started_at")?.is_none()
-        && let Some(attempt) = row.opt_text("attempt_id")?
-    {
-        let consent = db::one(
-            lease.db,
-            "SELECT terms_snapshot FROM billing_checkout_consent WHERE attempt_id = ?1",
-            vec![attempt.into()],
-        )
-        .await?
-        .ok_or(Fault::Unavailable)?;
-        let terms: Terms = serde_json::from_str(&consent.text("terms_snapshot")?)
-            .map_err(|_| Fault::Unavailable)?;
-        let message = format!(
-            "Your Kofra plan is {}. Your next renewal date is {renewal}.\n\nOpen Billing in the Kofra console to cancel or withdraw from your contract within the applicable withdrawal period.\n\n{}",
-            plan.label,
-            terms.plain_text(),
-        );
-        lease
-            .queue_notice(
-                &subscription_id,
-                "subscription_confirmation",
-                sub.start_date,
-                &message,
-            )
-            .await?;
-    }
+    queue_confirmation_if_first_activation(
+        lease,
+        &row,
+        &subscription_id,
+        &plan,
+        sub.start_date,
+        renewal,
+    )
+    .await?;
     if plan.interval() == "year" && should_queue_renewal_reminder(&sub) {
         let remind = base.current_period_end - policy.renewal_reminder_days * 86_400;
         if remind > item.current_period_start
@@ -472,6 +455,43 @@ fn failure_timestamp(
 
 fn should_queue_renewal_reminder(sub: &Subscription) -> bool {
     !sub.cancel_at_period_end && sub.cancel_at.is_none()
+}
+
+async fn queue_confirmation_if_first_activation(
+    lease: &db::Lease<'_, impl Db>,
+    row: &Row,
+    subscription_id: &str,
+    plan: &Plan,
+    start_date: i64,
+    renewal: time::Date,
+) -> BillingResult<()> {
+    if row.opt_u64("contract_started_at")?.is_none()
+        && let Some(attempt) = row.opt_text("attempt_id")?
+    {
+        let consent = db::one(
+            lease.db,
+            "SELECT terms_snapshot FROM billing_checkout_consent WHERE attempt_id = ?1",
+            vec![attempt.into()],
+        )
+        .await?
+        .ok_or(Fault::Unavailable)?;
+        let terms: Terms = serde_json::from_str(&consent.text("terms_snapshot")?)
+            .map_err(|_| Fault::Unavailable)?;
+        let message = format!(
+            "Your Kofra plan is {}. Your next renewal date is {renewal}.\n\nOpen Billing in the Kofra console to cancel or withdraw from your contract within the applicable withdrawal period.\n\n{}",
+            plan.label,
+            terms.plain_text(),
+        );
+        lease
+            .queue_notice(
+                subscription_id,
+                "subscription_confirmation",
+                start_date,
+                &message,
+            )
+            .await?;
+    }
+    Ok(())
 }
 
 fn recorded_contract_start(status: &str, start_date: i64, clock: i64) -> Option<i64> {
@@ -1225,5 +1245,132 @@ mod tests {
             Event::parse(KEY, &repeated, CHECKOUT, false, CLOCK),
             Err(Fault::Invalid)
         ));
+    }
+
+    #[test]
+    fn purchase_confirmation_queues_once_on_first_activation_even_after_out_of_order_status() {
+        use std::cell::RefCell;
+
+        struct RecordingDb {
+            terms_snapshot: String,
+            notices: RefCell<Vec<(String, String, i64, String)>>,
+        }
+
+        impl Db for RecordingDb {
+            async fn run(
+                &self,
+                stmt: &kofra_store::Stmt,
+            ) -> Result<kofra_store::Done, kofra_store::DbError> {
+                if stmt.sql.contains("FROM billing_checkout_consent") {
+                    return Ok(kofra_store::Done {
+                        rows: vec![Row(vec![(
+                            "terms_snapshot".into(),
+                            self.terms_snapshot.clone().into(),
+                        )])],
+                        changes: 0,
+                    });
+                }
+                if stmt
+                    .sql
+                    .contains("INSERT OR IGNORE INTO billing_lifecycle_jobs")
+                {
+                    let sub = match &stmt.params[3] {
+                        kofra_store::Value::Text(s) => s.clone(),
+                        _ => panic!("subscription param"),
+                    };
+                    let kind = match &stmt.params[4] {
+                        kofra_store::Value::Text(s) => s.clone(),
+                        _ => panic!("kind param"),
+                    };
+                    let due = match stmt.params[5] {
+                        kofra_store::Value::Int(n) => n,
+                        _ => panic!("due param"),
+                    };
+                    let body = match &stmt.params[6] {
+                        kofra_store::Value::Text(s) => s.clone(),
+                        _ => panic!("body param"),
+                    };
+                    self.notices.borrow_mut().push((sub, kind, due, body));
+                    return Ok(kofra_store::Done {
+                        rows: Vec::new(),
+                        changes: 1,
+                    });
+                }
+                panic!("unexpected SQL: {}", stmt.sql);
+            }
+
+            async fn batch(
+                &self,
+                _: &[kofra_store::Stmt],
+            ) -> Result<Vec<kofra_store::Done>, kofra_store::DbError> {
+                Err(kofra_store::DbError::Other)
+            }
+        }
+
+        let terms = serde_json::json!({
+            "seller_legal_name": "Test Seller",
+            "seller_address": "1 Test Street",
+            "support_email": "support@example.com",
+            "clauses": [{ "title": "Withdrawal", "text": "Cancel any time." }],
+            "revision": "rev_1"
+        })
+        .to_string();
+        let db = RecordingDb {
+            terms_snapshot: terms,
+            notices: RefCell::new(Vec::new()),
+        };
+        let lease = db::Lease::held(&db, "ws_1");
+        let plan = Plan::find(&super::super::tests::test_policy(), "vault-12m").unwrap();
+        let renewal = time::Date::from_calendar_date(2027, time::Month::November, 1).unwrap();
+        let make_row = |started: Option<i64>, attempt: Option<&str>, status: &str| {
+            Row(vec![
+                (
+                    "contract_started_at".into(),
+                    started.map_or(kofra_store::Value::Null, kofra_store::Value::Int),
+                ),
+                (
+                    "attempt_id".into(),
+                    attempt.map_or(kofra_store::Value::Null, Into::into),
+                ),
+                ("status".into(), status.into()),
+            ])
+        };
+
+        // First activation with out-of-order status still queues purchase confirmation once.
+        let first = make_row(None, Some("att_1"), "past_due");
+        pollster::block_on(queue_confirmation_if_first_activation(
+            &lease,
+            &first,
+            "sub_1",
+            &plan,
+            1_795_000_000,
+            renewal,
+        ))
+        .unwrap();
+        assert_eq!(db.notices.borrow().len(), 1);
+        let (sub, kind, due, body) = &db.notices.borrow()[0];
+        assert_eq!(sub, "sub_1");
+        assert_eq!(kind, "subscription_confirmation");
+        assert_eq!(*due, 1_795_000_000);
+        assert!(body.contains(&plan.label));
+        assert!(body.contains("2027-11-01"));
+        assert!(body.contains("Cancel any time."));
+
+        // Subsequent renewals (contract_started_at set) or missing attempt_id do not re-queue.
+        for skip in [
+            make_row(Some(1_795_000_000), Some("att_1"), "active"),
+            make_row(None, None, "checkout_pending"),
+        ] {
+            pollster::block_on(queue_confirmation_if_first_activation(
+                &lease,
+                &skip,
+                "sub_1",
+                &plan,
+                1_795_000_000,
+                renewal,
+            ))
+            .unwrap();
+        }
+        assert_eq!(db.notices.borrow().len(), 1);
     }
 }

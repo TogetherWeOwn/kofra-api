@@ -82,6 +82,13 @@ const SUITES = [
 				from: 'if plan.cents == 0',
 				to: 'if false',
 				says: 'corrupted_zero_cent_plan_snapshot_is_refused'
+			},
+			{
+				name: 'failed Stripe meter_window read skips billing_meter_delivery attempt and starves queue',
+				file: 'workers/kofra-api/src/billing/usage.rs',
+				from: '    let delivery = db::one(\n        db,\n        "INSERT INTO billing_meter_delivery (identifier, first_attempt_at, last_attempt_at) VALUES (?1, ?2, ?2)\n         ON CONFLICT(identifier) DO UPDATE SET last_attempt_at = excluded.last_attempt_at\n         RETURNING first_attempt_at, accepted_at",\n        vec![(&identifier).into(), time.into()],\n    )\n    .await?\n    .ok_or(Fault::Unavailable)?;\n    let first_attempt_at = delivery.i64("first_attempt_at")?;\n    if delivery.opt_u64("accepted_at")?.is_some() || time >= first_attempt_at + RETRY_WINDOW_SECS {\n        return Ok(());\n    }\n    if row.opt_u64("live")? != Some(1) {\n        return leave_for_reconciliation(db, identifier, time).await;\n    }\n    let original_at = row.i64("event_at")?;\n    let customer = row.text("customer_id")?;\n    let window = client\n        .meter_window(\n            &row.text("subscription_id")?,\n            &customer,\n            &row.text("meter_id")?,\n        )\n        .await?;',
+				to: '    if row.opt_u64("live")? != Some(1) {\n        return leave_for_reconciliation(db, identifier, time).await;\n    }\n    let original_at = row.i64("event_at")?;\n    let customer = row.text("customer_id")?;\n    let window = client\n        .meter_window(\n            &row.text("subscription_id")?,\n            &customer,\n            &row.text("meter_id")?,\n        )\n        .await?;\n    let delivery = db::one(\n        db,\n        "INSERT INTO billing_meter_delivery (identifier, first_attempt_at, last_attempt_at) VALUES (?1, ?2, ?2)\n         ON CONFLICT(identifier) DO UPDATE SET last_attempt_at = excluded.last_attempt_at\n         RETURNING first_attempt_at, accepted_at",\n        vec![(&identifier).into(), time.into()],\n    )\n    .await?\n    .ok_or(Fault::Unavailable)?;\n    let first_attempt_at = delivery.i64("first_attempt_at")?;\n    if delivery.opt_u64("accepted_at")?.is_some() || time >= first_attempt_at + RETRY_WINDOW_SECS {\n        return Ok(());\n    }',
+				says: 'failing_stripe_reads_do_not_starve_healthy_reports_and_expire_after_retry_window'
 			}
 		]
 	},
@@ -159,6 +166,13 @@ const SUITES = [
 				from: 'Signal::Subscription(_) if linked_sub.is_none() && attempt.is_some() => {',
 				to: 'Signal::Subscription(_) if false => {',
 				says: 'a_subscription_event_before_its_checkout_is_linked_is_retried'
+			},
+			{
+				name: 'purchase confirmation email is never queued on first activation',
+				file: 'workers/kofra-api/src/billing/webhook.rs',
+				from: 'if row.opt_u64("contract_started_at")?.is_none()\n        && let Some(attempt) = row.opt_text("attempt_id")?\n    {',
+				to: 'if row.opt_u64("contract_started_at")?.is_some() && false\n        && let Some(attempt) = row.opt_text("attempt_id")?\n    {',
+				says: 'purchase_confirmation_queues_once_on_first_activation_even_after_out_of_order_status'
 			}
 		]
 	},
@@ -263,6 +277,13 @@ const SUITES = [
 				from: '&& resp.status < 500\n            && resp.status != 429',
 				to: '&& resp.status < 500',
 				says: 'rate_limited_credential_creations_write_zero_audit_rows'
+			},
+			{
+				name: 'non-429 refused credential creations stop writing audit rows',
+				file: 'crates/kofra-api-core/src/pipeline.rs',
+				from: 'self.audit_refusal(&principal, audit_ctx, p).await;',
+				to: 'let _ = (&principal, audit_ctx, p);',
+				says: 'refused_credential_creations_write_refused_audit_rows_except_rate_limited'
 			}
 		]
 	},

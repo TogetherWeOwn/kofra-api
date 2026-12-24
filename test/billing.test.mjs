@@ -896,6 +896,51 @@ test('a duplicate meter event leaves the queue without confirming delivery', () 
 	assert.equal(pending.all(0, cutoff, now).length, 0);
 });
 
+test('eight attempted failing reports yield to an unattempted ninth report and expire after 23h', () => {
+	const db = database();
+	const pending = db.prepare(reporterQuery('let pending = db::run('));
+	const attempt = db.prepare(rustSql('usage.rs', 'RETURNING first_attempt_at, accepted_at'));
+	const acknowledge = db.prepare(reporterQuery('"UPDATE billing_meter_delivery SET accepted_at'));
+	const day = 86400;
+	const t0 = 2_000_000;
+	const start = t0 - 5 * day;
+	const end = t0 + 25 * day;
+	for (let i = 0; i <= 8; i++) {
+		const ws = `ws_q${i}`;
+		const sub = `sub_q${i}`;
+		const cus = `cus_q${i}`;
+		db.prepare(
+			`INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES (?, ?, 'active', 1)`
+		).run(ws, ws);
+		db.prepare(
+			`INSERT INTO billing_accounts (workspace_id, customer_id, subscription_id, status) VALUES (?, ?, ?, 'active')`
+		).run(ws, cus, sub);
+		db.prepare(
+			`INSERT INTO billing_usage_periods
+			  (workspace_id, start_at, end_at, customer_id, subscription_id, plan, plan_snapshot, download_meter_id)
+			 VALUES (?, ?, ?, ?, ?, 'payg', '{}', 'mtr')`
+		).run(ws, start, end, cus, sub);
+		db.prepare(
+			`INSERT INTO billing_meter_reports VALUES (?, ?, ?, 'download', 'dl', 1000, ?, ?)`
+		).run(i === 8 ? 'rep-good' : `rep-bad${i}`, ws, start, t0 - day + i, cus);
+	}
+	const run1 = pending.all(t0 - 34 * day, t0 - 23 * 3600, t0);
+	assert.equal(run1.length, 8);
+	assert.ok(!run1.some((row) => row.identifier === 'rep-good'));
+	for (const row of run1) {
+		const d = attempt.get(row.identifier, t0);
+		assert.equal(d.first_attempt_at, t0);
+		assert.equal(d.accepted_at, null);
+	}
+	const t1 = t0 + 3600;
+	const run2 = pending.all(t1 - 34 * day, t1 - 23 * 3600, t1);
+	assert.equal(run2[0].identifier, 'rep-good');
+	attempt.get('rep-good', t1);
+	assert.equal(acknowledge.run('rep-good', t1, t0 - day + 8).changes, 1);
+	const t23 = t0 + 23 * 3600;
+	assert.equal(pending.all(t23 - 34 * day, t23 - 23 * 3600, t23).length, 0);
+});
+
 test('checkout consent SQL writes only when the checkout reservation and lease match', () => {
 	const db = database();
 	const reserve = db.prepare(
