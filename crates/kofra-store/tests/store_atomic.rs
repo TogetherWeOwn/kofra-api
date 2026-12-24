@@ -12,8 +12,8 @@ use kofra_account::{
         Stage, TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
     },
     ports::{
-        DeletePasskey, InsertPasskey, InsertUser, InsertWorkspace, RenamePasskey, ResetPassword,
-        StepUp, Store, UserSecuritySummary,
+        DeletePasskey, DeleteSession, InsertPasskey, InsertUser, InsertWorkspace, RenamePasskey,
+        ResetPassword, StepUp, Store, UserSecuritySummary,
     },
     service::{PROVISION_RETRY_MAX_MS, PROVISION_RETRY_MS, provision_backoff_ms},
 };
@@ -1347,6 +1347,36 @@ fn revoked_or_stale_sessions_refuse_all_session_bound_writes() {
             }),
             RenamePasskey::Stale
         );
+        assert!(
+            !s.unchanged(|| { block_on(s.store.check_session("usr_a", keep, epoch)).unwrap() })
+        );
+        assert_eq!(
+            s.unchanged(|| {
+                block_on(
+                    s.store
+                        .delete_session("usr_a", "ses_a", Some((keep, epoch))),
+                )
+                .unwrap()
+            }),
+            DeleteSession::Stale
+        );
+        assert_eq!(
+            s.unchanged(|| {
+                block_on(s.store.delete_sessions("usr_a", Some(keep), Some(epoch))).unwrap()
+            }),
+            None
+        );
+        let challenge = ChallengeRecord {
+            id: "chl_raced".into(),
+            purpose: ChallengePurpose::Register,
+            user_id: Some("usr_a".into()),
+            challenge: [9; 32],
+            created_at: T0 + 1,
+            expires_at: T0 + 100,
+        };
+        assert!(!s.unchanged(|| {
+            block_on(s.store.insert_challenge(&challenge, Some((keep, epoch)))).unwrap()
+        }));
     }
 
     assert!(block_on(s.store.set_name("usr_a", "Renamed", 4, "ses_a", T0 + 1)).unwrap());

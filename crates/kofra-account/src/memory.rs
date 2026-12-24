@@ -702,21 +702,84 @@ impl Store for MemoryStore {
         Ok(true)
     }
 
-    async fn delete_session(&self, user_id: &str, id: &str) -> PortResult<bool> {
-        self.check()?;
+    async fn check_session(
+        &self,
+        user_id: &str,
+        keep: &str,
+        expected_epoch: u64,
+    ) -> PortResult<bool> {
+        self.race_credential_write(user_id, 0);
         self.race_session_write(user_id);
+        self.check()?;
+        Ok(self.keep_at_epoch(keep, user_id, expected_epoch)
+            && self
+                .users
+                .borrow()
+                .iter()
+                .any(|u| u.id == user_id && u.epoch == expected_epoch))
+    }
+
+    async fn delete_session(
+        &self,
+        user_id: &str,
+        id: &str,
+        caller: Option<(&str, u64)>,
+    ) -> PortResult<crate::ports::DeleteSession> {
+        if let Some((keep, expected_epoch)) = caller {
+            self.race_credential_write(user_id, 0);
+            self.race_session_write(user_id);
+            self.check()?;
+            if !self.keep_at_epoch(keep, user_id, expected_epoch)
+                || !self
+                    .users
+                    .borrow()
+                    .iter()
+                    .any(|u| u.id == user_id && u.epoch == expected_epoch)
+            {
+                return Ok(crate::ports::DeleteSession::Stale);
+            }
+        } else {
+            self.check()?;
+            self.race_session_write(user_id);
+        }
         let mut sessions = self.sessions.borrow_mut();
         let before = sessions.len();
         sessions.retain(|s| !(s.user_id == user_id && s.id == id));
-        Ok(sessions.len() != before)
+        Ok(if sessions.len() != before {
+            crate::ports::DeleteSession::Deleted
+        } else {
+            crate::ports::DeleteSession::NotFound
+        })
     }
 
-    async fn delete_sessions(&self, user_id: &str, keep: Option<&str>) -> PortResult<u32> {
-        self.check()?;
+    async fn delete_sessions(
+        &self,
+        user_id: &str,
+        keep: Option<&str>,
+        expected_epoch: Option<u64>,
+    ) -> PortResult<Option<u32>> {
+        if let (Some(keep_id), Some(epoch)) = (keep, expected_epoch) {
+            self.race_credential_write(user_id, 0);
+            self.race_session_write(user_id);
+            self.check()?;
+            if !self.keep_at_epoch(keep_id, user_id, epoch)
+                || !self
+                    .users
+                    .borrow()
+                    .iter()
+                    .any(|u| u.id == user_id && u.epoch == epoch)
+            {
+                return Ok(None);
+            }
+        } else {
+            self.check()?;
+        }
         let mut sessions = self.sessions.borrow_mut();
         let before = sessions.len();
         sessions.retain(|s| s.user_id != user_id || Some(s.id.as_str()) == keep);
-        Ok(u32::try_from(before - sessions.len()).unwrap_or(u32::MAX))
+        Ok(Some(
+            u32::try_from(before - sessions.len()).unwrap_or(u32::MAX),
+        ))
     }
 
     async fn sessions(&self, user_id: &str, now_ms: u64) -> PortResult<Vec<SessionRecord>> {
@@ -1302,10 +1365,32 @@ impl Store for MemoryStore {
         Ok(DeletePasskey::Deleted { epoch, last_factor })
     }
 
-    async fn insert_challenge(&self, challenge: &ChallengeRecord) -> PortResult<()> {
-        self.check()?;
+    async fn insert_challenge(
+        &self,
+        challenge: &ChallengeRecord,
+        session: Option<(&str, u64)>,
+    ) -> PortResult<bool> {
+        if let Some((keep, expected_epoch)) = session {
+            let Some(user_id) = challenge.user_id.as_deref() else {
+                return Ok(false);
+            };
+            self.race_credential_write(user_id, challenge.created_at);
+            self.race_session_write(user_id);
+            self.check()?;
+            if !self.keep_at_epoch(keep, user_id, expected_epoch)
+                || !self
+                    .users
+                    .borrow()
+                    .iter()
+                    .any(|u| u.id == user_id && u.epoch == expected_epoch)
+            {
+                return Ok(false);
+            }
+        } else {
+            self.check()?;
+        }
         self.challenges.borrow_mut().push(challenge.clone());
-        Ok(())
+        Ok(true)
     }
 
     async fn delete_expired_challenges(&self, now_ms: u64) -> PortResult<()> {

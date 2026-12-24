@@ -452,7 +452,7 @@ impl<P: Ports> Accounts<P> {
         let now = self.now();
         let idle = s.stage == Stage::Full && now.saturating_sub(s.last_seen_at) >= SESSION_IDLE_MS;
         if now >= s.expires_at || idle {
-            store.delete_session(&s.user_id, &s.id).await?;
+            store.delete_session(&s.user_id, &s.id, None).await?;
             return Err(invalid());
         }
         let ok = match want {
@@ -1085,7 +1085,10 @@ impl<P: Ports> Accounts<P> {
 
     pub async fn logout(&self, token: Option<&str>, client: &Client) -> Result<()> {
         let (s, user) = self.session(token, Want::Any).await?;
-        self.ports.store().delete_session(&user.id, &s.id).await?;
+        self.ports
+            .store()
+            .delete_session(&user.id, &s.id, None)
+            .await?;
         self.log_event_best_effort(&user.id, EventKind::SignedOut, client)
             .await;
         Ok(())
@@ -1115,9 +1118,16 @@ impl<P: Ports> Accounts<P> {
         id: &str,
         client: &Client,
     ) -> Result<()> {
-        let (_, user) = self.session(token, Want::Full).await?;
-        if !self.ports.store().delete_session(&user.id, id).await? {
-            return Err(Code::NotFound.into());
+        let (s, user) = self.session(token, Want::Full).await?;
+        match self
+            .ports
+            .store()
+            .delete_session(&user.id, id, Some((&s.id, s.epoch)))
+            .await?
+        {
+            crate::ports::DeleteSession::Deleted => {}
+            crate::ports::DeleteSession::NotFound => return Err(Code::NotFound.into()),
+            crate::ports::DeleteSession::Stale => return Err(Code::SessionInvalid.into()),
         }
         self.log_event_best_effort(&user.id, EventKind::SessionsRevoked, client)
             .await;
@@ -1126,10 +1136,15 @@ impl<P: Ports> Accounts<P> {
 
     pub async fn revoke_other_sessions(&self, token: Option<&str>, client: &Client) -> Result<()> {
         let (s, user) = self.session(token, Want::Full).await?;
-        self.ports
+        if self
+            .ports
             .store()
-            .delete_sessions(&user.id, Some(&s.id))
-            .await?;
+            .delete_sessions(&user.id, Some(&s.id), Some(s.epoch))
+            .await?
+            .is_none()
+        {
+            return Err(Code::SessionInvalid.into());
+        }
         self.log_event_best_effort(&user.id, EventKind::SessionsRevoked, client)
             .await;
         Ok(())
@@ -1339,6 +1354,14 @@ impl<P: Ports> Accounts<P> {
         self.limit(&format!("email-change:{}", user.id), 5, HOUR)
             .await?;
         if self.ports.store().user_by_email(&new.key).await?.is_some() {
+            if !self
+                .ports
+                .store()
+                .check_session(&user.id, &s.id, s.epoch)
+                .await?
+            {
+                return Err(Code::SessionInvalid.into());
+            }
             self.send(mail::email_taken(&new.display)).await;
         } else {
             self.send_link(&user, Purpose::EmailChange, &new.display, Some(&s))

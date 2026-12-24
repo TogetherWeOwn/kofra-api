@@ -229,7 +229,7 @@ fn tokens_match_the_reference_over_random_calls() {
         let mut ids = Vec::new();
         for n in 0..120_u32 {
             now += rng.below(4) * 3_600_000 * u64::from(rng.below(8) == 0) * 6 + rng.below(1000);
-            match rng.below(6) {
+            match rng.below(8) {
                 0 | 1 => {
                     let t = a_token(&mut rng, n, now);
                     ids.push(t.id.clone());
@@ -251,6 +251,44 @@ fn tokens_match_the_reference_over_random_calls() {
                     let id = rng.pick(&ids).clone();
                     block_on(sql.touch_token(&id, now)).unwrap();
                     block_on(mem.touch_token(&id, now)).unwrap();
+                }
+                4 if !ids.is_empty() => {
+                    let id = if rng.below(5) == 0 {
+                        "tok_missing".to_owned()
+                    } else {
+                        rng.pick(&ids).clone()
+                    };
+                    let ws = *rng.pick(&["ws_a", "ws_b"]);
+                    let new_id = match rng.below(6) {
+                        0 => String::new(),
+                        1 => rng.pick(&ids).clone(),
+                        _ => format!("tok_r_{n:04}"),
+                    };
+                    let fp = [*rng.pick(&[1_u8, 2]); 32];
+                    let idem = rng.pick(&[None, Some("k1"), Some("k2")]).map(|k| (k, &fp));
+                    let hash = [u8::try_from(n % 251 + 1).unwrap(); 32];
+                    let got_sql = block_on(sql.roll_token(ws, &id, &new_id, &hash, now, idem));
+                    let got_mem = block_on(mem.roll_token(ws, &id, &new_id, &hash, now, idem));
+                    assert_eq!(
+                        got_sql.is_err(),
+                        got_mem.is_err(),
+                        "roll err mismatch {n} (seed {seed}): sql={got_sql:?} mem={got_mem:?}"
+                    );
+                    if let (Ok(s), Ok(m)) = (got_sql, got_mem) {
+                        assert_eq!(s, m, "roll {n} (seed {seed})");
+                        if matches!(s, kofra_api_core::ports::RollToken::Rolled) {
+                            ids.push(new_id);
+                        }
+                    }
+                }
+                5 => {
+                    let ws = *rng.pick(&["ws_a", "ws_b"]);
+                    let key = *rng.pick(&["k1", "k2"]);
+                    assert_eq!(
+                        block_on(sql.token_by_idempotency(ws, key, now)).unwrap(),
+                        block_on(mem.token_by_idempotency(ws, key, now)).unwrap(),
+                        "token_by_idempotency {n} (seed {seed})"
+                    );
                 }
                 _ => {
                     let ws = *rng.pick(&["ws_a", "ws_b"]);
@@ -411,8 +449,15 @@ fn audit_matches_the_reference_over_random_calls() {
                     (Outcome::Failed, 503, Some("service_unavailable")),
                 ]);
                 let target = *rng.pick(&[None, Some("key_1")]);
-                block_on(sql.finish(&ws, &id, outcome, status, code, target)).unwrap();
-                block_on(mem.finish(&ws, &id, outcome, status, code, target)).unwrap();
+                if rng.below(3) == 0 {
+                    block_on(sql.finish_replacing_target(&ws, &id, outcome, status, code, "key_2"))
+                        .unwrap();
+                    block_on(mem.finish_replacing_target(&ws, &id, outcome, status, code, "key_2"))
+                        .unwrap();
+                } else {
+                    block_on(sql.finish(&ws, &id, outcome, status, code, target)).unwrap();
+                    block_on(mem.finish(&ws, &id, outcome, status, code, target)).unwrap();
+                }
             }
             _ => {
                 let filter = AuditFilter {

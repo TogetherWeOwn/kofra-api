@@ -959,3 +959,129 @@ fn comma_merged_content_type_header_is_refused() {
         (415, "unsupported_media_type")
     );
 }
+
+#[test]
+fn rate_limited_credential_creations_write_zero_audit_rows() {
+    let h = setup();
+    let owner = h.owner();
+    for i in 0..30 {
+        h.api.ports.env.advance(1000);
+        let r = h.call(
+            "POST",
+            "/v1/tokens",
+            &owner,
+            Some(json!({ "name": format!("t-{i}"), "scopes": ["usage:read"] })),
+        );
+        assert_eq!(r.status, 201);
+    }
+    let before = h.api.ports.audit.rows().len();
+    for i in 0..20 {
+        h.api.ports.env.advance(500);
+        let r = h.call(
+            "POST",
+            "/v1/tokens",
+            &owner,
+            Some(json!({ "name": format!("over-{i}"), "scopes": ["usage:read"] })),
+        );
+        assert_eq!((r.status, code(&r).as_str()), (429, "rate_limited"));
+    }
+    assert_eq!(
+        h.api.ports.audit.rows().len(),
+        before,
+        "429 rate_limited credential calls must not write audit rows"
+    );
+}
+
+#[test]
+fn idempotency_key_reused_refusals_never_consume_creation_quota_and_recovery_works_at_cap() {
+    let h = setup();
+    let owner = h.owner();
+    let viewer = h.with_role("usr_viewer");
+    let mut seed = H::with_body(
+        h.req("POST", "/v1/tokens", Some(&owner)),
+        &json!({ "name": "seed", "scopes": ["usage:read"] }),
+    );
+    seed.headers
+        .push(("Idempotency-Key".into(), "shared-k".into()));
+    let created = h.send(seed);
+    assert_eq!(created.status, 201);
+    let seed_id = created.json_body()["id"].as_str().expect("id").to_owned();
+    h.api.ports.idempotency.forget("ws_a", "shared-k");
+
+    for _ in 0..30 {
+        h.api.ports.env.advance(500);
+        let mut bad = H::with_body(
+            h.req("POST", "/v1/tokens", Some(&viewer)),
+            &json!({ "name": "other", "scopes": ["usage:read"] }),
+        );
+        bad.headers
+            .push(("Idempotency-Key".into(), "shared-k".into()));
+        assert_eq!(code(&h.send(bad)), "idempotency_key_reused");
+    }
+
+    let mut last_id = seed_id.clone();
+    for i in 1..30 {
+        h.api.ports.env.advance(1000);
+        let mut req = H::with_body(
+            h.req("POST", "/v1/tokens", Some(&owner)),
+            &json!({ "name": format!("cap-{i}"), "scopes": ["usage:read"] }),
+        );
+        req.headers
+            .push(("Idempotency-Key".into(), format!("cap-k-{i}")));
+        let r = h.send(req);
+        assert_eq!(r.status, 201, "owner creation {i} blocked by 422 refusals");
+        last_id = r.json_body()["id"].as_str().expect("id").to_owned();
+    }
+
+    let mut bad_roll = h.req("POST", &format!("/v1/tokens/{last_id}/roll"), Some(&owner));
+    bad_roll
+        .headers
+        .push(("Idempotency-Key".into(), "shared-k".into()));
+    assert_eq!(code(&h.send(bad_roll)), "idempotency_key_reused");
+
+    h.api.ports.idempotency.forget("ws_a", "cap-k-29");
+    let mut retry = H::with_body(
+        h.req("POST", "/v1/tokens", Some(&owner)),
+        &json!({ "name": "cap-29", "scopes": ["usage:read"] }),
+    );
+    retry
+        .headers
+        .push(("Idempotency-Key".into(), "cap-k-29".into()));
+    let recovered = h.send(retry);
+    assert_eq!(recovered.status, 201);
+    assert_eq!(recovered.json_body()["id"], last_id);
+    assert!(recovered.json_body()["token"].is_null());
+}
+
+#[test]
+fn an_address_refused_key_rotation_is_refused_before_touching_storage() {
+    let h = setup();
+    let owner = h.owner();
+    let key = h
+        .call(
+            "POST",
+            "/v1/keys",
+            &owner,
+            Some(json!({ "grants": [{ "bucket": "photos", "access": "read" }] })),
+        )
+        .json_body();
+    let id = key["id"].as_str().expect("id").to_owned();
+    let (limited, _) = h.token(Tok {
+        ips: Some(&["203.0.113.0/24"]),
+        ..Tok::default()
+    });
+    h.api
+        .ports
+        .storage
+        .fail_next
+        .set(Some(StorageError::Unavailable { retry_after: 1 }));
+    h.api.ports.storage.fail_skip.set(1);
+    let r = h.call("POST", &format!("/v1/keys/{id}/rotate"), &limited, None);
+    assert_eq!(code(&r), "ip_not_allowed");
+    let rows = h.api.ports.audit.rows();
+    let last = rows.last().expect("audit row");
+    assert_eq!(
+        (last.operation.as_str(), last.outcome.as_str()),
+        ("keys.rotate", "refused")
+    );
+}

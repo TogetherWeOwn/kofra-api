@@ -108,6 +108,14 @@ pub enum RollToken {
 pub trait Directory {
     /// A token by ID, revoked ones included.
     async fn token(&self, id: &str) -> Result<Option<TokenRecord>, PortError>;
+    /// A token of `workspace` still holding `key` within the 24-hour
+    /// idempotency window at `now_ms`, revoked ones included.
+    async fn token_by_idempotency(
+        &self,
+        workspace: &str,
+        key: &str,
+        now_ms: u64,
+    ) -> Result<Option<TokenRecord>, PortError>;
     async fn workspace(&self, id: &str) -> Result<Option<WorkspaceRecord>, PortError>;
     async fn member(&self, workspace: &str, user: &str) -> Result<Option<MemberRecord>, PortError>;
     async fn membership(&self, workspace: &str, user: &str) -> Result<Membership, PortError> {
@@ -231,6 +239,18 @@ pub trait AuditStore {
         status: u16,
         code: Option<&str>,
         target: Option<&str>,
+    ) -> Result<(), PortError>;
+    /// Records the outcome of a row and replaces its target (used when a
+    /// rotation or roll succeeds so the audit row records the new ID while a
+    /// pending or failed row keeps the source ID written at `begin`).
+    async fn finish_replacing_target(
+        &self,
+        workspace: &str,
+        id: &str,
+        outcome: Outcome,
+        status: u16,
+        code: Option<&str>,
+        target: &str,
     ) -> Result<(), PortError>;
     /// Rows of a workspace, newest first.
     async fn list(

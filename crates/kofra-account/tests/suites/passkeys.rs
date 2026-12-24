@@ -1889,3 +1889,24 @@ fn an_unverified_account_cannot_sign_in_with_a_passkey() {
     );
     assert_eq!(f.code(), "passkey_invalid", "{}", f.body);
 }
+
+#[test]
+fn revoked_session_loses_race_on_passkey_begin_endpoints() {
+    let h = Harness::new();
+    let s = h.signed_up("ada");
+    let before = h.acc.ports().store.challenge_count();
+    h.acc.ports().store.race_next_session_delete.set(true);
+    let r = h.call("POST", "passkeys/register/begin", Some(&s), None);
+    assert_eq!(r.code(), "session_invalid", "{}", r.body);
+    assert_eq!(h.acc.ports().store.challenge_count(), before);
+
+    let h2 = Harness::new();
+    let s2 = h2.signed_up("bea");
+    let mut a = Authenticator::es256(63);
+    assert_eq!(h2.register(&s2, &mut a).status, 201);
+    let before = h2.acc.ports().store.challenge_count();
+    h2.acc.ports().store.race_next_session_delete.set(true);
+    let r = h2.call("POST", "reauth/passkey/begin", Some(&s2), None);
+    assert_eq!(r.code(), "session_invalid", "{}", r.body);
+    assert_eq!(h2.acc.ports().store.challenge_count(), before);
+}

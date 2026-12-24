@@ -8,9 +8,9 @@ use kofra_account::{
         Stage, TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
     },
     ports::{
-        DeletePasskey, EVENT_RETENTION_MS, InsertPasskey, InsertUser, InsertWorkspace,
-        NOTICE_RETRY_MS, PortError, PortResult, RemovalNotice, RenamePasskey, ResetPassword,
-        StepUp, Store, Throttle, UserSecuritySummary,
+        DeletePasskey, DeleteSession, EVENT_RETENTION_MS, InsertPasskey, InsertUser,
+        InsertWorkspace, NOTICE_RETRY_MS, PortError, PortResult, RemovalNotice, RenamePasskey,
+        ResetPassword, StepUp, Store, Throttle, UserSecuritySummary,
     },
     service::{PROVISION_RETRY_MAX_MS, PROVISION_RETRY_MS, retry_batch},
 };
@@ -1027,24 +1027,106 @@ impl<D: Db> Store for SqlStore<D> {
         Ok(d.changes == 1)
     }
 
-    async fn delete_session(&self, user_id: &str, id: &str) -> PortResult<bool> {
+    async fn check_session(
+        &self,
+        user_id: &str,
+        keep: &str,
+        expected_epoch: u64,
+    ) -> PortResult<bool> {
         let d = self
             .run(
-                "DELETE FROM account_sessions WHERE user_id = ?1 AND id = ?2",
-                params![user_id, id],
+                &format!(
+                    "SELECT 1 AS ok FROM account_users WHERE id = ?1 AND epoch = ?2 AND {KEEP_AT_E}"
+                ),
+                params![user_id, expected_epoch, keep],
             )
             .await?;
-        Ok(d.changes == 1)
+        Ok(!d.rows.is_empty())
     }
 
-    async fn delete_sessions(&self, user_id: &str, keep: Option<&str>) -> PortResult<u32> {
-        let d = self
-            .run(
-                "DELETE FROM account_sessions WHERE user_id = ?1 AND (?2 IS NULL OR id <> ?2)",
-                params![user_id, keep],
-            )
+    async fn delete_session(
+        &self,
+        user_id: &str,
+        id: &str,
+        caller: Option<(&str, u64)>,
+    ) -> PortResult<DeleteSession> {
+        let Some((keep, expected_epoch)) = caller else {
+            let d = self
+                .run(
+                    "DELETE FROM account_sessions WHERE user_id = ?1 AND id = ?2",
+                    params![user_id, id],
+                )
+                .await?;
+            return Ok(if d.changes == 1 {
+                DeleteSession::Deleted
+            } else {
+                DeleteSession::NotFound
+            });
+        };
+        let done = self
+            .batch(&[
+                Stmt::new(
+                    format!(
+                        "DELETE FROM account_sessions WHERE user_id = ?1 AND id = ?4 \
+                         AND {USER_AT_E} AND {KEEP_AT_E}"
+                    ),
+                    params![user_id, expected_epoch, keep, id],
+                ),
+                Stmt::new(
+                    format!(
+                        "SELECT 1 AS ok FROM account_users WHERE id = ?1 AND epoch = ?2 AND {KEEP_AT_E}"
+                    ),
+                    params![user_id, expected_epoch, keep],
+                ),
+            ])
             .await?;
-        Ok(u32::try_from(d.changes).unwrap_or(u32::MAX))
+        if done.first().is_some_and(|d| d.changes == 1) {
+            return Ok(DeleteSession::Deleted);
+        }
+        Ok(if last(&done)?.rows.is_empty() {
+            DeleteSession::Stale
+        } else {
+            DeleteSession::NotFound
+        })
+    }
+
+    async fn delete_sessions(
+        &self,
+        user_id: &str,
+        keep: Option<&str>,
+        expected_epoch: Option<u64>,
+    ) -> PortResult<Option<u32>> {
+        let (Some(keep_id), Some(epoch)) = (keep, expected_epoch) else {
+            let d = self
+                .run(
+                    "DELETE FROM account_sessions WHERE user_id = ?1 AND (?2 IS NULL OR id <> ?2)",
+                    params![user_id, keep],
+                )
+                .await?;
+            return Ok(Some(u32::try_from(d.changes).unwrap_or(u32::MAX)));
+        };
+        let done = self
+            .batch(&[
+                Stmt::new(
+                    format!(
+                        "DELETE FROM account_sessions WHERE user_id = ?1 AND id <> ?3 \
+                         AND {USER_AT_E} AND {KEEP_AT_E}"
+                    ),
+                    params![user_id, epoch, keep_id],
+                ),
+                Stmt::new(
+                    format!(
+                        "SELECT 1 AS ok FROM account_users WHERE id = ?1 AND epoch = ?2 AND {KEEP_AT_E}"
+                    ),
+                    params![user_id, epoch, keep_id],
+                ),
+            ])
+            .await?;
+        if last(&done)?.rows.is_empty() {
+            return Ok(None);
+        }
+        let changes = done.first().map_or(0, |d| d.changes);
+        Ok(Some(u32::try_from(changes).unwrap_or(u32::MAX)))
     }
 
     async fn sessions(&self, user_id: &str, now_ms: u64) -> PortResult<Vec<SessionRecord>> {
@@ -1874,21 +1956,50 @@ impl<D: Db> Store for SqlStore<D> {
         })
     }
 
-    async fn insert_challenge(&self, c: &ChallengeRecord) -> PortResult<()> {
-        self.run(
-            "INSERT INTO account_challenges (id, purpose, user_id, challenge, created_at, expires_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                &c.id,
-                c.purpose.as_str(),
-                c.user_id.as_deref(),
-                &c.challenge,
-                c.created_at,
-                c.expires_at
-            ],
-        )
-        .await
-        .map(drop)
+    async fn insert_challenge(
+        &self,
+        c: &ChallengeRecord,
+        session: Option<(&str, u64)>,
+    ) -> PortResult<bool> {
+        let Some((keep, expected_epoch)) = session else {
+            self.run(
+                "INSERT INTO account_challenges (id, purpose, user_id, challenge, created_at, expires_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    &c.id,
+                    c.purpose.as_str(),
+                    c.user_id.as_deref(),
+                    &c.challenge,
+                    c.created_at,
+                    c.expires_at
+                ],
+            )
+            .await?;
+            return Ok(true);
+        };
+        let Some(user_id) = c.user_id.as_deref() else {
+            return Ok(false);
+        };
+        let d = self
+            .run(
+                "INSERT INTO account_challenges (id, purpose, user_id, challenge, created_at, expires_at) \
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6 \
+                 WHERE EXISTS (SELECT 1 FROM account_users WHERE id = ?3 AND epoch = ?8) \
+                   AND EXISTS (SELECT 1 FROM account_sessions \
+                               WHERE id = ?7 AND user_id = ?3 AND epoch = ?8)",
+                params![
+                    &c.id,
+                    c.purpose.as_str(),
+                    user_id,
+                    &c.challenge,
+                    c.created_at,
+                    c.expires_at,
+                    keep,
+                    expected_epoch
+                ],
+            )
+            .await?;
+        Ok(d.changes == 1)
     }
 
     async fn delete_expired_challenges(&self, now_ms: u64) -> PortResult<()> {

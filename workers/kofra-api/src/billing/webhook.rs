@@ -454,15 +454,14 @@ fn failure_timestamp(
     if !matches!(status, "past_due" | "unpaid") {
         return None;
     }
+    let unpaid = latest_invoice.filter(|invoice| invoice.status != "paid");
     if event_kind == "invoice.payment_failed"
-        && latest_invoice.is_some_and(|invoice| {
-            event_object_id == Some(invoice.id.as_str()) && invoice.status != "paid"
-        })
+        && unpaid.is_some_and(|invoice| event_object_id == Some(invoice.id.as_str()))
     {
         return Some(event_created.min(clock));
     }
     if existing_failed_at.is_none() {
-        let fallback = latest_invoice
+        let fallback = unpaid
             .and_then(|invoice| invoice.created)
             .filter(|&created| created > 0)
             .unwrap_or(clock);
@@ -473,6 +472,26 @@ fn failure_timestamp(
 
 fn should_queue_renewal_reminder(sub: &Subscription) -> bool {
     !sub.cancel_at_period_end && sub.cancel_at.is_none()
+}
+
+fn recorded_contract_start(status: &str, start_date: i64, clock: i64) -> Option<i64> {
+    (status == "active" && (1..=clock + 300).contains(&start_date)).then_some(start_date)
+}
+
+fn scheduled_cancellation(sub: &Subscription) -> Option<i64> {
+    sub.cancel_at
+        .or_else(|| {
+            sub.cancel_at_period_end
+                .then(|| {
+                    sub.items
+                        .data
+                        .iter()
+                        .map(|item| item.current_period_end)
+                        .max()
+                })
+                .flatten()
+        })
+        .filter(|&at| at > 0)
 }
 
 async fn apply_status(
@@ -506,18 +525,18 @@ async fn apply_status(
     } else {
         kofra_store::Value::Null
     };
-    let start = if status == "active" && (1..=clock + 300).contains(&sub.start_date) {
-        sub.start_date.min(clock).into()
-    } else {
-        kofra_store::Value::Null
-    };
+    let start = recorded_contract_start(status, sub.start_date, clock)
+        .map_or(kofra_store::Value::Null, kofra_store::Value::from);
+    let cancel_scheduled =
+        scheduled_cancellation(sub).map_or(kofra_store::Value::Null, kofra_store::Value::from);
     let next = lifecycle_due(billed, &failed, &ended, clock);
     lease.update(
         "status = ?4, ever_billed = ?5, payment_failed_at = ?6, billing_ended_at = ?7, next_lifecycle_at = ?8,
          contract_started_at = coalesce(contract_started_at, ?9),
+         cancellation_scheduled_at = ?10,
          founding_state = CASE WHEN founding_state = 1 AND ?4 = 'active' AND ?5 = 1 THEN 2 WHEN founding_state = 1 AND ?4 = 'canceled' THEN 0 ELSE founding_state END,
          founder_group = CASE WHEN founding_state = 1 AND ?4 = 'canceled' THEN NULL ELSE founder_group END",
-        vec![status.into(), i64::from(billed).into(), failed, ended, next, start],
+        vec![status.into(), i64::from(billed).into(), failed, ended, next, start, cancel_scheduled],
     ).await
 }
 
@@ -979,6 +998,66 @@ mod tests {
         sub.cancel_at = None;
         sub.cancel_at_period_end = true;
         assert!(!should_queue_renewal_reminder(&sub));
+    }
+
+    #[test]
+    fn failure_timestamp_ignores_paid_latest_invoice_created_at() {
+        let mut paid: Invoice =
+            serde_json::from_value(receipt("price_base", "paid", 1000, 200)).unwrap();
+        paid.created = Some(1_763_546_400);
+        let clock = 1_795_082_400;
+        assert_eq!(
+            failure_timestamp(
+                "customer.subscription.updated",
+                clock,
+                Some("sub_fixture"),
+                "past_due",
+                Some(&paid),
+                None,
+                clock,
+            ),
+            Some(clock)
+        );
+        assert_eq!(
+            failure_timestamp(
+                "invoice.payment_failed",
+                clock,
+                Some("in_fixture"),
+                "past_due",
+                Some(&paid),
+                None,
+                clock,
+            ),
+            Some(clock)
+        );
+    }
+
+    #[test]
+    fn contract_start_preserves_exact_start_date_within_skew_and_cancel_at_persists() {
+        let clock = 1_795_082_400;
+        assert_eq!(
+            recorded_contract_start("active", clock + 5, clock),
+            Some(clock + 5)
+        );
+        assert_eq!(recorded_contract_start("active", clock + 301, clock), None);
+        assert_eq!(recorded_contract_start("active", 0, clock), None);
+        assert_eq!(recorded_contract_start("past_due", clock, clock), None);
+
+        let mut sub = subscription(
+            None,
+            serde_json::json!([{
+                "id": "si_1",
+                "price": {"id": "price_base", "recurring": {"interval": "year", "interval_count": 1}},
+                "current_period_start": clock,
+                "current_period_end": clock + 365 * 86_400,
+            }]),
+        );
+        assert_eq!(scheduled_cancellation(&sub), None);
+        sub.cancel_at = Some(clock + 365 * 86_400);
+        assert_eq!(scheduled_cancellation(&sub), Some(clock + 365 * 86_400));
+        sub.cancel_at = None;
+        sub.cancel_at_period_end = true;
+        assert_eq!(scheduled_cancellation(&sub), Some(clock + 365 * 86_400));
     }
 
     use std::fmt::Write;

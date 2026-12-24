@@ -967,16 +967,24 @@ test('unpaid canceled founders reservation releases its seat and satisfies schem
 	const apply = db.prepare(
 		`UPDATE billing_accounts SET ${setClause} WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3`
 	);
-	assert.equal(apply.run('ws_f1', 'l1', 200, 'canceled', 0, null, 200, null, null).changes, 1);
+	assert.equal(
+		apply.run('ws_f1', 'l1', 200, 'canceled', 0, null, 200, null, null, 1_826_618_400).changes,
+		1
+	);
 	assert.deepEqual(
 		{
 			...db
 				.prepare(
-					'SELECT founding_state, founder_group, status FROM billing_accounts WHERE workspace_id = ?'
+					'SELECT founding_state, founder_group, status, cancellation_scheduled_at FROM billing_accounts WHERE workspace_id = ?'
 				)
 				.get('ws_f1')
 		},
-		{ founding_state: 0, founder_group: null, status: 'canceled' }
+		{
+			founding_state: 0,
+			founder_group: null,
+			status: 'canceled',
+			cancellation_scheduled_at: 1_826_618_400
+		}
 	);
 	assert.equal(
 		hold.run(

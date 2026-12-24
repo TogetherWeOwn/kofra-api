@@ -211,6 +211,35 @@ fn corrupted_zero_cent_plan_snapshot_is_refused() {
     .to_string();
     let row = Row(vec![("plan_snapshot".into(), raw.into())]);
     assert!(Plan::from_row(&row).is_err());
+
+    for bad in [
+        serde_json::json!({
+            "id": "vault-12m", "label": "Zero TB", "setting": "S", "product": "vault",
+            "months": 12, "capacity_tb": 0, "cents": 1000, "minimum_monthly_cents": null,
+            "first_term": null, "founders_cap": null
+        }),
+        serde_json::json!({
+            "id": "storage-1m", "label": "Zero min", "setting": "S", "product": "storage",
+            "months": 1, "capacity_tb": null, "cents": 100, "minimum_monthly_cents": 0,
+            "first_term": null, "founders_cap": null
+        }),
+        serde_json::json!({
+            "id": "storage-12m", "label": "PAYG 12m", "setting": "S", "product": "storage",
+            "months": 12, "capacity_tb": null, "cents": 100, "minimum_monthly_cents": 100,
+            "first_term": null, "founders_cap": null
+        }),
+        serde_json::json!({
+            "id": "vault-1m", "label": "Fixed 1m", "setting": "S", "product": "vault",
+            "months": 1, "capacity_tb": 25, "cents": 1000, "minimum_monthly_cents": null,
+            "first_term": null, "founders_cap": null
+        }),
+    ] {
+        let row = Row(vec![("plan_snapshot".into(), bad.to_string().into())]);
+        assert!(
+            Plan::from_row(&row).is_err(),
+            "corrupted snapshot accepted: {bad}"
+        );
+    }
 }
 
 /// Answers the way the SQL in `measure` asks: one sample per day, in the window.

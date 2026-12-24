@@ -960,4 +960,48 @@ fn keys_rotate_and_tokens_roll_record_the_new_credential_id_in_audit() {
         .find(|row| row.operation == "tokens.roll")
         .expect("tokens.roll audit row");
     assert_eq!(roll_row.target.as_deref(), Some(new_tok.as_str()));
+
+    h.api.ports.audit.fail_skip.set(1);
+    h.api
+        .ports
+        .audit
+        .fail_next
+        .set(Some(kofra_api_core::ports::PortError::Unavailable {
+            retry_after: 1,
+        }));
+    let r2 = h.call("POST", &format!("/v1/keys/{new_key}/rotate"), &owner, None);
+    assert_eq!(r2.status, 201);
+    let rows = h.api.ports.audit.rows();
+    let pending_rotate = rows
+        .iter()
+        .rev()
+        .find(|row| row.operation == "keys.rotate")
+        .expect("pending keys.rotate row");
+    assert_eq!(
+        pending_rotate.target.as_deref(),
+        Some(new_key.as_str()),
+        "pending keys.rotate row must keep source ID when audit finish fails"
+    );
+
+    h.api.ports.audit.fail_skip.set(1);
+    h.api
+        .ports
+        .audit
+        .fail_next
+        .set(Some(kofra_api_core::ports::PortError::Unavailable {
+            retry_after: 1,
+        }));
+    let r3 = h.call("POST", &format!("/v1/tokens/{new_tok}/roll"), &owner, None);
+    assert_eq!(r3.status, 201);
+    let rows = h.api.ports.audit.rows();
+    let pending_roll = rows
+        .iter()
+        .rev()
+        .find(|row| row.operation == "tokens.roll")
+        .expect("pending tokens.roll row");
+    assert_eq!(
+        pending_roll.target.as_deref(),
+        Some(new_tok.as_str()),
+        "pending tokens.roll row must keep source ID when audit finish fails"
+    );
 }

@@ -38,6 +38,13 @@ pub enum RenamePasskey {
     Stale,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteSession {
+    Deleted,
+    NotFound,
+    Stale,
+}
+
 pub trait Store {
     async fn user(&self, id: &str) -> PortResult<Option<UserRecord>>;
     async fn user_by_email(&self, email_key: &str) -> PortResult<Option<UserRecord>>;
@@ -126,8 +133,24 @@ pub trait Store {
         receipt: &ChallengeRecord,
     ) -> PortResult<StepUp>;
     async fn touch_session(&self, id: &str, epoch: u64, last_seen_at: u64) -> PortResult<bool>;
-    async fn delete_session(&self, user_id: &str, id: &str) -> PortResult<bool>;
-    async fn delete_sessions(&self, user_id: &str, keep: Option<&str>) -> PortResult<u32>;
+    async fn check_session(
+        &self,
+        user_id: &str,
+        keep: &str,
+        expected_epoch: u64,
+    ) -> PortResult<bool>;
+    async fn delete_session(
+        &self,
+        user_id: &str,
+        id: &str,
+        caller: Option<(&str, u64)>,
+    ) -> PortResult<DeleteSession>;
+    async fn delete_sessions(
+        &self,
+        user_id: &str,
+        keep: Option<&str>,
+        expected_epoch: Option<u64>,
+    ) -> PortResult<Option<u32>>;
     async fn sessions(&self, user_id: &str, now_ms: u64) -> PortResult<Vec<SessionRecord>>;
 
     async fn insert_email_token(
@@ -274,7 +297,11 @@ pub trait Store {
         removed: &SecurityEvent,
     ) -> PortResult<DeletePasskey>;
 
-    async fn insert_challenge(&self, challenge: &ChallengeRecord) -> PortResult<()>;
+    async fn insert_challenge(
+        &self,
+        challenge: &ChallengeRecord,
+        session: Option<(&str, u64)>,
+    ) -> PortResult<bool>;
     async fn delete_expired_challenges(&self, now_ms: u64) -> PortResult<()>;
     async fn take_challenge(
         &self,

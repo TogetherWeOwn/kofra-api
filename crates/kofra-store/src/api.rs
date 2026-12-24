@@ -165,6 +165,24 @@ impl<D: Db> Directory for SqlDirectory<D> {
         one(&d, token)
     }
 
+    async fn token_by_idempotency(
+        &self,
+        workspace: &str,
+        key: &str,
+        now_ms: u64,
+    ) -> Res<Option<TokenRecord>> {
+        let d = run(
+            &self.db,
+            &format!(
+                "SELECT {TOKEN_COLS} FROM api_tokens \
+                 WHERE workspace_id = ?1 AND idempotency_key = ?2 AND ?3 < created_at + ?4"
+            ),
+            params![workspace, key, now_ms, idempotency::TTL_MS],
+        )
+        .await?;
+        one(&d, token)
+    }
+
     async fn workspace(&self, id: &str) -> Res<Option<WorkspaceRecord>> {
         let d = run(
             &self.db,
@@ -359,6 +377,9 @@ impl<D: Db> Directory for SqlDirectory<D> {
         idempotency: Option<(&str, &[u8; 32])>,
     ) -> Res<kofra_api_core::ports::RollToken> {
         let Some((key, fp)) = idempotency else {
+            if new_id.is_empty() {
+                return Ok(kofra_api_core::ports::RollToken::NotFound);
+            }
             let done = self
                 .db
                 .batch(&[
@@ -728,6 +749,25 @@ impl<D: Db> AuditStore for SqlAudit<D> {
             &self.db,
             "UPDATE api_audit SET outcome = ?3, status = ?4, code = ?5, \
              target = COALESCE(target, ?6) WHERE workspace_id = ?1 AND id = ?2",
+            params![workspace, id, outcome.as_str(), status, code, target],
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn finish_replacing_target(
+        &self,
+        workspace: &str,
+        id: &str,
+        outcome: Outcome,
+        status: u16,
+        code: Option<&str>,
+        target: &str,
+    ) -> Res<()> {
+        run(
+            &self.db,
+            "UPDATE api_audit SET outcome = ?3, status = ?4, code = ?5, \
+             target = ?6 WHERE workspace_id = ?1 AND id = ?2",
             params![workspace, id, outcome.as_str(), status, code, target],
         )
         .await

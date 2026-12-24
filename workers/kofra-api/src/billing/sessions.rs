@@ -156,6 +156,10 @@ struct CouponScope {
     products: Vec<String>,
 }
 
+fn needs_consent_before_recovery(started_at: i64, clock: i64) -> bool {
+    clock < started_at + 23 * 3600
+}
+
 fn first_term_matches(
     full_cents: u64,
     expected_cents: u64,
@@ -320,7 +324,9 @@ async fn checkout_locked(
         && row.opt_text("customer_id")?.is_none()
         && now() >= row.i64("attempt_started_at")? + 25 * 60
     {
-        require_consent(lease.db, &attempt, selection).await?;
+        if needs_consent_before_recovery(row.i64("attempt_started_at")?, now()) {
+            require_consent(lease.db, &attempt, selection).await?;
+        }
         recover_customer(lease, stripe, &row).await?;
         row = db::account(lease.db, lease.workspace)
             .await?
@@ -821,5 +827,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn customer_recovery_past_retry_window_is_not_blocked_by_old_consent_revision() {
+        let started = 1_795_000_000;
+        assert!(needs_consent_before_recovery(started, started + 25 * 60));
+        assert!(needs_consent_before_recovery(
+            started,
+            started + 23 * 3600 - 1
+        ));
+        assert!(!needs_consent_before_recovery(started, started + 23 * 3600));
     }
 }

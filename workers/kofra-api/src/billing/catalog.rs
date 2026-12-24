@@ -231,10 +231,12 @@ impl Plan {
     pub fn from_row(row: &Row) -> BillingResult<Self> {
         let plan: Self =
             serde_json::from_str(&row.text("plan_snapshot")?).map_err(|_| Fault::Unavailable)?;
-        if plan.cents == 0
-            || !matches!(plan.months, 1 | 12 | 24 | 36)
-            || plan.capacity_tb.is_none() != plan.minimum_monthly_cents.is_some()
-        {
+        let valid_kind = match (plan.capacity_tb, plan.minimum_monthly_cents) {
+            (Some(tb), None) => tb > 0 && matches!(plan.months, 12 | 24 | 36),
+            (None, Some(min)) => min > 0 && plan.months == 1,
+            _ => false,
+        };
+        if plan.cents == 0 || !valid_kind {
             return Err(Fault::Unavailable);
         }
         Ok(plan)

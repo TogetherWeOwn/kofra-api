@@ -4263,3 +4263,62 @@ fn workspace_creation_returns_setting_up_when_provisioning_hits_transient_outage
         }
     }
 }
+
+#[test]
+fn revoked_session_loses_race_on_session_revocation_and_taken_email_change() {
+    let h = Harness::new(SignupMode::Invite);
+    let s1 = h.signed_up("ada");
+    let _other_user = h.signed_up("bob");
+    let s2 = h.login(&addr("ada"));
+    let s2_id = h.stored_session(&s2).id;
+    let user_id = h.stored_session(&s1).user_id;
+
+    let mail_before = h.ports().mailer.sent.borrow().len();
+    let events_before = pollster::block_on(h.ports().store.events(&user_id, 50))
+        .unwrap()
+        .len();
+    h.ports().store.race_next_session_delete.set(true);
+    let r = h.call(
+        "POST",
+        "email/change",
+        Some(&s1),
+        Some(json!({"email": addr("bob")})),
+    );
+    assert_eq!(r.code(), "session_invalid", "{}", r.body);
+    assert_eq!(h.ports().mailer.sent.borrow().len(), mail_before);
+    assert_eq!(
+        pollster::block_on(h.ports().store.events(&user_id, 50))
+            .unwrap()
+            .len(),
+        events_before
+    );
+
+    let s1 = h.login(&addr("ada"));
+    let s2 = h.login(&addr("ada"));
+    let live_s2_id = h.stored_session(&s2).id;
+    assert_ne!(live_s2_id, s2_id);
+    h.ports().store.raise_epoch_before_next_write.set(true);
+    let r = h.call("POST", "sessions/revoke-others", Some(&s1), None);
+    assert_eq!(r.code(), "session_invalid", "{}", r.body);
+    assert!(
+        h.ports()
+            .store
+            .all_sessions()
+            .iter()
+            .any(|s| s.id == live_s2_id)
+    );
+
+    let s1 = h.login(&addr("ada"));
+    let s2 = h.login(&addr("ada"));
+    let target_id = h.stored_session(&s2).id;
+    h.ports().store.raise_epoch_before_next_write.set(true);
+    let r = h.call("DELETE", &format!("sessions/{target_id}"), Some(&s1), None);
+    assert_eq!(r.code(), "session_invalid", "{}", r.body);
+    assert!(
+        h.ports()
+            .store
+            .all_sessions()
+            .iter()
+            .any(|s| s.id == target_id)
+    );
+}

@@ -57,13 +57,20 @@ pub struct Ctx<'a, P: Ports> {
     pub now_ms: u64,
     pub request_id: String,
     pub(crate) limits: &'a mut Limits,
+    pending_audit: Option<AuditRecord>,
+    started_audit: Option<AuditRecord>,
 }
 
 impl<P: Ports> Ctx<'_, P> {
-    pub(crate) async fn take_creation(&mut self) -> Result<(), Problem> {
+    pub(crate) async fn begin_creation(&mut self) -> Result<(), Problem> {
         self.api
             .take_creation(&self.principal, self.now_ms, self.limits)
-            .await
+            .await?;
+        if let Some(row) = self.pending_audit.take() {
+            self.api.ports.audit().begin(&row).await?;
+            self.started_audit = Some(row);
+        }
+        Ok(())
     }
     pub fn tenant_id(&self) -> Result<&str, Problem> {
         self.tenant
@@ -491,29 +498,29 @@ impl<P: Ports> Api<P> {
             return Err(p);
         }
 
-        let target = if matches!(op.id, "keys.rotate" | "tokens.roll") {
-            None
-        } else {
-            handlers::input_target(&input).or_else(|| audit_ctx.target.clone())
-        };
-        let fallback_target = audit_ctx.target.clone();
-        let row = if write {
+        let target = handlers::input_target(&input).or_else(|| audit_ctx.target.clone());
+        let defer_audit = write && creates_credential(op.id);
+        let (started_audit, pending_audit) = if write {
             let mut row = AuditCtx {
                 target,
                 dry_run,
-                ..audit_ctx
+                ..audit_ctx.clone()
             }
             .row(&principal);
             row.outcome = Outcome::Pending;
-            if let Err(e) = self.ports.audit().begin(&row).await {
-                if let Some((key, fp, at)) = &claim {
-                    let _ = self.ports.idempotency().release(&ws_id, key, fp, *at).await;
+            if defer_audit {
+                (None, Some(row))
+            } else {
+                if let Err(e) = self.ports.audit().begin(&row).await {
+                    if let Some((key, fp, at)) = &claim {
+                        let _ = self.ports.idempotency().release(&ws_id, key, fp, *at).await;
+                    }
+                    return Err(e.into());
                 }
-                return Err(e.into());
+                (Some(row), None)
             }
-            Some(row)
         } else {
-            None
+            (None, None)
         };
 
         let mut ctx = Ctx {
@@ -530,20 +537,24 @@ impl<P: Ports> Api<P> {
             now_ms,
             request_id: request_id.to_owned(),
             limits,
+            pending_audit,
+            started_audit,
         };
         let result = handlers::dispatch(&mut ctx).await;
-        let (resp, replay_body, created, code, no_store) = match result {
+        let started_audit = ctx.started_audit.take();
+        let principal = ctx.principal;
+        let (resp, replay_body, created, code, no_store) = match &result {
             Ok(reply) => (
                 reply.response(),
-                reply.replay_body,
-                reply.created,
+                reply.replay_body.clone(),
+                reply.created.clone(),
                 None,
                 reply.no_store,
             ),
             Err(p) => (p.render(request_id), None, None, Some(p.code), false),
         };
 
-        if let Some(row) = row {
+        if let Some(row) = started_audit {
             let code = code.map(|c| {
                 if crate::problem::catalogue().contains_key(c) {
                     c
@@ -551,18 +562,36 @@ impl<P: Ports> Api<P> {
                     "internal_error"
                 }
             });
-            let _ = self
-                .ports
-                .audit()
-                .finish(
-                    &ws_id,
-                    &row.id,
-                    Outcome::of_status(resp.status),
-                    resp.status,
-                    code,
-                    created.as_deref().or(fallback_target.as_deref()),
-                )
-                .await;
+            let outcome = Outcome::of_status(resp.status);
+            if let Some(new_id) = created
+                .as_deref()
+                .filter(|_| matches!(op.id, "keys.rotate" | "tokens.roll"))
+            {
+                let _ = self
+                    .ports
+                    .audit()
+                    .finish_replacing_target(&ws_id, &row.id, outcome, resp.status, code, new_id)
+                    .await;
+            } else {
+                let _ = self
+                    .ports
+                    .audit()
+                    .finish(
+                        &ws_id,
+                        &row.id,
+                        outcome,
+                        resp.status,
+                        code,
+                        created.as_deref(),
+                    )
+                    .await;
+            }
+        } else if defer_audit
+            && let Err(p) = &result
+            && resp.status < 500
+            && resp.status != 429
+        {
+            self.audit_refusal(&principal, audit_ctx, p).await;
         }
         if let Some((key, fp, at)) = claim {
             let store = self.ports.idempotency();

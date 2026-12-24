@@ -169,6 +169,25 @@ impl Directory for MemoryDirectory {
         Ok(self.tokens.borrow().get(id).cloned())
     }
 
+    async fn token_by_idempotency(
+        &self,
+        workspace: &str,
+        key: &str,
+        now_ms: u64,
+    ) -> Result<Option<TokenRecord>, PortError> {
+        check_failure(&self.fail)?;
+        Ok(self
+            .tokens
+            .borrow()
+            .values()
+            .find(|t| {
+                t.workspace_id == workspace
+                    && t.idempotency_key.as_deref() == Some(key)
+                    && now_ms < t.created_at_ms.saturating_add(crate::idempotency::TTL_MS)
+            })
+            .cloned())
+    }
+
     async fn workspace(&self, id: &str) -> Result<Option<WorkspaceRecord>, PortError> {
         check_failure(&self.fail)?;
         Ok(self.workspaces.borrow().get(id).cloned())
@@ -283,16 +302,23 @@ impl Directory for MemoryDirectory {
                 t.idempotency_fingerprint = None;
             }
         }
-        if !new_id.is_empty() && tokens.contains_key(new_id) {
-            return Err(PortError::Internal);
+        if new_id.is_empty() {
+            return Ok(crate::ports::RollToken::NotFound);
         }
-        let Some(old) = tokens.get_mut(id).filter(|row| {
-            row.workspace_id == workspace
-                && row.revoked_at_ms.is_none()
-                && row.expires_at_ms > at_ms
-        }) else {
+        let Some(old_snapshot) = tokens
+            .get(id)
+            .filter(|row| {
+                row.workspace_id == workspace
+                    && row.revoked_at_ms.is_none()
+                    && row.expires_at_ms > at_ms
+            })
+            .cloned()
+        else {
             return Ok(crate::ports::RollToken::NotFound);
         };
+        if tokens.contains_key(new_id) {
+            return Err(PortError::Internal);
+        }
         let replacement = TokenRecord {
             id: new_id.to_owned(),
             secret_hash: *hash,
@@ -300,9 +326,11 @@ impl Directory for MemoryDirectory {
             last_used_at_ms: None,
             idempotency_key: idempotency.map(|(k, _)| k.to_owned()),
             idempotency_fingerprint: idempotency.map(|(_, fp)| *fp),
-            ..old.clone()
+            ..old_snapshot
         };
-        old.revoked_at_ms = Some(at_ms);
+        if let Some(old) = tokens.get_mut(id) {
+            old.revoked_at_ms = Some(at_ms);
+        }
         tokens.insert(replacement.id.clone(), replacement);
         Ok(crate::ports::RollToken::Rolled)
     }
@@ -538,6 +566,30 @@ impl AuditStore for MemoryAudit {
             if row.target.is_none() {
                 row.target = target.map(str::to_owned);
             }
+        }
+        Ok(())
+    }
+
+    async fn finish_replacing_target(
+        &self,
+        workspace: &str,
+        id: &str,
+        outcome: Outcome,
+        status: u16,
+        code: Option<&str>,
+        target: &str,
+    ) -> Result<(), PortError> {
+        self.check()?;
+        if let Some(row) = self
+            .rows
+            .borrow_mut()
+            .iter_mut()
+            .find(|row| row.workspace_id == workspace && row.id == id)
+        {
+            row.outcome = outcome;
+            row.status = Some(status);
+            row.code = code.map(str::to_owned);
+            row.target = Some(target.to_owned());
         }
         Ok(())
     }
