@@ -703,17 +703,22 @@ impl<D: Db> AuditStore for SqlAudit<D> {
         if let Some(t) = filter.since_ms {
             cond(&mut p, &mut sql, "created_at", ">=", t.into());
         }
-        if let Some(t) = filter.until_ms {
-            cond(&mut p, &mut sql, "created_at", "<", t.into());
-        }
-        if let Some((at, id)) = after {
-            p.push((*at).into());
-            p.push(id.as_str().into());
-            sql.push_str(&format!(
-                " AND (created_at, id) < (?{}, ?{})",
-                p.len() - 1,
-                p.len()
-            ));
+        // SQLite seeks to only one upper bound and scans down to the other, so emit just the lower.
+        match (filter.until_ms, after) {
+            (Some(until), Some((at, _))) if until <= *at => {
+                cond(&mut p, &mut sql, "created_at", "<", until.into());
+            }
+            (_, Some((at, id))) => {
+                p.push((*at).into());
+                p.push(id.as_str().into());
+                sql.push_str(&format!(
+                    " AND (created_at, id) < (?{}, ?{})",
+                    p.len() - 1,
+                    p.len()
+                ));
+            }
+            (Some(until), None) => cond(&mut p, &mut sql, "created_at", "<", until.into()),
+            (None, None) => {}
         }
         p.push(limit_value(limit));
         sql.push_str(&format!(
