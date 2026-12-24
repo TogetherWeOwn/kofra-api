@@ -10,6 +10,11 @@ use crate::{
     problem::{FieldError, Problem},
 };
 
+/// How the storage plane starts the ID of a key that it limits to some
+/// paths, operations and an expiry. It shows those limits only when it
+/// creates the key, so the ID is the one sign of them on a read.
+const LIMITED_KEY_ID: &str = "ASVL";
+
 pub(super) fn grant_problem(mut problem: Problem) -> Problem {
     if problem.code != "validation_failed" {
         return problem;
@@ -146,6 +151,11 @@ pub(super) async fn rotate<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
     if source.grants.is_empty() {
         return Err(Problem::new("validation_failed")
             .detail("The source key has no grants. Create a key with explicit grants."));
+    }
+    if source.id.as_str().starts_with(LIMITED_KEY_ID) {
+        return Err(Problem::new("validation_failed").detail(
+            "The source key has limits on its paths, operations and lifetime that a replacement would not keep. Create a key with explicit grants.",
+        ));
     }
     let grants = source
         .grants

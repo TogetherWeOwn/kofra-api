@@ -6379,7 +6379,7 @@
           "Access keys"
         ],
         "summary": "Create a replacement access key",
-        "description": "Issues a new S3 access key with the source key's current grants. Update\nyour clients with the new key, then revoke the source key. Both keys\ncount toward the active key limit. The new secret is returned once;\nidempotent replays return `secret_access_key: null`.\n\nA token must cover every bucket in the source key's grants. A key\nwith any `read_write` grant requires confirmation in the console.\nTokens restricted by IP cannot issue replacements. If the source key\nhas no remaining grants, create a new key with explicit grants.\n\nScopes: `keys:write`.",
+        "description": "Issues a new S3 access key with the source key's current grants. Update\nyour clients with the new key, then revoke the source key. Both keys\ncount toward the active key limit. The new secret is returned once;\nidempotent replays return `secret_access_key: null`.\n\nA token must cover every bucket in the source key's grants. A key\nwith any `read_write` grant requires confirmation in the console.\nTokens restricted by IP cannot issue replacements. If the source key\nhas no remaining grants, create a new key with explicit grants. A key\nwith limits on its paths, operations and lifetime is refused with\n`validation_failed`, because the replacement would not keep them.\n\nScopes: `keys:write`.",
         "x-kofra-scopes": [
           "keys:write"
         ],

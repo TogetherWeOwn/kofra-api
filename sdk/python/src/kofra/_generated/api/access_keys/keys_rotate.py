@@ -145,7 +145,9 @@ def sync_detailed(
     A token must cover every bucket in the source key's grants. A key
     with any `read_write` grant requires confirmation in the console.
     Tokens restricted by IP cannot issue replacements. If the source key
-    has no remaining grants, create a new key with explicit grants.
+    has no remaining grants, create a new key with explicit grants. A key
+    with limits on its paths, operations and lifetime is refused with
+    `validation_failed`, because the replacement would not keep them.
 
     Scopes: `keys:write`.
 
@@ -191,7 +193,9 @@ def sync(
     A token must cover every bucket in the source key's grants. A key
     with any `read_write` grant requires confirmation in the console.
     Tokens restricted by IP cannot issue replacements. If the source key
-    has no remaining grants, create a new key with explicit grants.
+    has no remaining grants, create a new key with explicit grants. A key
+    with limits on its paths, operations and lifetime is refused with
+    `validation_failed`, because the replacement would not keep them.
 
     Scopes: `keys:write`.
 
@@ -232,7 +236,9 @@ async def asyncio_detailed(
     A token must cover every bucket in the source key's grants. A key
     with any `read_write` grant requires confirmation in the console.
     Tokens restricted by IP cannot issue replacements. If the source key
-    has no remaining grants, create a new key with explicit grants.
+    has no remaining grants, create a new key with explicit grants. A key
+    with limits on its paths, operations and lifetime is refused with
+    `validation_failed`, because the replacement would not keep them.
 
     Scopes: `keys:write`.
 
@@ -278,7 +284,9 @@ async def asyncio(
     A token must cover every bucket in the source key's grants. A key
     with any `read_write` grant requires confirmation in the console.
     Tokens restricted by IP cannot issue replacements. If the source key
-    has no remaining grants, create a new key with explicit grants.
+    has no remaining grants, create a new key with explicit grants. A key
+    with limits on its paths, operations and lifetime is refused with
+    `validation_failed`, because the replacement would not keep them.
 
     Scopes: `keys:write`.
 
