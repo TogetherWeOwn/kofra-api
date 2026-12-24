@@ -11,7 +11,7 @@ use super::{BillingResult, Fault, db, now, stripe, stripe_config};
 pub(crate) const PATH: &str = "/operator/v1/billing/meter-reconciliation";
 const MINUTE: i64 = 60;
 const DAY: i64 = 86_400;
-const MAX_PERIOD: i64 = 32 * DAY;
+const MAX_PERIOD: i64 = super::MAX_PERIOD_DAYS * DAY;
 const MAX_QUANTITY: u64 = (1 << 53) - 1;
 
 #[derive(Deserialize)]

@@ -886,3 +886,115 @@ test('a duplicate meter event leaves the queue without confirming delivery', () 
 	assert.equal(delivery.get('kofra-storage').accepted_at, now + 1);
 	assert.equal(pending.all(0, cutoff, now).length, 0);
 });
+
+test('a shortened cycle-reset period is due at its effective close and out-of-order period 2 is not first', () => {
+	const db = database();
+	const due = db.prepare(reporterQuery('"SELECT w.tenant_id, p.*'));
+	const bounds = db.prepare(reporterQuery('let bounds = db::one('));
+	const day = 86400;
+	const midnight = 20_000 * day;
+	const start1 = midnight + 13 * 3600;
+	const reset = midnight + 14 * day + 600;
+	db.prepare(
+		`UPDATE billing_accounts SET subscription_id = 'sub_a', status = 'active', contract_started_at = ? WHERE workspace_id = 'ws_one'`
+	).run(start1);
+	const period = db.prepare(
+		`INSERT INTO billing_usage_periods (workspace_id, start_at, end_at, customer_id, subscription_id, plan, plan_snapshot, download_meter_id)
+		 VALUES ('ws_one', ?, ?, 'cus_fixture', 'sub_a', 'payg', '{}', 'mtr')`
+	);
+	period.run(reset, reset + 31 * day);
+	assert.equal(
+		bounds.get('ws_one', 'sub_a', reset).first,
+		0,
+		'period 2 recorded before period 1 must not be treated as the first period'
+	);
+	period.run(start1, start1 + 31 * day);
+	const day14 = midnight + 14 * day + 1200;
+	const ready = due.all(day14, day14 - 34 * day, midnight + 15 * day);
+	assert.deepEqual(
+		ready.map((row) => row.start_at),
+		[start1],
+		'shortened period 1 is selected at day 14 instead of waiting until day 31'
+	);
+});
+
+test('unpaid canceled founders reservation releases its seat and satisfies schema checks', () => {
+	const db = database();
+	const hold = db.prepare(
+		readFileSync('workers/kofra-api/src/billing/reserve-checkout.sql', 'utf8')
+	);
+	db.exec(`
+		INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES ('ws_f1', 't_f1', 'active', 1), ('ws_f2', 't_f2', 'active', 1);
+		INSERT INTO billing_accounts (workspace_id, lease_token, lease_until) VALUES ('ws_f1', 'l1', 300), ('ws_f2', 'l2', 300);
+	`);
+	assert.equal(
+		hold.run(
+			'ws_f1',
+			'l1',
+			200,
+			'vault-12m',
+			'price_base',
+			'price_overage',
+			'att_1',
+			200,
+			1,
+			1,
+			null,
+			'vault',
+			'{"id":"vault-12m"}'
+		).changes,
+		1
+	);
+	assert.equal(
+		hold.run(
+			'ws_f2',
+			'l2',
+			200,
+			'vault-12m',
+			'price_base',
+			'price_overage',
+			'att_2',
+			200,
+			1,
+			1,
+			null,
+			'vault',
+			'{"id":"vault-12m"}'
+		).changes,
+		0
+	);
+	const setClause = rustSql('webhook.rs', 'founding_state = CASE WHEN founding_state = 1');
+	const apply = db.prepare(
+		`UPDATE billing_accounts SET ${setClause} WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3`
+	);
+	assert.equal(apply.run('ws_f1', 'l1', 200, 'canceled', 0, null, 200, null, null).changes, 1);
+	assert.deepEqual(
+		{
+			...db
+				.prepare(
+					'SELECT founding_state, founder_group, status FROM billing_accounts WHERE workspace_id = ?'
+				)
+				.get('ws_f1')
+		},
+		{ founding_state: 0, founder_group: null, status: 'canceled' }
+	);
+	assert.equal(
+		hold.run(
+			'ws_f2',
+			'l2',
+			200,
+			'vault-12m',
+			'price_base',
+			'price_overage',
+			'att_2',
+			200,
+			1,
+			1,
+			null,
+			'vault',
+			'{"id":"vault-12m"}'
+		).changes,
+		1,
+		'released seat is immediately available for the next buyer'
+	);
+});

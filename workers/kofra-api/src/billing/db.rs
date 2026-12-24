@@ -119,9 +119,36 @@ impl<'a, D: Db> Lease<'a, D> {
         }
     }
 
-    pub async fn reserve_checkout(&self, args: Vec<Value>) -> BillingResult<bool> {
-        self.fenced(include_str!("reserve-checkout.sql"), args)
-            .await
+    pub async fn reserve_checkout_with_consent(
+        &self,
+        reserve_args: Vec<Value>,
+        consent_args: Vec<Value>,
+    ) -> BillingResult<bool> {
+        let now = super::now();
+        let reserve = vec![self.workspace.into(), (&self.token).into(), now.into()]
+            .into_iter()
+            .chain(reserve_args)
+            .collect();
+        let consent = vec![self.workspace.into()]
+            .into_iter()
+            .chain(consent_args)
+            .chain([now.into(), (&self.token).into()])
+            .collect();
+        let done = self
+            .db
+            .batch(&[
+                Stmt::new(include_str!("reserve-checkout.sql"), reserve),
+                Stmt::new(
+                    "INSERT INTO billing_checkout_consent
+                     (attempt_id, workspace_id, owner_id, plan, terms_revision, start_now, tax_region, consented_at, terms_snapshot)
+                     SELECT attempt_id, workspace_id, ?3, ?4, ?5, ?6, ?7, ?9, ?8 FROM billing_accounts
+                     WHERE workspace_id = ?1 AND attempt_id = ?2 AND lease_token = ?10 AND lease_until > ?9
+                     ON CONFLICT(attempt_id) DO NOTHING",
+                    consent,
+                ),
+            ])
+            .await?;
+        Ok(done.first().is_some_and(|d| d.changes == 1))
     }
 
     async fn ensure_held(&self) -> BillingResult<()> {
@@ -202,7 +229,7 @@ impl<'a, D: Db> Lease<'a, D> {
         kind: &str,
         due_at: i64,
     ) -> BillingResult<()> {
-        run(
+        let done = run(
             self.db,
             "INSERT OR IGNORE INTO billing_lifecycle_jobs (workspace_id, subscription_id, kind, due_at)
              SELECT workspace_id, ?4, ?5, ?6 FROM billing_accounts
@@ -210,6 +237,9 @@ impl<'a, D: Db> Lease<'a, D> {
             vec![self.workspace.into(), (&self.token).into(), super::now().into(),
                  subscription.into(), kind.into(), due_at.into()],
         ).await?;
+        if done.changes == 0 {
+            self.ensure_held().await?;
+        }
         Ok(())
     }
 
@@ -220,13 +250,16 @@ impl<'a, D: Db> Lease<'a, D> {
         due_at: i64,
         message: &str,
     ) -> BillingResult<()> {
-        run(self.db,
+        let done = run(self.db,
             "INSERT OR IGNORE INTO billing_lifecycle_jobs (workspace_id, subscription_id, kind, due_at, message)
              SELECT workspace_id, ?4, ?5, ?6, ?7 FROM billing_accounts
              WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3 AND subscription_id = ?4",
             vec![self.workspace.into(), (&self.token).into(), super::now().into(),
                  subscription.into(), kind.into(), due_at.into(), message.into()],
         ).await?;
+        if done.changes == 0 {
+            self.ensure_held().await?;
+        }
         Ok(())
     }
 
@@ -310,12 +343,20 @@ mod tests {
             let paid = block_on(lease(&db).mark_paid_counted());
             let db = Changes(RefCell::new(vec![0, held]));
             let notice = block_on(lease(&db).queue_payment_failure_notice("sub_1", 1));
+            let db = Changes(RefCell::new(vec![0, held]));
+            let job = block_on(lease(&db).queue_job("sub_1", "read_only", 1));
+            let db = Changes(RefCell::new(vec![0, held]));
+            let queued = block_on(lease(&db).queue_notice("sub_1", "renewal_reminder", 1, "msg"));
             if held == 1 {
                 assert!(matches!(paid, Ok(None)), "{paid:?}");
                 assert!(notice.is_ok(), "{notice:?}");
+                assert!(job.is_ok(), "{job:?}");
+                assert!(queued.is_ok(), "{queued:?}");
             } else {
                 assert!(matches!(paid, Err(Fault::Unavailable)), "{paid:?}");
                 assert!(matches!(notice, Err(Fault::Unavailable)), "{notice:?}");
+                assert!(matches!(job, Err(Fault::Unavailable)), "{job:?}");
+                assert!(matches!(queued, Err(Fault::Unavailable)), "{queued:?}");
             }
         }
     }

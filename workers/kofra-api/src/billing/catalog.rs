@@ -57,11 +57,11 @@ pub(super) struct FirstTerm {
     pub coupon_id: String,
 }
 
-fn discounted(cents: u64, bps: u16) -> u64 {
+pub(super) fn discounted(cents: u64, bps: u16) -> u64 {
     (cents * u64::from(10_000 - bps) + 5000) / 10_000
 }
 
-fn basis_points(percent: f64) -> Option<u16> {
+pub(super) fn basis_points(percent: f64) -> Option<u16> {
     let exact = percent * 100.0;
     let rounded = exact.round();
     if (0.0..100.0).contains(&percent) && rounded < 10_000.0 && (rounded - exact).abs() <= 1e-8 {
@@ -229,7 +229,15 @@ impl Plan {
     }
 
     pub fn from_row(row: &Row) -> BillingResult<Self> {
-        serde_json::from_str(&row.text("plan_snapshot")?).map_err(|_| Fault::Unavailable)
+        let plan: Self =
+            serde_json::from_str(&row.text("plan_snapshot")?).map_err(|_| Fault::Unavailable)?;
+        if plan.cents == 0
+            || !matches!(plan.months, 1 | 12 | 24 | 36)
+            || plan.capacity_tb.is_none() != plan.minimum_monthly_cents.is_some()
+        {
+            return Err(Fault::Unavailable);
+        }
+        Ok(plan)
     }
 
     pub fn snapshot(&self) -> BillingResult<String> {

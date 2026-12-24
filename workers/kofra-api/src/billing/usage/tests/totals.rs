@@ -85,6 +85,24 @@ fn check(seen: &[Seen], days: i64) -> bool {
         after == once
     };
     let counted: Vec<bool> = (0..rows.len()).map(counts).collect();
+    assert!(
+        seen.iter().all(|s| s.day > 0),
+        "a row on or before `after` was accepted in a total: {case:?}"
+    );
+    for day in 1..=days {
+        let matching: Vec<_> = seen.iter().filter(|s| s.day == day).collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "day {day} appears {} times in input rows but got a total: {case:?}",
+            matching.len()
+        );
+        assert_eq!(
+            matching[0].status,
+            UsageDayStatus::Final,
+            "day {day} has non-final input row but got a total: {case:?}"
+        );
+    }
     for day in 0..=days + 1 {
         let rows: Vec<_> = (0..seen.len())
             .filter(|i| counted[*i] && seen[*i].day == day)
@@ -128,7 +146,7 @@ fn a_total_needs_one_final_row_for_every_day() {
 
 #[test]
 fn one_bad_day_in_a_month_leaves_no_total() {
-    for days in 28..=31 {
+    for days in 28..=32 {
         let month: Vec<Seen> = (1..=days)
             .map(|day| Seen {
                 day,
@@ -153,6 +171,46 @@ fn one_bad_day_in_a_month_leaves_no_total() {
             }
         }
     }
+}
+
+#[test]
+fn clamped_or_unsafe_downloads_never_produce_a_total() {
+    for downloaded in [i64::MAX, MAX_SAFE_INT as i64 + 1] {
+        let mut day = row(Seen {
+            day: 1,
+            status: UsageDayStatus::Final,
+        });
+        day.downloaded_bytes = downloaded;
+        assert!(
+            total(&[day], 1).is_none(),
+            "downloaded_bytes={downloaded} must not produce a billable total"
+        );
+    }
+    let mut safe = row(Seen {
+        day: 1,
+        status: UsageDayStatus::Final,
+    });
+    safe.downloaded_bytes = MAX_SAFE_INT as i64;
+    assert_eq!(total(&[safe], 1), Some((0, u128::from(MAX_SAFE_INT))));
+}
+
+#[test]
+fn corrupted_zero_cent_plan_snapshot_is_refused() {
+    let raw = serde_json::json!({
+        "id": "storage-1m",
+        "label": "Broken",
+        "setting": "STRIPE_PRICE_STORAGE_1M",
+        "product": "storage",
+        "months": 1,
+        "capacity_tb": null,
+        "cents": 0,
+        "minimum_monthly_cents": 100,
+        "first_term": null,
+        "founders_cap": null
+    })
+    .to_string();
+    let row = Row(vec![("plan_snapshot".into(), raw.into())]);
+    assert!(Plan::from_row(&row).is_err());
 }
 
 /// Answers the way the SQL in `measure` asks: one sample per day, in the window.
@@ -211,7 +269,7 @@ fn a_measured_period_needs_a_storage_sample_for_every_day() {
             );
         }
     }
-    for days in 28..=31 {
+    for days in 28..=32 {
         let all: Vec<i64> = (0..days).map(|day| START + day * DAY).collect();
         assert!(measured(all.clone(), days));
         for missing in 0..all.len() {
@@ -220,4 +278,172 @@ fn a_measured_period_needs_a_storage_sample_for_every_day() {
             assert!(!measured(some, days), "day {} has no sample", missing + 1);
         }
     }
+}
+
+#[test]
+fn fixed_capacity_overage_bills_without_storage_samples_while_payg_requires_them() {
+    let policy = super::super::super::tests::test_policy();
+    let prepaid = Plan::find(&policy, "vault-12m").unwrap();
+    let payg = Plan::find(&policy, "storage-1m").unwrap();
+    let traffic = Traffic {
+        requests: 10,
+        downloads: 100_000_000_000_000,
+    };
+    let empty = Samples(Vec::new());
+    let fixed = block_on(measure_for_plan(
+        &empty,
+        "ws_a",
+        START,
+        START + 30 * DAY,
+        Traffic {
+            requests: traffic.requests,
+            downloads: traffic.downloads,
+        },
+        &prepaid,
+    ))
+    .unwrap()
+    .expect("fixed plan measures without storage samples");
+    assert_eq!(
+        quantities(&fixed, prepaid, &policy).unwrap(),
+        (None, 25_000_000)
+    );
+    assert!(
+        block_on(measure_for_plan(
+            &empty,
+            "ws_a",
+            START,
+            START + 30 * DAY,
+            traffic,
+            &payg,
+        ))
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[test]
+fn delivery_redates_into_stripes_authoritative_window_and_holds_before_close() {
+    let window = 800..20_000;
+    assert_eq!(
+        plan_delivery(500, Some(10_000), &window, 1_500),
+        DeliveryPlan::Send(1_500)
+    );
+    assert_eq!(
+        plan_delivery(900, Some(10_000), &window, 1_500),
+        DeliveryPlan::Send(900)
+    );
+    assert_eq!(
+        plan_delivery(500, Some(10_000), &window, 20_000 - CLOSE_HOLD_SECS),
+        DeliveryPlan::Hold
+    );
+    assert_eq!(
+        plan_delivery(500, Some(10_000), &window, 25_000),
+        DeliveryPlan::Retry
+    );
+    assert!(
+        report_batch(
+            "ws_a",
+            "cus_a",
+            START,
+            (START, START + DAY),
+            START + DAY,
+            vec![("download", "e".into(), MAX_SAFE_INT + 1)],
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn stripe_meter_requires_matching_livemode_and_by_id_mapping() {
+    let meter = |livemode: bool, kind: &str| Meter {
+        id: "mtr_fixture".into(),
+        livemode,
+        status: "active".into(),
+        event_name: "kofra_download_mb".into(),
+        default_aggregation: Aggregation {
+            formula: "sum".into(),
+        },
+        customer_mapping: CustomerMapping {
+            kind: kind.into(),
+            event_payload_key: "stripe_customer_id".into(),
+        },
+        value_settings: ValueSettings {
+            event_payload_key: "value".into(),
+        },
+    };
+    assert!(meter(true, "by_id").valid("mtr_fixture", true));
+    assert!(!meter(false, "by_id").valid("mtr_fixture", true));
+    assert!(!meter(true, "by_email").valid("mtr_fixture", true));
+}
+
+#[test]
+fn one_failing_storage_sample_write_does_not_halt_other_workspaces() {
+    use std::cell::RefCell;
+
+    struct FailFirst {
+        rows: Vec<Row>,
+        batches: RefCell<Vec<String>>,
+        runs: RefCell<Vec<String>>,
+    }
+
+    impl Db for FailFirst {
+        async fn run(&self, stmt: &Stmt) -> Result<kofra_store::Done, kofra_store::DbError> {
+            self.runs.borrow_mut().push(stmt.sql.clone());
+            if stmt.sql.starts_with("SELECT a.workspace_id") {
+                return Ok(kofra_store::Done {
+                    rows: self.rows.clone(),
+                    changes: 0,
+                });
+            }
+            Ok(kofra_store::Done {
+                rows: Vec::new(),
+                changes: 1,
+            })
+        }
+
+        async fn batch(
+            &self,
+            stmts: &[Stmt],
+        ) -> Result<Vec<kofra_store::Done>, kofra_store::DbError> {
+            let ws = match &stmts[0].params[0] {
+                kofra_store::Value::Text(ws) => ws.clone(),
+                _ => String::new(),
+            };
+            self.batches.borrow_mut().push(ws.clone());
+            if ws == "ws_bad" {
+                return Err(kofra_store::DbError::Other);
+            }
+            Ok(vec![
+                kofra_store::Done {
+                    rows: Vec::new(),
+                    changes: 1,
+                };
+                stmts.len()
+            ])
+        }
+    }
+
+    let db = FailFirst {
+        rows: vec![
+            Row(vec![
+                ("workspace_id".into(), "ws_bad".into()),
+                ("tenant_id".into(), "t_bad".into()),
+            ]),
+            Row(vec![
+                ("workspace_id".into(), "ws_good".into()),
+                ("tenant_id".into(), "t_good".into()),
+            ]),
+        ],
+        batches: RefCell::new(Vec::new()),
+        runs: RefCell::new(Vec::new()),
+    };
+    let plane = StoragePlane::Stub(Box::new(crate::storage::StubStorage::new(0)));
+    block_on(sample_at(&db, &plane, 10_000)).unwrap();
+    assert_eq!(*db.batches.borrow(), vec!["ws_bad", "ws_good"]);
+    assert!(
+        db.runs
+            .borrow()
+            .iter()
+            .any(|sql| sql.contains("UPDATE billing_accounts SET next_sample_at"))
+    );
 }
