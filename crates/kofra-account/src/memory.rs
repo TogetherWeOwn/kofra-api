@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    task::Poll,
 };
 
 use sha2::{Digest, Sha256};
@@ -1345,10 +1346,20 @@ pub struct MemoryCaptcha {
     /// When set, a used token passes again, as Turnstile's eventually
     /// consistent replay check can let it.
     pub replay: Cell<bool>,
+    /// While set, checks wait for an answer, so that requests can overlap.
+    pub hold: Cell<bool>,
 }
 
 impl Captcha for MemoryCaptcha {
     async fn passed(&self, token: &str, ip: Option<&str>) -> PortResult<bool> {
+        std::future::poll_fn(|_| {
+            if self.hold.get() {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
         if self.fail.get() {
             return Err(PortError::Unavailable { retry_after: 1 });
         }
