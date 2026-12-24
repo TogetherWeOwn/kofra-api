@@ -1,0 +1,7 @@
+[environment]
+python-version = "3.11"
+python-platform = "linux"
+extra-paths = [
+  ".github/scripts",
+  "sdk/python/src",
+]
