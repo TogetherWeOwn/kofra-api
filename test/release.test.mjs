@@ -2,9 +2,17 @@ import { consoleHasOpenSignup, signupConfig } from '../tools/release/signup.mjs'
 import { billingDefaults, billingSettings, billingTerms } from './fixtures/billing.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	readdirSync,
+	realpathSync,
+	rmSync,
+	writeFileSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -255,9 +263,10 @@ if [ "$1" = deploy ] && [ "$5" = --secrets-file ]; then
   echo >> uploaded-secrets-each
 fi
 if [ "$1" = secret ]; then
-  printf '%s %s ' "$5" "$3" >> put-secrets
-  tee -a put-secrets
-  echo >> put-secrets
+  put=$(mktemp -d put-secret-XXXXXX) || exit 1
+  printf %s "$5" > "$put/config"
+  printf %s "$3" > "$put/name"
+  tee "$put/value"
 fi
 if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '${snapshot}'; fi
 `,
@@ -311,15 +320,14 @@ if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '${snapshot}'; fi
 				.trim()
 				.split('\n')
 				.map((line) => JSON.parse(line)),
-		readPutSecrets: (worker) =>
-			Object.fromEntries(
-				readFileSync(join(dir, 'put-secrets'), 'utf8')
-					.trim()
-					.split('\n')
-					.map((line) => line.split(' '))
-					.filter(([path]) => path.includes(`/release-bundle/${worker}/`))
-					.map(([, name, value]) => [name, value])
-			)
+		readPutSecrets: () =>
+			readdirSync(dir)
+				.filter((entry) => entry.startsWith('put-secret-'))
+				.map((entry) => {
+					const read = (file) => readFileSync(join(dir, entry, file), 'utf8');
+					return [relative(realpathSync(dir), read('config')), read('name'), read('value')];
+				})
+				.sort()
 	};
 }
 
@@ -1153,15 +1161,20 @@ test('staging deploys billing, self-serve and open sign-up with API-only secrets
 			`${name} must stay private`
 		);
 	}
-	assert.deepEqual(stage.readPutSecrets('api'), {
-		ACCOUNT_SECRET_KEY: 'a'.repeat(64),
-		ASSERTION_KEY: 'b'.repeat(64),
-		CURSOR_KEY: 'c'.repeat(64),
-		MAIL_ALLOW: 'operator@example.com',
-		STORAGE_MGMT_TOKEN: storageFixture.STORAGE_MGMT_TOKEN,
-		STORAGE_MGMT_TOKEN_CONFIRMED: storageFixture.STORAGE_MGMT_TOKEN_CONFIRMED
-	});
-	assert.deepEqual(stage.readPutSecrets('console'), { ASSERTION_KEY: 'b'.repeat(64) });
+	const apiConfig = 'release-bundle/api/wrangler.release.json';
+	const consoleConfig = 'release-bundle/console/worker/wrangler.release.json';
+	assert.deepEqual(
+		stage.readPutSecrets(),
+		[
+			[apiConfig, 'ACCOUNT_SECRET_KEY', 'a'.repeat(64)],
+			[apiConfig, 'ASSERTION_KEY', 'b'.repeat(64)],
+			[apiConfig, 'CURSOR_KEY', 'c'.repeat(64)],
+			[apiConfig, 'MAIL_ALLOW', 'operator@example.com'],
+			[apiConfig, 'STORAGE_MGMT_TOKEN', storageFixture.STORAGE_MGMT_TOKEN],
+			[apiConfig, 'STORAGE_MGMT_TOKEN_CONFIRMED', storageFixture.STORAGE_MGMT_TOKEN_CONFIRMED],
+			[consoleConfig, 'ASSERTION_KEY', 'b'.repeat(64)]
+		].sort()
+	);
 });
 
 test('staging with billing deploys self-serve only when its flag is on, without opening sign-up', (t) => {
@@ -1169,7 +1182,6 @@ test('staging with billing deploys self-serve only when its flag is on, without 
 		['true', 'on'],
 		['false', 'off']
 	]) {
-		// The Turnstile settings and cap stay set, as when open sign-up is turned back off.
 		const stage = release(t, 'staging', [], {
 			...openSignupStaging,
 			SELF_SERVE_ENABLED: flag,
