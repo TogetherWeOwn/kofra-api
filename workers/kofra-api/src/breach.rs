@@ -5,19 +5,21 @@
 
 use std::time::Duration;
 
-use futures_util::future::{Either, select};
 use kofra_account::ports::{BreachCheck, PortError, PortResult};
 use sha1::{Digest, Sha1};
 
+use crate::outbound::{self, Miss};
+
+fn entry(line: &str) -> Option<(&str, u64)> {
+    let (suffix, count) = line.trim().split_once(':')?;
+    Some((suffix, count.trim().parse().ok()?))
+}
+
 /// Padding lines have a count of zero.
 pub fn listed(body: &str, suffix: &str) -> bool {
-    body.lines().any(|line| {
-        let mut parts = line.trim().splitn(2, ':');
-        let (Some(s), Some(n)) = (parts.next(), parts.next()) else {
-            return false;
-        };
-        s.eq_ignore_ascii_case(suffix) && n.trim().parse::<u64>().is_ok_and(|n| n > 0)
-    })
+    body.lines()
+        .filter_map(entry)
+        .any(|(s, n)| s.eq_ignore_ascii_case(suffix) && n > 0)
 }
 
 pub fn split_hash(password: &str) -> (String, String) {
@@ -41,38 +43,41 @@ pub struct Breach {
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
+fn verdict(answer: Result<String, Miss>, suffix: &str) -> Result<bool, Miss> {
+    let body = answer?;
+    if listed(&body, suffix) {
+        return Ok(true);
+    }
+    if body.is_empty() || body.lines().any(|line| entry(line).is_none()) {
+        return Err(Miss::Invalid);
+    }
+    Ok(false)
+}
+
+fn request(url: &str) -> worker::Result<worker::Request> {
+    let headers = worker::Headers::new();
+    for (name, value) in HEADERS {
+        headers.set(name, value)?;
+    }
+    let mut init = worker::RequestInit::new();
+    init.with_headers(headers);
+    worker::Request::new_with_init(url, &init)
+}
+
 impl BreachCheck for Breach {
     async fn breached(&self, password: &str) -> PortResult<bool> {
         if !self.enabled {
             return Ok(false);
         }
         let (url, suffix) = range_query(password);
-        let fetch = Box::pin(async move {
-            let headers = worker::Headers::new();
-            for (name, value) in HEADERS {
-                headers.set(name, value).ok()?;
+        let answer = outbound::text(&self.env, request(&url), TIMEOUT).await;
+        verdict(answer, &suffix).or_else(|miss| {
+            worker::console_error!("breach check: unavailable ({miss}); password accepted");
+            match miss {
+                Miss::Invalid => Ok(false),
+                Miss::Timeout | Miss::Failed => Err(PortError::Unavailable { retry_after: 1 }),
             }
-            let mut init = worker::RequestInit::new();
-            init.with_headers(headers);
-            let req = worker::Request::new_with_init(&url, &init).ok()?;
-            let mut resp = crate::private_fetch::send(&self.env, &req).await.ok()?;
-            if resp.status_code() != 200 {
-                return None;
-            }
-            resp.text().await.ok()
-        });
-        let timer = Box::pin(worker::Delay::from(TIMEOUT));
-        match select(fetch, timer).await {
-            Either::Left((Some(body), _)) => Ok(listed(&body, &suffix)),
-            Either::Left((None, _)) => {
-                worker::console_error!("breach check: unavailable (answer); password accepted");
-                Err(PortError::Unavailable { retry_after: 1 })
-            }
-            Either::Right(_) => {
-                worker::console_error!("breach check: unavailable (timeout); password accepted");
-                Err(PortError::Unavailable { retry_after: 1 })
-            }
-        }
+        })
     }
 }
 
@@ -94,5 +99,18 @@ mod tests {
         assert!(!listed(body, "0000000000000000000000000000000000A"));
         assert!(!listed("1E4C9B93F3F0682250B6CF8331B7EE68FD8:0\n", &suffix));
         assert!(!listed("garbage", &suffix));
+        let verdict = |body: &str| verdict(Ok(body.to_owned()), &suffix);
+        assert_eq!(verdict(body), Ok(true));
+        assert_eq!(verdict(&format!("garbage\n{body}")), Ok(true));
+        assert_eq!(
+            verdict("0018A45C4D1DEF81644B54AB7F969B88D65:0\r\n"),
+            Ok(false)
+        );
+        for broken in ["", "garbage", "0018A45C4D1DEF81644B54AB7F969B88D65:many"] {
+            assert_eq!(verdict(broken), Err(Miss::Invalid), "{broken}");
+        }
+        for miss in [Miss::Timeout, Miss::Failed] {
+            assert_eq!(super::verdict(Err(miss), &suffix), Err(miss));
+        }
     }
 }
