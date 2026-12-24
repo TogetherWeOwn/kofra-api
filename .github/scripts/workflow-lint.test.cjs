@@ -29,7 +29,7 @@ function git(cwd, args) {
 
 function initGitRepo(dir) {
   git(dir, ["init", "-q", "-b", "main"]);
-  git(dir, ["config", "user.email", "test@example.invalid"]);
+  git(dir, ["config", "user.email", "test@example.com"]);
   git(dir, ["config", "user.name", "Test"]);
 }
 
