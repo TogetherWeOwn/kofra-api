@@ -17,6 +17,7 @@ mod funnel;
 mod journey_teardown;
 pub mod mail;
 mod operator;
+mod outbound;
 mod private_fetch;
 pub mod route;
 pub mod storage;
