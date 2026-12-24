@@ -79,9 +79,9 @@ const SUITES = [
 		]
 	},
 	{
-		name: 'billing webhooks, funding, checkout and notices',
+		name: 'billing webhooks, funding, checkout, notices and config',
 		cmd: 'cargo',
-		args: ['test', '--locked', '-p', 'kofra-api-worker', '--lib', 'billing::'],
+		args: ['test', '--locked', '-p', 'kofra-api-worker', '--lib'],
 		breaks: [
 			{
 				name: 'PAYG mismatched base and metered periods pass verify_items',
@@ -89,6 +89,13 @@ const SUITES = [
 				from: '|| (storage_meter.is_some()\n                && (base.current_period_start != metered.current_period_start\n                    || base.current_period_end != metered.current_period_end))',
 				to: '',
 				says: 'a_malformed_or_edited_price_is_not_a_usable_subscription'
+			},
+			{
+				name: 'failure_timestamp falls back to a paid latest_invoice created date',
+				file: 'workers/kofra-api/src/billing/webhook.rs',
+				from: 'let unpaid = latest_invoice.filter(|invoice| invoice.status != "paid");',
+				to: 'let unpaid = latest_invoice;',
+				says: 'failure_timestamp_ignores_paid_latest_invoice_created_at'
 			},
 			{
 				name: 'truncated Stripe invoice lines pass licensed_receipt',
@@ -105,11 +112,25 @@ const SUITES = [
 				says: 'first_term_percent_off_matches_catalog_rounding_on_half_cents'
 			},
 			{
+				name: 'stuck checkout past 23h stays blocked behind old consent revision',
+				file: 'workers/kofra-api/src/billing/sessions.rs',
+				from: 'fn needs_consent_before_recovery(started_at: i64, clock: i64) -> bool {\n    clock < started_at + 23 * 3600\n}',
+				to: 'fn needs_consent_before_recovery(_started_at: i64, _clock: i64) -> bool {\n    true\n}',
+				says: 'customer_recovery_past_retry_window_is_not_blocked_by_old_consent_revision'
+			},
+			{
 				name: 'permanently ineligible notice keeps deferring instead of retiring',
 				file: 'workers/kofra-api/src/billing/notices.rs',
 				from: 'if account_subscription != Some(job_subscription) || status == "canceled" {\n        return NoticeAction::Retire;\n    }',
 				to: 'if account_subscription != Some(job_subscription) || status == "canceled" {\n        return NoticeAction::Defer;\n    }',
 				says: 'permanently_ineligible_notices_are_retired_from_the_queue'
+			},
+			{
+				name: 'production worker allows omitted or stub STORAGE_PLANE',
+				file: 'workers/kofra-api/src/config.rs',
+				from: 'None | Some("stub") if deployment != Deployment::Production => StorageSetting::Stub,',
+				to: 'None | Some("stub") => StorageSetting::Stub,',
+				says: 'test_only_mail_modes_never_reach_production'
 			}
 		]
 	},
@@ -186,6 +207,20 @@ const SUITES = [
 				from: "if content_type.contains(',') {",
 				to: 'if false {',
 				says: 'comma_merged_content_type_header_is_refused'
+			},
+			{
+				name: 'keys.rotate skips IP address_rule precheck',
+				file: 'crates/kofra-api-core/src/handlers/mod.rs',
+				from: 'if matches!(op_id, "keys.create" | "keys.rotate") {',
+				to: 'if matches!(op_id, "keys.create") {',
+				says: 'an_address_refused_key_rotation_is_refused_before_touching_storage'
+			},
+			{
+				name: '429 rate_limited credential creations write audit rows',
+				file: 'crates/kofra-api-core/src/pipeline.rs',
+				from: '&& resp.status < 500\n            && resp.status != 429',
+				to: '&& resp.status < 500',
+				says: 'rate_limited_credential_creations_write_zero_audit_rows'
 			}
 		]
 	},
@@ -255,6 +290,57 @@ const SUITES = [
 				from: 'FROM api_members AS m LEFT JOIN account_users AS u ON u.id = m.user_id',
 				to: 'FROM api_members AS m JOIN account_users AS u ON u.id = m.user_id',
 				says: 'a_journey_workspace_with_an_orphan_member_is_not_classified_as_journey'
+			},
+			{
+				name: 'revoked or stale session deletes other sessions via delete_sessions',
+				file: 'crates/kofra-store/src/account.rs',
+				from: '"DELETE FROM account_sessions WHERE user_id = ?1 AND id <> ?3 \\\n                         AND {USER_AT_E} AND {KEEP_AT_E}"',
+				to: '"DELETE FROM account_sessions WHERE user_id = ?1 AND id <> ?3 \\\n                         AND (?2 IS NOT NULL OR ?2 IS NULL)"',
+				says: 'revoked_or_stale_sessions_refuse_all_session_bound_writes'
+			}
+		]
+	},
+	{
+		name: 'account passkey verification invariant (A6)',
+		cmd: 'cargo',
+		args: [
+			'test',
+			'--locked',
+			'-p',
+			'kofra-account',
+			'--test',
+			'passkeys',
+			'an_unverified_account_cannot_sign_in_with_a_passkey'
+		],
+		breaks: [
+			{
+				name: 'unverified user finishes passkey sign-in',
+				file: 'crates/kofra-account/src/passkeys.rs',
+				from: '.filter(|u| u.email_verified_at.is_some())',
+				to: '',
+				says: 'an_unverified_account_cannot_sign_in_with_a_passkey'
+			}
+		]
+	},
+	{
+		name: 'account workspace provisioning outage invariant (A8)',
+		cmd: 'cargo',
+		args: [
+			'test',
+			'--locked',
+			'-p',
+			'kofra-account',
+			'--test',
+			'flows',
+			'workspace_creation_returns_setting_up_when_provisioning_hits_transient_outage'
+		],
+		breaks: [
+			{
+				name: 'transient provisioning outage returns 503 after workspace commit',
+				file: 'crates/kofra-account/src/service.rs',
+				from: 'if matches!(self.provision(&ws.id).await, Ok(Provisioned::Closed)) {',
+				to: 'if self.provision(&ws.id).await? == Provisioned::Closed {',
+				says: 'workspace_creation_returns_setting_up_when_provisioning_hits_transient_outage'
 			}
 		]
 	}

@@ -5,21 +5,22 @@ description: Verify Kofra API invariants across accounts, keys, tokens, usage an
 
 **The promise:** Kofra API never bills a missing or unsafe measurement, never lets a half-saved or stale-session write bypass account or key isolation, and never silently accepts broken plan, webhook, token or fixture states. Breaking these rules causes a wrong bill, exposes another tenant's or bucket's data, locks out a user, or shows a wrong number on a page.
 
-This skill extends the original usage-totals verification to cover every silent rule across all four domains (**bills, usage, keys/tokens, accounts/fixtures**). Every proven rule is enforced in the real Rust types, SQLite/D1 SQL, or Worker code and guarded by exhaustive, property, or race tests plus a 26-break mutation self-test.
+This skill extends the original usage-totals verification to cover every silent rule across all four domains (**bills, usage, keys/tokens, accounts/fixtures**). Every proven rule is enforced in the real Rust types, SQLite/D1 SQL, or Worker code and guarded by exhaustive, property, or race tests plus a 34-break mutation self-test.
 
 ## Check a change
 
 Your change matters here if it touches a path in the [coverage table](#coverage).
 
 ```sh
-cargo test --locked -p kofra-api-worker --lib billing::
-cargo test --locked -p kofra-api-core --test storage_rules --test regressions --test idempotency --test pipeline
+cargo test --locked -p kofra-api-worker --lib
+cargo test --locked -p kofra-api-core --test storage_rules --test regressions --test idempotency --test pipeline --test auth
 cargo test --locked -p kofra-store --test store_atomic --test api_ports --test fixture_erase --test operator
+cargo test --locked -p kofra-account --test flows --test passkeys
 node --test test/billing.test.mjs
 node .agents/skills/verify-usage-totals/self-test.mjs
 ```
 
-Run `self-test.mjs` whenever you change a check or a guard. It copies the workspace into `target/verify-usage-totals`, runs all five suites on the real code, and breaks 26 individual guards one at a time across all four domains without touching the checkout.
+Run `self-test.mjs` whenever you change a check or a guard. It copies the workspace into `target/verify-usage-totals`, runs all seven suites on the real code, and breaks 34 individual guards one at a time across all four domains without touching the checkout.
 
 | Line | What to do |
 | --- | --- |
@@ -29,7 +30,7 @@ Run `self-test.mjs` whenever you change a check or a guard. It copies the worksp
 | `MISSED` | A copy with this break passes. The check lost its teeth. Fix the test. |
 | `GONE` | A guard was removed or rewritten. If you only rewrote it, update `SUITES` in `self-test.mjs`. |
 
-It exits with 0 when every suite passes and all 26 breaks are caught, 1 when your code breaks a rule, and 2 when a check needs work.
+It exits with 0 when every suite passes and all 34 breaks are caught, 1 when your code breaks a rule, and 2 when a check needs work.
 
 **A real bug or a wrong check?** Every check runs the real production functions and SQL migrations. Never weaken an assertion to make a run pass. Only exclude an input in a test when the storage plane or database schema cannot produce it, and state why.
 
@@ -48,14 +49,14 @@ Every rule is one falsifiable sentence, ranked by harm (**wrong bill**, **someon
 | B5 | usage | An out-of-order period 2 whose `contract_started_at` falls in an earlier UTC day never treats `floor(start_2)` as a partial first day. | proven | `bounds()` SQL (`contract_started_at < ?3 - ?3 % 86400`, `usage.rs`) + SQLite test in `test/billing.test.mjs`. |
 | B6 | usage | Meter delivery re-dates against Stripe's authoritative `meter_window` and holds within `CLOSE_HOLD_SECS` before creating a `billing_meter_delivery` lock row, and a duplicate-event reconciliation preserves or writes the delivery record idempotently. | proven | `plan_delivery()` + `DeliveryPlan` + `leave_for_reconciliation` upsert (`usage.rs`) + `delivery_redates_into_stripes_authoritative_window_and_holds_before_close` (`totals.rs`) and `test/billing.test.mjs`. |
 | B7 | usage | A Stripe meter is only used when its `livemode` matches the environment and its `customer_mapping.kind` is `by_id`. | proven | `Meter::valid` (`usage.rs`) + `stripe_meter_requires_matching_livemode_and_by_id_mapping` (`totals.rs`). |
-| B8 | bills | A stored `plan_snapshot` with `cents == 0`, an invalid month count, or mismatched `capacity_tb`/`minimum_monthly_cents` is refused before billing. | proven | `Plan::from_row` (`catalog.rs`) + `corrupted_zero_cent_plan_snapshot_is_refused` (`totals.rs`). |
+| B8 | bills | A stored `plan_snapshot` with `cents == 0`, `capacity_tb == 0`, `minimum_monthly_cents == 0`, or an invalid plan-kind/month-count pair is refused before billing. | proven | `Plan::from_row` (`catalog.rs`) + `corrupted_zero_cent_plan_snapshot_is_refused` (`totals.rs`). |
 | B9 | bills | PAYG subscriptions whose base and metered items report different billing period bounds are refused during webhook verification. | proven | `verify_items` (`webhook.rs`) + `a_malformed_or_edited_price_is_not_a_usable_subscription` (`webhook.rs`). |
 | B10 | bills | Both `verify_items` and `full_days` share `MAX_PERIOD_DAYS = 32` so no accepted 32-day period silently drops out of metering. | proven | Shared `MAX_PERIOD_DAYS` (`billing/mod.rs`, `reconcile.rs`, `usage.rs`) + `one_bad_day_in_a_month_leaves_no_total` (`totals.rs`). |
 | B11 | bills | Truncated Stripe invoice line pages (`lines.has_more == true`) never verify licensed funding. | proven | `licensed_receipt` (`funding.rs`) + `fixed_capacity_requires_cash_for_the_licensed_period` (`funding.rs`). |
 | B12 | bills | First-term Stripe coupon verification matches `catalog::discounted` rounding exactly across basis-point percents and USD amounts. | proven | `first_term_matches` (`sessions.rs`) + `first_term_percent_off_matches_catalog_rounding_on_half_cents` over `1..=1000` cents (`sessions.rs`). |
 | B13 | bills | Checkout reservation and consent acceptance commit in one atomic D1 batch so consent is never saved without a matching attempt. | proven | `reserve_checkout_with_consent` (`db.rs`) + `sessions.rs`. |
 | B14 | bills | An unpaid canceled Founders checkout releases its reserved seat (`founding_state = 0` and cleared cohort) so the 50-seat cap does not leak. | proven | `webhook.rs` state update + SQLite test in `test/billing.test.mjs`. |
-| B15 | bills | A `past_due` or `unpaid` transition always records `payment_failed_at <= clock` even when `subscription.updated` precedes `invoice.payment_failed` or clocks skew. | proven | `failure_timestamp` (`webhook.rs`) + `failure_timestamp_survives_out_of_order_webhooks_and_clock_skew` (`webhook.rs`). |
+| B15 | bills | A `past_due` or `unpaid` transition always records `payment_failed_at <= clock` without backdating to an older paid invoice, and activation keeps exact `sub.start_date` within `+300s` clock skew. | proven | `failure_timestamp`, `recorded_contract_start` (`webhook.rs`) + `failure_timestamp_survives_out_of_order_webhooks_and_clock_skew`, `failure_timestamp_ignores_paid_latest_invoice_created_at`, `contract_start_preserves_exact_start_date_within_skew_and_cancel_at_persists` (`webhook.rs`). |
 | B16 | bills | A `subscription.updated` arriving before `checkout.session.completed` links `subscription_id` returns `503` so Stripe retries after linkage. | proven | `webhook.rs` (`linked_sub.is_none() && attempt.is_some()`). |
 | B17 | bills | Every `Lease::queue_job` and `Lease::queue_notice` verifies the lease is still held when `changes == 0`, preventing silent drops after lease loss. | proven | `db.rs` + `a_write_with_nothing_to_do_fails_once_the_lease_is_lost_so_stripe_retries` (`db.rs`). |
 | B18 | bills | A cron failure in one billing phase or one workspace's storage sample write does not abort sibling phases or workspaces. | proven | `scheduled()` (`billing/mod.rs`) + `sample_at()` (`usage.rs`) + `one_failing_storage_sample_write_does_not_halt_other_workspaces` (`totals.rs`). |
@@ -71,7 +72,7 @@ Every rule is one falsifiable sentence, ranked by harm (**wrong bill**, **someon
 | --- | --- | --- | --- | --- |
 | D1 | keys | A bucket-limited API token can never list, rename, rotate or revoke a key whose grant list became empty after bucket deletion. | proven | `key_allowed` (`!k.grants.is_empty() && ...`, `handlers/keys.rs`) + `bucket_limited_token_never_sees_renames_or_revokes_empty_grant_keys` (`storage_rules.rs`). |
 | D2 | keys | A `PATCH /v1/keys/{id}` with `grants` is refused on `ASVL` limited keys so hidden path/operation/lifetime limits cannot be silently widened. | proven | `handlers/keys.rs` (`id.starts_with(LIMITED_KEY_ID) && body.grants().is_some()`) + `a_limited_key_cannot_have_its_grants_widened_by_update` (`storage_rules.rs`). |
-| D3 | keys | `keys.rotate` enforces IP address limits (`address_rule`) before touching storage. | proven | `handlers::precheck` (`handlers/mod.rs:191`) + `an_address_limit_is_checked_on_every_request` (`auth.rs`). |
+| D3 | keys | `keys.rotate` enforces IP address limits (`address_rule`) before touching storage. | proven | `handlers::precheck` (`handlers/mod.rs`) + `an_address_refused_key_rotation_is_refused_before_touching_storage` (`regressions.rs`). |
 | D4 | accounts | A workspace with an orphaned `api_members` row missing from `account_users` is never classified as `Fixture::Journey`. | proven | `LEFT JOIN account_users` in `operator::fixture_kind` (`operator.rs`) + `a_journey_workspace_with_an_orphan_member_is_not_classified_as_journey` (`operator.rs`). |
 | D5 | bills | Journey teardown rejects non-test Stripe mode unconditionally and verifies all workspace leases and `ONLY_JOURNEY` guards before clearing any Stripe customer or subscription. | proven | Two-pass loop and unconditional `test_mode()?` (`teardown.rs`). |
 | D6 | accounts | `journey-teardown` runs `operator::gate` before checking `billing::enabled` so unauthenticated callers cannot probe feature flags. | proven | Route order in `workers/kofra-api/src/lib.rs`. |
@@ -85,7 +86,7 @@ Every rule is one falsifiable sentence, ranked by harm (**wrong bill**, **someon
 | --- | --- | --- | --- | --- |
 | A1 | accounts | `DELETE /account/v1/totp` refuses pending (`enabled = 0`) TOTP setups without changing the epoch, deleting the row, or sending a removal notice. | proven | `enabled = 1` in `disable_totp` (`account.rs`, `memory.rs`) + `disabling_a_pending_totp_setup_refuses_without_writing` (`store_atomic.rs`) and `disabling_totp_before_confirming_returns_not_found_and_sends_no_notice` (`flows.rs`). |
 | A2 | accounts | `step_up` and `reset_password` only accept `enabled = 1` TOTP records. | proven | `code_sql` (`account.rs`) + `code_is_unspent` (`memory.rs`) + `step_up_refuses_pending_totp_without_writing` (`store_atomic.rs`). |
-| A3 | accounts | Every session-bound account write (`set_name`, `insert_email_token`, `begin_totp`, `replace_recovery_codes`, `insert_workspace`, `rename_passkey`) fails cleanly with zero DB changes when the session was revoked or its epoch is stale. | proven | `USER_AT_E AND KEEP_AT_E` SQL guards + typed `InsertWorkspace::Stale` / `RenamePasskey::Stale` (`ports.rs`, `account.rs`, `memory.rs`) + `revoked_or_stale_sessions_refuse_all_session_bound_writes` (`store_atomic.rs`), `revoked_session_loses_race_on_profile_email_totp_codes_and_workspace` (`flows.rs`), `renaming_a_passkey_loses_to_a_revoked_session` (`passkeys.rs`). |
+| A3 | accounts | Every session-bound account write (`set_name`, `insert_email_token`, `check_session`, `begin_totp`, `replace_recovery_codes`, `insert_workspace`, `rename_passkey`, `delete_session`, `delete_sessions`, `insert_challenge`) fails cleanly with zero DB changes when the session was revoked or its epoch is stale. | proven | `USER_AT_E AND KEEP_AT_E` SQL guards + typed `InsertWorkspace::Stale` / `RenamePasskey::Stale` / `DeleteSession::Stale` (`ports.rs`, `account.rs`, `memory.rs`) + `revoked_or_stale_sessions_refuse_all_session_bound_writes` (`store_atomic.rs`), `revoked_session_loses_race_on_profile_email_totp_codes_and_workspace` and `revoked_session_loses_race_on_session_revocation_and_taken_email_change` (`flows.rs`), `renaming_a_passkey_loses_to_a_revoked_session` and `revoked_session_loses_race_on_passkey_begin_endpoints` (`passkeys.rs`). |
 | A4 | accounts | `insert_session`, `update_session`, and `touch_session` refuse writes when `account_users.epoch` has moved ahead of the session's epoch. | proven | `EXISTS (SELECT 1 FROM account_users WHERE id = ... AND epoch = ...)` (`account.rs`, `memory.rs`, `service.rs`) + `stale_user_epoch_refuses_session_insert_update_and_touch` (`store_atomic.rs`) and `password_login_and_reauth_refuse_stale_user_epoch` (`flows.rs`). |
 | A5 | accounts | Signing up retires every unused invite for that `email_key` atomically so a second invite cannot be redeemed after an email change. | proven | `insert_user` batch (`account.rs`, `memory.rs`) + `sign_up_retires_every_unused_invite_for_that_email` (`store_atomic.rs`) and `duplicate_invites_for_one_email_are_all_retired_on_signup` (`flows.rs`). |
 | A6 | accounts | An unverified user cannot finish a passkey sign-in. | proven | `email_verified_at.is_some()` check in `passkey_login_finish` (`passkeys.rs`) + `an_unverified_account_cannot_sign_in_with_a_passkey` (`passkeys.rs`). |
@@ -95,9 +96,9 @@ Every rule is one falsifiable sentence, ranked by harm (**wrong bill**, **someon
 | A10 | keys | Token creation and `tokens.roll` keep `idempotency_key` for 24h even after revocation or fingerprint mismatch, preventing duplicate live token mints and refusing key reuse with `422`. | proven | `InsertToken`, `RollToken` (`ports.rs`, `api.rs`, `memory.rs`, `handlers/tokens.rs`) + `a_repeated_insert_of_the_same_keyed_token_answers_the_stored_one`, `token_roll_copies_restrictions_and_revokes_exactly_one_source`, `tokens_match_the_reference_over_random_calls` (`api_ports.rs`) and `regressions.rs`. |
 | A11 | keys | Transient `account_read_only` and `account_unavailable` refusals are never cached in `api_idempotency`, so retries succeed after suspension ends. | proven | `pipeline.rs` + `a_replay_returns_the_first_answer_whatever_the_account_state_is_now` (`idempotency.rs`). |
 | A12 | keys | `POST /v1/account/delete/cancel` refuses with `409 deletion_not_cancellable` when storage already holds a scheduled deletion, even if a stale pending row exists. | proven | `handlers/account.rs` + `cancel_deletion_refuses_when_storage_deletion_is_scheduled_despite_pending_row` (`storage_rules.rs`). |
-| A13 | keys | Handler-rejected key and token creations never consume the workspace creation rate-limit quota. | proven | `ctx.take_creation()` moved after validation/lookup (`pipeline.rs`, `handlers/keys.rs`, `handlers/tokens.rs`) + `handler_rejected_credential_calls_never_consume_the_workspace_creation_quota` (`regressions.rs`). |
+| A13 | keys | Handler-rejected key and token creations (including `422 idempotency_key_reused`) never consume the workspace creation rate-limit quota, lost-idempotency token replays succeed at the 30/hr cap, and `429 rate_limited` credential calls write zero audit rows. | proven | `token_by_idempotency` + deferred `ctx.begin_creation()` (`pipeline.rs`, `handlers/keys.rs`, `handlers/tokens.rs`) + `handler_rejected_credential_calls_never_consume_the_workspace_creation_quota`, `rate_limited_credential_creations_write_zero_audit_rows`, and `idempotency_key_reused_refusals_never_consume_creation_quota_and_recovery_works_at_cap` (`regressions.rs`). |
 | A14 | keys | Comma-merged `Content-Type` headers are refused with `415 unsupported_media_type`. | proven | `validate.rs` + `comma_merged_content_type_header_is_refused` (`regressions.rs`). |
-| A15 | bills | `BILLING_ALLOWED_ACCOUNTS` trims whitespace around account IDs, `existing_checkout` tolerates clock skew (`started.saturating_sub(600)`), and `recover_customer` past 23h resets stuck attempts when Stripe search returns empty. | proven | `billing/mod.rs`, `sessions.rs`. |
+| A15 | bills | `BILLING_ALLOWED_ACCOUNTS` trims whitespace around account IDs, `existing_checkout` tolerates clock skew (`started.saturating_sub(600)`), and `recover_customer` past 23h resets stuck attempts when Stripe search returns empty even if terms revision updated. | proven | `billing/mod.rs`, `needs_consent_before_recovery` (`sessions.rs`) + `customer_recovery_past_retry_window_is_not_blocked_by_old_consent_revision` (`sessions.rs`). |
 | A16 | bills | A customer can resubscribe after `canceled`/`incomplete_expired`, a PAYG `$0` initial invoice marks `payment_verified = 1`, multi-invoice annual renewals do not demote active accounts, `record_period` handles `end_at` changes, and `journey-*` fixtures get writable storage tenants when billed. | broken | `sessions.rs`, `funding.rs`, `webhook.rs`, `service.rs:1579`, `tenancy.rs:121`. Tracked in [#234](https://github.com/TogetherWeOwn/kofra-api/issues/234). |
 | A17 | keys | Production `MgmtStorage` matches `MemoryStorage` on D1-idempotency-loss recovery for keys, `tokens.create` uses `p.effective`, `keys.revoke` matches OpenAPI `404`, `valid_key_id` matches `AccessKeyId`, `create_principal` works for multi-member workspaces, and new-signup `checkout_ready` does not require yesterday's row. | broken / not settled | `kofra-storage-mgmt` / `handlers/tokens.rs:167` / `transport.rs:35` / `usage.rs:53`. Tracked in [#217](https://github.com/TogetherWeOwn/kofra-api/issues/217) and [#235](https://github.com/TogetherWeOwn/kofra-api/issues/235). |
 | A18 | accounts | Remaining seven credential/email security notices use durable `account_notices` and `totp_confirm`/`passkey_register_finish`/`regenerate_recovery_codes` recover lost responses. | not settled | Best-effort mail in `service.rs` and `passkeys.rs`. Tracked in [#236](https://github.com/TogetherWeOwn/kofra-api/issues/236). |
@@ -106,8 +107,8 @@ Every rule is one falsifiable sentence, ranked by harm (**wrong bill**, **someon
 
 | # | Domain | Rule | Status | Cheapest proof / evidence |
 | --- | --- | --- | --- | --- |
-| P1 | keys | `keys.rotate` and `tokens.roll` audit logs record the newly created credential ID on success and the source ID on refusal or failure. | proven | `pipeline.rs` + `keys_rotate_and_tokens_roll_record_the_new_credential_id_in_audit` (`pipeline.rs`). |
-| P2 | bills | Permanently ineligible billing notices (wrong subscription, canceled account, canceled renewal, expired renewal window) retire instead of retrying forever, and renewal reminders are suppressed when `cancel_at` is set. | proven | `NoticeAction` + `notice_action()` (`notices.rs`), `should_queue_renewal_reminder` (`webhook.rs`), `subscription_confirmation` survival across `past_due -> active` (`webhook.rs`) + `permanently_ineligible_notices_are_retired_from_the_queue` (`notices.rs`). |
+| P1 | keys | `keys.rotate` and `tokens.roll` audit logs persist the source ID at `begin` (surviving timeout or finish failure) and replace it with the new credential ID on success. | proven | `AuditStore::finish_replacing_target` (`ports.rs`, `api.rs`, `memory.rs`, `pipeline.rs`) + `keys_rotate_and_tokens_roll_record_the_new_credential_id_in_audit` (`pipeline.rs`). |
+| P2 | bills | Permanently ineligible billing notices retire instead of retrying forever, and `apply_status` persists `cancel_at` / `cancel_at_period_end` to `cancellation_scheduled_at` so already-queued renewal reminders retire too. | proven | `NoticeAction` + `notice_action()` (`notices.rs`), `should_queue_renewal_reminder`, `scheduled_cancellation` (`webhook.rs`) + `permanently_ineligible_notices_are_retired_from_the_queue` (`notices.rs`), `contract_start_preserves_exact_start_date_within_skew_and_cancel_at_persists` (`webhook.rs`), `test/billing.test.mjs`. |
 | P3 | accounts | `journey-teardown` updates its `pending` audit row to `succeeded`, `refused`, or `failed` instead of stranding permanent `pending` rows. | proven | `fixture::finish_audit` (`fixture.rs`) + `journey_teardown.rs`. |
 | P4 | usage | `GET /v1/usage/days` never reports unmeasured `peak_stored_bytes` or `uploaded_bytes` as `0` without a measurement flag. | broken | Storage plane sends constant `0` without `*_measured: false` (`crates/kofra-storage-mgmt/src/shape.rs`). Tracked in [#216](https://github.com/TogetherWeOwn/kofra-api/issues/216). |
 | P5 | usage | `GET /v1/usage` sets `over_limit` accurately when `stored_bytes > limits.storage_bytes`. | broken | Hardcoded `over_limit: None` in `shape.rs:174` and `memory.rs:827`. Tracked in [#235](https://github.com/TogetherWeOwn/kofra-api/issues/235). |
@@ -116,7 +117,7 @@ Every rule is one falsifiable sentence, ranked by harm (**wrong bill**, **someon
 
 ## Coverage
 
-Sync commit: `0c64915d3728c6753503edb944be687a86ffaa9c`.
+Sync commit: `0f4e2ca2dfff75a8cac9bce6682dc3d7820303a6`.
 
 | Suite / test | Code it runs | What it proves |
 | --- | --- | --- |
@@ -130,7 +131,7 @@ Sync commit: `0c64915d3728c6753503edb944be687a86ffaa9c`.
 To see what changed since the last confirmation:
 
 ```sh
-git diff 0c64915d3728c6753503edb944be687a86ffaa9c -- workers/kofra-api/src/billing/ workers/kofra-api/src/config.rs workers/kofra-api/src/journey_teardown.rs workers/kofra-api/src/lib.rs crates/kofra-api-core/src/ crates/kofra-account/src/ crates/kofra-store/src/ crates/kofra-api-types/src/generated.rs migrations/
+git diff 0f4e2ca2dfff75a8cac9bce6682dc3d7820303a6 -- workers/kofra-api/src/billing/ workers/kofra-api/src/config.rs workers/kofra-api/src/journey_teardown.rs workers/kofra-api/src/lib.rs crates/kofra-api-core/src/ crates/kofra-account/src/ crates/kofra-store/src/ crates/kofra-api-types/src/generated.rs migrations/
 ```
 
 ## Bounds and assumptions
