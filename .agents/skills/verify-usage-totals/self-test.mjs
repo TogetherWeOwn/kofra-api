@@ -1,41 +1,262 @@
 #!/usr/bin/env node
-// Breaks a copy of the billing code in one way at a time and expects the check to fail.
+// Breaks a copy of the guarded code one invariant at a time and expects its check to fail.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+	cpSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	readdirSync,
+	rmSync,
+	statSync,
+	writeFileSync
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const SOURCE = 'workers/kofra-api/src/billing/usage.rs';
-const BREAKS = [
+const SUITES = [
 	{
-		name: 'a missing day is accepted',
-		from: 'if days.len() != expected {',
-		to: 'if days.len() > expected {',
-		says: 'counts 0 times, not 1'
+		name: 'usage totals and plan snapshots',
+		cmd: 'cargo',
+		args: ['test', '--locked', '-p', 'kofra-api-worker', '--lib', 'billing::usage::tests::totals'],
+		breaks: [
+			{
+				name: 'a missing day is accepted',
+				file: 'workers/kofra-api/src/billing/usage.rs',
+				from: 'if days.len() != expected {',
+				to: 'if days.len() > expected {',
+				says: 'appears 0 times in input rows'
+			},
+			{
+				name: 'a day that is not final is accepted',
+				file: 'workers/kofra-api/src/billing/usage.rs',
+				from: 'if row.status != UsageDayStatus::Final\n                || days',
+				to: 'if days',
+				says: 'has non-final input row'
+			},
+			{
+				name: 'a repeated day is accepted',
+				file: 'workers/kofra-api/src/billing/usage.rs',
+				from: 'days\n                    .insert(date, (requests, u128::from(downloaded)))\n                    .is_some()',
+				to: 'days\n                    .insert(date, (requests, u128::from(downloaded)))\n                    .is_some_and(|_| false)',
+				says: 'appears 2 times in input rows'
+			},
+			{
+				name: 'two unmeasured fields are billed, and can cancel out',
+				file: 'workers/kofra-api/src/billing/usage.rs',
+				from: '.insert(date, (requests, u128::from(downloaded)))',
+				to: '.insert(date, (requests, u128::try_from(row.downloaded_bytes + row.peak_stored_bytes - row.uploaded_bytes).ok()?))',
+				says: 'a field that nobody measured is in the total'
+			},
+			{
+				name: 'a missing storage sample is accepted',
+				file: 'workers/kofra-api/src/billing/usage.rs',
+				from: 'if rows.len() != days {',
+				to: 'if rows.len() > days {',
+				says: 'days, samples'
+			},
+			{
+				name: 'out-of-order row after end short-circuits trailing bad rows',
+				file: 'workers/kofra-api/src/billing/usage.rs',
+				from: 'if date >= end || date < first {\n                continue;\n            }',
+				to: 'if date >= end {\n                break;\n            }\n            if date < first {\n                continue;\n            }',
+				says: 'a row on or before `after` was accepted in a total'
+			},
+			{
+				name: 'clamped or unsafe downloaded_bytes enters a billable total',
+				file: 'workers/kofra-api/src/billing/usage.rs',
+				from: '.filter(|&bytes| bytes <= MAX_SAFE_INT)?;',
+				to: '?;',
+				says: 'must not produce a billable total'
+			},
+			{
+				name: 'zero-cent plan snapshot is accepted',
+				file: 'workers/kofra-api/src/billing/catalog.rs',
+				from: 'if plan.cents == 0',
+				to: 'if false',
+				says: 'corrupted_zero_cent_plan_snapshot_is_refused'
+			}
+		]
 	},
 	{
-		name: 'a day that is not final is accepted',
-		from: 'if row.status != UsageDayStatus::Final\n                || days',
-		to: 'if days',
-		says: 'is not final but is in the total'
+		name: 'billing webhooks, funding, checkout and notices',
+		cmd: 'cargo',
+		args: ['test', '--locked', '-p', 'kofra-api-worker', '--lib', 'billing::'],
+		breaks: [
+			{
+				name: 'PAYG mismatched base and metered periods pass verify_items',
+				file: 'workers/kofra-api/src/billing/webhook.rs',
+				from: '|| (storage_meter.is_some()\n                && (base.current_period_start != metered.current_period_start\n                    || base.current_period_end != metered.current_period_end))',
+				to: '',
+				says: 'a_malformed_or_edited_price_is_not_a_usable_subscription'
+			},
+			{
+				name: 'truncated Stripe invoice lines pass licensed_receipt',
+				file: 'workers/kofra-api/src/billing/funding.rs',
+				from: '!lines.has_more\n                    && lines.data.iter().any(',
+				to: 'lines.data.iter().any(',
+				says: 'fixed_capacity_requires_cash_for_the_licensed_period'
+			},
+			{
+				name: 'discount coupon tolerance drops exact basis-point math',
+				file: 'workers/kofra-api/src/billing/sessions.rs',
+				from: 'actual == Some(expected_cents)',
+				to: 'actual.is_some_and(|a| a.abs_diff(expected_cents) <= 1)',
+				says: 'first_term_percent_off_matches_catalog_rounding_on_half_cents'
+			},
+			{
+				name: 'permanently ineligible notice keeps deferring instead of retiring',
+				file: 'workers/kofra-api/src/billing/notices.rs',
+				from: 'if account_subscription != Some(job_subscription) || status == "canceled" {\n        return NoticeAction::Retire;\n    }',
+				to: 'if account_subscription != Some(job_subscription) || status == "canceled" {\n        return NoticeAction::Defer;\n    }',
+				says: 'permanently_ineligible_notices_are_retired_from_the_queue'
+			}
+		]
 	},
 	{
-		name: 'a repeated day is accepted',
-		from: '.is_some()\n            {\n                return None;',
-		to: '.is_some_and(|_| false)\n            {\n                return None;',
-		says: 'is there twice'
+		name: 'billing SQLite state and period close rules',
+		cmd: 'node',
+		args: ['--test', 'test/billing.test.mjs'],
+		breaks: [
+			{
+				name: 'shortened cycle-reset period waits for original end_at',
+				file: 'workers/kofra-api/src/billing/usage.rs',
+				from: 'WHERE min(p.end_at, coalesce((SELECT min(q.start_at) FROM billing_usage_periods AS q\n               WHERE q.workspace_id = p.workspace_id AND q.start_at > p.start_at), p.end_at)) < ?3',
+				to: 'WHERE p.end_at < ?3',
+				says: 'shortened cycle-reset period'
+			},
+			{
+				name: 'unpaid canceled founders reservation holds seat forever',
+				file: 'workers/kofra-api/src/billing/webhook.rs',
+				from: "WHEN founding_state = 1 AND ?4 = 'canceled' THEN 0 ELSE founding_state END",
+				to: 'ELSE founding_state END',
+				says: 'unpaid canceled founders reservation'
+			}
+		]
 	},
 	{
-		name: 'two unmeasured fields are billed, and can cancel out',
-		from: 'u128::try_from(row.downloaded_bytes).ok()?,',
-		to: 'u128::try_from(row.downloaded_bytes + row.peak_stored_bytes - row.uploaded_bytes).ok()?,',
-		says: 'a field that nobody measured is in the total'
+		name: 'keys, tokens and API pipeline',
+		cmd: 'cargo',
+		args: [
+			'test',
+			'--locked',
+			'-p',
+			'kofra-api-core',
+			'--test',
+			'storage_rules',
+			'--test',
+			'regressions',
+			'--test',
+			'idempotency',
+			'--test',
+			'pipeline'
+		],
+		breaks: [
+			{
+				name: 'bucket-limited token accesses empty-grant key',
+				file: 'crates/kofra-api-core/src/handlers/keys.rs',
+				from: '!k.grants.is_empty() && k.grants.iter().all(',
+				to: 'k.grants.iter().all(',
+				says: 'bucket_limited_token_never_sees_renames_or_revokes_empty_grant_keys'
+			},
+			{
+				name: 'PATCH grants allowed on ASVL limited key',
+				file: 'crates/kofra-api-core/src/handlers/keys.rs',
+				from: 'if id.starts_with(LIMITED_KEY_ID) && body.grants().is_some() {',
+				to: 'if false && id.starts_with(LIMITED_KEY_ID) && body.grants().is_some() {',
+				says: 'a_limited_key_cannot_have_its_grants_widened_by_update'
+			},
+			{
+				name: 'cancel_deletion drops pending row when storage deletion is scheduled',
+				file: 'crates/kofra-api-core/src/handlers/account.rs',
+				from: 'if t.deletion.is_some() {\n        let _ = dir.drop_deletion_request(&ws, ctx.now_ms).await;\n        return Err(Problem::new("deletion_not_cancellable"));\n    }',
+				to: 'let _ = t;',
+				says: 'cancel_deletion_refuses_when_storage_deletion_is_scheduled_despite_pending_row'
+			},
+			{
+				name: 'transient account_read_only cached in api_idempotency',
+				file: 'crates/kofra-api-core/src/pipeline.rs',
+				from: '&& code != Some("account_read_only")',
+				to: '&& true',
+				says: 'a_replay_returns_the_first_answer_whatever_the_account_state_is_now'
+			},
+			{
+				name: 'comma-merged Content-Type accepted',
+				file: 'crates/kofra-api-core/src/validate.rs',
+				from: "if content_type.contains(',') {",
+				to: 'if false {',
+				says: 'comma_merged_content_type_header_is_refused'
+			}
+		]
 	},
 	{
-		name: 'a missing storage sample is accepted',
-		from: 'if rows.len() != days {',
-		to: 'if rows.len() > days {',
-		says: 'days, samples'
+		name: 'accounts, sessions, tokens, fixtures and operator SQL',
+		cmd: 'cargo',
+		args: [
+			'test',
+			'--locked',
+			'-p',
+			'kofra-store',
+			'--test',
+			'store_atomic',
+			'--test',
+			'api_ports',
+			'--test',
+			'fixture_erase',
+			'--test',
+			'operator'
+		],
+		breaks: [
+			{
+				name: 'disabling pending TOTP succeeds without enabled = 1',
+				file: 'crates/kofra-store/src/account.rs',
+				from: 'AND EXISTS (SELECT 1 FROM account_totp_credentials \\\n                                     WHERE user_id = ?1 AND enabled = 1)"\n                    ),\n                    p(),\n                ),\n                Stmt::new(\n                    format!(\n                        "DELETE FROM account_totp_credentials \\\n                         WHERE user_id = ?1 AND enabled = 1 AND {KEEP_MOVED} AND {USER_AT_E}"',
+				to: 'AND EXISTS (SELECT 1 FROM account_totp_credentials \\\n                                     WHERE user_id = ?1)"\n                    ),\n                    p(),\n                ),\n                Stmt::new(\n                    format!(\n                        "DELETE FROM account_totp_credentials \\\n                         WHERE user_id = ?1 AND {KEEP_MOVED} AND {USER_AT_E}"',
+				says: 'disabling_a_pending_totp_setup_refuses_without_writing'
+			},
+			{
+				name: 'revoked session mutates profile via set_name',
+				file: 'crates/kofra-store/src/account.rs',
+				from: '"UPDATE account_users SET name = ?4, updated_at = ?5 \\\n                     WHERE id = ?1 AND epoch = ?2 AND {KEEP_AT_E}"',
+				to: '"UPDATE account_users SET name = ?4, updated_at = ?5 \\\n                     WHERE id = ?1 AND epoch = ?2 AND (?3 IS NOT NULL OR ?3 IS NULL)"',
+				says: 'revoked_or_stale_sessions_refuse_all_session_bound_writes'
+			},
+			{
+				name: 'stale user epoch inserts a new session',
+				file: 'crates/kofra-store/src/account.rs',
+				from: 'WHERE EXISTS (SELECT 1 FROM account_users WHERE id = ?2 AND epoch = ?3)"',
+				to: '"',
+				says: 'stale_user_epoch_refuses_session_insert_update_and_touch'
+			},
+			{
+				name: 'sign-up leaves sibling invites for same email usable',
+				file: 'crates/kofra-store/src/account.rs',
+				from: 'WHERE email_key = ?1 AND used_at IS NULL \\',
+				to: 'WHERE 0 = 1 AND email_key = ?1 AND used_at IS NULL \\',
+				says: 'sign_up_retires_every_unused_invite_for_that_email'
+			},
+			{
+				name: 'revoked token drops idempotency_key within 24h allowing duplicate mint',
+				file: 'crates/kofra-store/src/api.rs',
+				from: 'WHERE workspace_id = ?1 AND idempotency_key = ?2 AND ?3 >= created_at + ?4",\n                    params![&t.workspace_id, key, t.created_at_ms, idempotency::TTL_MS],',
+				to: 'WHERE workspace_id = ?1 AND idempotency_key = ?2 AND (revoked_at IS NOT NULL OR ?3 >= created_at + ?4)",\n                    params![&t.workspace_id, key, t.created_at_ms, idempotency::TTL_MS],',
+				says: 'a_repeated_insert_of_the_same_keyed_token_answers_the_stored_one'
+			},
+			{
+				name: 'erased smoke tenant still queued for logged key revocation',
+				file: 'crates/kofra-store/src/fixture.rs',
+				from: '.filter(|w| !erased.contains(w.id.as_str()))',
+				to: '.filter(|_| true)',
+				says: 'an_erased_smoke_tenant_skips_logged_and_pending_key_revocations'
+			},
+			{
+				name: 'orphan workspace member misclassified as Journey fixture',
+				file: 'crates/kofra-store/src/operator.rs',
+				from: 'FROM api_members AS m LEFT JOIN account_users AS u ON u.id = m.user_id',
+				to: 'FROM api_members AS m JOIN account_users AS u ON u.id = m.user_id',
+				says: 'a_journey_workspace_with_an_orphan_member_is_not_classified_as_journey'
+			}
+		]
 	}
 ];
 
@@ -43,10 +264,8 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const work = join(root, 'target', 'verify-usage-totals');
 const tree = join(work, 'tree');
 
-function check(source) {
-	writeFileSync(join(tree, SOURCE), source);
-	const args = ['test', '--locked', '-p', 'kofra-api-worker', '--lib', 'billing::usage::tests::totals'];
-	const run = spawnSync('cargo', args, {
+function runSuite(suite) {
+	const run = spawnSync(suite.cmd, suite.args, {
 		cwd: tree,
 		encoding: 'utf8',
 		maxBuffer: 1 << 28,
@@ -56,32 +275,96 @@ function check(source) {
 }
 
 rmSync(tree, { recursive: true, force: true });
-const dirs = ['Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates', 'workers', 'xtask', 'generated'];
-const files = execFileSync('git', ['ls-files', '-z', '-co', '--exclude-standard', '--', ...dirs], {
-	cwd: root,
-	encoding: 'utf8'
-});
-for (const file of files.split('\0').filter((file) => file && existsSync(join(root, file)))) {
+const dirs = [
+	'Cargo.toml',
+	'Cargo.lock',
+	'rust-toolchain.toml',
+	'crates',
+	'workers',
+	'xtask',
+	'generated',
+	'migrations',
+	'test',
+	'tools'
+];
+function listFiles(rootDir, entries) {
+	if (existsSync(join(rootDir, '.git'))) {
+		const raw = execFileSync('git', ['ls-files', '-z', '-co', '--exclude-standard', '--', ...entries], {
+			cwd: rootDir,
+			encoding: 'utf8'
+		});
+		return raw.split('\0').filter((file) => file && existsSync(join(rootDir, file)));
+	}
+	const out = [];
+	const walk = (rel) => {
+		const full = join(rootDir, rel);
+		if (!existsSync(full)) return;
+		const st = statSync(full);
+		if (st.isFile()) {
+			out.push(rel);
+			return;
+		}
+		if (!st.isDirectory()) return;
+		for (const ent of readdirSync(full, { withFileTypes: true })) {
+			if (ent.name === 'target' || ent.name === 'node_modules' || ent.name === '.git') continue;
+			walk(join(rel, ent.name));
+		}
+	};
+	for (const entry of entries) walk(entry);
+	return out;
+}
+
+for (const file of listFiles(root, dirs)) {
 	mkdirSync(dirname(join(tree, file)), { recursive: true });
 	cpSync(join(root, file), join(tree, file));
 }
 
-const source = readFileSync(join(tree, SOURCE), 'utf8');
-const real = check(source);
-if (!real.passed) {
-	console.log(`BROKEN  the code as it is\n${real.text}`);
-	process.exit(1);
+const originals = new Map();
+for (const suite of SUITES) {
+	for (const b of suite.breaks) {
+		if (!originals.has(b.file)) {
+			originals.set(b.file, readFileSync(join(tree, b.file), 'utf8'));
+		}
+	}
 }
-console.log('ok      the code as it is');
+
+for (const suite of SUITES) {
+	const real = runSuite(suite);
+	if (!real.passed) {
+		console.log(`BROKEN  ${suite.name}\n${real.text}`);
+		process.exit(1);
+	}
+	console.log(`ok      ${suite.name}`);
+}
 
 let failed = false;
-for (const { name, from, to, says } of BREAKS) {
-	const found = source.split(from).length === 2;
-	const run = found ? check(source.replace(from, to)) : null;
-	const caught = run !== null && !run.passed && run.text.includes(says);
-	console.log(`${caught ? 'caught ' : found ? 'MISSED ' : 'GONE   '} ${name}`);
-	if (caught) console.log(`        ${run.text.split('\n').find((line) => line.includes(says)).trim()}`);
-	else if (found) console.log(run.text);
-	failed ||= !caught;
+let caughtCount = 0;
+let totalCount = 0;
+for (const suite of SUITES) {
+	for (const { name, file, from, to, says } of suite.breaks) {
+		totalCount += 1;
+		const source = originals.get(file);
+		const found = source.split(from).length === 2;
+		let run = null;
+		if (found) {
+			writeFileSync(join(tree, file), source.replace(from, to));
+			try {
+				run = runSuite(suite);
+			} finally {
+				writeFileSync(join(tree, file), source);
+			}
+		}
+		const caught = run !== null && !run.passed && run.text.includes(says);
+		if (caught) caughtCount += 1;
+		console.log(`${caught ? 'caught ' : found ? 'MISSED ' : 'GONE   '} ${name}`);
+		if (caught) {
+			const line = run.text.split('\n').find((l) => l.includes(says));
+			if (line) console.log(`        ${line.trim()}`);
+		} else if (found) {
+			console.log(run.text);
+		}
+		failed ||= !caught;
+	}
 }
+console.log(`summary ${caughtCount}/${totalCount} breaks caught across ${SUITES.length} suites`);
 process.exit(failed ? 2 : 0);
