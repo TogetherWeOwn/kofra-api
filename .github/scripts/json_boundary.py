@@ -107,7 +107,13 @@ def expect_object(value: object, *, label: str = "JSON payload") -> JsonObject:
 def expect_list(value: object, *, label: str = "JSON payload") -> list[JsonValue]:
     if not isinstance(value, list):
         raise ValueError(f"{label} must be a JSON array")
-    return list(value)
+    return [_wrap_json_value(item) for item in value]
+
+
+def require_field(obj: JsonObject, key: str, *, label: str = "JSON object") -> JsonValue:
+    if key not in obj._data:
+        raise ValueError(f"{label} missing required field {key!r}")
+    return obj._data[key]
 
 
 def has_field(obj: JsonObject, key: str) -> bool:

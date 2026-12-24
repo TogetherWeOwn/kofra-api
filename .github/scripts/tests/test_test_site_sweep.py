@@ -204,6 +204,68 @@ class Boundaries(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"success=false"):
             cf_fail.get_all("workers/scripts")
 
+    def test_get_all_rejects_missing_result_and_malformed_200_while_allowing_empty_pages(self):
+        from unittest.mock import patch
+
+        class FakeResp:
+            def __init__(self, status: int, body: bytes) -> None:
+                self.status = status
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self) -> "FakeResp":
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+        def make_http(payload: object) -> S.HttpFn:
+            def _http(
+                _method: str,
+                _url: str,
+                _token: str,
+                _body: bytes | object | None = None,
+                _ctype: str = "application/json",
+                /,
+            ) -> tuple[int, object]:
+                return 200, payload
+
+            return _http
+
+        empty_bodies: tuple[object, ...] = (
+            {"result": []},
+            {"result": None},
+            {"result": {"buckets": []}},
+            {"result": {"buckets": None}},
+        )
+        for empty_body in empty_bodies:
+            with self.subTest(empty_body=empty_body):
+                cf_empty = S.Cloudflare("t", "a", http=make_http(empty_body))
+                self.assertEqual(cf_empty.get_all("r2/buckets"), [])
+
+        missing_bodies: tuple[object, ...] = (
+            {"raw": '{"result": [], "result": []}'},
+            {},
+            {"success": True},
+            {"result": {"other": []}},
+        )
+        for missing_body in missing_bodies:
+            with self.subTest(missing_body=missing_body):
+                cf_missing = S.Cloudflare("t", "a", http=make_http(missing_body))
+                with self.assertRaisesRegex(ValueError, r"missing required field"):
+                    cf_missing.get_all("r2/buckets")
+
+        for raw_payload in (b"not-json", b'{"result": [], "result": []}', b""):
+            with self.subTest(raw_payload=raw_payload):
+                with patch("urllib.request.urlopen", return_value=FakeResp(200, raw_payload)):
+                    cf_real = S.Cloudflare("t", "a")
+                    with self.assertRaisesRegex(ValueError, r"missing required field 'result'"):
+                        cf_real.get_all("workers/scripts")
+        with patch("urllib.request.urlopen", return_value=FakeResp(200, b'{"success": true, "result": []}')):
+            self.assertEqual(S.Cloudflare("t", "a").get_all("workers/scripts"), [])
+
     def test_pr_state_rejects_non_object_json(self):
         with self.assertRaisesRegex(ValueError, r"must be a JSON object"):
             S.pr_state("TogetherWeOwn/kofra-api", 1, "tok", http=lambda *a, **k: (200, ["not-an-object"]))

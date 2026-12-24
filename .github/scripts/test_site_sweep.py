@@ -25,7 +25,7 @@ from json_boundary import (
     optional_bool,
     optional_object,
     optional_str,
-    optional_value,
+    require_field,
     require_nullable_int,
     require_str,
 )
@@ -129,12 +129,12 @@ class Cloudflare:
             success = optional_bool(payload, "success", label=f"GET {path}")
             if success is False:
                 raise RuntimeError(f"GET {path}: Cloudflare returned success=false: {str(payload)[:200]}")
-            raw_result = optional_value(payload, "result")
+            raw_result = require_field(payload, "result", label=f"GET {path}")
             if raw_result is None:
                 raw_items: list[JsonValue] = []
             elif isinstance(raw_result, JsonObject):
                 nested_key = key or "buckets"
-                nested = optional_value(raw_result, nested_key)
+                nested = require_field(raw_result, nested_key, label=f"GET {path}.result")
                 raw_items = [] if nested is None else expect_list(nested, label=f"GET {path}.result.{nested_key}")
             else:
                 raw_items = expect_list(raw_result, label=f"GET {path}.result")
