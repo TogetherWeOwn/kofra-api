@@ -877,9 +877,26 @@ fn token_roll_copies_restrictions_and_revokes_exactly_one_source() {
     old.expires_at_ms = T0 + 100;
     old.buckets = Some(vec!["backups".into()]);
     block_on(dir.insert_token(&old)).unwrap();
-    assert!(!block_on(dir.roll_token("ws_b", &old.id, "tok_new", &[8; 32], T0 + 1)).unwrap());
-    assert!(block_on(dir.roll_token("ws_a", &old.id, "tok_new", &[8; 32], T0 + 2)).unwrap());
-    assert!(!block_on(dir.roll_token("ws_a", &old.id, "tok_again", &[9; 32], T0 + 3)).unwrap());
+    assert_eq!(
+        block_on(dir.roll_token("ws_b", &old.id, "tok_new", &[8; 32], T0 + 1, None)).unwrap(),
+        kofra_api_core::ports::RollToken::NotFound
+    );
+    assert_eq!(
+        block_on(dir.roll_token(
+            "ws_a",
+            &old.id,
+            "tok_new",
+            &[8; 32],
+            T0 + 2,
+            Some(("rk", &[3; 32]))
+        ))
+        .unwrap(),
+        kofra_api_core::ports::RollToken::Rolled
+    );
+    assert_eq!(
+        block_on(dir.roll_token("ws_a", &old.id, "tok_again", &[9; 32], T0 + 3, None)).unwrap(),
+        kofra_api_core::ports::RollToken::NotFound
+    );
     let revoked = block_on(dir.token(&old.id)).unwrap().unwrap();
     assert_eq!(revoked.revoked_at_ms, Some(T0 + 2));
     let replacement = block_on(dir.token("tok_new")).unwrap().unwrap();
@@ -888,11 +905,36 @@ fn token_roll_copies_restrictions_and_revokes_exactly_one_source() {
     assert_eq!(replacement.scopes, old.scopes);
     assert_eq!(replacement.buckets, old.buckets);
     assert_eq!(replacement.allowed_ips, old.allowed_ips);
+    assert_eq!(
+        block_on(dir.roll_token(
+            "ws_a",
+            &old.id,
+            "tok_retry",
+            &[10; 32],
+            T0 + 4,
+            Some(("rk", &[3; 32]))
+        ))
+        .unwrap(),
+        kofra_api_core::ports::RollToken::Replayed(Box::new(replacement.clone()))
+    );
+    assert_eq!(
+        block_on(dir.roll_token(
+            "ws_a",
+            &old.id,
+            "tok_reuse",
+            &[11; 32],
+            T0 + 5,
+            Some(("rk", &[4; 32]))
+        ))
+        .unwrap(),
+        kofra_api_core::ports::RollToken::KeyReused
+    );
     assert!(block_on(dir.token("tok_again")).unwrap().is_none());
 }
 
 #[test]
 fn a_repeated_insert_of_the_same_keyed_token_answers_the_stored_one() {
+    use kofra_api_core::ports::InsertToken;
     let db = db();
     let mem = MemoryDirectory::default();
     seed_directory(&db, &mem);
@@ -903,10 +945,47 @@ fn a_repeated_insert_of_the_same_keyed_token_answers_the_stored_one() {
     t.user_id = "usr_1".into();
     t.idempotency_key = Some("k".into());
     t.idempotency_fingerprint = Some([1; 32]);
-    assert_eq!(block_on(sql.insert_token(&t)).unwrap(), None);
-    assert_eq!(block_on(sql.insert_token(&t)).unwrap(), Some(t.clone()));
-    assert_eq!(block_on(mem.insert_token(&t)).unwrap(), None);
-    assert_eq!(block_on(mem.insert_token(&t)).unwrap(), Some(t));
+    assert_eq!(
+        block_on(sql.insert_token(&t)).unwrap(),
+        InsertToken::Created
+    );
+    assert_eq!(
+        block_on(sql.insert_token(&t)).unwrap(),
+        InsertToken::Replayed(Box::new(t.clone()))
+    );
+    assert_eq!(
+        block_on(mem.insert_token(&t)).unwrap(),
+        InsertToken::Created
+    );
+    assert_eq!(
+        block_on(mem.insert_token(&t)).unwrap(),
+        InsertToken::Replayed(Box::new(t.clone()))
+    );
+    // Revoking does not let a retry mint a second active token.
+    assert!(block_on(sql.revoke_token("ws_a", &t.id, T0 + 10)).unwrap());
+    assert!(block_on(mem.revoke_token("ws_a", &t.id, T0 + 10)).unwrap());
+    let mut revoked = t.clone();
+    revoked.revoked_at_ms = Some(T0 + 10);
+    let mut retry = t.clone();
+    retry.id = "tok_retry".into();
+    assert_eq!(
+        block_on(sql.insert_token(&retry)).unwrap(),
+        InsertToken::Replayed(Box::new(revoked.clone()))
+    );
+    assert_eq!(
+        block_on(mem.insert_token(&retry)).unwrap(),
+        InsertToken::Replayed(Box::new(revoked))
+    );
+    let mut other_body = retry;
+    other_body.idempotency_fingerprint = Some([9; 32]);
+    assert_eq!(
+        block_on(sql.insert_token(&other_body)).unwrap(),
+        InsertToken::KeyReused
+    );
+    assert_eq!(
+        block_on(mem.insert_token(&other_body)).unwrap(),
+        InsertToken::KeyReused
+    );
 }
 
 #[test]

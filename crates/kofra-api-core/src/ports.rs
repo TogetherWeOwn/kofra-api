@@ -90,6 +90,21 @@ pub struct DeletionRequest {
 /// Position after the last row of a newest-first page: (time, id).
 pub type After = (u64, String);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InsertToken {
+    Created,
+    Replayed(Box<TokenRecord>),
+    KeyReused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RollToken {
+    Rolled,
+    NotFound,
+    Replayed(Box<TokenRecord>),
+    KeyReused,
+}
+
 pub trait Directory {
     /// A token by ID, revoked ones included.
     async fn token(&self, id: &str) -> Result<Option<TokenRecord>, PortError>;
@@ -114,13 +129,11 @@ pub trait Directory {
         let membership = self.membership(&token.workspace_id, &token.user_id).await?;
         Ok(Some((token, membership)))
     }
-    /// Stores a new token, unless an unrevoked token of the workspace was
-    /// made by the same request: the same `idempotency_key` and
-    /// `idempotency_fingerprint` (so the same credential and body), made
-    /// less than 24 hours before. Then nothing is written and that token is
-    /// the answer. Any other token holding the key (older, revoked, another
-    /// request) loses it, and the new token is stored.
-    async fn insert_token(&self, token: &TokenRecord) -> Result<Option<TokenRecord>, PortError>;
+    /// Stores a new token, unless a token of the workspace already holds
+    /// `idempotency_key` within the 24-hour idempotency window (even if
+    /// revoked). Same user and fingerprint replays that token; any other
+    /// request is refused with `KeyReused`. Expired keys are cleared first.
+    async fn insert_token(&self, token: &TokenRecord) -> Result<InsertToken, PortError>;
     /// Tokens of a workspace that are not revoked, newest first; only those
     /// of `user` when given.
     async fn list_tokens(
@@ -134,7 +147,8 @@ pub trait Directory {
     /// exists.
     async fn revoke_token(&self, workspace: &str, id: &str, at_ms: u64) -> Result<bool, PortError>;
     /// Replaces an unrevoked, unexpired token and revokes its old ID in one
-    /// transaction. The new token inherits the old token's restrictions.
+    /// transaction, recording any `idempotency` key on the replacement so a
+    /// retry after a lost `api_idempotency` row recovers it instead of failing.
     async fn roll_token(
         &self,
         workspace: &str,
@@ -142,7 +156,8 @@ pub trait Directory {
         new_id: &str,
         hash: &[u8; 32],
         at_ms: u64,
-    ) -> Result<bool, PortError>;
+        idempotency: Option<(&str, &[u8; 32])>,
+    ) -> Result<RollToken, PortError>;
     /// Records that the token was used at `at_ms` (already rounded down to
     /// the hour; the shell writes at most once an hour per token). The
     /// recorded time never moves back: a late touch from an earlier hour

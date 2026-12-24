@@ -770,3 +770,99 @@ fn storage_refuses_an_unconfirmed_call_and_changes_nothing() {
         assert_eq!(s.tenant("t_a").await.unwrap().deletion_seq, Some(seq));
     });
 }
+
+#[test]
+fn bucket_limited_token_never_sees_renames_or_revokes_empty_grant_keys() {
+    let h = setup();
+    h.api.ports.storage.add_bucket("t_a", "ephemeral", 0, 0);
+    let owner = h.owner();
+    let key = h
+        .call(
+            "POST",
+            "/v1/keys",
+            &owner,
+            Some(json!({
+                "name": "ephemeral-only",
+                "grants": [{ "bucket": "ephemeral", "access": "read" }]
+            })),
+        )
+        .json_body();
+    let id = key["id"].as_str().expect("id").to_owned();
+    assert_eq!(
+        h.console_call("DELETE", "/v1/buckets/ephemeral", "usr_owner", None)
+            .status,
+        204
+    );
+    let (limited, _) = h.token(Tok {
+        scopes: &["keys:read", "keys:write"],
+        buckets: Some(&["photos"]),
+        ..Tok::default()
+    });
+    let listed = h.call("GET", "/v1/keys", &limited, None).json_body();
+    assert!(
+        listed["data"]
+            .as_array()
+            .expect("data")
+            .iter()
+            .all(|k| k["id"] != id),
+        "empty-grant key leaked into bucket-limited listing: {listed}"
+    );
+    assert_eq!(
+        code(&h.call(
+            "PATCH",
+            &format!("/v1/keys/{id}"),
+            &limited,
+            Some(json!({ "name": "renamed" })),
+        )),
+        "key_not_found"
+    );
+    assert_eq!(
+        code(&h.call("POST", &format!("/v1/keys/{id}/rotate"), &limited, None)),
+        "key_not_found"
+    );
+    assert_eq!(
+        code(&h.call("DELETE", &format!("/v1/keys/{id}"), &limited, None)),
+        "key_not_found"
+    );
+    let owner_listed = h.call("GET", "/v1/keys", &owner, None).json_body();
+    assert!(
+        owner_listed["data"]
+            .as_array()
+            .expect("data")
+            .iter()
+            .any(|k| k["id"] == id),
+        "unrestricted owner still sees the unrevoked empty-grant key"
+    );
+}
+
+#[test]
+fn a_limited_key_cannot_have_its_grants_widened_by_update() {
+    let h = setup();
+    h.api.ports.storage.add_key(
+        "t_a",
+        "ASVL0000000000000001".parse().unwrap(),
+        &[grant("photos", t::GrantInputAccess::Read)],
+    );
+    let r = h.console_call(
+        "PATCH",
+        "/v1/keys/ASVL0000000000000001",
+        "usr_owner",
+        Some(json!({ "grants": [{ "bucket": "backups", "access": "read_write" }] })),
+    );
+    assert_eq!((r.status, code(&r).as_str()), (400, "validation_failed"));
+    let k = block_on(h.api.ports.storage.key("t_a", "ASVL0000000000000001")).unwrap();
+    assert_eq!(k.grants.len(), 1);
+}
+
+#[test]
+fn cancel_deletion_refuses_when_storage_deletion_is_scheduled_despite_pending_row() {
+    let h = setup();
+    let owner = h.owner();
+    assert_eq!(h.call("DELETE", "/v1/account", &owner, None).status, 202);
+    block_on(h.api.ports.storage.delete_tenant(recorded("del-billing"))).unwrap();
+    let r = h.call("POST", "/v1/account/deletion/cancel", &owner, None);
+    assert_eq!(
+        (r.status, code(&r).as_str()),
+        (409, "deletion_not_cancellable")
+    );
+}

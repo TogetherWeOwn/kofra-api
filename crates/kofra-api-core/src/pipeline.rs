@@ -56,9 +56,15 @@ pub struct Ctx<'a, P: Ports> {
     pub tenant: Option<(String, Tenant)>,
     pub now_ms: u64,
     pub request_id: String,
+    pub(crate) limits: &'a mut Limits,
 }
 
 impl<P: Ports> Ctx<'_, P> {
+    pub(crate) async fn take_creation(&mut self) -> Result<(), Problem> {
+        self.api
+            .take_creation(&self.principal, self.now_ms, self.limits)
+            .await
+    }
     pub fn tenant_id(&self) -> Result<&str, Problem> {
         self.tenant
             .as_ref()
@@ -186,7 +192,7 @@ fn is_write(method: &str) -> bool {
 }
 
 #[derive(Default)]
-struct Limits {
+pub(crate) struct Limits {
     policies: Vec<Policy>,
     taken: Vec<(Policy, Decision)>,
 }
@@ -484,16 +490,13 @@ impl<P: Ports> Api<P> {
             self.audit_refusal(&principal, audit_ctx.clone(), &p).await;
             return Err(p);
         }
-        if creates_credential(op.id)
-            && let Err(p) = self.take_creation(&principal, now_ms, limits).await
-        {
-            if let Some((key, fp, at)) = &claim {
-                let _ = self.ports.idempotency().release(&ws_id, key, fp, *at).await;
-            }
-            return Err(p);
-        }
 
-        let target = handlers::input_target(&input).or_else(|| audit_ctx.target.clone());
+        let target = if matches!(op.id, "keys.rotate" | "tokens.roll") {
+            None
+        } else {
+            handlers::input_target(&input).or_else(|| audit_ctx.target.clone())
+        };
+        let fallback_target = audit_ctx.target.clone();
         let row = if write {
             let mut row = AuditCtx {
                 target,
@@ -526,6 +529,7 @@ impl<P: Ports> Api<P> {
             tenant,
             now_ms,
             request_id: request_id.to_owned(),
+            limits,
         };
         let result = handlers::dispatch(&mut ctx).await;
         let (resp, replay_body, created, code, no_store) = match result {
@@ -556,7 +560,7 @@ impl<P: Ports> Api<P> {
                     Outcome::of_status(resp.status),
                     resp.status,
                     code,
-                    created.as_deref(),
+                    created.as_deref().or(fallback_target.as_deref()),
                 )
                 .await;
         }
@@ -574,6 +578,8 @@ impl<P: Ports> Api<P> {
                 && code != Some("idempotency_key_reused")
                 && code != Some("idempotency_key_in_use")
                 && code != Some("confirmation_required")
+                && code != Some("account_read_only")
+                && code != Some("account_unavailable")
             {
                 let stored = Stored {
                     status: resp.status,

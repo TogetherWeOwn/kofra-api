@@ -74,7 +74,8 @@ fn check_name(name: Option<&str>) -> Result<(), Problem> {
 }
 
 fn key_allowed(p: &Principal, k: &t::AccessKey) -> bool {
-    k.grants.iter().all(|g| p.bucket_allowed(g.bucket.as_str()))
+    p.buckets.is_none()
+        || (!k.grants.is_empty() && k.grants.iter().all(|g| p.bucket_allowed(g.bucket.as_str())))
 }
 
 fn check_key(p: &Principal, k: &t::AccessKey) -> Result<(), Problem> {
@@ -136,12 +137,9 @@ pub(super) async fn create<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
     for g in body.grants.as_slice() {
         ctx.principal.check_bucket(g.bucket.as_str())?;
     }
-    issue(
-        ctx,
-        body.name.as_ref().map(|n| n.as_str()),
-        body.grants.as_slice(),
-    )
-    .await
+    let name = body.name.as_ref().map(|n| n.as_str().to_owned());
+    let grants = body.grants.as_slice().to_vec();
+    issue(ctx, name.as_deref(), &grants).await
 }
 
 pub(super) async fn rotate<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {
@@ -172,7 +170,7 @@ pub(super) async fn rotate<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
 }
 
 async fn issue<P: Ports>(
-    ctx: &Ctx<'_, P>,
+    ctx: &mut Ctx<'_, P>,
     name: Option<&str>,
     grants: &[t::GrantInput],
 ) -> Result<Reply, Problem> {
@@ -186,6 +184,7 @@ async fn issue<P: Ports>(
             .check_storage_write(&ctx.principal.workspace.id)
             .await?;
     }
+    ctx.take_creation().await?;
     let created = ctx
         .api
         .ports
@@ -208,6 +207,11 @@ pub(super) async fn update<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
         return Err(Problem::new("internal_error"));
     };
     check_name(body.name().map(|n| n.as_str()))?;
+    if id.starts_with(LIMITED_KEY_ID) && body.grants().is_some() {
+        return Err(Problem::new("validation_failed").detail(
+            "The key has limits on its paths, operations and lifetime that an update cannot widen. Create a key with explicit grants.",
+        ));
+    }
     ctx.require(confirm::update_key(body.grants().map(|g| g.as_slice())))?;
     let storage = ctx.api.ports.storage();
     if ctx.principal.buckets.is_some() {

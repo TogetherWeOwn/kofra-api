@@ -239,7 +239,7 @@ impl<D: Db> Directory for SqlDirectory<D> {
         })
     }
 
-    async fn insert_token(&self, t: &TokenRecord) -> Res<Option<TokenRecord>> {
+    async fn insert_token(&self, t: &TokenRecord) -> Res<kofra_api_core::ports::InsertToken> {
         let insert = Stmt::new(
             format!(
                 "INSERT INTO api_tokens ({TOKEN_COLS}) \
@@ -269,24 +269,15 @@ impl<D: Db> Directory for SqlDirectory<D> {
         );
         let Some(key) = &t.idempotency_key else {
             self.db.run(&insert).await.map_err(port_error)?;
-            return Ok(None);
+            return Ok(kofra_api_core::ports::InsertToken::Created);
         };
         let done = self
             .db
             .batch(&[
                 Stmt::new(
                     "UPDATE api_tokens SET idempotency_key = NULL, idempotency_fingerprint = NULL \
-                     WHERE workspace_id = ?1 AND idempotency_key = ?2 AND NOT (\
-                       revoked_at IS NULL AND idempotency_fingerprint IS ?3 AND user_id = ?4 \
-                       AND ?5 < created_at + ?6)",
-                    params![
-                        &t.workspace_id,
-                        key,
-                        t.idempotency_fingerprint.as_ref(),
-                        &t.user_id,
-                        t.created_at_ms,
-                        idempotency::TTL_MS
-                    ],
+                     WHERE workspace_id = ?1 AND idempotency_key = ?2 AND ?3 >= created_at + ?4",
+                    params![&t.workspace_id, key, t.created_at_ms, idempotency::TTL_MS],
                 ),
                 insert,
                 Stmt::new(
@@ -300,10 +291,16 @@ impl<D: Db> Directory for SqlDirectory<D> {
             .await
             .map_err(port_error)?;
         if done.get(1).is_some_and(|d| d.changes == 1) {
-            return Ok(None);
+            return Ok(kofra_api_core::ports::InsertToken::Created);
         }
         match one(done.last().ok_or(PortError::Internal)?, token)? {
-            Some(held) => Ok(Some(held)),
+            Some(held)
+                if held.idempotency_fingerprint == t.idempotency_fingerprint
+                    && held.user_id == t.user_id =>
+            {
+                Ok(kofra_api_core::ports::InsertToken::Replayed(Box::new(held)))
+            }
+            Some(_) => Ok(kofra_api_core::ports::InsertToken::KeyReused),
             None => Err(PortError::Internal),
         }
     }
@@ -359,32 +356,92 @@ impl<D: Db> Directory for SqlDirectory<D> {
         new_id: &str,
         hash: &[u8; 32],
         at_ms: u64,
-    ) -> Res<bool> {
+        idempotency: Option<(&str, &[u8; 32])>,
+    ) -> Res<kofra_api_core::ports::RollToken> {
+        let Some((key, fp)) = idempotency else {
+            let done = self
+                .db
+                .batch(&[
+                    Stmt::new(
+                        format!(
+                            "INSERT INTO api_tokens ({TOKEN_COLS}) \
+                             SELECT ?3, workspace_id, user_id, name, ?4, scopes, buckets, allowed_ips, \
+                                    agent, ?5, expires_at, NULL, NULL, NULL, NULL \
+                             FROM api_tokens \
+                             WHERE workspace_id = ?1 AND id = ?2 AND revoked_at IS NULL AND expires_at > ?5"
+                        ),
+                        params![workspace, id, new_id, hash, at_ms],
+                    ),
+                    Stmt::new(
+                        "UPDATE api_tokens SET revoked_at = ?5 \
+                         WHERE workspace_id = ?1 AND id = ?2 AND revoked_at IS NULL AND expires_at > ?5 \
+                           AND EXISTS (SELECT 1 FROM api_tokens WHERE id = ?3 AND secret_hash = ?4)",
+                        params![workspace, id, new_id, hash, at_ms],
+                    ),
+                ])
+                .await
+                .map_err(port_error)?;
+            return match done.as_slice() {
+                [insert, revoke] if insert.changes == 1 && revoke.changes == 1 => {
+                    Ok(kofra_api_core::ports::RollToken::Rolled)
+                }
+                [insert, revoke] if insert.changes == 0 && revoke.changes == 0 => {
+                    Ok(kofra_api_core::ports::RollToken::NotFound)
+                }
+                _ => Err(PortError::Internal),
+            };
+        };
         let done = self
             .db
             .batch(&[
                 Stmt::new(
+                    "UPDATE api_tokens SET idempotency_key = NULL, idempotency_fingerprint = NULL \
+                     WHERE workspace_id = ?1 AND idempotency_key = ?2 AND ?3 >= created_at + ?4",
+                    params![workspace, key, at_ms, idempotency::TTL_MS],
+                ),
+                Stmt::new(
                     format!(
                         "INSERT INTO api_tokens ({TOKEN_COLS}) \
                          SELECT ?3, workspace_id, user_id, name, ?4, scopes, buckets, allowed_ips, \
-                                agent, ?5, expires_at, NULL, NULL, NULL, NULL \
+                                agent, ?5, expires_at, NULL, NULL, ?6, ?7 \
                          FROM api_tokens \
-                         WHERE workspace_id = ?1 AND id = ?2 AND revoked_at IS NULL AND expires_at > ?5"
+                         WHERE workspace_id = ?1 AND id = ?2 AND revoked_at IS NULL AND expires_at > ?5 \
+                           AND ?3 <> '' \
+                           AND NOT EXISTS (SELECT 1 FROM api_tokens \
+                                           WHERE workspace_id = ?1 AND idempotency_key = ?6)"
                     ),
-                    params![workspace, id, new_id, hash, at_ms],
+                    params![workspace, id, new_id, hash, at_ms, key, fp],
                 ),
                 Stmt::new(
                     "UPDATE api_tokens SET revoked_at = ?5 \
                      WHERE workspace_id = ?1 AND id = ?2 AND revoked_at IS NULL AND expires_at > ?5 \
+                       AND ?3 <> '' \
                        AND EXISTS (SELECT 1 FROM api_tokens WHERE id = ?3 AND secret_hash = ?4)",
                     params![workspace, id, new_id, hash, at_ms],
+                ),
+                Stmt::new(
+                    format!(
+                        "SELECT {TOKEN_COLS} FROM api_tokens \
+                         WHERE workspace_id = ?1 AND idempotency_key = ?2"
+                    ),
+                    params![workspace, key],
                 ),
             ])
             .await
             .map_err(port_error)?;
         match done.as_slice() {
-            [insert, revoke] if insert.changes == 1 && revoke.changes == 1 => Ok(true),
-            [insert, revoke] if insert.changes == 0 && revoke.changes == 0 => Ok(false),
+            [_, insert, revoke, _] if insert.changes == 1 && revoke.changes == 1 => {
+                Ok(kofra_api_core::ports::RollToken::Rolled)
+            }
+            [_, insert, revoke, existing] if insert.changes == 0 && revoke.changes == 0 => {
+                match one(existing, token)? {
+                    Some(held) if held.idempotency_fingerprint.as_ref() == Some(fp) => {
+                        Ok(kofra_api_core::ports::RollToken::Replayed(Box::new(held)))
+                    }
+                    Some(_) => Ok(kofra_api_core::ports::RollToken::KeyReused),
+                    None => Ok(kofra_api_core::ports::RollToken::NotFound),
+                }
+            }
             _ => Err(PortError::Internal),
         }
     }

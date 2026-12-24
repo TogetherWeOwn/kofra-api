@@ -298,8 +298,19 @@ impl Settings {
             }
         }
         let from = get("MAIL_FROM")
-            .filter(|v| v.contains('@') && !v.contains(['<', '>', ',', ' ']))
+            .filter(|v| {
+                v.contains('@')
+                    && !v.contains(['<', '>', ',', ' '])
+                    && !v.chars().any(char::is_control)
+            })
             .ok_or(BadSetting("MAIL_FROM"))?;
+        let from_name = get("MAIL_FROM_NAME").unwrap_or_else(|| "Kofra".to_owned());
+        if from_name.trim().is_empty()
+            || from_name.len() > 100
+            || from_name.chars().any(char::is_control)
+        {
+            return Err(BadSetting("MAIL_FROM_NAME"));
+        }
         let seller_name = get("SELLER_LEGAL_NAME");
         let support_email = get("SUPPORT_EMAIL");
         let operator_footer = match (&seller_name, &support_email) {
@@ -333,7 +344,7 @@ impl Settings {
             _ => return Err(BadSetting("BREACH_CHECK")),
         };
         let storage = match get("STORAGE_PLANE").as_deref() {
-            None | Some("stub") => StorageSetting::Stub,
+            None | Some("stub") if deployment != Deployment::Production => StorageSetting::Stub,
             Some("mgmt") => {
                 const STANDARD: &str = "STORAGE_MGMT_TOKEN";
                 const CONFIRMED: &str = "STORAGE_MGMT_TOKEN_CONFIRMED";
@@ -379,7 +390,7 @@ impl Settings {
                 allow,
                 others,
                 from,
-                from_name: get("MAIL_FROM_NAME").unwrap_or_else(|| "Kofra".to_owned()),
+                from_name,
                 reply_to,
                 operator_footer,
             },
@@ -587,6 +598,15 @@ mod tests {
         let mut prod = m.clone();
         prod.insert("TURNSTILE_SECRET", secret.clone());
         prod.insert("KOFRA_ENV", "production".to_owned());
+        prod.insert("STORAGE_PLANE", "mgmt".to_owned());
+        prod.insert(
+            "STORAGE_MGMT_TOKEN",
+            "storage-token-for-tests-0123456789".to_owned(),
+        );
+        prod.insert(
+            "STORAGE_MGMT_TOKEN_CONFIRMED",
+            "confirmed-token-for-tests-9876543210".to_owned(),
+        );
         prod.insert("MAIL_ALLOW", at("owner", "example.com"));
         prod.insert("MAIL_OTHERS", "log".to_owned());
         assert_eq!(parse(&prod).err(), Some(BadSetting("MAIL_OTHERS")));
@@ -632,6 +652,8 @@ mod tests {
             ("SIGNUP_MODE", None),
             ("MAIL_MODE", Some("smtp")),
             ("MAIL_FROM", Some("Kofra <noreply>")),
+            ("MAIL_FROM", Some("noreply@example.com\r\n")),
+            ("MAIL_FROM_NAME", Some("Kofra\r\nBcc: x")),
             ("ACCOUNT_SECRET_KEY", Some("abc")),
             ("ASSERTION_KEY", Some(&"00".repeat(32))),
             ("CURSOR_KEY", Some(&"zz".repeat(32))),
@@ -660,10 +682,34 @@ mod tests {
         ] {
             let mut m = base();
             m.insert("KOFRA_ENV", env.into());
+            if env == "production" {
+                m.insert("STORAGE_PLANE", "mgmt".into());
+                m.insert(
+                    "STORAGE_MGMT_TOKEN",
+                    "storage-token-for-tests-0123456789".into(),
+                );
+                m.insert(
+                    "STORAGE_MGMT_TOKEN_CONFIRMED",
+                    "confirmed-token-for-tests-9876543210".into(),
+                );
+            }
             m.insert("MAIL_MODE", mode.into());
             m.insert("MAIL_CAPTURE_URL", "http://127.0.0.1:4180/mail".into());
             assert_eq!(parse(&m).is_ok(), ok, "{env} {mode}");
         }
+        let mut prod_stub = base();
+        prod_stub.insert("KOFRA_ENV", "production".into());
+        assert_eq!(
+            parse(&prod_stub).err(),
+            Some(BadSetting("STORAGE_PLANE")),
+            "production must not default to stub storage"
+        );
+        prod_stub.insert("STORAGE_PLANE", "stub".into());
+        assert_eq!(
+            parse(&prod_stub).err(),
+            Some(BadSetting("STORAGE_PLANE")),
+            "production must refuse explicit stub storage"
+        );
         for url in [
             "https://mail.example.net/in",
             &format!("http://127.0.0.1:4180{}collector.example/mail", '@'),

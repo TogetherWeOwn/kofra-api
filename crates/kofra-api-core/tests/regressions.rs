@@ -317,6 +317,15 @@ fn token_recovery_never_crosses_members_requests_or_the_key_lifetime() {
         "idempotency_key_reused"
     );
     h.api.ports.idempotency.forget("ws_a", "same");
+    assert_eq!(
+        code(&make(&member, "member-token")),
+        "idempotency_key_reused"
+    );
+    let recovered = make(&owner, "owner-token");
+    assert_eq!(recovered.status, 201);
+    assert_eq!(recovered.json_body()["id"], c.json_body()["id"]);
+    assert!(recovered.json_body()["token"].is_null());
+    h.api.ports.env.advance(idempotency::TTL_MS);
     let b = make(&member, "member-token");
     assert_eq!(b.status, 201);
     assert_ne!(b.json_body()["id"], c.json_body()["id"]);
@@ -881,4 +890,72 @@ fn a_wrong_method_or_a_near_miss_path_says_what_to_use_instead() {
         assert_eq!(r.header("Allow"), allow, "{method} {path}");
         assert_eq!(r.json_body()["detail"], detail, "{method} {path}");
     }
+}
+
+#[test]
+fn handler_rejected_credential_calls_never_consume_the_workspace_creation_quota() {
+    let h = setup();
+    let viewer = h.with_role("usr_viewer");
+    for _ in 0..30 {
+        h.api.ports.env.advance(500);
+        assert_eq!(
+            code(&h.call(
+                "POST",
+                "/v1/tokens/tok_00000000000000000000000000/roll",
+                &viewer,
+                None,
+            )),
+            "token_not_found"
+        );
+    }
+    for _ in 0..30 {
+        h.api.ports.env.advance(500);
+        assert_eq!(
+            code(&h.call(
+                "POST",
+                "/v1/tokens",
+                &viewer,
+                Some(json!({ "name": "nope", "scopes": ["buckets:write"] })),
+            )),
+            "role_forbidden"
+        );
+    }
+    let owner = h.owner();
+    assert_eq!(
+        h.call(
+            "POST",
+            "/v1/tokens",
+            &owner,
+            Some(json!({ "name": "ok", "scopes": ["usage:read"] })),
+        )
+        .status,
+        201
+    );
+    assert_eq!(
+        h.call(
+            "POST",
+            "/v1/keys",
+            &owner,
+            Some(json!({ "grants": [{ "bucket": "photos", "access": "read" }] })),
+        )
+        .status,
+        201
+    );
+}
+
+#[test]
+fn comma_merged_content_type_header_is_refused() {
+    let h = setup();
+    let owner = h.owner();
+    let mut req = h.req("POST", "/v1/buckets", Some(&owner));
+    req.headers.push((
+        "Content-Type".into(),
+        "application/json; charset=utf-8, text/plain".into(),
+    ));
+    req.body = serde_json::to_vec(&json!({ "name": "merged" })).unwrap();
+    let r = h.send(req);
+    assert_eq!(
+        (r.status, code(&r).as_str()),
+        (415, "unsupported_media_type")
+    );
 }
