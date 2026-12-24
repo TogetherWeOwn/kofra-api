@@ -65,3 +65,32 @@ fn a_second_revoke_answers_key_not_found() {
     let second = h.call("DELETE", &path, &owner, None).status;
     assert_eq!(second, 404, "the second revoke answers {second}");
 }
+
+/// P5, issue 235. The OpenAPI `OverLimit` schema says `over_limit` is "Set
+/// while stored bytes are above the storage limit", but `MemoryStorage` and
+/// `handlers::usage::get` leave `over_limit` as `null` above the limit.
+#[test]
+#[should_panic(
+    expected = "GET /v1/usage answered over_limit: null while stored_bytes exceeded storage_limit_bytes"
+)]
+fn usage_sets_over_limit_when_stored_bytes_exceed_the_storage_limit() {
+    let h = setup();
+    let owner = h.owner();
+    h.api
+        .ports
+        .storage
+        .add_bucket("t_a", "photos", 1_099_511_627_776, 1);
+    let r = h.call("GET", "/v1/usage", &owner, None);
+    assert_eq!(r.status, 200);
+    let body = r.json_body();
+    let stored = body["stored_bytes"].as_i64().expect("stored_bytes");
+    let limit = body["storage_limit_bytes"]
+        .as_i64()
+        .expect("storage_limit_bytes");
+    assert!(stored > limit, "expected {stored} > {limit}");
+    assert_eq!(body["storage_remaining_bytes"], 0);
+    assert!(
+        body["over_limit"].is_object(),
+        "GET /v1/usage answered over_limit: null while stored_bytes exceeded storage_limit_bytes"
+    );
+}
