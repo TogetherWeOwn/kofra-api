@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { scanLine } from '../../../tools/f7/check.mjs';
 import { workerRefusal } from '../../../tools/release/worker-settings.mjs';
 import { checkoutGuard } from './tests/checkout-guard.mjs';
+import { externalMode } from './tests/external-mode.mjs';
 import { journeyTeardown } from './tests/journey-teardown.mjs';
 import { storageBindingVariables } from './tests/storage-tokens.mjs';
 
@@ -802,36 +803,44 @@ test(
 		const erase = (method, opts = {}) => operatorCall(method, { path, ...opts });
 		let me;
 
-		await t.test('a fixture with a workspace, a session and an API token', async () => {
-			const r = await operatorCall('POST', { token: OPERATOR_TOKEN, body: { smoke: true, email } });
-			assert.equal(r.status, 201, r.json?.code);
-			const invite = /invite=([A-Za-z0-9_-]{43})$/.exec(r.json.url)[1];
-			const body = { email, name: 'Release smoke', password: PW, invite };
-			assert.equal((await call('POST', '/account/v1/signup', { body })).status, 202);
-			const login = await call('POST', '/account/v1/login/password', {
-				body: { email, password: PW }
-			});
-			const session = login.json.session.token;
-			const ws = await call('POST', '/account/v1/workspaces', {
-				session,
-				body: { name: 'Release smoke' }
-			});
-			assert.equal(ws.status, 201);
-			me = (await call('POST', '/account/v1/session/resolve', { session })).json;
-			const cs = assertion(me.workspaces[0].id, me.user.id, me.session.id);
-			const tok = await call('POST', '/v1/tokens', {
-				token: cs,
-				body: { name: 'smoke', scopes: ['buckets:read'], expires_in_days: 1 }
-			});
-			assert.equal(tok.status, 201, tok.json?.code);
-		});
+		await t.test(
+			'a fixture with a session and, locally, a workspace and an API token',
+			async () => {
+				const r = await operatorCall('POST', {
+					token: OPERATOR_TOKEN,
+					body: { smoke: true, email }
+				});
+				assert.equal(r.status, 201, r.json?.code);
+				const invite = /invite=([A-Za-z0-9_-]{43})$/.exec(r.json.url)[1];
+				const body = { email, name: 'Release smoke', password: PW, invite };
+				assert.equal((await call('POST', '/account/v1/signup', { body })).status, 202);
+				const login = await call('POST', '/account/v1/login/password', {
+					body: { email, password: PW }
+				});
+				const session = login.json.session.token;
+				me = (await call('POST', '/account/v1/session/resolve', { session })).json;
+				if (EXTERNAL) return;
+				const ws = await call('POST', '/account/v1/workspaces', {
+					session,
+					body: { name: 'Release smoke' }
+				});
+				assert.equal(ws.status, 201);
+				me = (await call('POST', '/account/v1/session/resolve', { session })).json;
+				const cs = assertion(me.workspaces[0].id, me.user.id, me.session.id);
+				const tok = await call('POST', '/v1/tokens', {
+					token: cs,
+					body: { name: 'smoke', scopes: ['buckets:read'], expires_in_days: 1 }
+				});
+				assert.equal(tok.status, 201, tok.json?.code);
+			}
+		);
 
 		await t.test('only the operator can erase, and only a fixture', async () => {
 			const none = await erase('POST', { body: { email } });
 			assert.equal(none.status, 401);
 			const wrong = await erase('POST', { token: 'not-the-operator', body: { email } });
 			assert.equal(wrong.status, 401);
-			const cs = assertion(me.workspaces[0].id, me.user.id, me.session.id);
+			const cs = assertion(me.workspaces[0]?.id ?? 'ws_x', me.user.id, me.session.id);
 			const session = await erase('POST', { token: cs, body: { email } });
 			assert.equal(session.status, 401, 'a console assertion is not the operator');
 			const console = await call('POST', '/operator/v1/fixtures/erase', {
@@ -858,7 +867,7 @@ test(
 				assert.ok(first.json.retry_after >= 30, 'longer than a request can run');
 				const stopped = Object.fromEntries(first.json.tables.map((x) => [x.table, x.before]));
 				assert.ok(stopped.account_sessions >= 1);
-				const cs = assertion(me.workspaces[0].id, me.user.id, me.session.id);
+				const cs = assertion(me.workspaces[0]?.id ?? 'ws_x', me.user.id, me.session.id);
 				assert.equal((await call('GET', '/v1/account', { token: cs })).status, 401);
 				const early = await erase('POST', { token: OPERATOR_TOKEN, body: { email } });
 				assert.equal(early.status, 202, 'nothing is erased during the drain');
@@ -868,7 +877,10 @@ test(
 				assert.equal(r.headers.get('Cache-Control'), 'no-store');
 				assert.equal(r.json.complete, true);
 				assert.equal(r.json.user_id, me.user.id);
-				assert.deepEqual(r.json.workspaces, [me.workspaces[0].id]);
+				assert.deepEqual(
+					r.json.workspaces,
+					me.workspaces.map((w) => w.id)
+				);
 				assert.equal(r.json.storage.buckets, 0);
 				assert.equal(r.json.storage.keys_left, 0);
 				if (!EXTERNAL) {
@@ -879,10 +891,7 @@ test(
 				for (const table of [
 					'account_users',
 					'account_invites',
-					'api_workspaces',
-					'api_members',
-					'api_tokens',
-					'api_audit'
+					...(EXTERNAL ? [] : ['api_workspaces', 'api_members', 'api_tokens', 'api_audit'])
 				])
 					assert.ok(counts[table].before >= 1, table);
 				for (const { table, after } of r.json.tables) assert.equal(after, 0, table);
@@ -910,6 +919,7 @@ test(
 
 test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 	const email = at('owner');
+	const local = { skip: !!EXTERNAL };
 	let session;
 	let me;
 	let codes;
@@ -941,7 +951,7 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		assert.equal(r.status, 404, 'an invited sign-up gets no confirmation mail');
 	});
 
-	await t.test('sign-in and workspace creation provision storage', async () => {
+	await t.test('sign-in and, locally, workspace creation provision storage', async () => {
 		const bad = await call('POST', '/account/v1/login/password', {
 			body: { email, password: 'not the password' }
 		});
@@ -953,6 +963,8 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		session = r.json.session.token;
 		me = (await call('POST', '/account/v1/session/resolve', { session })).json;
 		assert.equal(me.needs, 'workspace');
+		assert.ok(typeof me.csrf === 'string' && me.csrf.length > 0, 'a CSRF token');
+		if (EXTERNAL) return;
 		const ws = await call('POST', '/account/v1/workspaces', {
 			session,
 			body: { name: "Owner's workspace" }
@@ -962,119 +974,118 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		me = (await call('POST', '/account/v1/session/resolve', { session })).json;
 		assert.equal(me.needs, null);
 		assert.equal(me.workspaces.length, 1);
-		assert.ok(typeof me.csrf === 'string' && me.csrf.length > 0, 'a CSRF token');
 	});
 
-	await t.test('a newly provisioned workspace serves the signed-in overview reads', async () => {
-		const ws = me.workspaces[0].id;
-		const cs = assertion(ws, me.user.id, me.session.id);
-		const [account, usage, buckets, keys] = await Promise.all(
-			['account', 'usage', 'buckets?limit=200', 'keys?limit=200'].map((route) =>
-				call('GET', `/v1/${route}`, { token: cs })
-			)
-		);
-		assert.equal(account.status, 200, `account: ${account.json?.code}`);
-		assert.equal(account.json.id, ws);
-		assert.equal(account.json.state, 'active');
-		assert.equal(usage.status, 200, `usage: ${usage.json?.code}`);
-		assert.equal(usage.json.stored_bytes, 0);
-		assert.equal(usage.json.object_count, 0);
-		assert.equal(usage.json.open_uploads.count, 0);
-		assert.equal(usage.json.open_uploads.limit, 0);
-		if (!EXTERNAL) {
+	await t.test(
+		'a newly provisioned workspace serves the signed-in overview reads',
+		local,
+		async () => {
+			const ws = me.workspaces[0].id;
+			const cs = assertion(ws, me.user.id, me.session.id);
+			const [account, usage, buckets, keys] = await Promise.all(
+				['account', 'usage', 'buckets?limit=200', 'keys?limit=200'].map((route) =>
+					call('GET', `/v1/${route}`, { token: cs })
+				)
+			);
+			assert.equal(account.status, 200, `account: ${account.json?.code}`);
+			assert.equal(account.json.id, ws);
+			assert.equal(account.json.state, 'active');
+			assert.equal(usage.status, 200, `usage: ${usage.json?.code}`);
+			assert.equal(usage.json.stored_bytes, 0);
+			assert.equal(usage.json.object_count, 0);
+			assert.equal(usage.json.open_uploads.count, 0);
+			assert.equal(usage.json.open_uploads.limit, 0);
 			assert.equal(usage.json.storage_remaining_bytes, undefined);
 			assert.equal(usage.json.upload_24h.measured, false);
 			assert.equal(usage.json.downloads.measured, false);
 			assert.equal(usage.json.open_uploads.measured, false);
+			assert.equal(buckets.status, 200, `buckets: ${buckets.json?.code}`);
+			assert.equal(buckets.headers.get('Content-Type'), 'application/json');
+			assert.deepEqual(buckets.json.data, []);
+			assert.ok(buckets.headers.get('ratelimit'));
+			assert.equal(keys.status, 200, `keys: ${keys.json?.code}`);
+			assert.deepEqual(keys.json.data, []);
+			const invalidLimit = await call('GET', '/v1/buckets?limit=%30', { token: cs });
+			assert.equal(invalidLimit.status, 400);
+			assert.equal(invalidLimit.json.code, 'validation_failed');
 		}
-		assert.equal(buckets.status, 200, `buckets: ${buckets.json?.code}`);
-		assert.equal(buckets.headers.get('Content-Type'), 'application/json');
-		assert.deepEqual(buckets.json.data, []);
-		assert.ok(buckets.headers.get('ratelimit'));
-		assert.equal(keys.status, 200, `keys: ${keys.json?.code}`);
-		assert.deepEqual(keys.json.data, []);
-		const invalidLimit = await call('GET', '/v1/buckets?limit=%30', { token: cs });
-		assert.equal(invalidLimit.status, 400);
-		assert.equal(invalidLimit.json.code, 'validation_failed');
-	});
+	);
 
-	await t.test('the API answers console assertions and the tokens they make', async () => {
+	await t.test('the API answers console assertions and the tokens they make', local, async () => {
 		const ws = me.workspaces[0].id;
 		const cs = assertion(ws, me.user.id, me.session.id);
-		if (!EXTERNAL) {
-			const create = await call('POST', '/v1/buckets', { token: cs, body: { name: 'photos' } });
-			assert.equal(create.status, 201, create.json?.code);
-			const duplicate = await call('POST', '/v1/buckets', { token: cs, body: { name: 'photos' } });
-			assert.equal(duplicate.status, 409, duplicate.json?.code);
-			assert.equal(duplicate.json.code, 'bucket_already_exists');
-			const listed = await call('GET', '/v1/buckets', { token: cs });
-			assert.equal(listed.status, 200, listed.json?.code);
-			assert.deepEqual(
-				listed.json.data.map((b) => b.name),
-				['photos']
-			);
-			const objects = '/v1/buckets/photos/objects';
-			const streamed = await call('GET', objects, { token: cs });
-			assert.equal(streamed.status, 200, streamed.json?.code);
-			assert.deepEqual(streamed.json.data, [
-				{ key: 'été.jpg', size_bytes: 4096, last_modified_at: '2025-11-23T00:00:00Z' }
-			]);
-			assert.deepEqual(streamed.json.prefixes, []);
-			assert.equal(streamed.json.next_cursor, null);
+		const create = await call('POST', '/v1/buckets', { token: cs, body: { name: 'photos' } });
+		assert.equal(create.status, 201, create.json?.code);
+		const duplicate = await call('POST', '/v1/buckets', { token: cs, body: { name: 'photos' } });
+		assert.equal(duplicate.status, 409, duplicate.json?.code);
+		assert.equal(duplicate.json.code, 'bucket_already_exists');
+		const listed = await call('GET', '/v1/buckets', { token: cs });
+		assert.equal(listed.status, 200, listed.json?.code);
+		assert.deepEqual(
+			listed.json.data.map((b) => b.name),
+			['photos']
+		);
+		const objects = '/v1/buckets/photos/objects';
+		const streamed = await call('GET', objects, { token: cs });
+		assert.equal(streamed.status, 200, streamed.json?.code);
+		assert.deepEqual(streamed.json.data, [
+			{ key: 'été.jpg', size_bytes: 4096, last_modified_at: '2025-11-23T00:00:00Z' }
+		]);
+		assert.deepEqual(streamed.json.prefixes, []);
+		assert.equal(streamed.json.next_cursor, null);
 
-			const busy = await call('GET', `${objects}?prefix=busy`, { token: cs });
-			assert.equal(busy.status, 503, busy.json?.code);
-			assert.equal(busy.json.code, 'service_unavailable');
-			assert.equal(busy.headers.get('retry-after'), '11');
-			for (const access of ['read', 'read_write']) {
-				const key = await call('POST', '/v1/keys', {
-					token: cs,
-					body: { name: `ci-${access}`, grants: [{ bucket: 'photos', access }] }
-				});
-				assert.equal(key.status, 201, `${access}: ${key.json?.code}`);
-				assert.ok(
-					typeof key.json.secret_access_key === 'string',
-					'creation returns a fixture credential'
-				);
-				const keyPath = `/v1/keys/${key.json.id}`;
-				const revoke = await call('DELETE', keyPath, { token: cs });
-				assert.equal(revoke.status, 204, revoke.json?.code);
-				assert.equal(revoke.headers.has('Content-Type'), false);
-			}
-			const keysAfterRevoke = await call('GET', '/v1/keys', { token: cs });
-			assert.equal(keysAfterRevoke.status, 200, keysAfterRevoke.json?.code);
-			assert.deepEqual(
-				keysAfterRevoke.json.data.map((k) => k.id),
-				[]
-			);
-			const usage = await call('GET', '/v1/usage', { token: cs });
-			assert.equal(usage.status, 200, usage.json?.code);
-			assert.equal(usage.json.storage_limit_bytes, 10737418240);
-			assert.equal(usage.json.storage_remaining_bytes, 10737418240 - 4096);
-			assert.equal(usage.json.downloads.used_bytes, 2048);
-			assert.equal(usage.json.downloads.period_start, '2025-11-01T00:00:00Z');
-			assert.equal(usage.json.downloads.measured, true);
-			assert.deepEqual(usage.json.open_uploads, { count: 0, limit: 0, measured: false });
-
-			const days = await call('GET', '/v1/usage/days?after=2025-11-21&limit=10', {
-				token: cs
+		const busy = await call('GET', `${objects}?prefix=busy`, { token: cs });
+		assert.equal(busy.status, 503, busy.json?.code);
+		assert.equal(busy.json.code, 'service_unavailable');
+		assert.equal(busy.headers.get('retry-after'), '11');
+		for (const access of ['read', 'read_write']) {
+			const key = await call('POST', '/v1/keys', {
+				token: cs,
+				body: { name: `ci-${access}`, grants: [{ bucket: 'photos', access }] }
 			});
-			assert.equal(days.status, 200, days.json?.code);
-			assert.deepEqual(days.json.data, [
-				{
-					day: '2025-11-22',
-					status: 'final',
-					peak_stored_bytes: 0,
-					uploaded_bytes: 0,
-					downloaded_bytes: 2048,
-					requests_approx: 3
-				}
-			]);
-
-			const events = await call('GET', '/v1/events', { token: cs });
-			assert.equal(events.status, 503, events.json?.code);
-			assert.equal(events.json.code, 'service_unavailable');
+			assert.equal(key.status, 201, `${access}: ${key.json?.code}`);
+			assert.ok(
+				typeof key.json.secret_access_key === 'string',
+				'creation returns a fixture credential'
+			);
+			const keyPath = `/v1/keys/${key.json.id}`;
+			const revoke = await call('DELETE', keyPath, { token: cs });
+			assert.equal(revoke.status, 204, revoke.json?.code);
+			assert.equal(revoke.headers.has('Content-Type'), false);
 		}
+		const keysAfterRevoke = await call('GET', '/v1/keys', { token: cs });
+		assert.equal(keysAfterRevoke.status, 200, keysAfterRevoke.json?.code);
+		assert.deepEqual(
+			keysAfterRevoke.json.data.map((k) => k.id),
+			[]
+		);
+		const usage = await call('GET', '/v1/usage', { token: cs });
+		assert.equal(usage.status, 200, usage.json?.code);
+		assert.equal(usage.json.storage_limit_bytes, 10737418240);
+		assert.equal(usage.json.storage_remaining_bytes, 10737418240 - 4096);
+		assert.equal(usage.json.downloads.used_bytes, 2048);
+		assert.equal(usage.json.downloads.period_start, '2025-11-01T00:00:00Z');
+		assert.equal(usage.json.downloads.measured, true);
+		assert.deepEqual(usage.json.open_uploads, { count: 0, limit: 0, measured: false });
+
+		const days = await call('GET', '/v1/usage/days?after=2025-11-21&limit=10', {
+			token: cs
+		});
+		assert.equal(days.status, 200, days.json?.code);
+		assert.deepEqual(days.json.data, [
+			{
+				day: '2025-11-22',
+				status: 'final',
+				peak_stored_bytes: 0,
+				uploaded_bytes: 0,
+				downloaded_bytes: 2048,
+				requests_approx: 3
+			}
+		]);
+
+		const events = await call('GET', '/v1/events', { token: cs });
+		assert.equal(events.status, 503, events.json?.code);
+		assert.equal(events.json.code, 'service_unavailable');
 		const tok = await call('POST', '/v1/tokens', {
 			token: cs,
 			body: { name: 'ci', scopes: ['buckets:read', 'tokens:write'], expires_in_days: 30 }
@@ -1194,4 +1205,12 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		assert.equal(gone.status, 401);
 		assert.equal(gone.json.code, 'session_invalid');
 	});
+});
+
+externalMode({
+	skip: !!EXTERNAL,
+	worker: BASE,
+	api: STAGING_API,
+	assertionKey: keys.ASSERTION_KEY,
+	operatorToken: OPERATOR_TOKEN
 });
