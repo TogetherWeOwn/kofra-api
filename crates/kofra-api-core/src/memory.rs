@@ -869,6 +869,14 @@ impl MemoryStorage {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_storage_limit(&self, tenant: &str, limit: Option<i64>) {
+        if let Some(data) = self.tenants.borrow_mut().get_mut(tenant) {
+            data.tenant.limits.storage_bytes = limit;
+            data.usage.storage_limit_bytes = limit;
+        }
+    }
+
     pub fn add_bucket(&self, tenant: &str, name: &str, stored_bytes: i64, object_count: i64) {
         if let Some(data) = self.tenants.borrow_mut().get_mut(tenant)
             && let Ok(name_type) = name.parse()

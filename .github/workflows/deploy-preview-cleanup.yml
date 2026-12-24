@@ -1,6 +1,6 @@
 name: Clean up preview
 
-on:
+on: # zizmor: ignore[dangerous-triggers] no code checkout; only removes preview label on closed PRs
   pull_request_target:
     types: [closed]
   schedule:
@@ -10,7 +10,7 @@ on:
 permissions:
   contents: read
   issues: read
-  pull-requests: write
+  pull-requests: read
 
 jobs:
   cleanup_pr:
@@ -20,17 +20,25 @@ jobs:
       github.event_name == 'pull_request_target' &&
       github.event.action == 'closed' &&
       contains(github.event.pull_request.labels.*.name, 'preview')
+    permissions:
+      contents: read
+      pull-requests: write
     runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
       - name: Clear the preview marker
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh pr edit "${{ github.event.pull_request.number }}" --repo "$GITHUB_REPOSITORY" --remove-label preview
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label preview
 
   sweep_closed:
     name: Clear markers on closed PRs
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request_target'
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: write
     runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
