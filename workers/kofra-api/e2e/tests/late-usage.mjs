@@ -171,11 +171,13 @@ export function lateUsage(options) {
 							value_settings: { event_payload_key: 'value' }
 						});
 					if (pathname === '/v1/billing/meter_events') {
+						const arrivedAt = clock;
 						const form = new URLSearchParams(await request.text());
 						sent.push({
 							name: form.get('payload[stripe_customer_id]').slice(4),
 							quantity: Number(form.get('payload[value]')),
-							at: Number(form.get('timestamp'))
+							at: Number(form.get('timestamp')),
+							arrivedAt
 						});
 						return Response.json({ identifier: form.get('identifier'), livemode: false });
 					}
@@ -309,7 +311,7 @@ export function lateUsage(options) {
 		);
 		assert.deepEqual(
 			sent.sort(byName),
-			expected.map(({ name, quantity, at }) => ({ name, quantity, at }))
+			expected.map(({ name, quantity, at }) => ({ name, quantity, at, arrivedAt: at }))
 		);
 		assert.deepEqual(unexpected, []);
 	});
