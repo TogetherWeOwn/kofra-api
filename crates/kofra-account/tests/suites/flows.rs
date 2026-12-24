@@ -533,6 +533,73 @@ fn open_sign_up_stops_at_the_daily_cap() {
 }
 
 #[test]
+fn a_refused_open_sign_up_leaves_its_place_and_a_full_day_checks_nothing() {
+    let h = Harness::with_cap(SignupMode::Open, 1);
+    let breached = "a password from a known breach";
+    h.ports().breach.list.borrow_mut().push(breached.to_owned());
+    let signup = |local: &str, password: &str| {
+        h.call(
+            "POST",
+            "signup",
+            None,
+            Some(json!({"email": addr(local), "name": "N", "password": password})),
+        )
+    };
+    let refused = signup("a", breached);
+    assert_eq!((refused.status, refused.code()), (422, "breached_password"));
+    assert_eq!(signup("b", PW).status, 202, "the last place was still free");
+    let checks = h.ports().captcha.seen.borrow().len();
+    let full = signup("c", breached);
+    assert_eq!((full.status, full.code()), (429, "rate_limited"));
+    assert_eq!(h.ports().captcha.seen.borrow().len(), checks);
+}
+
+#[test]
+fn overlapping_open_sign_ups_share_the_last_places() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+    let h = Harness::with_cap(SignupMode::Open, 2);
+    let requests = ["a", "b", "c", "d"].map(|local| Request {
+        method: "POST".to_owned(),
+        path: "/account/v1/signup".to_owned(),
+        headers: vec![("Kofra-Client-IP".to_owned(), "203.0.113.9".to_owned())],
+        body: serde_json::to_vec(&with_challenge(
+            true,
+            "signup",
+            json!({"email": addr(local), "name": "N", "password": PW}),
+        ))
+        .unwrap(),
+        from_console: true,
+    });
+    let [a, b, c, d] = &requests;
+    let mut a = pin!(handle(&h.acc, a));
+    let mut b = pin!(handle(&h.acc, b));
+    let mut c = pin!(handle(&h.acc, c));
+    let mut d = pin!(handle(&h.acc, d));
+    let mut cx = Context::from_waker(Waker::noop());
+    h.ports().captcha.hold.set(true);
+    for request in [&mut a, &mut b, &mut c, &mut d] {
+        assert!(
+            request.as_mut().poll(&mut cx).is_pending(),
+            "each request finds a free place and waits for its challenge"
+        );
+    }
+    h.ports().captcha.hold.set(false);
+    let statuses = [&mut d, &mut c, &mut b, &mut a].map(|request| {
+        match request.as_mut().poll(&mut cx) {
+            Poll::Ready(response) => response.status,
+            Poll::Pending => panic!("nothing else waits"),
+        }
+    });
+    assert_eq!(statuses, [202, 202, 429, 429]);
+    let mailed = ["a", "b", "c", "d"].map(|l| h.ports().mailer.last_to(&addr(l)).is_some());
+    assert_eq!(mailed, [false, false, true, true], "the refused get no account");
+}
+
+#[test]
 fn sign_up_does_not_reveal_existing_accounts() {
     let h = Harness::new(SignupMode::Open);
     let email = addr("ada");
