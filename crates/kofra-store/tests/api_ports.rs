@@ -439,6 +439,47 @@ fn audit_matches_the_reference_over_random_calls() {
 }
 
 #[test]
+fn an_audit_window_and_cursor_match_the_reference_at_every_edge() {
+    let sql = SqlAudit::new(db());
+    let mem = MemoryAudit::default();
+    let mut rng = Rng(11);
+    for n in 0..48 {
+        let row = audit_record(&mut rng, n, T0 + u64::from(n / 12));
+        block_on(sql.begin(&row)).unwrap();
+        block_on(mem.begin(&row)).unwrap();
+    }
+    let times = (T0 - 1)..=(T0 + 4);
+    let bounds: Vec<_> = std::iter::once(None)
+        .chain(times.clone().map(Some))
+        .collect();
+    let mut cursors = vec![None];
+    for at in times {
+        for id in ["", "aud_0006", "aud_0018", "aud_0030", "aud_0042", "b"] {
+            cursors.push(Some((at, id.to_owned())));
+        }
+    }
+    for actor in [None, Some("usr_1"), Some("tok_2")] {
+        for &since_ms in &bounds {
+            for &until_ms in &bounds {
+                let filter = AuditFilter {
+                    actor: actor.map(str::to_owned),
+                    since_ms,
+                    until_ms,
+                    ..AuditFilter::default()
+                };
+                for after in &cursors {
+                    for limit in [3, 100] {
+                        let s = block_on(sql.list("ws_a", &filter, after.as_ref(), limit)).unwrap();
+                        let m = block_on(mem.list("ws_a", &filter, after.as_ref(), limit)).unwrap();
+                        assert_eq!(s, m, "{filter:?} after {after:?} limit {limit}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn rate_limits_match_gcra_over_random_calls() {
     let policies = [
         ratelimit::CREDENTIAL_DEFAULT,
@@ -786,6 +827,29 @@ fn filtered_lists_seek_the_index_of_their_filter() {
             "api_audit_by_operation",
         ),
         (AuditFilter::default(), "api_audit_by_workspace"),
+        (
+            AuditFilter {
+                until_ms: Some(T0 + 1),
+                ..AuditFilter::default()
+            },
+            "api_audit_by_workspace",
+        ),
+        (
+            AuditFilter {
+                since_ms: Some(T0 - 1),
+                until_ms: Some(T0 + 1),
+                ..AuditFilter::default()
+            },
+            "api_audit_by_workspace",
+        ),
+        (
+            AuditFilter {
+                actor: Some("usr_1".into()),
+                until_ms: Some(T0 + 1),
+                ..AuditFilter::default()
+            },
+            "api_audit_by_actor",
+        ),
     ] {
         block_on(audit.list("ws_a", &filter, Some(&after), 10)).unwrap();
         let s = rec.seen.borrow_mut().pop().unwrap();
