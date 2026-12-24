@@ -149,7 +149,7 @@ class P(unittest.TestCase):
             return 200, {"result": [{"id": "same"}] * 100}
         cf = S.Cloudflare("t", "a", http=http)
         self.assertEqual(len(cf.get_all("d1/database")), 150)
-        self.assertEqual([b["name"] for b in cf.get_all("r2/buckets")], ["b1", "b2"])
+        self.assertEqual([S.require_str(b, "name") for b in cf.get_all("r2/buckets")], ["b1", "b2"])
         self.assertEqual(len(cf.get_all("workers/scripts")), 100)
     def test_keys_never_merge(self):
         p = "ts-kofra-api-"
@@ -184,13 +184,13 @@ class Boundaries(unittest.TestCase):
             )
 
     def test_require_nullable_int_refuses_missing_key_and_bad_types(self):
-        self.assertIsNone(S.require_nullable_int({"last_value": None}, "last_value"))
-        self.assertEqual(S.require_nullable_int({"last_value": 42}, "last_value", low=0), 42)
+        self.assertIsNone(S.require_nullable_int(S.expect_object({"last_value": None}), "last_value"))
+        self.assertEqual(S.require_nullable_int(S.expect_object({"last_value": 42}), "last_value", low=0), 42)
         with self.assertRaisesRegex(ValueError, r"missing required field 'last_value'"):
-            S.require_nullable_int({}, "last_value")
+            S.require_nullable_int(S.expect_object({}), "last_value")
         for bad in (True, "42", 1.5, -1):
             with self.assertRaises(ValueError):
-                S.require_nullable_int({"last_value": bad}, "last_value", low=0)
+                S.require_nullable_int(S.expect_object({"last_value": bad}), "last_value", low=0)
 
     def test_cloudflare_envelope_rejects_non_object_and_success_false(self):
         cf_list = S.Cloudflare("t", "a", http=lambda *a, **k: (200, []))

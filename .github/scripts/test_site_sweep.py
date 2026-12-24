@@ -14,9 +14,22 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-CF = "https://api.cloudflare.com/client/v4"
+from json_boundary import (
+    JsonObject,
+    canonical_json,
+    decode_json,
+    expect_list,
+    expect_object,
+    has_field,
+    optional_bool,
+    optional_object,
+    optional_str,
+    optional_value,
+    require_nullable_int,
+    require_str,
+)
 
-JsonObject = dict[str, object]
+CF = "https://api.cloudflare.com/client/v4"
 
 
 class HttpFn(Protocol):
@@ -39,7 +52,7 @@ class CloudflareClient(Protocol):
     @property
     def http(self) -> HttpFn: ...
 
-    def get_all(self, path: str, key: str | None = None) -> list[JsonObject]: ...
+    def get_all(self, path: str, key: str | None = None) -> Sequence[object]: ...
     def kv_seen(self, ns_id: str, now: dt.datetime) -> dt.datetime | None: ...
     def delete(self, path: str) -> tuple[bool, int, object]: ...
 
@@ -60,62 +73,6 @@ class DomainBreach:
     hostname: str
 
 
-def expect_object(value: object, *, label: str = "JSON payload") -> JsonObject:
-    if not isinstance(value, dict) or not all(isinstance(k, str) for k in value):
-        raise ValueError(f"{label} must be a JSON object")
-    return value
-
-
-def expect_list(value: object, *, label: str = "JSON payload") -> list[object]:
-    if not isinstance(value, list):
-        raise ValueError(f"{label} must be a JSON array")
-    return value
-
-
-def require_str(
-    obj: Mapping[str, object],
-    key: str,
-    *,
-    label: str = "JSON object",
-    non_empty: bool = False,
-) -> str:
-    if key not in obj:
-        raise ValueError(f"{label} missing required field {key!r}")
-    value = obj[key]
-    if not isinstance(value, str) or (non_empty and not value):
-        kind = "non-empty string" if non_empty else "string"
-        raise ValueError(f"{label}.{key} must be a {kind}")
-    return value
-
-
-def require_nullable_int(
-    obj: Mapping[str, object],
-    key: str,
-    *,
-    label: str = "JSON object",
-    low: int | None = None,
-) -> int | None:
-    if key not in obj:
-        raise ValueError(f"{label} missing required field {key!r}")
-    value = obj[key]
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{label}.{key} must be an integer or null")
-    if low is not None and value < low:
-        raise ValueError(f"{label}.{key} must be >= {low}")
-    return value
-
-
-def optional_str(obj: Mapping[str, object], key: str, *, label: str = "JSON object") -> str | None:
-    if key not in obj or obj[key] is None:
-        return None
-    value = obj[key]
-    if not isinstance(value, str):
-        raise ValueError(f"{label}.{key} must be a string or null")
-    return value
-
-
 def http(
     method: str,
     url: str,
@@ -132,13 +89,13 @@ def http(
         with urllib.request.urlopen(req, timeout=60) as r:
             raw = r.read()
             try:
-                return r.status, (json.loads(raw) if raw else {})
+                return r.status, (decode_json(raw) if raw else {})
             except ValueError:
                 return r.status, {"raw": raw[:300].decode(errors="replace")}
     except urllib.error.HTTPError as e:
         raw = e.read()
         try:
-            return e.code, json.loads(raw)
+            return e.code, decode_json(raw)
         except ValueError:
             return e.code, {"raw": raw[:300].decode(errors="replace")}
 
@@ -168,35 +125,32 @@ class Cloudflare:
             if code != 200:
                 raise RuntimeError(f"GET {path}: {code} {str(body)[:200]}")
             payload = expect_object(body, label=f"GET {path}")
-            success = payload.get("success")
+            success = optional_bool(payload, "success", label=f"GET {path}")
             if success is False:
                 raise RuntimeError(f"GET {path}: Cloudflare returned success=false: {str(payload)[:200]}")
-            if success is not None and not isinstance(success, bool):
-                raise ValueError(f"GET {path}.success must be a boolean")
-            raw_result = payload.get("result")
+            raw_result = optional_value(payload, "result")
             if raw_result is None:
                 raw_items: list[object] = []
-            elif isinstance(raw_result, dict):
+            elif isinstance(raw_result, (dict, JsonObject)):
                 result_obj = expect_object(raw_result, label=f"GET {path}.result")
                 nested_key = key or "buckets"
-                nested = result_obj.get(nested_key)
+                nested = optional_value(result_obj, nested_key)
                 raw_items = [] if nested is None else expect_list(nested, label=f"GET {path}.result.{nested_key}")
             else:
                 raw_items = expect_list(raw_result, label=f"GET {path}.result")
             res = [expect_object(entry, label=f"GET {path} item") for entry in raw_items]
-            first = json.dumps(res[0], sort_keys=True) if res else None
+            first = canonical_json(res[0]) if res else None
             if not res or first is None or first in seen:  # empty, or an endpoint that ignores paging
                 return out
             seen.add(first)
             out.extend(res)
-            raw_info = payload.get("result_info")
-            info = {} if raw_info is None else expect_object(raw_info, label=f"GET {path}.result_info")
+            info = optional_object(payload, "result_info", label=f"GET {path}") or JsonObject({})
             cursor = optional_str(info, "cursor", label=f"GET {path}.result_info")
             if cursor:
                 continue
             total_count = (
                 require_nullable_int(info, "total_count", label=f"GET {path}.result_info", low=0)
-                if "total_count" in info
+                if has_field(info, "total_count")
                 else None
             )
             if len(res) < 100 or (total_count is not None and len(out) >= total_count):

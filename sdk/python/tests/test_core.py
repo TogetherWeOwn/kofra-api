@@ -298,7 +298,7 @@ def test_2xx_response_missing_required_field_raises_clear_value_error():
         client(Script((200, incomplete, {}))).buckets.get("backups")
 
 
-def test_2xx_non_json_malformed_and_unexpected_status_raise_clear_value_error():
+def test_2xx_non_json_and_malformed_raise_clear_value_error():
     with pytest.raises(ValueError, match=r"buckets\.get.*invalid JSON.*200"):
         client(Script((200, b"<html>ok</html>", {"content-type": "text/html"}))).buckets.get("backups")
 
@@ -306,8 +306,12 @@ def test_2xx_non_json_malformed_and_unexpected_status_raise_clear_value_error():
     with pytest.raises(ValueError, match=r"buckets\.get.*malformed response.*200"):
         client(Script((200, bad_ts, {}))).buckets.get("backups")
 
-    with pytest.raises(ValueError, match=r"buckets\.get.*unexpected HTTP 202"):
-        client(Script((202, BUCKET, {}))).buckets.get("backups")
+
+def test_2xx_empty_204_and_undocumented_status_preserve_none_return():
+    assert client(Script((204, b"", {}))).buckets.delete("backups") is None
+    assert client(Script((204, b"ignored", {}))).buckets.get("backups") is None
+    assert client(Script((200, b"", {}))).buckets.get("backups") is None
+    assert client(Script((202, BUCKET, {}))).buckets.get("backups") is None
 
 
 def test_kofra_annotations_cover_all_resources():

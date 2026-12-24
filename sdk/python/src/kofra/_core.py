@@ -16,7 +16,6 @@ from urllib.parse import urlsplit
 import httpx2
 
 from ._generated.client import Client
-from ._generated.errors import UnexpectedStatus
 
 DEFAULT_BASE_URL = "https://api.kofra.app"
 
@@ -173,7 +172,7 @@ class Core:
             timeout=httpx2.Timeout(timeout),
             transport=transport,
         )
-        self._parse_client = Client(base_url=url, raise_on_unexpected_status=True)
+        self._parse_client = Client(base_url=url, raise_on_unexpected_status=False)
 
     def __repr__(self) -> str:
         return f"Core(base_url={self.base_url!r}, token=<redacted>)"
@@ -212,13 +211,11 @@ class Core:
                 continue
             status = response.status_code
             if 200 <= status < 300:
+                if status == 204 or not response.content:
+                    return None
                 operation = _operation_name(module)
                 try:
                     return module._parse_response(client=self._parse_client, response=response)
-                except UnexpectedStatus as err:
-                    raise ValueError(
-                        f"Kofra: {operation} returned unexpected HTTP {err.status_code} response."
-                    ) from None
                 except json.JSONDecodeError as err:
                     raise ValueError(
                         f"Kofra: {operation} returned invalid JSON (HTTP {status}): {err.msg}."
