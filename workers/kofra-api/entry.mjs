@@ -166,6 +166,8 @@ export class Console extends WorkerEntrypoint {
 	}
 }
 
+// Answers null when there is no such account. A failed lookup throws, so a
+// caller can refuse for now instead of treating the account as gone.
 export class CredentialEpoch extends WorkerEntrypoint {
 	async credentialEpoch(sub) {
 		if (typeof sub !== 'string' || sub.length !== 30 || !/^usr_[0-9a-hjkmnp-tv-z]{26}$/.test(sub))
@@ -178,7 +180,7 @@ export class CredentialEpoch extends WorkerEntrypoint {
 			return Number.isSafeInteger(epoch) && epoch >= 0 ? epoch : null;
 		} catch {
 			countError(this.env.WORKER_ERRORS, 'credential_epoch', 'credential_epoch', 'thrown', 500);
-			return null;
+			throw new Error('Credential epoch lookup failed');
 		}
 	}
 }

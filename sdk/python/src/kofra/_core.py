@@ -23,10 +23,14 @@ DEFAULT_BASE_URL = "https://api.kofra.app"
 class KofraError(Exception):
     """Any non-2xx answer. Branch on `code`; `hint` says what to do next."""
 
-    def __init__(self, problem: dict[str, Any]) -> None:
+    def __init__(self, problem: dict[str, Any], *, status: int = 0) -> None:
         super().__init__(f"{problem.get('code')}: {problem.get('detail')}")
         self.problem = problem
-        self.status: int = int(problem.get("status", 0))
+        raw_status = problem.get("status")
+        if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+            self.status: int = raw_status
+        else:
+            self.status = status
         self.code: str = str(problem.get("code", ""))
         self.hint: str = str(problem.get("hint", ""))
         self.docs_url: str = str(problem.get("docs_url", ""))
@@ -38,7 +42,7 @@ class KofraError(Exception):
         try:
             body = json.loads(content or b"null")
             if isinstance(body, dict) and isinstance(body.get("code"), str):
-                return cls(body)
+                return cls(body, status=status)
         except ValueError:
             pass
         return cls(
@@ -52,7 +56,8 @@ class KofraError(Exception):
                 "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/index.md",
                 "request_id": headers.get("kofra-request-id", "") if headers else "",
                 "retryable": status in (429, 503),
-            }
+            },
+            status=status,
         )
 
 
@@ -66,8 +71,13 @@ def _refuse_unknown_keys(sent: Any, kept: Any, path: str) -> None:
                 raise ValueError(f"Kofra: unknown field {path}.{key}; check the spelling against the API reference.")
             _refuse_unknown_keys(value, kept[key], f"{path}.{key}")
     elif isinstance(sent, list) and isinstance(kept, list):
-        for i, (a, b) in enumerate(zip(sent, kept)):
+        for i, (a, b) in enumerate(zip(sent, kept, strict=True)):
             _refuse_unknown_keys(a, b, f"{path}[{i}]")
+
+
+def _operation_name(module: Any) -> str:
+    leaf = getattr(module, "__name__", "").rsplit(".", 1)[-1]
+    return leaf.replace("_", ".", 1) if leaf else "unknown"
 
 
 def _is_loopback(host: str) -> bool:
@@ -203,7 +213,22 @@ class Core:
             if 200 <= status < 300:
                 if status == 204 or not response.content:
                     return None
-                return module._parse_response(client=self._parse_client, response=response)
+                operation = _operation_name(module)
+                try:
+                    return module._parse_response(client=self._parse_client, response=response)
+                except json.JSONDecodeError as err:
+                    raise ValueError(
+                        f"Kofra: {operation} returned invalid JSON (HTTP {status}): {err.msg}."
+                    ) from None
+                except KeyError as missing:
+                    field = missing.args[0] if missing.args else missing
+                    raise ValueError(
+                        f"Kofra: {operation} response missing required field {field!r}."
+                    ) from None
+                except (TypeError, ValueError) as err:
+                    raise ValueError(
+                        f"Kofra: {operation} returned malformed response (HTTP {status}): {err}."
+                    ) from None
             if not last and _is_retryable(response):
                 wait = self._backoff(attempt, response.headers.get("retry-after"))
                 if wait is not None:

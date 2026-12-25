@@ -1,0 +1,45 @@
+{
+	"pythonVersion": "3.11",
+	"pythonPlatform": "Linux",
+	"typeCheckingMode": "basic",
+	"extraPaths": [".github/scripts", "sdk/python/src"],
+	"exclude": [
+		"**/node_modules",
+		"**/target",
+		"**/.git",
+		"**/.venv",
+		"**/.t3",
+		"**/.wrangler",
+		"**/__pycache__"
+	],
+	"reportAny": "error",
+	"reportUnknownVariableType": "error",
+	"reportUnknownArgumentType": "error",
+	"reportUnknownMemberType": "error",
+	"reportUnnecessaryComparison": "error",
+	"reportUnreachable": "error",
+	"baselineFile": ".basedpyright/baseline.json",
+	"executionEnvironments": [
+		{
+			"root": ".github/scripts/json_boundary.py",
+			"reportAny": "none",
+			"reportUnknownVariableType": "none",
+			"reportUnknownArgumentType": "none",
+			"reportUnknownMemberType": "none"
+		},
+		{
+			"root": "sdk/python/src/kofra/_generated",
+			"reportAny": "none",
+			"reportUnknownVariableType": "none",
+			"reportUnknownArgumentType": "none",
+			"reportUnknownMemberType": "none"
+		},
+		{
+			"root": "sdk/python/src/kofra/_operations.py",
+			"reportAny": "none",
+			"reportUnknownVariableType": "none",
+			"reportUnknownArgumentType": "none",
+			"reportUnknownMemberType": "none"
+		}
+	]
+}
