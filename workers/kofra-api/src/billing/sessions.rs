@@ -340,6 +340,9 @@ async fn checkout_locked(
             require_consent(lease.db, &attempt, selection).await?;
         }
         recover_customer(lease, stripe, &row).await?;
+        // This attempt never had a customer, so it cannot have an open Checkout session.
+        let (set, args) = reset_checkout();
+        lease.update(set, args).await?;
         row = db::account(lease.db, lease.workspace)
             .await?
             .ok_or(Fault::Unavailable)?;
@@ -582,10 +585,96 @@ async fn require_consent(db: &impl Db, attempt: &str, selection: &Selection) -> 
     }
     Ok(())
 }
+
 #[derive(Deserialize)]
 struct CustomerSearch {
     data: Vec<Customer>,
     has_more: bool,
+}
+
+#[derive(Deserialize)]
+struct CustomerList {
+    data: Vec<ListedCustomer>,
+    has_more: bool,
+}
+
+#[derive(Deserialize)]
+struct ListedCustomer {
+    #[serde(flatten)]
+    customer: Customer,
+    metadata: CustomerMetadata,
+}
+
+#[derive(Deserialize)]
+struct CustomerMetadata {
+    kofra_workspace: Option<String>,
+}
+
+/// Stripe repeats its first answer to a known key for at least a day, errors included, so a
+/// later try needs a new key. The key changes every ten minutes. In the last two of them no
+/// customer is created: a request sent under the old key can finish, and `listed_customer`
+/// sees what it made before the next key is used.
+const CUSTOMER_KEY_SECONDS: i64 = 600;
+const CUSTOMER_CREATE_SECONDS: i64 = 480;
+
+fn customer_key(workspace: &str, attempt: &str, age: i64) -> Option<String> {
+    if age % CUSTOMER_KEY_SECONDS >= CUSTOMER_CREATE_SECONDS {
+        return None;
+    }
+    Some(match age / CUSTOMER_KEY_SECONDS {
+        0 => format!("customer-{workspace}"),
+        window => format!("customer-{attempt}-{window}"),
+    })
+}
+
+/// Stripe's search can miss customers made in the last hour. Its list cannot, but it has no
+/// workspace filter, so this reads every customer created since then.
+async fn listed_customer(
+    stripe: &stripe::Stripe,
+    workspace: &str,
+    since: i64,
+) -> BillingResult<Option<Customer>> {
+    let mut found = None;
+    let mut after = String::new();
+    for _ in 0..10 {
+        let page: CustomerList = stripe
+            .get(&format!(
+                "/customers?created%5Bgte%5D={since}&limit=100{after}"
+            ))
+            .await?;
+        if page.has_more {
+            let last = page.data.last().ok_or(Fault::Unavailable)?;
+            if !stripe::object_id(&last.customer.id, "cus_") {
+                return Err(Fault::Unavailable);
+            }
+            after = format!("&starting_after={}", last.customer.id);
+        }
+        for listed in page.data {
+            if listed.metadata.kofra_workspace.as_deref() == Some(workspace)
+                && found.replace(listed.customer).is_some()
+            {
+                return Err(Fault::Unavailable);
+            }
+        }
+        if !page.has_more {
+            return Ok(found);
+        }
+    }
+    Err(Fault::Unavailable)
+}
+
+async fn save_customer(
+    lease: &db::Lease<'_, impl Db>,
+    stripe: &stripe::Stripe,
+    customer: Customer,
+) -> BillingResult<String> {
+    if customer.livemode != stripe.live || !stripe::object_id(&customer.id, "cus_") {
+        return Err(Fault::Unavailable);
+    }
+    lease
+        .update("customer_id = ?4", vec![(&customer.id).into()])
+        .await?;
+    Ok(customer.id)
 }
 
 async fn recover_customer(
@@ -607,21 +696,17 @@ async fn recover_customer(
         lease.workspace
     );
     let search: CustomerSearch = stripe.get(&query).await?;
-    if search.has_more {
+    if search.has_more || search.data.len() > 1 {
         return Err(Fault::Unavailable);
     }
-    match search.data.as_slice() {
-        [] => {
-            let (set, args) = reset_checkout();
-            lease.update(set, args).await
-        }
-        [found] if found.livemode == stripe.live && stripe::object_id(&found.id, "cus_") => {
-            lease
-                .update("customer_id = ?4", vec![(&found.id).into()])
-                .await
-        }
-        _ => Err(Fault::Unavailable),
+    let found = match search.data.into_iter().next() {
+        Some(found) => Some(found),
+        None => listed_customer(stripe, lease.workspace, now() - 2 * 3600).await?,
+    };
+    if let Some(found) = found {
+        save_customer(lease, stripe, found).await?;
     }
+    Ok(())
 }
 
 async fn customer(
@@ -636,20 +721,27 @@ async fn customer(
             Err(Fault::Unavailable)
         };
     }
-    let customer: Customer = stripe
-        .post(
-            "/customers",
-            &[("metadata[kofra_workspace]", lease.workspace)],
-            Some(&format!("customer-{}", lease.workspace)),
-        )
-        .await?;
-    if customer.livemode != stripe.live || !stripe::object_id(&customer.id, "cus_") {
-        return Err(Fault::Unavailable);
-    }
-    lease
-        .update("customer_id = ?4", vec![(&customer.id).into()])
-        .await?;
-    Ok(customer.id)
+    let started = row.i64("attempt_started_at")?;
+    let age = (now() - started).max(0);
+    let key = customer_key(lease.workspace, &row.text("attempt_id")?, age);
+    let found = if age < CUSTOMER_CREATE_SECONDS {
+        None
+    } else {
+        listed_customer(stripe, lease.workspace, started - 600).await?
+    };
+    let customer = match found {
+        Some(found) => found,
+        None => {
+            stripe
+                .post(
+                    "/customers",
+                    &[("metadata[kofra_workspace]", lease.workspace)],
+                    Some(&key.ok_or(Fault::Unavailable)?),
+                )
+                .await?
+        }
+    };
+    save_customer(lease, stripe, customer).await
 }
 
 async fn create_checkout(
@@ -943,6 +1035,24 @@ mod tests {
             Some("usd")
         ));
         assert!(!first_term_matches(1000, 1000, None, None, Some("usd")));
+    }
+
+    #[test]
+    fn a_customer_key_changes_only_after_a_pause() {
+        let key = |age| customer_key("ws_fixture", "attempt", age);
+        assert_eq!(key(0).as_deref(), Some("customer-ws_fixture"));
+        assert_eq!(key(479), key(0));
+        for age in (480..600).chain(1080..1200) {
+            assert_eq!(key(age), None, "{age}");
+        }
+        assert_eq!(key(600).as_deref(), Some("customer-attempt-1"));
+        assert_eq!(key(1079), key(600));
+        assert_eq!(key(1200).as_deref(), Some("customer-attempt-2"));
+        assert_eq!(
+            key(23 * 3600 - 1),
+            None,
+            "nothing is in flight when recovery searches"
+        );
     }
 
     #[test]

@@ -1,0 +1,253 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { billingSettings } from '../../../../test/fixtures/billing.mjs';
+import { assertion, checkoutUrl, startBillingWorker, stripe } from './checkout-guard.mjs';
+
+const MINUTE = 60;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+const prices = JSON.parse(billingSettings.STRIPE_PRICE_IDS);
+const now = () => Math.floor(Date.now() / 1000);
+const failure = () => new Response(null, { status: 500 });
+
+// Like Stripe, a known key repeats its first answer for a day, errors included.
+function fakeStripe() {
+	const base = stripe({ ...prices, STRIPE_METER_DOWNLOAD: billingSettings.STRIPE_METER_DOWNLOAD });
+	const keys = new Map();
+	const remote = {
+		calls: base.calls,
+		keys,
+		customers: [],
+		sessions: [],
+		tries: [],
+		// What happens to the next new customer request: 'failed' makes none, 'lost' makes one.
+		faults: [],
+		searchable: () => true,
+		pageSize: 100,
+		add(workspace, age = 0) {
+			const customer = {
+				id: `cus_${remote.customers.length + 1}`,
+				livemode: false,
+				created: now() - age,
+				metadata: workspace ? { kofra_workspace: workspace } : {}
+			};
+			remote.customers.unshift(customer);
+			return customer;
+		},
+		async handler(request) {
+			const { origin, pathname, searchParams } = new URL(request.url);
+			const call = `${request.method} ${pathname}`;
+			const known = /^\/v1\/(customers|checkout\/sessions)(\/|$)/.test(pathname);
+			if (origin !== 'https://api.stripe.com' || !known) return base.handler(request);
+			base.calls.push(`${request.method} ${origin}${pathname}`);
+			if (call === 'GET /v1/customers/search') {
+				const data = remote.customers.filter(
+					(one) =>
+						remote.searchable(one) &&
+						one.metadata.kofra_workspace &&
+						searchParams.get('query').includes(`'${one.metadata.kofra_workspace}'`)
+				);
+				return Response.json({ data, has_more: false });
+			}
+			if (call === 'GET /v1/customers') {
+				const since = Number(searchParams.get('created[gte]'));
+				const after = searchParams.get('starting_after');
+				const listed = remote.customers.filter(({ created }) => created >= since);
+				const from = after ? listed.findIndex(({ id }) => id === after) + 1 : 0;
+				const data = listed.slice(from, from + remote.pageSize);
+				return Response.json({ data, has_more: from + data.length < listed.length });
+			}
+			if (call === 'GET /v1/checkout/sessions') {
+				const customer = searchParams.get('customer');
+				const data = remote.sessions.filter((one) => one.customer === customer);
+				return Response.json({ data, has_more: false });
+			}
+			const form = new URLSearchParams(await request.text());
+			if (call === 'POST /v1/checkout/sessions') {
+				const expires = Number(form.get('expires_at')) - now();
+				if (expires < 30 * MINUTE || expires > DAY) return new Response(null, { status: 400 });
+				const session = {
+					id: `cs_test_${remote.sessions.length + 1}`,
+					livemode: false,
+					status: 'open',
+					customer: form.get('customer'),
+					subscription: null,
+					client_reference_id: form.get('client_reference_id'),
+					metadata: { kofra_attempt: form.get('metadata[kofra_attempt]') },
+					url: checkoutUrl
+				};
+				remote.sessions.push(session);
+				return Response.json(session);
+			}
+			if (call !== 'POST /v1/customers') {
+				assert.equal(request.method, 'POST');
+				const found = remote.customers.find(({ id }) => pathname === `/v1/customers/${id}`);
+				return Response.json({
+					...found,
+					invoice_settings: { footer: form.get('invoice_settings[footer]') }
+				});
+			}
+			const key = request.headers.get('Idempotency-Key');
+			assert.ok(key, 'a customer is never created without a key');
+			remote.tries.push(key);
+			const saved = keys.get(key);
+			if (saved && saved.at > now() - DAY)
+				return saved.customer ? Response.json(saved.customer) : failure();
+			const fault = remote.faults.shift();
+			const customer =
+				fault === 'failed' ? undefined : remote.add(form.get('metadata[kofra_workspace]'));
+			keys.set(key, { at: now(), customer: fault ? undefined : customer });
+			return fault ? failure() : Response.json(customer);
+		}
+	};
+	return remote;
+}
+
+async function buyer(t) {
+	const remote = fakeStripe();
+	const { mf, db } = await startBillingWorker(t, { outbound: remote });
+	const at = Date.now();
+	await db.batch([
+		db
+			.prepare(
+				`INSERT INTO account_users
+				   (id, email, email_key, name, password_hash, email_verified_at, created_at, updated_at)
+				 VALUES ('usr_buyer', ?1, ?1, 'Fixture', 'x', ?2, ?2, ?2)`
+			)
+			.bind(`buyer${'@'}example.com`, at),
+		db
+			.prepare(
+				`INSERT INTO api_workspaces (id, tenant_id, state, created_at)
+				 VALUES ('ws_buyer', ?1, 'active', ?2)`
+			)
+			.bind(`t_${'5'.repeat(16)}`, at),
+		db
+			.prepare(
+				`INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
+				 VALUES ('ws_buyer', 'usr_buyer', 'owner', 'active', ?1)`
+			)
+			.bind(at)
+	]);
+	const call = async (method, route, body) => {
+		const response = await mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
+			method,
+			headers: { Authorization: `Bearer ${assertion('ws_buyer', 'usr_buyer')}` },
+			body: body && JSON.stringify(body)
+		});
+		return { status: response.status, json: await response.json() };
+	};
+	const { json: state } = await call('GET', 'state');
+	const customers = () =>
+		remote.customers.filter(({ metadata }) => metadata.kofra_workspace === 'ws_buyer');
+	const checkout = async () =>
+		(
+			await call('POST', 'checkout', {
+				plan: state.preferred_plan,
+				auto_renew_consent: true,
+				terms_revision: state.terms.revision,
+				start_now: true,
+				tax_region: 'other'
+			})
+		).status;
+	return {
+		remote,
+		customers,
+		checkout,
+		// Ages everything both sides remember, which is the same as waiting.
+		async wait(seconds) {
+			for (const saved of remote.keys.values()) saved.at -= seconds;
+			for (const customer of remote.customers) customer.created -= seconds;
+			await db
+				.prepare('UPDATE billing_accounts SET attempt_started_at = attempt_started_at - ?1')
+				.bind(seconds)
+				.run();
+		},
+		async bought() {
+			assert.equal(await checkout(), 200, remote.calls.slice(-6).join('\n'));
+			assert.equal(customers().length, 1, 'one customer for the workspace');
+			assert.equal(remote.sessions.length, 1, 'one checkout to pay');
+			const row = await db.prepare('SELECT customer_id, attempt_id FROM billing_accounts').first();
+			assert.deepEqual(row, {
+				customer_id: customers()[0].id,
+				attempt_id: remote.sessions[0].metadata.kofra_attempt
+			});
+			assert.equal(remote.sessions[0].customer, row.customer_id);
+		}
+	};
+}
+
+export function customerRetries(options) {
+	test('checkout after Stripe failed to create the customer', options, async (t) => {
+		for (const [label, delay] of [
+			['10 minutes', 10 * MINUTE],
+			['30 minutes', 30 * MINUTE],
+			['22.5 hours', 22.5 * HOUR],
+			['25 hours', 25 * HOUR]
+		])
+			for (const fault of ['failed', 'lost'])
+				await t.test(`opens ${label} after the request was ${fault}`, async (t) => {
+					const person = await buyer(t);
+					person.remote.faults.push(fault);
+					assert.equal(await person.checkout(), 503);
+					assert.equal(await person.checkout(), 503, 'Stripe repeats the error');
+					assert.equal(new Set(person.remote.tries).size, 1, 'an early retry keeps its key');
+					await person.wait(delay);
+					await person.bought();
+				});
+
+		await t.test('opens after two failures', async (t) => {
+			const person = await buyer(t);
+			person.remote.faults.push('failed', 'failed');
+			assert.equal(await person.checkout(), 503);
+			await person.wait(10 * MINUTE);
+			assert.equal(await person.checkout(), 503);
+			await person.wait(10 * MINUTE);
+			await person.bought();
+		});
+
+		await t.test('creates no customer just before the key changes', async (t) => {
+			const person = await buyer(t);
+			person.remote.faults.push('failed');
+			assert.equal(await person.checkout(), 503);
+			await person.wait(9 * MINUTE);
+			assert.equal(await person.checkout(), 503);
+			assert.equal(person.remote.tries.length, 1);
+			// The first request finishes at Stripe after all.
+			person.remote.add('ws_buyer');
+			await person.bought();
+			assert.equal(person.remote.tries.length, 1);
+		});
+
+		await t.test('finds the customer behind newer ones', async (t) => {
+			const person = await buyer(t);
+			person.remote.pageSize = 2;
+			person.remote.faults.push('lost');
+			assert.equal(await person.checkout(), 503);
+			for (let i = 0; i < 5; i++) person.remote.add();
+			await person.wait(10 * MINUTE);
+			await person.bought();
+		});
+
+		await t.test('stays closed when not every recent customer can be checked', async (t) => {
+			const person = await buyer(t);
+			person.remote.pageSize = 1;
+			person.remote.faults.push('lost');
+			assert.equal(await person.checkout(), 503);
+			for (let i = 0; i < 10; i++) person.remote.add();
+			await person.wait(10 * MINUTE);
+			assert.equal(await person.checkout(), 503);
+			assert.equal(person.customers().length, 1);
+		});
+
+		await t.test('finds a late customer that search does not show yet', async (t) => {
+			const person = await buyer(t);
+			person.remote.faults.push('failed', 'lost');
+			assert.equal(await person.checkout(), 503);
+			await person.wait(22.5 * HOUR);
+			assert.equal(await person.checkout(), 503);
+			person.remote.searchable = ({ created }) => created < now() - HOUR;
+			await person.wait(35 * MINUTE);
+			await person.bought();
+		});
+	});
+}

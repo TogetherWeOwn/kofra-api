@@ -336,7 +336,7 @@ in the Stripe Dashboard. Write access includes the reads on that resource.
 
 | Runtime resource             | Access                                  | Calls                                                                                                              |
 | ---------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| Customers                    | Write                                   | Search, create, and update the invoice footer on `/customers`                                                      |
+| Customers                    | Write                                   | Search, list, create, and update the invoice footer on `/customers`                                                |
 | Checkout Sessions            | Write                                   | List, retrieve, and create `/checkout/sessions`                                                                    |
 | Prices                       | Read                                    | Retrieve `/prices/{id}` and check its amount, recurrence and tax behavior                                          |
 | Coupons                      | Read, if a first-term coupon is offered | Retrieve `/coupons/{id}` with the eligible products expanded                                                       |
