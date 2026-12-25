@@ -1,0 +1,50 @@
+# Recovery report check
+
+After a test restore, run this check to see whether its report proves that every version and
+permission came back. It runs offline and changes nothing:
+
+```sh
+node tools/recovery/report.mjs < test/fixtures/recovery-report.json
+```
+
+The [sample report](../../test/fixtures/recovery-report.json) is synthetic and shows every field.
+Keep real reports private.
+
+| Exit | `status`   | Meaning                                                          |
+| ---- | ---------- | ---------------------------------------------------------------- |
+| 0    | `verified` | Every section is present and agrees with the others              |
+| 2    | `wrong`    | At least one record, result or total is wrong                    |
+| 2    | `unknown`  | Nothing is known to be wrong, but some evidence is missing       |
+| 1    | none       | The input is not in this format, or the cutoff is not a UTC time |
+
+`sections` gives the same status for each part. Each finding names a problem and, where it can,
+the row in the report, such as `restored.versions[0]`. The output holds no workspace, bucket,
+object or key names.
+
+## What each section needs
+
+- **`source` and `restored`**: a list of versions and one of grants, both read at or after
+  `cutoff`, with the totals that the lister counted. The check compares what existed at the
+  cutoff. Later writes are only counted, under `after_cutoff`. A grant that changed after the
+  cutoff is `unknown`, because the list no longer shows its earlier access.
+- **`isolation`**: the number of versions in the destination before the restore, which must be 0,
+  and one refused read in each direction between every two workspaces.
+- **`transfers.attempts`**: every download attempt, failed ones included, on one clock in
+  milliseconds. The last completed attempt must match the size and SHA-256 in the source list.
+- **`transfers.reported`**: the figures that the report claims. The check recomputes them. It gives
+  none for a partial run, and no latency unless every object's last completed attempt has `cached: false`.
+- **`usage`**: requests and downloaded bytes for `restore`, `customer` and `total`. Restore usage
+  must equal the attempts, retries included, and the two parts must add up to the total.
+
+## Read the figures
+
+- `throughput_bytes_per_second` is the restored bytes over the time from the first attempt's start
+  to the last attempt's end. Bytes of failed attempts do not count.
+- `first_byte_p50_ms` and `first_byte_p95_ms` come from the last completed attempt of each object
+  that is not empty.
+- `retry_wait_ms` adds up, for each object, the time from its first attempt to the start of its last
+  completed one. Objects restored in parallel each count in full.
+
+The check compares the records it is given. It cannot find a version that is missing from both
+lists and their totals. If a version is deleted for good after the cutoff but before the source
+list is read, it shows as `version_unaccounted`. Read the source list before you allow deletes.
