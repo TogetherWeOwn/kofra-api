@@ -875,28 +875,40 @@ test('uses 30 days for both R2 storage and its logical storage denominator', asy
 
 test('storageUnitRates rejects unbranded numbers and forged storage objects', () => {
 	const variable = { hotCache: 0.03, safety: 0.6 };
+	const fromSamples = managedStorageFromDailySamples([
+		{ stored_bytes: 300e9 },
+		{ stored_bytes: 300e9 }
+	]);
+	const fromSnapshot = logicalStorageFromPortfolioSnapshot(2, 2);
 	for (const bad of [
 		0.02,
 		4 / 28,
 		0,
 		{ tbMonths: 0.02 },
-		{ [Symbol('Contracted30DayStorageTbMonths')]: true, tbMonths: 0.02 }
+		{ [Symbol('Contracted30DayStorageTbMonths')]: true, tbMonths: 0.02 },
+		{ ...fromSamples, tbMonths: (fromSamples.gbMonths * 30) / 28 / 1000 },
+		Object.assign({}, fromSnapshot, { tbMonths: 4 / 28 }),
+		Object.create(fromSamples, { tbMonths: { value: 4 / 28 } }),
+		new Proxy(fromSamples, {
+			get(target, prop, receiver) {
+				return prop === 'tbMonths' ? 4 / 28 : Reflect.get(target, prop, receiver);
+			}
+		})
 	]) {
 		assert.throws(
 			() => storageUnitRates(bad, variable, 6, 24),
 			(err) => err instanceof TypeError && err.message.includes('storage-units.mjs')
 		);
 	}
+	assert.throws(
+		() => new fromSamples.constructor(Symbol('fake'), 4 / 28),
+		(err) => err instanceof TypeError && err.message.includes('storage-units.mjs')
+	);
 	assert.equal(storageUnitRates(null, variable, 6, 24).variableR2UsdPerTbMonth.total, null);
-	const fromSamples = managedStorageFromDailySamples([
-		{ stored_bytes: 300e9 },
-		{ stored_bytes: 300e9 }
-	]);
 	assert.ok(
 		Math.abs(storageUnitRates(fromSamples, variable, 6, 24).variableR2UsdPerTbMonth.total - 31.5) <
 			1e-9
 	);
-	const fromSnapshot = logicalStorageFromPortfolioSnapshot(2, 2);
 	assert.ok(
 		Math.abs(
 			storageUnitRates(fromSnapshot, variable, 6, 24).variableR2UsdPerTbMonth.total - 4.725

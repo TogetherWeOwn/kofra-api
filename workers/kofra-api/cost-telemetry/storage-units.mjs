@@ -1,20 +1,59 @@
 const CONTRACTED_STORAGE_MONTH_DAYS = 30;
 const BYTES_PER_GB_MONTH = CONTRACTED_STORAGE_MONTH_DAYS * 1e9;
 const GB_PER_TB = 1000;
-const CONTRACTED_STORAGE_TB_MONTHS = Symbol('Contracted30DayStorageTbMonths');
+const CONSTRUCT = Symbol('ContractedStorageConstruct');
+const BRAND_ERROR =
+	'logicalStorage must come from storage-units.mjs (managedStorageFromDailySamples or logicalStorageFromPortfolioSnapshot)';
 
-/**
- * @typedef {Readonly<{
- *   readonly [CONTRACTED_STORAGE_TB_MONTHS]: true;
- *   readonly tbMonths: number;
- * }>} ContractedStorageTbMonths
- */
+class ContractedStorage {
+	#tbMonths;
 
-/**
- * @typedef {ContractedStorageTbMonths & Readonly<{
- *   readonly gbMonths: number;
- * }>} ManagedStorage
- */
+	/**
+	 * @param {symbol} token
+	 * @param {number} tbMonths
+	 */
+	constructor(token, tbMonths) {
+		if (token !== CONSTRUCT) {
+			throw new TypeError(BRAND_ERROR);
+		}
+		this.#tbMonths = tbMonths;
+	}
+
+	get tbMonths() {
+		return this.#tbMonths;
+	}
+
+	/**
+	 * @param {unknown} value
+	 * @returns {number}
+	 */
+	static readTbMonths(value) {
+		if (typeof value !== 'object' || value === null || !(#tbMonths in value)) {
+			throw new TypeError(BRAND_ERROR);
+		}
+		return value.#tbMonths;
+	}
+}
+
+class ManagedContractedStorage extends ContractedStorage {
+	#gbMonths;
+
+	/**
+	 * @param {symbol} token
+	 * @param {number} gbMonths
+	 */
+	constructor(token, gbMonths) {
+		super(token, gbMonths / GB_PER_TB);
+		this.#gbMonths = gbMonths;
+	}
+
+	get gbMonths() {
+		return this.#gbMonths;
+	}
+}
+
+/** @typedef {ContractedStorage} ContractedStorageTbMonths */
+/** @typedef {ManagedContractedStorage} ManagedStorage */
 
 /**
  * @param {number} bytes
@@ -40,12 +79,9 @@ export function sumDailyStorageGbMonths(rows) {
  * @returns {ManagedStorage}
  */
 export function managedStorageFromDailySamples(rows) {
-	const gbMonths = sumDailyStorageGbMonths(rows);
-	return Object.freeze({
-		[CONTRACTED_STORAGE_TB_MONTHS]: /** @type {const} */ (true),
-		gbMonths,
-		tbMonths: gbMonths / GB_PER_TB
-	});
+	const value = new ManagedContractedStorage(CONSTRUCT, sumDailyStorageGbMonths(rows));
+	Object.freeze(value);
+	return value;
 }
 
 /**
@@ -60,10 +96,12 @@ export function logicalStorageFromPortfolioSnapshot(storedTb, dayCount) {
 	if (!Number.isSafeInteger(dayCount) || dayCount < 0) {
 		throw new RangeError('dayCount must be a non-negative safe integer');
 	}
-	return Object.freeze({
-		[CONTRACTED_STORAGE_TB_MONTHS]: /** @type {const} */ (true),
-		tbMonths: (storedTb * dayCount) / CONTRACTED_STORAGE_MONTH_DAYS
-	});
+	const value = new ContractedStorage(
+		CONSTRUCT,
+		(storedTb * dayCount) / CONTRACTED_STORAGE_MONTH_DAYS
+	);
+	Object.freeze(value);
+	return value;
 }
 
 /**
@@ -72,16 +110,5 @@ export function logicalStorageFromPortfolioSnapshot(storedTb, dayCount) {
  */
 export function readContractedTbMonths(logicalStorage) {
 	if (logicalStorage === null) return null;
-	if (
-		typeof logicalStorage !== 'object' ||
-		logicalStorage[CONTRACTED_STORAGE_TB_MONTHS] !== true ||
-		typeof logicalStorage.tbMonths !== 'number' ||
-		!Number.isFinite(logicalStorage.tbMonths) ||
-		logicalStorage.tbMonths < 0
-	) {
-		throw new TypeError(
-			'logicalStorage must come from storage-units.mjs (managedStorageFromDailySamples or logicalStorageFromPortfolioSnapshot)'
-		);
-	}
-	return logicalStorage.tbMonths;
+	return ContractedStorage.readTbMonths(logicalStorage);
 }
