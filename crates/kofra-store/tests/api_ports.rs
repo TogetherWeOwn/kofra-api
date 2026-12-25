@@ -20,6 +20,7 @@ use kofra_api_core::{
 use kofra_store::{
     Value,
     api::{SqlAudit, SqlDirectory, SqlIdempotency, SqlRate},
+    fixture::{self, AuditRow, Fixture},
 };
 use pollster::block_on;
 use sqlite::SqliteDb;
@@ -864,6 +865,58 @@ fn filtered_lists_seek_the_index_of_their_filter() {
     let p = plan(&db, &s);
     assert!(p.contains("api_tokens_by_member"), "{p}");
     assert!(p.contains("(created_at,id)<(?,?)"), "cursor as range: {p}");
+}
+
+#[test]
+fn fixture_erase_lookups_never_scan_tokens_or_invites() {
+    let db = db();
+    seed_directory(&db, &MemoryDirectory::default());
+    let address = format!("smoke-1{}{}", '@', kofra_account::email::FIXTURE_DOMAIN);
+    db.exec(
+        "INSERT INTO account_users (id, email, email_key, name, password_hash, created_at, \
+         updated_at) VALUES ('usr_1', ?1, ?1, 'T', 'x', 1, 1)",
+        &[address.as_str().into()],
+    );
+    let audit = AuditRow {
+        id: "aud_erase".into(),
+        workspace_id: "_operator".into(),
+        operation: fixture::OPERATION,
+        request_id: "req".into(),
+        at_ms: 1,
+        target: None,
+        outcome: "succeeded",
+        status: Some(200),
+        code: None,
+    };
+    let f = Fixture {
+        user_id: "usr_1".into(),
+        email: address.clone(),
+        email_key: address.clone(),
+        workspaces: vec![],
+        tokens: vec![],
+        billing: false,
+    };
+    let rec = Recording {
+        db: Rc::clone(&db),
+        seen: Default::default(),
+    };
+    block_on(fixture::find(&rec, &address)).unwrap();
+    block_on(fixture::counts(&rec, &f)).unwrap();
+    block_on(fixture::erase_invites(&rec, &address, &audit)).unwrap();
+    let mut seen = rec.seen.into_inner();
+    // Planned, not run: the plan of a delete includes its foreign-key checks.
+    seen.extend(fixture::statements(&f, &audit));
+    for s in &seen {
+        for step in plan(&db, s).split(" | ") {
+            assert!(
+                !["SCAN t", "SCAN api_tokens", "SCAN account_invites"]
+                    .iter()
+                    .any(|scan| step.starts_with(scan)),
+                "{step}: {}",
+                s.sql
+            );
+        }
+    }
 }
 
 #[test]
