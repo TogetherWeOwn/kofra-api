@@ -549,6 +549,8 @@ impl Store for MemoryStore {
         u.email_verified_at = Some(now_ms);
         u.updated_at = now_ms;
         void_links(&mut tokens, &link.user_id, &Purpose::ALL, now_ms);
+        // An outage here loses the answer of a change that was saved.
+        self.check()?;
         Ok(true)
     }
 
@@ -802,6 +804,8 @@ impl Store for MemoryStore {
         record.last_step = step;
         let codes_saved = self.save_first_codes(user_id, first_codes);
         let epoch = self.raise_epoch(u, Some(keep), Some(2), now_ms);
+        // An outage here loses the answer of a setup that was saved.
+        self.check()?;
         Ok(Some((epoch, codes_saved)))
     }
 
@@ -1101,6 +1105,8 @@ impl Store for MemoryStore {
         all.push(passkey.clone());
         let codes_saved = self.save_first_codes(&passkey.user_id, first_codes);
         let epoch = self.raise_epoch(user, Some(keep), Some(2), now_ms);
+        // An outage here loses the answer of a passkey that was saved.
+        self.check()?;
         Ok(InsertPasskey::Created { epoch, codes_saved })
     }
 

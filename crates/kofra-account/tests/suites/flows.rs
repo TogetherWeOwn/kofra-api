@@ -4,8 +4,9 @@ use kofra_account::{
     memory::StubTenancy,
     model::{
         ChallengePurpose, ChallengeRecord, EventKind, FactorCode, InviteRecord, PasskeyRecord,
-        Purpose, SecurityEvent, SessionRecord, WorkspaceState,
+        Purpose, SecurityEvent, SessionRecord, UserRecord, WorkspaceState,
     },
+    password,
     ports::{InsertPasskey, NOTICE_RETRY_MS, StepUp, Store, Throttle},
     recovery,
     service::ProvisioningRetries,
@@ -1658,7 +1659,8 @@ fn security_log(h: &Harness) -> Vec<SecurityEvent> {
 /// leave the account as it was, so the next try is the caller's retry of the
 /// same request. `check` then sees the whole save, also when only its answer
 /// was lost. `events` and `notices` are what one save records and mails, a
-/// notice the outage held back by the next cron.
+/// notice the outage held back by the next cron. Only a sign-in is logged apart
+/// from its save.
 fn saves_survive_outages<T>(
     prepare: impl Fn() -> (Harness, T),
     act: impl Fn(&Harness, &T) -> Answer,
@@ -1702,14 +1704,13 @@ fn saves_survive_outages<T>(
                 .collect();
             let mailed = |text: &&&str| sent.iter().filter(|m| m.contains(**text)).count();
             let ok = matches!(answer.status, 200 | 204);
-            if ok || once {
-                assert!(ok, "{at}: {}", answer.body);
-                assert!(notices.iter().all(|n| mailed(&n) == 1), "{at}: {sent:?}");
-                // The log is best effort: a lasting outage also refuses it.
-                let expected = usize::from(once);
-                assert!(events.iter().all(|k| logged(&k) == expected), "{at}");
+            assert!(ok || !once, "{at}: {}", answer.body);
+            assert!(notices.iter().all(|n| mailed(&n) == 1), "{at}: {sent:?}");
+            assert_eq!(sent.len(), notices.len(), "{at}: {sent:?}");
+            let kept = |k: &&&str| once || **k != "sign_in";
+            for kind in events.iter().filter(kept) {
+                assert_eq!(logged(&kind), 1, "{at}: {kind}");
             }
-            assert!(sent.len() <= notices.len(), "{at}: {sent:?}");
             check(&h, &input, &answer);
             if ok {
                 break;
@@ -2059,31 +2060,123 @@ fn removing_a_factor_is_all_or_nothing_in_an_outage() {
     }
 }
 
+/// A change that mails a security notice. `prepare` answers what `act` needs, and
+/// `saved` whether the store has the change.
+struct Notified {
+    kind: EventKind,
+    prepare: fn(&Harness) -> (String, String),
+    act: fn(&Harness, &str, &str) -> Answer,
+    saved: fn(&Harness) -> bool,
+}
+
+fn ada(h: &Harness) -> Option<UserRecord> {
+    pollster::block_on(h.ports().store.user_by_email(&addr("ada"))).unwrap()
+}
+
+fn password_is(h: &Harness, password: &str) -> bool {
+    ada(h).is_some_and(|u| password::verify(password, &u.password_hash))
+}
+
+fn totp_is_on(h: &Harness) -> bool {
+    let user = ada(h).unwrap();
+    h.ports().store.totp_row(&user.id).is_some_and(|t| t.enabled)
+}
+
+const NOTIFIED: [Notified; 6] = [
+    Notified {
+        kind: EventKind::TotpDisabled,
+        prepare: |h| {
+            let s = h.signed_up("ada");
+            h.enable_totp(&s);
+            (s, String::new())
+        },
+        act: |h, s, _| h.call("DELETE", "totp", Some(s), None),
+        saved: |h| !totp_is_on(h),
+    },
+    Notified {
+        kind: EventKind::TotpEnabled,
+        prepare: |h| {
+            let s = h.signed_up("ada");
+            let begin = h.call("POST", "totp/begin", Some(&s), None);
+            let code = h.totp_code(begin.body["secret"].as_str().unwrap(), 0);
+            (s, code)
+        },
+        act: |h, s, code| {
+            let body = json!({"code": code, "password": PW});
+            h.call("POST", "totp/confirm", Some(s), Some(body))
+        },
+        saved: totp_is_on,
+    },
+    Notified {
+        kind: EventKind::PasswordChanged,
+        prepare: |h| (h.signed_up("ada"), String::new()),
+        act: |h, s, _| {
+            let body = json!({"current": PW, "password": NEW_PW});
+            h.call("POST", "password/change", Some(s), Some(body))
+        },
+        saved: |h| password_is(h, NEW_PW),
+    },
+    Notified {
+        kind: EventKind::PasswordReset,
+        prepare: |h| {
+            h.signed_up("ada");
+            (String::new(), reset_link(h))
+        },
+        act: |h, _, link| reset(h, link, None),
+        saved: |h| password_is(h, NEW_PW),
+    },
+    Notified {
+        kind: EventKind::EmailChanged,
+        prepare: |h| {
+            let s = h.signed_up("ada");
+            let body = json!({"email": addr("ada.new")});
+            h.call("POST", "email/change", Some(&s), Some(body));
+            (s, h.mailed_token(&addr("ada.new")))
+        },
+        act: |h, _, link| h.call("POST", "email/verify", None, Some(json!({"token": link}))),
+        saved: |h| ada(h).is_none(),
+    },
+    Notified {
+        kind: EventKind::RecoveryCodeUsed,
+        prepare: |h| {
+            let s = h.signed_up("ada");
+            let (_, mut codes) = h.enable_totp(&s);
+            (s, codes.remove(0))
+        },
+        act: confirm,
+        saved: |h| codes_left(h) == 9,
+    },
+];
+
 #[test]
-fn a_removal_notice_outlives_an_outage() {
-    for once in [false, true] {
+fn a_security_notice_outlives_an_outage() {
+    for (change, once) in NOTIFIED.iter().flat_map(|c| [(c, false), (c, true)]) {
         let mut step = 0;
         loop {
             let h = Harness::new(SignupMode::Invite);
-            let s = h.signed_up("ada");
-            h.enable_totp(&s);
+            let (s, input) = (change.prepare)(&h);
             let store = &h.ports().store;
+            let user_id = ada(&h).unwrap().id;
             let mailed = h.ports().mailer.sent.borrow().len();
             let notices = || h.ports().mailer.sent.borrow().len() - mailed;
             let logged = || {
-                let log = security_log(&h);
-                log.iter().filter(|e| e.kind == EventKind::TotpDisabled).count()
+                let log = pollster::block_on(store.events(&user_id, 100)).unwrap();
+                log.iter().filter(|e| e.kind == change.kind).count()
             };
             if once {
                 store.fail_once_after(step);
             } else {
                 store.set_outage_after(Some(step));
             }
-            let answer = h.call("DELETE", "totp", Some(&s), None);
+            let answer = (change.act)(&h, &s, &input);
             store.set_outage_after(None);
-            let at = format!("failed once: {once}, step {step}, {}", answer.status);
+            let at = format!(
+                "{:?}, failed once: {once}, step {step}, {}",
+                change.kind, answer.status
+            );
             if !store.outage_hit() {
-                assert_eq!((answer.status, logged(), notices()), (204, 1, 1), "{at}");
+                assert!(answer.status < 300, "{at}: {}", answer.body);
+                assert_eq!((logged(), notices()), (1, 1), "{at}");
                 assert_eq!(h.cron(), 0, "{at}");
                 break;
             }
@@ -2098,7 +2191,7 @@ fn a_removal_notice_outlives_an_outage() {
             h.advance(DAY_MS);
             assert_eq!(h.cron(), 0, "{at}");
 
-            let saved = usize::from(store.totp_row(&h.stored_session(&s).user_id).is_none());
+            let saved = usize::from((change.saved)(&h));
             assert_eq!(logged(), saved, "{at}");
             // Only a mail that was accepted and could not be marked goes out
             // again: a second notice is better than none.
@@ -2109,6 +2202,61 @@ fn a_removal_notice_outlives_an_outage() {
         }
         assert!(step > 3, "the outage never reached the notice");
     }
+}
+
+#[test]
+fn a_late_security_notice_tells_what_happened_and_when() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    let mailer = &h.ports().mailer;
+    mailer.fail.set(true);
+    let (_, codes) = h.enable_totp(&s);
+    h.advance(MINUTE);
+    assert_eq!(confirm(&h, &s, &codes[0]).status, 200);
+    h.advance(MINUTE);
+    let body = json!({"current": PW, "password": NEW_PW});
+    let changed = h.call("POST", "password/change", Some(&s), Some(body));
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    let s = changed.token();
+    for new in ["ada.new", "ada.newer"] {
+        h.advance(MINUTE);
+        mailer.fail.set(false);
+        let body = json!({"email": addr(new)});
+        h.call("POST", "email/change", Some(&s), Some(body));
+        let link = json!({"token": h.mailed_token(&addr(new))});
+        mailer.fail.set(true);
+        assert_eq!(h.call("POST", "email/verify", None, Some(link)).status, 200);
+    }
+    h.advance(MINUTE);
+    mailer.fail.set(false);
+    h.call("POST", "password/forgot", None, Some(json!({"email": addr("ada.newer")})));
+    let link = h.mailed_token(&addr("ada.newer"));
+    mailer.fail.set(true);
+    assert_eq!(reset(&h, &link, Some(&codes[1])).status, 200);
+    mailer.fail.set(false);
+
+    // What the account looks like by now is not what the notices are about.
+    let mailed = mailer.sent.borrow().len();
+    h.advance(DAY_MS);
+    assert_eq!(h.cron(), 7);
+    let mut told: Vec<(String, String)> = mailer.sent.borrow()[mailed..]
+        .iter()
+        .map(|m| (m.to.clone(), m.text.split("\n\n").nth(1).unwrap().to_owned()))
+        .collect();
+    told.sort();
+    let now = addr("ada.newer");
+    let expected = [
+        (&now, "Two-step verification with an authenticator app was turned on for your account on 2025-11-19 at 10:00:00 UTC."),
+        (&now, "A recovery code was used to sign in to your account on 2025-11-19 at 10:01:00 UTC. You had 9 left."),
+        (&now, "Your password was changed on 2025-11-19 at 10:02:00 UTC, and your other devices were signed out."),
+        (&addr("ada"), "The sign-in address of your Kofra account was changed to ada.new@example.com on 2025-11-19 at 10:03:00 UTC."),
+        (&addr("ada.new"), "The sign-in address of your Kofra account was changed to ada.newer@example.com on 2025-11-19 at 10:04:00 UTC."),
+        (&now, "A recovery code was used to sign in to your account on 2025-11-19 at 10:05:00 UTC. You had 8 left."),
+        (&now, "Your password was reset on 2025-11-19 at 10:05:00 UTC, and every device was signed out."),
+    ];
+    let mut expected = expected.map(|(to, text)| (to.clone(), text.to_owned()));
+    expected.sort();
+    assert_eq!(told, expected);
 }
 
 #[test]
@@ -3245,7 +3393,8 @@ fn use_code(store: &impl Store, user_id: &str, hash: &[u8; 32]) -> bool {
     })
 }
 
-fn totp_confirm_survives_outages(unused: &[[u8; 32]]) {
+/// `once` loses one answer only, which the request must then make up for.
+fn totp_confirm_survives_outages(once: bool, unused: &[[u8; 32]]) {
     for steps in 0.. {
         let h = Harness::new(SignupMode::Invite);
         let s = h.signed_up("ada");
@@ -3274,7 +3423,11 @@ fn totp_confirm_survives_outages(unused: &[[u8; 32]]) {
         };
 
         let before = state();
-        store.set_outage_after(Some(steps));
+        if once {
+            store.fail_once_after(steps);
+        } else {
+            store.set_outage_after(Some(steps));
+        }
         let first = confirm();
         store.set_outage_after(None);
         if first.status == 200 {
@@ -3282,7 +3435,12 @@ fn totp_confirm_survives_outages(unused: &[[u8; 32]]) {
         } else {
             assert_eq!(first.code(), "service_unavailable", "outage after {steps}");
         }
-        if !store.totp_row(user_id).unwrap().enabled {
+        let saved = store.totp_row(user_id).unwrap().enabled;
+        assert!(
+            !(once && saved) || first.status == 200,
+            "the codes were saved and nobody saw them; outage after {steps}"
+        );
+        if !saved {
             assert_eq!(state(), before, "outage after {steps}");
             let retry = confirm();
             assert_eq!((retry.status, shown(&retry)), (200, new), "{}", retry.body);
@@ -3302,7 +3460,8 @@ fn totp_confirm_survives_outages(unused: &[[u8; 32]]) {
             "a lost answer is replaced: {}",
             again.body
         );
-        if first.status == 200 {
+        if !store.outage_hit() {
+            assert_eq!(first.status, 200, "{}", first.body);
             assert!(steps > 0, "the outage never reached the store");
             return;
         }
@@ -3311,12 +3470,14 @@ fn totp_confirm_survives_outages(unused: &[[u8; 32]]) {
 
 #[test]
 fn turning_on_totp_saves_its_first_codes_or_nothing_in_an_outage() {
-    totp_confirm_survives_outages(&[]);
+    totp_confirm_survives_outages(false, &[]);
+    totp_confirm_survives_outages(true, &[]);
 }
 
 #[test]
 fn turning_on_totp_keeps_unused_codes_in_an_outage() {
-    totp_confirm_survives_outages(&[[1; 32], [2; 32]]);
+    totp_confirm_survives_outages(false, &[[1; 32], [2; 32]]);
+    totp_confirm_survives_outages(true, &[[1; 32], [2; 32]]);
 }
 
 #[test]
