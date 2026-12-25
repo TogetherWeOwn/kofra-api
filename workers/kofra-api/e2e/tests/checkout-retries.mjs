@@ -228,6 +228,7 @@ function fakeStripe() {
 		const known = key && keys.get(key);
 		if (known && stripe.clock < known.at + DAY) {
 			if (known.body !== body) stripe.unexpected.push(`${key} was reused for other fields`);
+			if (known.failed) return new Response(null, { status: 500 });
 			return known.answer
 				? Response.json(known.answer)
 				: Response.json({ error: { type: 'idempotency_error' } }, { status: 409 });
@@ -237,6 +238,10 @@ function fakeStripe() {
 		const fault = stripe.fault(call, body);
 		if (fault === 'refused') {
 			keys.delete(key);
+			return new Response(null, { status: 500 });
+		}
+		if (fault === 'failed') {
+			record.failed = true;
 			return new Response(null, { status: 500 });
 		}
 		await stripe.before(call, body);
@@ -552,6 +557,25 @@ export function checkoutRetries(options) {
 				assert.equal((await billed(name)).account.status, 'active');
 			}
 		);
+
+		await t.test('a paid plan opens after Stripe failed once to meter its downloads', async () => {
+			reset();
+			const [name] = await open('unmetered');
+			await boughtOnce(name, await buy(name));
+			const { subscription, events: sent } = completed(name);
+			let calls = 0;
+			stripe.fault = (call) =>
+				call === 'POST /subscription_items' && !calls++ ? 'failed' : undefined;
+			assert.equal(await deliver(sent[0]), 503);
+			stripe.clock += 10 * MINUTE;
+			assert.equal(await deliver(sent[0]), 204);
+			await deliverAll(sent);
+			assert.deepEqual(
+				subscription.items.data.map(({ price }) => price.id),
+				[PLAN_PRICE, OVERAGE_PRICE]
+			);
+			assert.equal((await billed(name)).account.status, 'active');
+		});
 
 		await t.test('payments and restored access are recorded once per account', async () => {
 			reset();
