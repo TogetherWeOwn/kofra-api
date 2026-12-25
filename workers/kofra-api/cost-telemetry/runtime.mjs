@@ -10,9 +10,71 @@ const UPSERT = `INSERT INTO cost_analytics_days (day, dataset, observed_at, row_
 	WHERE excluded.observed_at > cost_analytics_days.observed_at
 	  AND (excluded.row_count > 0 OR cost_analytics_days.row_count = 0)`;
 
+/** @typedef {import('./analytics.mjs').AnalyticsFetcher} AnalyticsFetcher */
+/** @typedef {import('./analytics.mjs').BridgeRequestInit} BridgeRequestInit */
+/** @typedef {'request' | `http_${number}` | 'rejected' | 'write'} FailureStage */
+
+const STAGE = /** @type {const} */ ({
+	request: 'request',
+	rejected: 'rejected',
+	write: 'write'
+});
+
 export const utcDay = (ms) => new Date(ms).toISOString().slice(0, 10);
 export const enabled = (env) => env.COST_TELEMETRY_ENABLED === 'true';
 
+/**
+ * @param {BridgeRequestInit} init
+ */
+function assertBridgeSafeInit(init) {
+	if (init && 'signal' in init && /** @type {{ signal?: unknown }} */ (init).signal !== undefined) {
+		throw new TypeError('analytics bridge request cannot carry AbortSignal');
+	}
+}
+
+/**
+ * @param {any} db
+ * @param {ReturnType<typeof parseScope>} scope
+ * @param {string} token
+ * @param {string} day
+ * @param {number} observedAt
+ * @param {string} key
+ * @param {AnalyticsFetcher} fetcher
+ */
+async function collectSource(db, scope, token, day, observedAt, key, fetcher) {
+	/** @type {FailureStage} */
+	let stage = STAGE.request;
+	/** @type {AnalyticsFetcher} */
+	const answered = async (url, init) => {
+		assertBridgeSafeInit(init);
+		const response = await fetcher(url, init);
+		stage = response.ok ? STAGE.rejected : /** @type {FailureStage} */ (`http_${response.status}`);
+		return response;
+	};
+	try {
+		const usage =
+			key === 'downloads' || key === 'streamedDownloads'
+				? await measureDownloads(scope, token, day, key, answered)
+				: await measure(datasets[key], scope, token, day, answered);
+		if (key === 'streamedDownloads' && usage.rowCount === 0) return;
+		stage = STAGE.write;
+		await db
+			.prepare(UPSERT)
+			.bind(day, key, observedAt, usage.rowCount, JSON.stringify(usage))
+			.run();
+	} catch {
+		console.error('cost telemetry: dataset unavailable', key, stage);
+	}
+}
+
+/**
+ * @param {any} db
+ * @param {ReturnType<typeof parseScope>} scope
+ * @param {string} token
+ * @param {string} day
+ * @param {boolean} refresh
+ * @param {AnalyticsFetcher} fetcher
+ */
 async function collectDay(db, scope, token, day, refresh, fetcher) {
 	const seen = refresh
 		? []
@@ -27,33 +89,18 @@ async function collectDay(db, scope, token, day, refresh, fetcher) {
 	// D1 and the other cron work, and commit each successful source on its own.
 	for (let start = 0; start < pending.length; start += 3) {
 		await Promise.all(
-			pending.slice(start, start + 3).map(async (key) => {
-				// request: no response; http_<status>: refused; rejected: unusable body; write: D1.
-				let stage = 'request';
-				const answered = async (url, init) => {
-					const response = await fetcher(url, init);
-					stage = response.ok ? 'rejected' : 'http_' + response.status;
-					return response;
-				};
-				try {
-					const usage =
-						key === 'downloads' || key === 'streamedDownloads'
-							? await measureDownloads(scope, token, day, key, answered)
-							: await measure(datasets[key], scope, token, day, answered);
-					if (key === 'streamedDownloads' && usage.rowCount === 0) return;
-					stage = 'write';
-					await db
-						.prepare(UPSERT)
-						.bind(day, key, observedAt, usage.rowCount, JSON.stringify(usage))
-						.run();
-				} catch {
-					console.error('cost telemetry: dataset unavailable', key, stage);
-				}
-			})
+			pending
+				.slice(start, start + 3)
+				.map((key) => collectSource(db, scope, token, day, observedAt, key, fetcher))
 		);
 	}
 }
 
+/**
+ * @param {number} scheduledTime
+ * @param {any} env
+ * @param {AnalyticsFetcher} [fetcher]
+ */
 export async function collect(scheduledTime, env, fetcher = fetch) {
 	if (!enabled(env)) return;
 	const time = new Date(scheduledTime);
