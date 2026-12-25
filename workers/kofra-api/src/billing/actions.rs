@@ -2,7 +2,7 @@ use kofra_store::{Db, Row};
 use serde::Deserialize;
 use worker::Env;
 
-use super::{BillingResult, Fault, Plan, db, now, policy::Policy, stripe, stripe_config};
+use super::{BillingResult, Fault, Plan, db, ended, now, policy::Policy, stripe, stripe_config};
 
 const DAY: i64 = 86_400;
 
@@ -15,11 +15,7 @@ pub(super) async fn status(
     let Some(row) = account else {
         return Ok(serde_json::json!({"cancel": false, "withdraw": false, "pending": false}));
     };
-    let can_cancel = row.opt_text("subscription_id")?.is_some()
-        && !matches!(
-            row.text("status")?.as_str(),
-            "none" | "canceled" | "checkout_pending"
-        );
+    let can_cancel = row.opt_text("subscription_id")?.is_some() && cancelable(&row.text("status")?);
     let pending = if let Some(subscription) = row.opt_text("subscription_id")? {
         db::one(
             db,
@@ -38,6 +34,10 @@ pub(super) async fn status(
         "pending": pending,
         "ends_at": row.opt_u64("cancellation_scheduled_at")?,
     }))
+}
+
+fn cancelable(status: &str) -> bool {
+    !ended(status) && !matches!(status, "none" | "checkout_pending")
 }
 
 fn can_withdraw(row: &Row, policy: &Policy) -> BillingResult<bool> {
@@ -83,10 +83,7 @@ pub(super) async fn request(
     let outcome = async {
         let row = db::account(db, workspace).await?.ok_or(Fault::NotFound)?;
         let subscription = row.opt_text("subscription_id")?.ok_or(Fault::Conflict)?;
-        if matches!(
-            row.text("status")?.as_str(),
-            "none" | "canceled" | "checkout_pending"
-        ) || (kind == "withdraw" && !can_withdraw(&row, policy)?)
+        if !cancelable(&row.text("status")?) || (kind == "withdraw" && !can_withdraw(&row, policy)?)
         {
             return Err(Fault::Conflict);
         }
@@ -192,6 +189,16 @@ async fn schedule_end(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_standing_subscription_can_be_canceled() {
+        for status in ["active", "past_due", "unpaid", "suspended"] {
+            assert!(cancelable(status), "{status}");
+        }
+        for status in ["none", "checkout_pending", "canceled", "incomplete_expired"] {
+            assert!(!cancelable(status), "{status}");
+        }
+    }
 
     #[test]
     fn withdrawal_is_open_for_the_refund_window_from_the_contract_start() {
