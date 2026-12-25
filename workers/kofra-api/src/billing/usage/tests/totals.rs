@@ -543,37 +543,61 @@ fn one_failing_storage_sample_write_does_not_halt_other_workspaces() {
 }
 
 #[derive(Clone)]
-struct QueuedReport {
-    identifier: String,
-    subscription_id: String,
-    customer_id: String,
-    meter_id: String,
-    event_name: String,
-    quantity: i64,
-    event_at: i64,
-    dated_end: Option<i64>,
-    current_end: Option<i64>,
-    live: bool,
+pub(super) struct QueuedReport {
+    pub(super) identifier: String,
+    pub(super) subscription_id: String,
+    pub(super) customer_id: String,
+    pub(super) meter_id: String,
+    pub(super) event_name: String,
+    pub(super) quantity: i64,
+    pub(super) event_at: i64,
+    pub(super) dated_end: Option<i64>,
+    pub(super) current_end: Option<i64>,
+    pub(super) live: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct DeliveryState {
-    first_attempt_at: i64,
-    last_attempt_at: i64,
-    accepted_at: Option<i64>,
+pub(super) struct DeliveryState {
+    pub(super) first_attempt_at: i64,
+    pub(super) last_attempt_at: i64,
+    pub(super) accepted_at: Option<i64>,
 }
 
-struct MeterQueueDb {
-    reports: std::cell::RefCell<Vec<QueuedReport>>,
-    deliveries: std::cell::RefCell<BTreeMap<String, DeliveryState>>,
+pub(super) struct MeterQueueDb {
+    pub(super) reports: std::cell::RefCell<Vec<QueuedReport>>,
+    pub(super) deliveries: std::cell::RefCell<BTreeMap<String, DeliveryState>>,
 }
 
 impl MeterQueueDb {
-    fn new(reports: Vec<QueuedReport>) -> Self {
+    pub(super) fn new(reports: Vec<QueuedReport>) -> Self {
         Self {
             reports: std::cell::RefCell::new(reports),
             deliveries: std::cell::RefCell::new(BTreeMap::new()),
         }
+    }
+
+    pub(super) fn reconcile_row_for(&self, identifier: &str) -> Row {
+        let r = self
+            .reports
+            .borrow()
+            .iter()
+            .find(|r| r.identifier == identifier)
+            .cloned()
+            .expect("queued report");
+        let accepted = self
+            .deliveries
+            .borrow()
+            .get(identifier)
+            .and_then(|d| d.accepted_at);
+        Row(vec![
+            ("report_customer".into(), r.customer_id.into()),
+            ("quantity".into(), r.quantity.into()),
+            ("event_at".into(), r.event_at.into()),
+            (
+                "accepted_at".into(),
+                accepted.map_or(kofra_store::Value::Null, kofra_store::Value::Int),
+            ),
+        ])
     }
 
     fn report_row(r: &QueuedReport) -> Row {
@@ -752,19 +776,25 @@ impl Db for MeterQueueDb {
     }
 }
 
-struct FakeStripe {
-    windows: std::cell::RefCell<BTreeMap<String, BillingResult<std::ops::Range<i64>>>>,
-    outcomes: std::cell::RefCell<BTreeMap<String, stripe::MeterEventDelivery>>,
-    reads: std::cell::RefCell<Vec<String>>,
-    sent: std::cell::RefCell<Vec<(String, String)>>,
-    advance_on_read: Option<Box<dyn Fn()>>,
+pub(super) struct FakeStripe {
+    pub(super) windows: std::cell::RefCell<BTreeMap<String, BillingResult<std::ops::Range<i64>>>>,
+    pub(super) outcomes: std::cell::RefCell<BTreeMap<String, stripe::MeterEventDelivery>>,
+    pub(super) lose_reply: std::cell::Cell<bool>,
+    pub(super) idempotent_answers: std::cell::RefCell<BTreeMap<String, stripe::MeterEventDelivery>>,
+    pub(super) accepted_events: std::cell::RefCell<BTreeMap<String, i64>>,
+    pub(super) reads: std::cell::RefCell<Vec<String>>,
+    pub(super) sent: std::cell::RefCell<Vec<(String, String)>>,
+    pub(super) advance_on_read: Option<Box<dyn Fn()>>,
 }
 
 impl FakeStripe {
-    fn new(windows: BTreeMap<String, BillingResult<std::ops::Range<i64>>>) -> Self {
+    pub(super) fn new(windows: BTreeMap<String, BillingResult<std::ops::Range<i64>>>) -> Self {
         Self {
             windows: std::cell::RefCell::new(windows),
             outcomes: std::cell::RefCell::new(BTreeMap::new()),
+            lose_reply: std::cell::Cell::new(false),
+            idempotent_answers: std::cell::RefCell::new(BTreeMap::new()),
+            accepted_events: std::cell::RefCell::new(BTreeMap::new()),
             reads: std::cell::RefCell::new(Vec::new()),
             sent: std::cell::RefCell::new(Vec::new()),
             advance_on_read: None,
@@ -793,18 +823,55 @@ impl MeterClient for FakeStripe {
         &self,
         identifier: &str,
         fields: &[(&str, &str)],
-        _idempotency_key: &str,
+        idempotency_key: &str,
     ) -> BillingResult<stripe::MeterEventDelivery> {
         let ts = fields
             .iter()
             .find(|(k, _)| *k == "timestamp")
             .map(|(_, v)| (*v).to_owned())
             .unwrap_or_default();
-        self.sent.borrow_mut().push((identifier.to_owned(), ts));
-        Ok(match self.outcomes.borrow().get(identifier) {
-            Some(stripe::MeterEventDelivery::Duplicate) => stripe::MeterEventDelivery::Duplicate,
-            _ => stripe::MeterEventDelivery::Acknowledged,
-        })
+        self.sent
+            .borrow_mut()
+            .push((identifier.to_owned(), ts.clone()));
+        let answer = if let Some(forced) = self.outcomes.borrow().get(identifier) {
+            match forced {
+                stripe::MeterEventDelivery::Duplicate => stripe::MeterEventDelivery::Duplicate,
+                stripe::MeterEventDelivery::Acknowledged => {
+                    stripe::MeterEventDelivery::Acknowledged
+                }
+            }
+        } else if let Some(cached) = self.idempotent_answers.borrow().get(idempotency_key) {
+            match cached {
+                stripe::MeterEventDelivery::Duplicate => stripe::MeterEventDelivery::Duplicate,
+                stripe::MeterEventDelivery::Acknowledged => {
+                    stripe::MeterEventDelivery::Acknowledged
+                }
+            }
+        } else {
+            let outcome = if self.accepted_events.borrow().contains_key(identifier) {
+                stripe::MeterEventDelivery::Duplicate
+            } else {
+                let parsed = ts.parse::<i64>().unwrap_or(0);
+                self.accepted_events
+                    .borrow_mut()
+                    .insert(identifier.to_owned(), parsed);
+                stripe::MeterEventDelivery::Acknowledged
+            };
+            self.idempotent_answers.borrow_mut().insert(
+                idempotency_key.to_owned(),
+                match outcome {
+                    stripe::MeterEventDelivery::Duplicate => stripe::MeterEventDelivery::Duplicate,
+                    stripe::MeterEventDelivery::Acknowledged => {
+                        stripe::MeterEventDelivery::Acknowledged
+                    }
+                },
+            );
+            outcome
+        };
+        if self.lose_reply.get() {
+            return Err(Fault::Unavailable);
+        }
+        Ok(answer)
     }
 }
 
@@ -992,4 +1059,124 @@ fn deliver_preserves_send_time_guards_duplicate_reconciliation_and_no_duplicate_
         .unwrap();
     assert_eq!(dead_state.accepted_at, None);
     assert!(dead_state.first_attempt_at <= START + 1000 - RETRY_WINDOW_SECS);
+}
+
+#[test]
+fn lost_reply_replayed_before_close_accepts_once_preserving_timestamps_and_reconciles() {
+    use super::super::super::reconcile::{Outcome, Window, reconcile_row};
+
+    let start = START - 5 * DAY;
+    let end = START + 3 * 3600;
+    let t0 = START;
+    let report = QueuedReport {
+        identifier: "rep-replay".into(),
+        subscription_id: "sub_replay".into(),
+        customer_id: "cus_replay".into(),
+        meter_id: "mtr_dl".into(),
+        event_name: "dl".into(),
+        quantity: 750,
+        event_at: t0,
+        dated_end: Some(end),
+        current_end: Some(end),
+        live: true,
+    };
+    let db = MeterQueueDb::new(vec![report]);
+    let stripe = FakeStripe::new(BTreeMap::from([("sub_replay".into(), Ok(start..end))]));
+    stripe.lose_reply.set(true);
+
+    // Run 0: Stripe stores the event at t0 once, reply is lost.
+    block_on(deliver_pending(&db, &stripe, || t0)).unwrap();
+    assert_eq!(stripe.accepted_events.borrow().get("rep-replay"), Some(&t0));
+    assert_eq!(
+        db.deliveries.borrow().get("rep-replay"),
+        Some(&DeliveryState {
+            first_attempt_at: t0,
+            last_attempt_at: t0,
+            accepted_at: None,
+        })
+    );
+
+    // Run 1 (before close): idempotent replay accepts once, keeping original event_at and first_attempt_at.
+    stripe.lose_reply.set(false);
+    block_on(deliver_pending(&db, &stripe, || t0 + 3600)).unwrap();
+    assert_eq!(stripe.accepted_events.borrow().len(), 1);
+    assert_eq!(stripe.accepted_events.borrow().get("rep-replay"), Some(&t0));
+    assert_eq!(db.reports.borrow()[0].event_at, t0);
+    assert_eq!(
+        db.deliveries.borrow().get("rep-replay"),
+        Some(&DeliveryState {
+            first_attempt_at: t0,
+            last_attempt_at: t0 + 3600,
+            accepted_at: Some(t0 + 3600),
+        })
+    );
+
+    // Reconcile against fake Stripe summary: confirmed before close with event_in_period true.
+    let reconciled = reconcile_row(
+        Window { start, end },
+        "cus_replay",
+        "download",
+        &db.reconcile_row_for("rep-replay"),
+        750,
+        750,
+    )
+    .unwrap();
+    assert_eq!(reconciled.delivery_accepted_before_close, Some(true));
+    assert_eq!(reconciled.event_in_period, Some(true));
+    assert_eq!(reconciled.outcome, Outcome::SummaryMatch);
+
+    // Run 2 does not re-send.
+    let sent_before = stripe.sent.borrow().len();
+    block_on(deliver_pending(&db, &stripe, || t0 + 7200)).unwrap();
+    assert_eq!(stripe.sent.borrow().len(), sent_before);
+}
+
+#[test]
+fn never_sent_report_redates_when_close_known_only_to_stripe_without_stranding() {
+    let end = START + 3 * 3600;
+    let far = START + 10 * DAY;
+    let t0 = START;
+    let report = QueuedReport {
+        identifier: "rep-unsent".into(),
+        subscription_id: "sub_unsent".into(),
+        customer_id: "cus_unsent".into(),
+        meter_id: "mtr_dl".into(),
+        event_name: "dl".into(),
+        quantity: 750,
+        event_at: t0,
+        dated_end: Some(far),
+        current_end: Some(far),
+        live: true,
+    };
+    let db = MeterQueueDb::new(vec![report]);
+    let stripe = FakeStripe::new(BTreeMap::from([(
+        "sub_unsent".into(),
+        Err(Fault::Unavailable),
+    )]));
+
+    // Run 0..2: Stripe read fails; event is never sent.
+    for hour in 0..3 {
+        block_on(deliver_pending(&db, &stripe, || t0 + hour * 3600)).unwrap();
+    }
+    assert!(stripe.accepted_events.borrow().is_empty());
+
+    // Run 3: Stripe closed the period while D1 still holds far; plan_delivery re-dates and sends once.
+    stripe
+        .windows
+        .borrow_mut()
+        .insert("sub_unsent".into(), Ok(end..(end + 30 * DAY)));
+    block_on(deliver_pending(&db, &stripe, || end)).unwrap();
+    assert_eq!(
+        stripe.accepted_events.borrow().get("rep-unsent"),
+        Some(&end)
+    );
+    assert_eq!(db.reports.borrow()[0].event_at, end);
+    assert_eq!(
+        db.deliveries.borrow().get("rep-unsent"),
+        Some(&DeliveryState {
+            first_attempt_at: t0,
+            last_attempt_at: end,
+            accepted_at: Some(end),
+        })
+    );
 }

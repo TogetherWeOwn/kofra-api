@@ -1155,6 +1155,9 @@ impl Storage for MemoryStorage {
         };
         if let Some(id) = tenant {
             self.tenants.borrow_mut().remove(id);
+            self.objects
+                .borrow_mut()
+                .retain(|(owner, _), _| owner != id);
         }
         Ok(Some(before))
     }

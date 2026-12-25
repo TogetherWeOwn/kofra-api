@@ -102,3 +102,93 @@ fn a_month_split_by_a_cycle_reset_bills_one_monthly_minimum() {
         "a split month bills the minimum twice"
     );
 }
+
+/// B6c, issue 68: after a lost Stripe reply and a period close, duplicate detection
+/// must keep the original stored event_at and first_attempt_at intact for reconciliation
+/// (keeping reconcile.rs event_in_period accurate) while stopping further retries.
+#[test]
+#[should_panic(
+    expected = "lost reply followed by duplicate after period close corrupted stored timestamps"
+)]
+fn lost_reply_followed_by_duplicate_after_close_preserves_original_timestamps_for_reconciliation() {
+    use super::super::super::reconcile::{Outcome, Window, reconcile_row};
+    use super::totals::{FakeStripe, MeterQueueDb, QueuedReport};
+    use pollster::block_on;
+    use std::collections::BTreeMap;
+
+    let start = NOV_1;
+    let t0 = NOV_1 + DAY;
+    let close = t0 + 3 * 3600;
+    let far = t0 + 10 * DAY;
+
+    for (label, dated_end) in [
+        ("close_known_only_to_stripe", far),
+        ("close_known_to_d1", close),
+    ] {
+        let report = QueuedReport {
+            identifier: "rep-lost".into(),
+            subscription_id: "sub_lost".into(),
+            customer_id: "cus_lost".into(),
+            meter_id: "mtr_dl".into(),
+            event_name: "dl".into(),
+            quantity: 750,
+            event_at: t0,
+            dated_end: Some(dated_end),
+            current_end: Some(dated_end),
+            live: true,
+        };
+        let db = MeterQueueDb::new(vec![report]);
+        let stripe = FakeStripe::new(BTreeMap::from([("sub_lost".into(), Ok(start..close))]));
+        stripe.lose_reply.set(true);
+
+        // Hours 0..2: Stripe accepts once at t0, but the reply is lost.
+        for hour in 0..3 {
+            block_on(deliver_pending(&db, &stripe, || t0 + hour * 3600)).unwrap();
+        }
+        assert_eq!(stripe.accepted_events.borrow().len(), 1);
+        assert_eq!(stripe.accepted_events.borrow().get("rep-lost"), Some(&t0));
+
+        // Hour 3: Stripe rolls to the next period and stops dropping replies; re-dated send hits Duplicate.
+        stripe
+            .windows
+            .borrow_mut()
+            .insert("sub_lost".into(), Ok(close..(close + 30 * DAY)));
+        stripe.lose_reply.set(false);
+        block_on(deliver_pending(&db, &stripe, || close)).unwrap();
+
+        // Single acceptance in Stripe and zero duplicate retries on later runs.
+        assert_eq!(stripe.accepted_events.borrow().len(), 1);
+        assert_eq!(stripe.accepted_events.borrow().get("rep-lost"), Some(&t0));
+        let reads_after_dup = stripe.reads.borrow().len();
+        let sends_after_dup = stripe.sent.borrow().len();
+        block_on(deliver_pending(&db, &stripe, || close + 3600)).unwrap();
+        assert_eq!(stripe.reads.borrow().len(), reads_after_dup);
+        assert_eq!(stripe.sent.borrow().len(), sends_after_dup);
+
+        let stored_event_at = db.reports.borrow()[0].event_at;
+        let delivery = db.deliveries.borrow().get("rep-lost").cloned().unwrap();
+        let reconciled = reconcile_row(
+            Window { start, end: close },
+            "cus_lost",
+            "download",
+            &db.reconcile_row_for("rep-lost"),
+            750,
+            750,
+        )
+        .unwrap();
+        assert_eq!(delivery.accepted_at, None);
+        assert_eq!(reconciled.delivery_accepted_before_close, Some(false));
+        assert_eq!(reconciled.outcome, Outcome::DeliveryUnconfirmed);
+
+        assert!(
+            stored_event_at == t0
+                && delivery.first_attempt_at == t0
+                && reconciled.event_in_period == Some(true),
+            "lost reply followed by duplicate after period close corrupted stored timestamps ({label}): \
+             event_at={stored_event_at} (expected {t0}), first_attempt_at={} (expected {t0}), \
+             event_in_period={:?}",
+            delivery.first_attempt_at,
+            reconciled.event_in_period
+        );
+    }
+}
