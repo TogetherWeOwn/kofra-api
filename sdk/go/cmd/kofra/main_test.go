@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -131,6 +132,61 @@ func TestKeyCreateConfirmationGuidance(t *testing.T) {
 	r := cli(t, env, "", "buckets", "delete", "backups", "--yes")
 	if r.code != exitAPI || !strings.Contains(r.stderr, "Do this in the console.") || strings.Contains(r.stderr, "Read and write") {
 		t.Errorf("bucket deletion: exit %d, stderr %q", r.code, r.stderr)
+	}
+}
+
+// The client retries a write whose answer was lost. The API then repeats its
+// first answer without the secret, which it never keeps.
+func TestALostSecretIsAnError(t *testing.T) {
+	const (
+		key    = `{"id":"AKVL000000000001","secret_access_key":%s}`
+		token  = `{"id":"tok_1","token":%s}`
+		create = `{}`
+	)
+	cases := []struct {
+		args         []string
+		answer, hint string
+	}{
+		{[]string{"keys", "create", "--body", create}, key, "kofra keys revoke AKVL000000000001 --yes"},
+		{[]string{"keys", "rotate", "AKVL000000000009"}, key, "kofra keys revoke AKVL000000000001 --yes"},
+		{[]string{"tokens", "create", "--body", create}, token, "kofra tokens revoke tok_1 --yes"},
+		{[]string{"tokens", "roll", "tok_9", "--yes"}, token, "kofra tokens roll tok_1 --yes"},
+	}
+	for _, c := range cases {
+		for _, lost := range []bool{true, false} {
+			var keys []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				keys = append(keys, r.Header.Get("Idempotency-Key"))
+				if lost && len(keys) == 1 {
+					panic(http.ErrAbortHandler)
+				}
+				secret := `"example-secret"`
+				if lost {
+					secret = "null"
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprintf(w, c.answer, secret)
+			}))
+			env := map[string]string{"KOFRA_API_TOKEN": "kofra_tok_test_1", "KOFRA_API_URL": srv.URL}
+			r := cli(t, env, "", append(c.args, "--json")...)
+			srv.Close()
+			if !strings.Contains(r.stdout, `"id"`) {
+				t.Errorf("%v: the answer is missing from stdout %q", c.args, r.stdout)
+			}
+			if !lost {
+				if r.code != exitOK || r.stderr != "" {
+					t.Errorf("%v with its secret: exit %d, stderr %q", c.args, r.code, r.stderr)
+				}
+				continue
+			}
+			if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
+				t.Errorf("%v: want one retry with the same Idempotency-Key, got %q", c.args, keys)
+			}
+			if r.code != exitAPI || !strings.Contains(r.stderr, "lost") || !strings.Contains(r.stderr, c.hint) {
+				t.Errorf("%v without its secret: exit %d, stderr %q; want exit 1 and %q", c.args, r.code, r.stderr, c.hint)
+			}
+		}
 	}
 }
 

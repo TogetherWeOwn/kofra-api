@@ -133,7 +133,36 @@ func run(ctx context.Context, argv []string, stdin io.Reader, stdout, stderr io.
 		fmt.Fprintf(stderr, "kofra: %s\n", err)
 		return exitAPI
 	}
+	if msg := lostSecret(inv.cmd.operation, out); msg != "" {
+		fmt.Fprintf(stderr, "kofra: %s\n", msg)
+		return exitAPI
+	}
 	return exitOK
+}
+
+// lostSecret says what to do when a new credential came without its secret.
+// The client retries a write whose answer was lost, and the API then repeats
+// that answer with a null secret.
+func lostSecret(operation string, body []byte) string {
+	var made struct {
+		ID     string  `json:"id"`
+		Secret *string `json:"secret_access_key"`
+		Token  *string `json:"token"`
+	}
+	if json.Unmarshal(body, &made) != nil || made.Secret != nil || made.Token != nil {
+		return ""
+	}
+	const lost = "the answer with the secret was lost, and it cannot be shown again. "
+	id := printable(made.ID)
+	switch operation {
+	case "keys.create", "keys.rotate":
+		return fmt.Sprintf("%sRevoke this key with `kofra keys revoke %s --yes`, then run this command again.", lost, id)
+	case "tokens.create":
+		return fmt.Sprintf("%sRevoke this token with `kofra tokens revoke %s --yes`, then run this command again.", lost, id)
+	case "tokens.roll":
+		return fmt.Sprintf("%sThe old token no longer works. Run `kofra tokens roll %s --yes` to get a token you can use.", lost, id)
+	}
+	return ""
 }
 
 func parse(argv []string) (*invocation, error) {
