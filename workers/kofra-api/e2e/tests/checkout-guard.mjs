@@ -1,9 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { unstable_splitSqlQuery as splitSql } from 'wrangler';
@@ -13,6 +12,7 @@ import {
 	billingTerms
 } from '../../../../test/fixtures/billing.mjs';
 import { billingConfig } from '../../../../tools/release/billing.mjs';
+import { withLifecycle, withTempDirSync } from '../lifecycle.mjs';
 import { storageBindingVariables } from './storage-tokens.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -42,26 +42,26 @@ function modules() {
 	);
 }
 
-function billingVariables(t) {
-	const dir = mkdtempSync(path.join(tmpdir(), 'kofra-checkout-guard-'));
-	t.after(() => rmSync(dir, { recursive: true }));
-	writeFileSync(path.join(dir, 'defaults.json'), JSON.stringify(billingDefaults));
-	writeFileSync(path.join(dir, 'terms.json'), JSON.stringify(billingTerms));
-	const { api, secrets } = billingConfig(
-		'staging',
-		{
-			...billingSettings,
-			STORAGE_SERVICE: 'fixture',
-			STRIPE_SECRET_KEY: `rk_test_${'x'.repeat(12)}`,
-			SELLER_LEGAL_NAME: 'Test Seller',
-			SELLER_ADDRESS: 'Temporary Fixture Address',
-			SELLER_JURISDICTION: 'Fixture Jurisdiction',
-			SUPPORT_EMAIL: `support${'@'}example.com`,
-			BACKUP_PURGE_DAYS: '30'
-		},
-		dir
-	);
-	return { ...api, ...secrets };
+function billingVariables() {
+	return withTempDirSync('kofra-checkout-guard-', (dir) => {
+		writeFileSync(path.join(dir, 'defaults.json'), JSON.stringify(billingDefaults));
+		writeFileSync(path.join(dir, 'terms.json'), JSON.stringify(billingTerms));
+		const { api, secrets } = billingConfig(
+			'staging',
+			{
+				...billingSettings,
+				STORAGE_SERVICE: 'fixture',
+				STRIPE_SECRET_KEY: `rk_test_${'x'.repeat(12)}`,
+				SELLER_LEGAL_NAME: 'Test Seller',
+				SELLER_ADDRESS: 'Temporary Fixture Address',
+				SELLER_JURISDICTION: 'Fixture Jurisdiction',
+				SUPPORT_EMAIL: `support${'@'}example.com`,
+				BACKUP_PURGE_DAYS: '30'
+			},
+			dir
+		);
+		return { ...api, ...secrets };
+	});
 }
 
 // Every tenant is open, limited and measured, so only the guard can refuse a checkout.
@@ -162,7 +162,10 @@ function stripe(variables) {
 	};
 }
 
-export async function startBillingWorker(t, { outbound, settings } = {}) {
+export async function withBillingWorker(
+	{ outbound, settings, storage: storageHandler = storage, migrationsDir = migrations } = {},
+	run
+) {
 	const wrangler = createRequire(import.meta.url).resolve('wrangler');
 	const { Miniflare } = await import(pathToFileURL(createRequire(wrangler).resolve('miniflare')));
 	const variables = {
@@ -176,58 +179,60 @@ export async function startBillingWorker(t, { outbound, settings } = {}) {
 		ASSERTION_KEY: assertionKey,
 		CURSOR_KEY: randomBytes(32).toString('hex'),
 		...storageBindingVariables,
-		...billingVariables(t),
+		...billingVariables(),
 		...settings
 	};
 	outbound ??= stripe(variables);
 	const dev = { outboundService: { type: 'fetcher', handler: outbound.handler } };
-	const mf = new Miniflare({
-		workers: [
-			{
-				config: {
-					name: 'caller',
-					compatibilityDate,
-					manifest: {
-						mainModule: 'caller.mjs',
-						modulesRoot: '/',
-						modules: {
-							'caller.mjs': {
-								type: 'esm',
-								contents: readFileSync(path.join(root, 'e2e/caller.mjs'), 'utf8')
+	return await withLifecycle(async (scope) => {
+		const mf = new Miniflare({
+			workers: [
+				{
+					config: {
+						name: 'caller',
+						compatibilityDate,
+						manifest: {
+							mainModule: 'caller.mjs',
+							modulesRoot: '/',
+							modules: {
+								'caller.mjs': {
+									type: 'esm',
+									contents: readFileSync(path.join(root, 'e2e/caller.mjs'), 'utf8')
+								}
 							}
+						},
+						env: { CONSOLE: { type: 'worker', worker: 'api', exportName: 'Console' } }
+					},
+					dev
+				},
+				{
+					config: {
+						name: 'api',
+						compatibilityDate,
+						manifest: { mainModule: 'entry.mjs', modulesRoot: '/', modules: modules() },
+						env: {
+							DB: { type: 'd1', id: 'DB' },
+							STORAGE_MGMT: { type: 'fetcher', handler: storageHandler },
+							...text(variables)
 						}
 					},
-					env: { CONSOLE: { type: 'worker', worker: 'api', exportName: 'Console' } }
-				},
-				dev
-			},
-			{
-				config: {
-					name: 'api',
-					compatibilityDate,
-					manifest: { mainModule: 'entry.mjs', modulesRoot: '/', modules: modules() },
-					env: {
-						DB: { type: 'd1', id: 'DB' },
-						STORAGE_MGMT: { type: 'fetcher', handler: storage },
-						...text(variables)
-					}
-				},
-				dev
-			}
-		],
-		cf: false,
-		logRequests: false,
-		handleStructuredLogs() {}
+					dev
+				}
+			],
+			cf: false,
+			logRequests: false,
+			handleStructuredLogs() {}
+		});
+		scope.defer('miniflare.dispose', () => mf.dispose());
+		const db = await mf.getD1Database('DB', 'api');
+		for (const file of readdirSync(migrationsDir)
+			.filter((file) => file.endsWith('.sql'))
+			.sort())
+			await db.batch(
+				splitSql(readFileSync(path.join(migrationsDir, file), 'utf8')).map((sql) => db.prepare(sql))
+			);
+		return await run({ mf, db, calls: outbound.calls, scope });
 	});
-	t.after(() => mf.dispose());
-	const db = await mf.getD1Database('DB', 'api');
-	for (const file of readdirSync(migrations)
-		.filter((file) => file.endsWith('.sql'))
-		.sort())
-		await db.batch(
-			splitSql(readFileSync(path.join(migrations, file), 'utf8')).map((sql) => db.prepare(sql))
-		);
-	return { mf, db, calls: outbound.calls };
 }
 
 function assertion(workspace, user) {
@@ -241,77 +246,78 @@ function assertion(workspace, user) {
 
 export function checkoutGuard(options) {
 	test('a release smoke fixture never reaches Stripe through checkout', options, async (t) => {
-		const { mf, db, calls } = await startBillingWorker(t);
-		const now = Date.now();
-		const user = (id, email) =>
-			db
-				.prepare(
-					`INSERT INTO account_users
-					   (id, email, email_key, name, password_hash, email_verified_at, created_at, updated_at)
-					 VALUES (?1, ?2, ?2, 'Fixture', 'x', ?3, ?3, ?3)`
-				)
-				.bind(id, email, now)
-				.run();
-		const workspace = (id, tenant) =>
-			db
-				.prepare(
-					`INSERT INTO api_workspaces (id, tenant_id, state, created_at)
-					 VALUES (?1, ?2, 'active', ?3)`
-				)
-				.bind(id, tenant, now)
-				.run();
-		const member = (id, userId, role) =>
-			db
-				.prepare(
-					`INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
-					 VALUES (?1, ?2, ?3, 'active', ?4)`
-				)
-				.bind(id, userId, role, now)
-				.run();
-		await user('usr_person', `person${'@'}example.com`);
-		await user('usr_smoke', `smoke-1${'@'}fixtures.kofra.invalid`);
-		await workspace('ws_person', `t_${'1'.repeat(16)}`);
-		await workspace('ws_smoke', `t_${'2'.repeat(16)}`);
-		await member('ws_person', 'usr_person', 'owner');
-		await member('ws_smoke', 'usr_smoke', 'owner');
+		await withBillingWorker({}, async ({ mf, db, calls }) => {
+			const now = Date.now();
+			const user = (id, email) =>
+				db
+					.prepare(
+						`INSERT INTO account_users
+						   (id, email, email_key, name, password_hash, email_verified_at, created_at, updated_at)
+						 VALUES (?1, ?2, ?2, 'Fixture', 'x', ?3, ?3, ?3)`
+					)
+					.bind(id, email, now)
+					.run();
+			const workspace = (id, tenant) =>
+				db
+					.prepare(
+						`INSERT INTO api_workspaces (id, tenant_id, state, created_at)
+						 VALUES (?1, ?2, 'active', ?3)`
+					)
+					.bind(id, tenant, now)
+					.run();
+			const member = (id, userId, role) =>
+				db
+					.prepare(
+						`INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
+						 VALUES (?1, ?2, ?3, 'active', ?4)`
+					)
+					.bind(id, userId, role, now)
+					.run();
+			await user('usr_person', `person${'@'}example.com`);
+			await user('usr_smoke', `smoke-1${'@'}fixtures.kofra.invalid`);
+			await workspace('ws_person', `t_${'1'.repeat(16)}`);
+			await workspace('ws_smoke', `t_${'2'.repeat(16)}`);
+			await member('ws_person', 'usr_person', 'owner');
+			await member('ws_smoke', 'usr_smoke', 'owner');
 
-		const call = async (method, route, id, userId, body) => {
-			const response = await mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
-				method,
-				headers: { Authorization: `Bearer ${assertion(id, userId)}` },
-				body: body && JSON.stringify(body)
-			});
-			return { status: response.status, json: await response.json() };
-		};
-		const state = await call('GET', 'state', 'ws_person', 'usr_person');
-		assert.equal(state.status, 200, JSON.stringify(state.json));
-		const checkout = (id, userId) =>
-			call('POST', 'checkout', id, userId, {
-				plan: state.json.preferred_plan,
-				auto_renew_consent: true,
-				terms_revision: state.json.terms.revision,
-				start_now: true,
-				tax_region: 'other'
-			});
-		const refused = async (id, userId) => {
-			const { status, json } = await checkout(id, userId);
-			assert.deepEqual([status, json.code, calls], [403, 'account_read_only', []]);
-			const { n } = await db.prepare('SELECT COUNT(*) AS n FROM billing_accounts').first();
-			assert.equal(n, 0, 'a refused checkout leaves no billing account');
-		};
+			const call = async (method, route, id, userId, body) => {
+				const response = await mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
+					method,
+					headers: { Authorization: `Bearer ${assertion(id, userId)}` },
+					body: body && JSON.stringify(body)
+				});
+				return { status: response.status, json: await response.json() };
+			};
+			const state = await call('GET', 'state', 'ws_person', 'usr_person');
+			assert.equal(state.status, 200, JSON.stringify(state.json));
+			const checkout = (id, userId) =>
+				call('POST', 'checkout', id, userId, {
+					plan: state.json.preferred_plan,
+					auto_renew_consent: true,
+					terms_revision: state.json.terms.revision,
+					start_now: true,
+					tax_region: 'other'
+				});
+			const refused = async (id, userId) => {
+				const { status, json } = await checkout(id, userId);
+				assert.deepEqual([status, json.code, calls], [403, 'account_read_only', []]);
+				const { n } = await db.prepare('SELECT COUNT(*) AS n FROM billing_accounts').first();
+				assert.equal(n, 0, 'a refused checkout leaves no billing account');
+			};
 
-		await t.test('refused when the fixture owns the workspace', () =>
-			refused('ws_smoke', 'usr_smoke')
-		);
-		await t.test('refused when the fixture is one member of a real workspace', async () => {
-			await member('ws_person', 'usr_smoke', 'viewer');
-			await refused('ws_person', 'usr_person');
-		});
-		await t.test('allowed for the same workspace and request without the fixture', async () => {
-			await db.prepare("DELETE FROM api_members WHERE user_id = 'usr_smoke'").run();
-			const { status, json } = await checkout('ws_person', 'usr_person');
-			assert.deepEqual([status, json], [200, { url: checkoutUrl }], calls.join('\n'));
-			assert.equal(calls.at(-1), 'POST https://api.stripe.com/v1/checkout/sessions');
+			await t.test('refused when the fixture owns the workspace', () =>
+				refused('ws_smoke', 'usr_smoke')
+			);
+			await t.test('refused when the fixture is one member of a real workspace', async () => {
+				await member('ws_person', 'usr_smoke', 'viewer');
+				await refused('ws_person', 'usr_person');
+			});
+			await t.test('allowed for the same workspace and request without the fixture', async () => {
+				await db.prepare("DELETE FROM api_members WHERE user_id = 'usr_smoke'").run();
+				const { status, json } = await checkout('ws_person', 'usr_person');
+				assert.deepEqual([status, json], [200, { url: checkoutUrl }], calls.join('\n'));
+				assert.equal(calls.at(-1), 'POST https://api.stripe.com/v1/checkout/sessions');
+			});
 		});
 	});
 }

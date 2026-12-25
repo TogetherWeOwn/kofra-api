@@ -1,14 +1,13 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, execFileSync } from 'node:child_process';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { cpSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { scanLine } from '../../../tools/f7/check.mjs';
 import { workerRefusal } from '../../../tools/release/worker-settings.mjs';
+import { createLocalWorkerLifecycle, withTempDir } from './lifecycle.mjs';
 import { checkoutGuard } from './tests/checkout-guard.mjs';
 import { externalMode } from './tests/external-mode.mjs';
 import { journeyTeardown } from './tests/journey-teardown.mjs';
@@ -23,7 +22,6 @@ const RUN = randomBytes(4).toString('hex');
 const PW = `e2e ${randomBytes(12).toString('base64url')} password`;
 const at = (local) => `${local}+${RUN}${'@'}example.com`;
 const wrangler = path.join(root, 'node_modules', '.bin', 'wrangler');
-const apiConfig = path.join(root, `.e2e-${RUN}.toml`);
 
 const fixtureAt = (local) => `${local}-${RUN}${'@'}fixtures.kofra.invalid`;
 const OPERATOR_TOKEN = EXTERNAL
@@ -47,86 +45,19 @@ const keys = {
 		OPERATOR_TOKEN_SHA256: createHash('sha256').update(OPERATOR_TOKEN).digest('hex')
 	})
 };
-let state;
-let server;
-let wroteVars = false;
-let wroteConfig = false;
-
-before(async () => {
-	if (EXTERNAL) return;
-	state = mkdtempSync(path.join(tmpdir(), 'kofra-api-e2e-'));
-	writeFileSync(
-		apiConfig,
-		readFileSync(path.join(root, 'wrangler.toml'), 'utf8').replace(
-			'[observability]\nenabled = false',
-			'[observability]\nenabled = true'
-		) + '\n[[services]]\nbinding = "STORAGE_MGMT"\nservice = "kofra-api-e2e-storage"\n',
-		{ flag: 'wx' }
-	);
-	wroteConfig = true;
-	writeFileSync(
-		path.join(root, '.dev.vars'),
-		Object.entries({ ...keys, ...storageBindingVariables })
-			.map(([k, v]) => `${k}=${v}`)
-			.join('\n') + '\n',
-		{ mode: 0o600, flag: 'wx' }
-	);
-	wroteVars = true;
-	execFileSync(
-		wrangler,
-		['d1', 'migrations', 'apply', 'DB', '--local', '--persist-to', state, '-c', 'wrangler.toml'],
-		{ cwd: root, stdio: ['ignore', 'ignore', 'inherit'], env: { ...process.env, CI: '1' } }
-	);
-	server = spawn(
-		wrangler,
-		[
-			'dev',
-			'-c',
-			'e2e/caller.wrangler.toml',
-			'-c',
-			apiConfig,
-			'-c',
-			'e2e/storage.wrangler.toml',
-			'--ip',
-			'127.0.0.1',
-			'--port',
-			String(PORT),
-			'--persist-to',
-			state,
-			'--inspector-port',
-			String(PORT + 550)
-		],
-		{
-			cwd: root,
-			stdio: ['ignore', 'ignore', 'inherit'],
-			env: { ...process.env, CI: '1', X_LOCAL_OBSERVABILITY: 'true', X_LOCAL_EXPLORER: 'true' }
-		}
-	);
-	for (let i = 0; i < 240; i++) {
-		try {
-			const r = await fetch(`${BASE}/public/`);
-			if (r.status === 404) return;
-		} catch {
-			// not up yet
-		}
-		await new Promise((r) => setTimeout(r, 500));
-	}
-	throw new Error('the local Worker did not start');
+const localWorker = createLocalWorkerLifecycle({
+	external: EXTERNAL,
+	base: BASE,
+	port: PORT,
+	runId: RUN,
+	root,
+	wrangler,
+	envVars: { ...keys, ...storageBindingVariables }
 });
 
-after(async () => {
-	const cleaned = await fetch(`${BASE}/__test/cleanup`, {
-		method: 'POST',
-		body: JSON.stringify({ run: RUN })
-	}).catch(() => null);
-	if (!EXTERNAL) {
-		server?.kill('SIGINT');
-		if (state) rmSync(state, { recursive: true, force: true });
-		if (wroteVars) rmSync(path.join(root, '.dev.vars'), { force: true });
-		if (wroteConfig) rmSync(apiConfig, { force: true });
-	}
-	assert.equal(cleaned?.status, 204, 'the run removes the rows it made');
-});
+before(() => localWorker.start());
+
+after(() => localWorker.stop());
 
 const timeId = (prefix) => new RegExp(`^${prefix}_[0-7][0-9a-hjkmnp-tv-z]{25}$`);
 const ID = {
@@ -554,41 +485,41 @@ test(
 	}
 );
 
-test('a release learns which host the built Worker refuses', { skip: !!EXTERNAL }, async (t) => {
-	const bundle = mkdtempSync(path.join(tmpdir(), 'kofra-api-bundle-'));
-	t.after(() => rmSync(bundle, { recursive: true }));
-	for (const part of [
-		'entry.mjs',
-		'private-fetch.mjs',
-		'request-log.mjs',
-		'build',
-		'cost-telemetry'
-	])
-		cpSync(path.join(root, part), path.join(bundle, part), { recursive: true });
-	const config = path.join(bundle, 'wrangler.json');
-	const hosts = {
-		CONSOLE_ORIGIN: 'https://xn--bcher-kva.example',
-		S3_ENDPOINT: 'https://xn--4dbcd'
-	};
-	const ask = (host) => {
-		const vars = {
-			KOFRA_ENV: 'local',
-			SIGNUP_MODE: 'invite',
-			MAIL_MODE: 'outbox',
-			MAIL_FROM: 'noreply@example.com',
-			...hosts,
-			...host
+test('a release learns which host the built Worker refuses', { skip: !!EXTERNAL }, async () => {
+	await withTempDir('kofra-api-bundle-', async (bundle) => {
+		for (const part of [
+			'entry.mjs',
+			'private-fetch.mjs',
+			'request-log.mjs',
+			'build',
+			'cost-telemetry'
+		])
+			cpSync(path.join(root, part), path.join(bundle, part), { recursive: true });
+		const config = path.join(bundle, 'wrangler.json');
+		const hosts = {
+			CONSOLE_ORIGIN: 'https://xn--bcher-kva.example',
+			S3_ENDPOINT: 'https://xn--4dbcd'
 		};
-		writeFileSync(
-			config,
-			JSON.stringify({ main: 'entry.mjs', compatibility_date: '2026-11-19', vars })
-		);
-		return workerRefusal(config, keys);
-	};
-	assert.equal(await ask({}), null);
-	for (const name of Object.keys(hosts))
-		for (const host of ['xn--a.example', 'xn--q-ueb39q.example', 'console.xn--a-ccb52s'])
-			assert.equal(await ask({ [name]: `https://${host}` }), `Invalid setting ${name}`, host);
+		const ask = (host) => {
+			const vars = {
+				KOFRA_ENV: 'local',
+				SIGNUP_MODE: 'invite',
+				MAIL_MODE: 'outbox',
+				MAIL_FROM: 'noreply@example.com',
+				...hosts,
+				...host
+			};
+			writeFileSync(
+				config,
+				JSON.stringify({ main: 'entry.mjs', compatibility_date: '2026-11-19', vars })
+			);
+			return workerRefusal(config, keys);
+		};
+		assert.equal(await ask({}), null);
+		for (const name of Object.keys(hosts))
+			for (const host of ['xn--a.example', 'xn--q-ueb39q.example', 'console.xn--a-ccb52s'])
+				assert.equal(await ask({ [name]: `https://${host}` }), `Invalid setting ${name}`, host);
+	});
 });
 
 test('billing flag off leaves both entry points dark with the base schema', async () => {
