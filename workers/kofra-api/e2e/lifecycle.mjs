@@ -89,6 +89,7 @@ function registerExitCleanup(fn) {
  *   envVars: Record<string, string>;
  *   baseDir?: string;
  *   killGraceMs?: number;
+ *   cleanupTimeoutMs?: number;
  *   readyPollMs?: number;
  *   readyAttempts?: number;
  *   deps?: {
@@ -576,6 +577,7 @@ export function createLocalWorkerLifecycle({
 	envVars,
 	baseDir = tmpdir(),
 	killGraceMs = 5_000,
+	cleanupTimeoutMs = 30_000,
 	readyPollMs = 500,
 	readyAttempts = 240,
 	deps = {}
@@ -642,6 +644,8 @@ export function createLocalWorkerLifecycle({
 	let signalHandled = false;
 	/** @type {Promise<void> | null} */
 	let stopping = null;
+	/** @type {AbortController | null} */
+	let cleanupAbort = null;
 
 	const detachSignals = () => {
 		signals.off('SIGINT', onSignal);
@@ -680,6 +684,7 @@ export function createLocalWorkerLifecycle({
 		if (signalHandled) return;
 		signalHandled = true;
 		shutdownRequested = true;
+		cleanupAbort?.abort();
 		void stop({ failedSetup: true })
 			.catch(() => undefined)
 			.finally(() => {
@@ -708,10 +713,23 @@ export function createLocalWorkerLifecycle({
 			let cleaned = null;
 			const shouldCleanRows = Boolean(external) || (ready && !failedSetup);
 			if (shouldCleanRows) {
-				cleaned = await runFetch(`${base}/__test/cleanup`, {
-					method: 'POST',
-					body: JSON.stringify({ run: runId })
-				}).catch(() => null);
+				const controller = new AbortController();
+				cleanupAbort = controller;
+				const timer = setTimeout(
+					() => controller.abort(new Error('cleanup request timed out')),
+					cleanupTimeoutMs
+				);
+				timer.unref?.();
+				try {
+					cleaned = await runFetch(`${base}/__test/cleanup`, {
+						method: 'POST',
+						body: JSON.stringify({ run: runId }),
+						signal: controller.signal
+					}).catch(() => null);
+				} finally {
+					clearTimeout(timer);
+					if (cleanupAbort === controller) cleanupAbort = null;
+				}
 			}
 			for (let i = cleanups.length - 1; i >= 0; i--) {
 				try {

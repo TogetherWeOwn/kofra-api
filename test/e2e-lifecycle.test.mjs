@@ -533,6 +533,75 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 			assert.equal(stderr.listenerCount('error'), 0);
 		});
 
+		await test('stalled cleanup fetch times out and aborts immediately on SIGINT', async () => {
+			const child1 = makeFakeChild({ exitOn: 'SIGINT' });
+			const signals1 = new EventEmitter();
+			const lifecycle1 = createLocalWorkerLifecycle({
+				base: 'http://127.0.0.1:19999',
+				port: 19999,
+				runId: 'deadbeef',
+				root,
+				wrangler: '/bin/wrangler',
+				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
+				baseDir: tempBase,
+				cleanupTimeoutMs: 30,
+				deps: {
+					execFileSync() {},
+					spawn: () => child1,
+					fetch: (url, init) => {
+						if (url.endsWith('/public/'))
+							return Promise.resolve(new Response(null, { status: 404 }));
+						return new Promise((_resolve, reject) => {
+							init?.signal?.addEventListener('abort', () => reject(new Error('timeout abort')));
+						});
+					},
+					sleep: async () => {},
+					signals: signals1
+				}
+			});
+			await lifecycle1.start();
+			await assert.rejects(() => lifecycle1.stop(), /the run removes the rows it made/);
+			assert.deepEqual(child1.signals, ['SIGINT']);
+			assert.deepEqual(readdirSync(tempBase), []);
+
+			const child2 = makeFakeChild({ exitOn: 'SIGINT' });
+			const signals2 = new EventEmitter();
+			const exitedWith = [];
+			const lifecycle2 = createLocalWorkerLifecycle({
+				base: 'http://127.0.0.1:20000',
+				port: 20000,
+				runId: 'feedface',
+				root,
+				wrangler: '/bin/wrangler',
+				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
+				baseDir: tempBase,
+				cleanupTimeoutMs: 10_000,
+				deps: {
+					execFileSync() {},
+					spawn: () => child2,
+					fetch: (url, init) => {
+						if (url.endsWith('/public/'))
+							return Promise.resolve(new Response(null, { status: 404 }));
+						return new Promise((_resolve, reject) => {
+							init?.signal?.addEventListener('abort', () => reject(new Error('signal abort')));
+						});
+					},
+					sleep: async () => {},
+					signals: signals2,
+					exit: (sig) => exitedWith.push(sig)
+				}
+			});
+			await lifecycle2.start();
+			const stopPromise = lifecycle2.stop();
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			signals2.emit('SIGINT', 'SIGINT');
+			await assert.rejects(() => stopPromise, /the run removes the rows it made/);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			assert.deepEqual(child2.signals, ['SIGINT']);
+			assert.deepEqual(exitedWith, ['SIGINT']);
+			assert.deepEqual(readdirSync(tempBase), []);
+		});
+
 		await test('rejects occupied port before spawning and never accepts an existing server as ready', async () => {
 			const blocker = net.createServer();
 			await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
@@ -893,6 +962,18 @@ test('kofra/e2e-fixture-lifecycle ESLint rule rejects unscoped and aliased resou
 			/withBillingWorker/
 		],
 		[
+			'nested spawn shadow still rejects outer raw spawn',
+			[
+				"import { spawn, execFile } from 'node:child_process';",
+				'export function probe(cb) {',
+				'\tconst spawn = execFile;',
+				"\treturn spawn(process.execPath, ['probe.mjs'], { timeout: 1000 }, cb);",
+				'}',
+				"export const leaked = spawn('wrangler', []);"
+			].join('\n'),
+			/createLocalWorkerLifecycle/
+		],
+		[
 			'raw CREATE TRIGGER',
 			"export const sql = 'CREATE TRIGGER injected BEFORE INSERT ON x BEGIN SELECT 1; END';\n",
 			/withTrigger/
@@ -939,6 +1020,22 @@ test('kofra/e2e-fixture-lifecycle ESLint rule rejects unscoped and aliased resou
 	});
 	assert.deepEqual(
 		clean.messages.filter((m) => m.ruleId === 'kofra/e2e-fixture-lifecycle'),
+		[]
+	);
+
+	const reverseScope = [
+		"import { spawn, execFile } from 'node:child_process';",
+		'export function unused() {',
+		'\tconst execFile = spawn;',
+		'\treturn execFile;',
+		'}',
+		"export function permitted(cb) { return execFile(process.execPath, ['probe.mjs'], cb); }"
+	].join('\n');
+	const [reverseClean] = await eslint.lintText(reverseScope, {
+		filePath: path.resolve('workers/kofra-api/e2e/tests/sample-probe.mjs')
+	});
+	assert.deepEqual(
+		reverseClean.messages.filter((m) => m.ruleId === 'kofra/e2e-fixture-lifecycle'),
 		[]
 	);
 });
