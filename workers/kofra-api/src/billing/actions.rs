@@ -90,15 +90,17 @@ pub(super) async fn request(
         {
             return Err(Fault::Conflict);
         }
-        lease
-            .record_customer_action(&subscription, owner, kind)
-            .await?;
         if kind == "cancel"
             && !can_withdraw(&row, policy)?
             && row.opt_u64("contract_started_at")?.is_some()
         {
             schedule_end(&lease, env, &row, &subscription).await?;
         }
+        // Recorded last: `status` reports a recorded request as received, so one that failed at
+        // Stripe must leave no record.
+        lease
+            .record_customer_action(&subscription, owner, kind)
+            .await?;
         Ok(serde_json::json!({"received": true}))
     }
     .await;
