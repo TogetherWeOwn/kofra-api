@@ -1885,6 +1885,30 @@ fn confirming_identity_with_a_code_is_all_or_nothing_in_an_outage() {
 }
 
 #[test]
+fn new_recovery_codes_are_all_or_nothing_in_an_outage() {
+    saves_survive_outages(
+        || {
+            let h = Harness::new(SignupMode::Invite);
+            let s = h.signed_up("ada");
+            let (_, mut codes) = h.enable_totp(&s);
+            h.advance(MINUTE);
+            (h, (s, codes.remove(0)))
+        },
+        |h, (s, _)| h.call("POST", "recovery-codes", Some(s), None),
+        &["recovery_codes_created"],
+        &["New recovery codes were created for your account on 2025-11-19 at 10:01:00 UTC"],
+        |h, (s, old), answer| {
+            assert_eq!(codes_left(h), 10);
+            assert_eq!(confirm(h, s, old).code(), "code_invalid");
+            if answer.status == 200 {
+                let new = answer.body["recovery_codes"][0].as_str().unwrap();
+                assert_eq!(confirm(h, s, new).status, 200, "the answered codes work");
+            }
+        },
+    );
+}
+
+#[test]
 fn a_failed_confirmation_never_claims_another_requests_save() {
     let h = Harness::new(SignupMode::Invite);
     let s = h.signed_up("ada");

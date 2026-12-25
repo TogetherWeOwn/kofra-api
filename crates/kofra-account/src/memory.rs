@@ -1093,6 +1093,8 @@ impl Store for MemoryStore {
         let mut codes = self.recovery.borrow_mut();
         codes.retain(|(u, _, _)| u != user_id);
         codes.extend(hashes.iter().map(|h| (user_id.to_owned(), *h, None)));
+        // An outage here loses the answer of codes that were saved.
+        self.check()?;
         Ok(true)
     }
 
