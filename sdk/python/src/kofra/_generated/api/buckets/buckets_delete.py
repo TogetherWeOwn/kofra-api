@@ -150,15 +150,16 @@ def sync_detailed(
 ) -> Response[Any | Plan | Problem]:
     """ Delete a bucket
 
-     Deletes an empty bucket and every access key grant on it. If you get
-    `bucket_not_empty`, use your S3 client to remove objects, versions and
-    delete markers and abort unfinished multipart uploads. If those lists
-    are empty, wait for cleanup to finish. Use a new `Idempotency-Key`
-    for the next deletion attempt after cleanup.
+     Deletes a bucket that was never used, and every access key grant on
+    it. Storage keeps a bucket that has ever held an object or a multipart
+    upload, finished or not. Its deletion answers `bucket_not_empty`, even
+    after you remove every object, version and delete marker and abort
+    every unfinished upload.
 
     Deletion is final and requires confirmation in the console
-    (`confirmation_required`). A dry run needs only `buckets:delete` and
-    checks the current object count.
+    (`confirmation_required`). A dry run needs only `buckets:delete`. It
+    checks the current object count, but it cannot see unfinished uploads
+    or past use. A `200` does not mean that the deletion will succeed.
 
     Scopes: `buckets:delete`.
 
@@ -200,15 +201,16 @@ def sync(
 ) -> Any | Plan | Problem | None:
     """ Delete a bucket
 
-     Deletes an empty bucket and every access key grant on it. If you get
-    `bucket_not_empty`, use your S3 client to remove objects, versions and
-    delete markers and abort unfinished multipart uploads. If those lists
-    are empty, wait for cleanup to finish. Use a new `Idempotency-Key`
-    for the next deletion attempt after cleanup.
+     Deletes a bucket that was never used, and every access key grant on
+    it. Storage keeps a bucket that has ever held an object or a multipart
+    upload, finished or not. Its deletion answers `bucket_not_empty`, even
+    after you remove every object, version and delete marker and abort
+    every unfinished upload.
 
     Deletion is final and requires confirmation in the console
-    (`confirmation_required`). A dry run needs only `buckets:delete` and
-    checks the current object count.
+    (`confirmation_required`). A dry run needs only `buckets:delete`. It
+    checks the current object count, but it cannot see unfinished uploads
+    or past use. A `200` does not mean that the deletion will succeed.
 
     Scopes: `buckets:delete`.
 
@@ -245,15 +247,16 @@ async def asyncio_detailed(
 ) -> Response[Any | Plan | Problem]:
     """ Delete a bucket
 
-     Deletes an empty bucket and every access key grant on it. If you get
-    `bucket_not_empty`, use your S3 client to remove objects, versions and
-    delete markers and abort unfinished multipart uploads. If those lists
-    are empty, wait for cleanup to finish. Use a new `Idempotency-Key`
-    for the next deletion attempt after cleanup.
+     Deletes a bucket that was never used, and every access key grant on
+    it. Storage keeps a bucket that has ever held an object or a multipart
+    upload, finished or not. Its deletion answers `bucket_not_empty`, even
+    after you remove every object, version and delete marker and abort
+    every unfinished upload.
 
     Deletion is final and requires confirmation in the console
-    (`confirmation_required`). A dry run needs only `buckets:delete` and
-    checks the current object count.
+    (`confirmation_required`). A dry run needs only `buckets:delete`. It
+    checks the current object count, but it cannot see unfinished uploads
+    or past use. A `200` does not mean that the deletion will succeed.
 
     Scopes: `buckets:delete`.
 
@@ -295,15 +298,16 @@ async def asyncio(
 ) -> Any | Plan | Problem | None:
     """ Delete a bucket
 
-     Deletes an empty bucket and every access key grant on it. If you get
-    `bucket_not_empty`, use your S3 client to remove objects, versions and
-    delete markers and abort unfinished multipart uploads. If those lists
-    are empty, wait for cleanup to finish. Use a new `Idempotency-Key`
-    for the next deletion attempt after cleanup.
+     Deletes a bucket that was never used, and every access key grant on
+    it. Storage keeps a bucket that has ever held an object or a multipart
+    upload, finished or not. Its deletion answers `bucket_not_empty`, even
+    after you remove every object, version and delete marker and abort
+    every unfinished upload.
 
     Deletion is final and requires confirmation in the console
-    (`confirmation_required`). A dry run needs only `buckets:delete` and
-    checks the current object count.
+    (`confirmation_required`). A dry run needs only `buckets:delete`. It
+    checks the current object count, but it cannot see unfinished uploads
+    or past use. A `200` does not mean that the deletion will succeed.
 
     Scopes: `buckets:delete`.
 
