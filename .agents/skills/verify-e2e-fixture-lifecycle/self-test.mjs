@@ -294,7 +294,7 @@ function copyWorkspace(dest) {
 }
 
 async function runCheck(cwd, kind) {
-	if (shuttingDown) return { status: null, signal: 'SIGINT', stdout: '', stderr: '' };
+	if (shuttingDown) return { status: null, signal: 'SIGINT', error: null, stdout: '', stderr: '' };
 	const [cmd, args] =
 		kind === 'unit'
 			? [process.execPath, ['--test', 'test/e2e-lifecycle.test.mjs']]
@@ -325,14 +325,15 @@ async function runCheck(cwd, kind) {
 		return await new Promise((resolve) => {
 			child.once('error', (error) => {
 				resolve({
-					status: 1,
+					status: null,
 					signal: null,
+					error: error.message,
 					stdout,
 					stderr: `${stderr}\n${error.message}`.trim()
 				});
 			});
 			child.once('close', (code, signal) => {
-				resolve({ status: code, signal, stdout, stderr });
+				resolve({ status: code, signal, error: null, stdout, stderr });
 			});
 		});
 	} finally {
@@ -725,8 +726,12 @@ try {
 	for (const kind of ['unit', 'lint', 'typecheck']) {
 		if (shuttingDown) break;
 		const res = await runCheck(base, kind);
-		if (shuttingDown || res.signal === 'SIGINT' || res.signal === 'SIGTERM') break;
-		if (res.status !== 0) {
+		if (shuttingDown) break;
+		if (res.signal || res.error) {
+			const detail = res.signal ? `terminated by ${res.signal}` : `spawn error: ${res.error}`;
+			console.error(`INCONCLUSIVE ${kind} (${detail})`);
+			if (exitCode === 0) exitCode = 2;
+		} else if (res.status !== 0) {
 			console.error(`BROKEN ${kind}\n${res.stdout}\n${res.stderr}`);
 			process.exitCode = 1;
 			exitCode = 1;
@@ -773,8 +778,12 @@ try {
 				writeFileSync(file, text);
 				if (shuttingDown) break;
 				const res = await runCheck(dir, item.check);
-				if (shuttingDown || res.signal === 'SIGINT' || res.signal === 'SIGTERM') break;
-				if (res.status === 0) {
+				if (shuttingDown) break;
+				if (res.signal || res.error) {
+					const detail = res.signal ? `terminated by ${res.signal}` : `spawn error: ${res.error}`;
+					console.error(`INCONCLUSIVE ${item.name} (${item.check}, ${detail})`);
+					exitCode = 2;
+				} else if (res.status === 0) {
 					console.error(`MISSED ${item.name} (${item.check})`);
 					exitCode = 2;
 				} else {
