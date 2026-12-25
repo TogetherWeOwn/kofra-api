@@ -274,7 +274,7 @@ async fn reconcile(
                     ("price", &overage),
                     ("proration_behavior", "none"),
                 ],
-                Some(&format!("annual-overage-{subscription_id}")),
+                Some(&overage_key(&subscription_id, now())),
             )
             .await?;
     }
@@ -635,6 +635,13 @@ pub(super) async fn meter_window(
     }
 }
 
+/// Stripe repeats its first answer to a known key for at least a day, errors included. A key
+/// that never changed would lock a paid plan for that long after one error. Ten minutes still
+/// covers a second request that is sent while the first one runs.
+fn overage_key(subscription: &str, clock: i64) -> String {
+    format!("annual-overage-{subscription}-{}", clock / 600)
+}
+
 fn verify_items<'a>(
     sub: &'a Subscription,
     row: &Row,
@@ -771,6 +778,14 @@ mod tests {
         assert_eq!(lifecycle_due(true, &Null, &Int(10), 50), Int(50));
         assert_eq!(lifecycle_due(true, &Null, &Null, 50), Null);
         assert_eq!(lifecycle_due(false, &Int(10), &Int(10), 50), Null);
+    }
+
+    #[test]
+    fn a_failed_overage_request_gets_a_new_key_after_ten_minutes() {
+        let key = |clock| overage_key("sub_fixture", clock);
+        assert_eq!(key(1_200), key(1_200 + 61));
+        assert_ne!(key(1_200), key(1_200 + 600));
+        assert_ne!(key(1_200), overage_key("sub_other", 1_200));
     }
 
     #[test]
