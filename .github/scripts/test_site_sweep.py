@@ -1,9 +1,86 @@
 #!/usr/bin/env python3
-import argparse, datetime as dt, json, os, re, sys, urllib.error, urllib.parse, urllib.request
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+import datetime as dt
+import json
+import os
+import re
+import sys
+from typing import Protocol
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from json_boundary import (
+    JsonObject,
+    JsonValue,
+    canonical_json,
+    decode_json,
+    expect_list,
+    expect_object,
+    has_field,
+    optional_bool,
+    optional_object,
+    optional_str,
+    require_field,
+    require_nullable_int,
+    require_str,
+)
 
 CF = "https://api.cloudflare.com/client/v4"
 
-def http(method, url, token, body=None, ctype="application/json"):
+
+class HttpFn(Protocol):
+    def __call__(
+        self,
+        method: str,
+        url: str,
+        token: str,
+        body: bytes | object | None = None,
+        ctype: str = "application/json",
+        /,
+    ) -> tuple[int, object]: ...
+
+
+class CloudflareClient(Protocol):
+    @property
+    def a(self) -> str: ...
+    @property
+    def t(self) -> str: ...
+    @property
+    def http(self) -> HttpFn: ...
+
+    def get_all(self, path: str, key: str | None = None) -> Sequence[object]: ...
+    def kv_seen(self, ns_id: str, now: dt.datetime) -> dt.datetime | None: ...
+    def delete(self, path: str) -> tuple[bool, int, object]: ...
+
+
+@dataclass(frozen=True)
+class SweepItem:
+    kind: str
+    name: str
+    id: str
+    created: dt.datetime | None
+    modified: dt.datetime | None
+
+
+@dataclass(frozen=True)
+class DomainBreach:
+    id: str
+    service: str
+    hostname: str
+
+
+def http(
+    method: str,
+    url: str,
+    token: str,
+    body: bytes | object | None = None,
+    ctype: str = "application/json",
+) -> tuple[int, object]:
     data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Authorization", f"Bearer {token}")
@@ -13,17 +90,18 @@ def http(method, url, token, body=None, ctype="application/json"):
         with urllib.request.urlopen(req, timeout=60) as r:
             raw = r.read()
             try:
-                return r.status, (json.loads(raw) if raw else {})
+                return r.status, (decode_json(raw) if raw else {})
             except ValueError:
                 return r.status, {"raw": raw[:300].decode(errors="replace")}
     except urllib.error.HTTPError as e:
         raw = e.read()
         try:
-            return e.code, json.loads(raw)
-        except Exception:
+            return e.code, decode_json(raw)
+        except ValueError:
             return e.code, {"raw": raw[:300].decode(errors="replace")}
 
-def ts(s):
+
+def ts(s: str | None) -> dt.datetime | None:
     if not s:
         return None
     s = s.replace("Z", "+00:00")
@@ -31,98 +109,208 @@ def ts(s):
     d = dt.datetime.fromisoformat(s)
     return d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)
 
+
 class Cloudflare:
-    def __init__(self, token, account, http=http):
+    def __init__(self, token: str, account: str, http: HttpFn = http) -> None:
         self.t, self.a, self.http = token, account, http
-    def get_all(self, path, key=None):
-        out, page, cursor, seen = [], 1, None, set()
+
+    def get_all(self, path: str, key: str | None = None) -> list[JsonObject]:
+        out: list[JsonObject] = []
+        page = 1
+        cursor: str | None = None
+        seen: set[str] = set()
         while True:
             sep = "&" if "?" in path else "?"
             q = f"cursor={urllib.parse.quote(cursor)}" if cursor else f"page={page}"
             code, body = self.http("GET", f"{CF}/accounts/{self.a}/{path}{sep}{q}&per_page=100", self.t)
             if code != 200:
                 raise RuntimeError(f"GET {path}: {code} {str(body)[:200]}")
-            res = body.get("result") or []
-            if isinstance(res, dict):
-                res = res.get(key or "buckets", [])
-            first = json.dumps(res[0], sort_keys=True) if res else None
-            if not res or first in seen:  # empty, or an endpoint that ignores paging
+            payload = expect_object(body, label=f"GET {path}")
+            success = optional_bool(payload, "success", label=f"GET {path}")
+            if success is False:
+                raise RuntimeError(f"GET {path}: Cloudflare returned success=false: {str(payload)[:200]}")
+            raw_result = require_field(payload, "result", label=f"GET {path}")
+            if raw_result is None:
+                raw_items: list[JsonValue] = []
+            elif isinstance(raw_result, JsonObject):
+                nested_key = key or "buckets"
+                nested = require_field(raw_result, nested_key, label=f"GET {path}.result")
+                raw_items = [] if nested is None else expect_list(nested, label=f"GET {path}.result.{nested_key}")
+            else:
+                raw_items = expect_list(raw_result, label=f"GET {path}.result")
+            res = [expect_object(entry, label=f"GET {path} item") for entry in raw_items]
+            first = canonical_json(res[0]) if res else None
+            if not res or first is None or first in seen:  # empty, or an endpoint that ignores paging
                 return out
             seen.add(first)
-            out += res
-            info = body.get("result_info") or {}
-            cursor = info.get("cursor")
+            out.extend(res)
+            info = optional_object(payload, "result_info", label=f"GET {path}") or JsonObject({})
+            cursor = optional_str(info, "cursor", label=f"GET {path}.result_info")
             if cursor:
                 continue
-            if len(res) < 100 or (info.get("total_count") is not None and len(out) >= info["total_count"]):
+            total_count = (
+                require_nullable_int(info, "total_count", label=f"GET {path}.result_info", low=0)
+                if has_field(info, "total_count")
+                else None
+            )
+            if len(res) < 100 or (total_count is not None and len(out) >= total_count):
                 return out
             page += 1
-    def kv_seen(self, ns_id, now):
+
+    def kv_seen(self, ns_id: str, now: dt.datetime) -> dt.datetime | None:
         url = f"{CF}/accounts/{self.a}/storage/kv/namespaces/{ns_id}/values/__ts_sweep_seen"
         code, body = self.http("GET", url, self.t)
         if code == 200:
             try:
-                return ts(body["seen"])
-            except Exception:
+                payload = expect_object(body, label=f"kv marker {ns_id}")
+                seen = ts(require_str(payload, "seen", label=f"kv marker {ns_id}", non_empty=True))
+                if seen is not None:
+                    return seen
+            except (KeyError, TypeError, ValueError):
                 pass
         elif code != 404:
             return None
-        c, _ = self.http("PUT", url, self.t, json.dumps({"seen": now.strftime("%Y-%m-%dT%H:%M:%SZ")}).encode(), "text/plain")
+        c, _ = self.http(
+            "PUT",
+            url,
+            self.t,
+            json.dumps({"seen": now.strftime("%Y-%m-%dT%H:%M:%SZ")}).encode(),
+            "text/plain",
+        )
         return now if c == 200 else None
-    def delete(self, path):
+
+    def delete(self, path: str) -> tuple[bool, int, object]:
         code, body = self.http("DELETE", f"{CF}/accounts/{self.a}/{path}", self.t)
         return code in (200, 204, 404), code, body
 
-def owned(name, prefix, workers_and_d1):
+
+def owned(name: str, prefix: str, workers_and_d1: bool) -> bool:
     if not name.startswith(prefix):
         return False
     suffix = name[len(prefix):]
     return not workers_and_d1 or re.fullmatch(r"[a-z0-9]+(?:-(?:api|console|db))?", suffix) is not None
 
-def inventory(cf, prefix, now=None, workers_and_d1=False):
-    items = []
-    for w in cf.get_all("workers/scripts"):
-        if owned(w["id"], prefix, workers_and_d1):
-            items.append({"kind": "worker", "name": w["id"], "id": w["id"],
-                          "created": ts(w.get("created_on")), "modified": ts(w.get("modified_on"))})
-    for d in cf.get_all("d1/database"):
-        if owned(d["name"], prefix, workers_and_d1):
-            items.append({"kind": "d1", "name": d["name"], "id": d["uuid"], "created": ts(d.get("created_at")), "modified": None})
+
+def inventory(
+    cf: CloudflareClient,
+    prefix: str,
+    now: dt.datetime | None = None,
+    workers_and_d1: bool = False,
+) -> list[SweepItem]:
+    items: list[SweepItem] = []
+    for entry in cf.get_all("workers/scripts"):
+        w = expect_object(entry, label="worker")
+        wid = require_str(w, "id", label="worker", non_empty=True)
+        if owned(wid, prefix, workers_and_d1):
+            items.append(
+                SweepItem(
+                    kind="worker",
+                    name=wid,
+                    id=wid,
+                    created=ts(optional_str(w, "created_on", label=f"worker {wid}")),
+                    modified=ts(optional_str(w, "modified_on", label=f"worker {wid}")),
+                )
+            )
+    for entry in cf.get_all("d1/database"):
+        d = expect_object(entry, label="d1 database")
+        name = require_str(d, "name", label="d1 database", non_empty=True)
+        if owned(name, prefix, workers_and_d1):
+            items.append(
+                SweepItem(
+                    kind="d1",
+                    name=name,
+                    id=require_str(d, "uuid", label=f"d1 database {name}", non_empty=True),
+                    created=ts(optional_str(d, "created_at", label=f"d1 database {name}")),
+                    modified=None,
+                )
+            )
     if workers_and_d1:
         return items
-    for b in cf.get_all("r2/buckets"):
-        if b["name"].startswith(prefix):
-            items.append({"kind": "r2", "name": b["name"], "id": b["name"], "created": ts(b.get("creation_date")), "modified": None})
-    for q in cf.get_all("queues"):
-        if q["queue_name"].startswith(prefix):
-            items.append({"kind": "queue", "name": q["queue_name"], "id": q["queue_id"],
-                          "created": ts(q.get("created_on")), "modified": ts(q.get("modified_on"))})
-    for k in cf.get_all("storage/kv/namespaces"):
-        if k["title"].startswith(prefix):
-            seen = cf.kv_seen(k["id"], now or dt.datetime.now(dt.timezone.utc))
-            items.append({"kind": "kv", "name": k["title"], "id": k["id"], "created": seen, "modified": None})
-    for h in cf.get_all("hyperdrive/configs"):
-        if h["name"].startswith(prefix):
-            items.append({"kind": "hyperdrive", "name": h["name"], "id": h["id"],
-                          "created": ts(h.get("created_on")), "modified": ts(h.get("modified_on"))})
+    for entry in cf.get_all("r2/buckets"):
+        b = expect_object(entry, label="r2 bucket")
+        name = require_str(b, "name", label="r2 bucket", non_empty=True)
+        if name.startswith(prefix):
+            items.append(
+                SweepItem(
+                    kind="r2",
+                    name=name,
+                    id=name,
+                    created=ts(optional_str(b, "creation_date", label=f"r2 bucket {name}")),
+                    modified=None,
+                )
+            )
+    for entry in cf.get_all("queues"):
+        q = expect_object(entry, label="queue")
+        name = require_str(q, "queue_name", label="queue", non_empty=True)
+        if name.startswith(prefix):
+            items.append(
+                SweepItem(
+                    kind="queue",
+                    name=name,
+                    id=require_str(q, "queue_id", label=f"queue {name}", non_empty=True),
+                    created=ts(optional_str(q, "created_on", label=f"queue {name}")),
+                    modified=ts(optional_str(q, "modified_on", label=f"queue {name}")),
+                )
+            )
+    for entry in cf.get_all("storage/kv/namespaces"):
+        k = expect_object(entry, label="kv namespace")
+        title = require_str(k, "title", label="kv namespace", non_empty=True)
+        if title.startswith(prefix):
+            ns_id = require_str(k, "id", label=f"kv namespace {title}", non_empty=True)
+            seen = cf.kv_seen(ns_id, now or dt.datetime.now(dt.timezone.utc))
+            items.append(
+                SweepItem(
+                    kind="kv",
+                    name=title,
+                    id=ns_id,
+                    created=seen,
+                    modified=None,
+                )
+            )
+    for entry in cf.get_all("hyperdrive/configs"):
+        h = expect_object(entry, label="hyperdrive config")
+        name = require_str(h, "name", label="hyperdrive config", non_empty=True)
+        if name.startswith(prefix):
+            items.append(
+                SweepItem(
+                    kind="hyperdrive",
+                    name=name,
+                    id=require_str(h, "id", label=f"hyperdrive config {name}", non_empty=True),
+                    created=ts(optional_str(h, "created_on", label=f"hyperdrive config {name}")),
+                    modified=ts(optional_str(h, "modified_on", label=f"hyperdrive config {name}")),
+                )
+            )
     return items
 
-def site_key(name, prefix):
+
+def site_key(name: str, prefix: str) -> str:
     return prefix + name[len(prefix):].split("-")[0]
 
-def pr_state(repo, number, token, http=http):
+
+def pr_state(repo: str, number: int, token: str, http: HttpFn = http) -> str | None:
     code, body = http("GET", f"https://api.github.com/repos/{repo}/pulls/{number}", token)
     if code != 200:
         return None
-    return "merged" if body.get("merged_at") else body.get("state")
+    payload = expect_object(body, label=f"GitHub PR #{number}")
+    if optional_str(payload, "merged_at", label=f"GitHub PR #{number}"):
+        return "merged"
+    return optional_str(payload, "state", label=f"GitHub PR #{number}")
 
-def decide(groups, now, idle_h, max_h, pr_lookup, only=None):
-    out = {}
+
+def decide(
+    groups: Mapping[str, Sequence[SweepItem]],
+    now: dt.datetime,
+    idle_h: float,
+    max_h: float,
+    pr_lookup: Callable[[int], str | None],
+    only: str | None = None,
+) -> dict[str, str]:
+    out: dict[str, str] = {}
     for key, items in groups.items():
-        if only and key != only and not any(i["name"] == only for i in items):
+        if only and key != only and not any(i.name == only for i in items):
             continue
-        times_c = [i["created"] for i in items if i["created"]]
-        times_m = [i["modified"] or i["created"] for i in items if (i["modified"] or i["created"])]
+        times_c = [i.created for i in items if i.created is not None]
+        times_m = [t for i in items if (t := i.modified or i.created) is not None]
         m = re.search(r"-pr(\d+)$", key)
         state = pr_lookup(int(m.group(1))) if m else None
         if state in ("merged", "closed"):
@@ -133,35 +321,72 @@ def decide(groups, now, idle_h, max_h, pr_lookup, only=None):
             out[key] = f"idle over {idle_h} h"
     return out
 
+
 ORDER = {"worker": 0, "queue": 1, "hyperdrive": 2, "kv": 3, "d1": 4, "r2": 5}
 
-def remove(cf, item):
-    k = item["kind"]
+
+def remove(cf: CloudflareClient, item: SweepItem) -> tuple[bool, int, object]:
+    k = item.kind
     if k == "worker":
-        return cf.delete(f"workers/scripts/{item['id']}?force=true")
+        return cf.delete(f"workers/scripts/{item.id}?force=true")
     if k == "d1":
-        return cf.delete(f"d1/database/{item['id']}")
+        return cf.delete(f"d1/database/{item.id}")
     if k == "queue":
-        return cf.delete(f"queues/{item['id']}")
+        return cf.delete(f"queues/{item.id}")
     if k == "kv":
-        return cf.delete(f"storage/kv/namespaces/{item['id']}")
+        return cf.delete(f"storage/kv/namespaces/{item.id}")
     if k == "hyperdrive":
-        return cf.delete(f"hyperdrive/configs/{item['id']}")
+        return cf.delete(f"hyperdrive/configs/{item.id}")
     if k == "r2":
-        ok, code, body = cf.delete(f"r2/buckets/{item['id']}")
+        ok, code, body = cf.delete(f"r2/buckets/{item.id}")
         if not ok:
-            cf.http("PUT", f"{CF}/accounts/{cf.a}/r2/buckets/{item['id']}/lifecycle", cf.t,
-                    {"rules": [{"id": "ts-sweep-expire", "enabled": True, "conditions": {"prefix": ""},
-                                "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 86400}},
-                                "abortMultipartUploadsTransition": {"condition": {"type": "Age", "maxAge": 86400}}}]})
+            cf.http(
+                "PUT",
+                f"{CF}/accounts/{cf.a}/r2/buckets/{item.id}/lifecycle",
+                cf.t,
+                {
+                    "rules": [
+                        {
+                            "id": "ts-sweep-expire",
+                            "enabled": True,
+                            "conditions": {"prefix": ""},
+                            "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 86400}},
+                            "abortMultipartUploadsTransition": {"condition": {"type": "Age", "maxAge": 86400}},
+                        }
+                    ]
+                },
+            )
         return ok, code, body
     raise ValueError(k)
 
-def custom_domain_breaches(cf, prefix, workers_and_d1):
-    doms = cf.get_all("workers/domains")
-    return [d for d in doms if owned(str(d.get("service", "")), prefix, workers_and_d1)]
 
-def main(argv=None, cf=None, now=None, pr_lookup=None):
+def custom_domain_breaches(
+    cf: CloudflareClient,
+    prefix: str,
+    workers_and_d1: bool,
+) -> list[DomainBreach]:
+    breaches: list[DomainBreach] = []
+    for entry in cf.get_all("workers/domains"):
+        d = expect_object(entry, label="worker domain")
+        service = optional_str(d, "service", label="worker domain") or ""
+        if not owned(service, prefix, workers_and_d1):
+            continue
+        breaches.append(
+            DomainBreach(
+                id=require_str(d, "id", label=f"worker domain ({service})", non_empty=True),
+                service=service,
+                hostname=optional_str(d, "hostname", label=f"worker domain ({service})") or "",
+            )
+        )
+    return breaches
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    cf: CloudflareClient | None = None,
+    now: dt.datetime | None = None,
+    pr_lookup: Callable[[int], str | None] | None = None,
+) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--project", required=True)
     ap.add_argument("--workers-and-d1", action="store_true", help="sweep sites using only Worker and D1 resources")
@@ -177,38 +402,44 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
     now = now or dt.datetime.now(dt.timezone.utc)
     if pr_lookup is None:
         repo, gh = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GITHUB_TOKEN", "")
-        pr_lookup = (lambda n: pr_state(repo, n, gh)) if repo and gh else (lambda n: None)
+        pr_lookup = (lambda n: pr_state(repo, n, gh)) if repo and gh else (lambda _n: None)
     rc = 0
-    for d in custom_domain_breaches(cf, prefix, a.workers_and_d1):
-        if a.only and site_key(str(d.get("service")), prefix) != site_key(a.only, prefix):
+    for breach in custom_domain_breaches(cf, prefix, a.workers_and_d1):
+        if a.only and site_key(breach.service, prefix) != site_key(a.only, prefix):
             continue
-        print(f"BREACH workers.dev-only: {d.get('service')} has custom domain {d.get('hostname')}; detaching")
+        print(f"BREACH workers.dev-only: {breach.service} has custom domain {breach.hostname}; detaching")
         if a.apply:
-            cf.delete(f"workers/domains/{d['id']}")
+            cf.delete(f"workers/domains/{breach.id}")
         rc = 2
     items = inventory(cf, prefix, now, a.workers_and_d1)
-    groups = {}
+    groups: dict[str, list[SweepItem]] = {}
     for i in items:
-        groups.setdefault(site_key(i["name"], prefix), []).append(i)
+        groups.setdefault(site_key(i.name, prefix), []).append(i)
     doomed = decide(groups, now, a.idle_hours, a.max_hours, pr_lookup, a.only)
     for key in sorted(groups):
         print(f"{key}: {len(groups[key])} resources, " + (f"DELETE ({doomed[key]})" if key in doomed else "keep"))
-    deleted = failed = 0
-    for key, reason in doomed.items():
-        for it in sorted(groups[key], key=lambda i: ORDER[i["kind"]]):
+    deleted = 0
+    failed = 0
+    for key in doomed:
+        for it in sorted(groups[key], key=lambda i: ORDER[i.kind]):
             if not a.apply:
-                print(f"  would delete {it['kind']} {it['name']}")
+                print(f"  would delete {it.kind} {it.name}")
                 continue
             ok, code, body = remove(cf, it)
-            if not ok and it["kind"] == "r2" and code == 409:
-                print(f"  pending r2 {it['name']}: not empty, set to expire in 1 day; next sweep deletes it")
+            if not ok and it.kind == "r2" and code == 409:
+                print(f"  pending r2 {it.name}: not empty, set to expire in 1 day; next sweep deletes it")
                 continue
-            print(f"  {'deleted' if ok else 'FAILED'} {it['kind']} {it['name']} ({code})")
-            deleted += ok; failed += (not ok)
+            if ok:
+                print(f"  deleted {it.kind} {it.name} ({code})")
+                deleted += 1
+            else:
+                print(f"  FAILED {it.kind} {it.name} ({code}): {str(body)[:200]}")
+                failed += 1
     print(f"summary: {len(groups)} test sites, {len(doomed)} due, {deleted} resources deleted, {failed} failed")
     if failed:
         rc = rc or 1
     return rc
+
 
 if __name__ == "__main__":
     sys.exit(main())

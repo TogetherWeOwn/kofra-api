@@ -18,6 +18,7 @@ def base_url():
         stdout=subprocess.PIPE,
         text=True,
     )
+    assert proc.stdout is not None
     line = proc.stdout.readline()
     match = re.search(r"http://[0-9.]+:\d+", line)
     assert match, line
