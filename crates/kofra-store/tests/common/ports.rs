@@ -7,9 +7,9 @@ use kofra_account::{
     handler::{Request, Response},
     memory::{MemoryBreach, MemoryMailer, StubTenancy, TestEnv},
     model::{
-        ChallengePurpose, ChallengeRecord, EmailToken, FactorCode, InviteRecord, MemberRecord,
-        PasskeyRecord, PasskeyUse, Purpose, SecurityEvent, SessionRecord, Stage, TotpRecord,
-        UserRecord, WorkspaceRecord, WorkspaceState,
+        ChallengePurpose, ChallengeRecord, EmailToken, EventNotice, FactorAdded, FactorCode,
+        InviteRecord, MemberRecord, PasskeyRecord, PasskeyUse, Purpose, SecurityEvent,
+        SessionRecord, Stage, TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
     },
     ports::{
         DeletePasskey, DeleteSession, InsertPasskey, InsertUser, InsertWorkspace, PortError,
@@ -283,28 +283,32 @@ impl Store for SqlTestStore {
         from: &SessionRecord,
         to: &SessionRecord,
         hash: &str,
-        now_ms: u64,
+        changed: &SecurityEvent,
     ) -> PortResult<bool> {
-        self.race_credential_write(&from.user_id, now_ms);
+        self.race_credential_write(&from.user_id, changed.at);
         self.race_session_write(&from.user_id);
         self.check()?;
-        self.inner.change_password(from, to, hash, now_ms).await
+        self.inner.change_password(from, to, hash, changed).await
     }
 
     async fn reset_password(
         &self,
         link: &EmailToken,
         code: Option<&FactorCode>,
+        used: Option<&SecurityEvent>,
         hash: &str,
-        now_ms: u64,
+        reset: &SecurityEvent,
     ) -> PortResult<ResetPassword> {
+        let now_ms = reset.at;
         self.race_credential_write(&link.user_id, now_ms);
         self.race_link_expiry(&link.token_hash, now_ms);
         if let Some(code) = code {
             self.race_code_use(&link.user_id, code, now_ms);
         }
         self.check()?;
-        self.inner.reset_password(link, code, hash, now_ms).await
+        self.inner
+            .reset_password(link, code, used, hash, reset)
+            .await
     }
 
     async fn bump_epoch(
@@ -330,13 +334,16 @@ impl Store for SqlTestStore {
     async fn change_email(
         &self,
         link: &EmailToken,
+        old: &str,
         display: &str,
         key: &str,
-        now_ms: u64,
+        changed: &SecurityEvent,
     ) -> PortResult<bool> {
-        self.race_credential_write(&link.user_id, now_ms);
+        self.race_credential_write(&link.user_id, changed.at);
         self.check()?;
-        self.inner.change_email(link, display, key, now_ms).await
+        self.inner
+            .change_email(link, old, display, key, changed)
+            .await
     }
 
     async fn insert_session(&self, session: &SessionRecord) -> PortResult<bool> {
@@ -362,6 +369,7 @@ impl Store for SqlTestStore {
         from: &SessionRecord,
         to: &SessionRecord,
         code: &FactorCode,
+        used: Option<&SecurityEvent>,
         receipt: &ChallengeRecord,
     ) -> PortResult<StepUp> {
         let now_ms = receipt.created_at;
@@ -372,7 +380,7 @@ impl Store for SqlTestStore {
             self.fail_once_after(0);
         }
         self.check()?;
-        self.inner.step_up(from, to, code, receipt).await
+        self.inner.step_up(from, to, code, used, receipt).await
     }
 
     async fn step_up_with_passkey(
@@ -515,12 +523,12 @@ impl Store for SqlTestStore {
         first_codes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        added: &FactorAdded,
     ) -> PortResult<Option<(u64, bool)>> {
-        self.race_credential_write(&pending.user_id, now_ms);
+        self.race_credential_write(&pending.user_id, added.factor.at);
         self.check()?;
         self.inner
-            .enable_totp(pending, step, first_codes, expected_epoch, keep, now_ms)
+            .enable_totp(pending, step, first_codes, expected_epoch, keep, added)
             .await
     }
 
@@ -537,17 +545,16 @@ impl Store for SqlTestStore {
 
     async fn replace_recovery_codes(
         &self,
-        user_id: &str,
         hashes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        created: &SecurityEvent,
     ) -> PortResult<bool> {
-        self.race_credential_write(user_id, now_ms);
-        self.race_session_write(user_id);
+        self.race_credential_write(&created.user_id, created.at);
+        self.race_session_write(&created.user_id);
         self.check()?;
         self.inner
-            .replace_recovery_codes(user_id, hashes, expected_epoch, keep, now_ms)
+            .replace_recovery_codes(hashes, expected_epoch, keep, created)
             .await
     }
 
@@ -629,6 +636,11 @@ impl Store for SqlTestStore {
         self.inner.insert_event(event).await
     }
 
+    async fn has_event(&self, id: &str) -> PortResult<bool> {
+        self.check()?;
+        self.inner.has_event(id).await
+    }
+
     async fn events(&self, user_id: &str, limit: usize) -> PortResult<Vec<SecurityEvent>> {
         self.check()?;
         self.inner.events(user_id, limit).await
@@ -644,6 +656,16 @@ impl Store for SqlTestStore {
         self.inner.claim_notices(only, now_ms, limit).await
     }
 
+    async fn claim_event_notices(
+        &self,
+        only: Option<&str>,
+        now_ms: u64,
+        limit: usize,
+    ) -> PortResult<Vec<EventNotice>> {
+        self.check()?;
+        self.inner.claim_event_notices(only, now_ms, limit).await
+    }
+
     async fn finish_notice(&self, event_id: &str) -> PortResult<()> {
         self.check()?;
         self.inner.finish_notice(event_id).await
@@ -655,7 +677,7 @@ impl Store for SqlTestStore {
         first_codes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        added: &FactorAdded,
     ) -> PortResult<InsertPasskey> {
         self.check()?;
         if self.bump_epoch_before_passkey_insert.replace(false) {
@@ -664,9 +686,9 @@ impl Store for SqlTestStore {
                 &[Value::from(&passkey.user_id)],
             );
         }
-        self.race_credential_write(&passkey.user_id, now_ms);
+        self.race_credential_write(&passkey.user_id, added.factor.at);
         self.inner
-            .insert_passkey(passkey, first_codes, expected_epoch, keep, now_ms)
+            .insert_passkey(passkey, first_codes, expected_epoch, keep, added)
             .await
     }
 
@@ -791,7 +813,7 @@ const LOG: &str = "INSERT INTO account_security_events ";
 
 /// How the writes start that a request may commit apart from its change. All
 /// others belong in one transaction.
-const APART: [&str; 10] = [
+const APART: [&str; 12] = [
     LOG,
     // Counts that stay when the request fails.
     "INSERT INTO account_throttle ",
@@ -800,6 +822,8 @@ const APART: [&str; 10] = [
     // Notices, which the cron sends again.
     "UPDATE account_notices ",
     "DELETE FROM account_notices ",
+    "UPDATE account_event_notices ",
+    "DELETE FROM account_event_notices ",
     // The writes that hide whether an address has an account.
     "UPDATE account_equalise ",
     // The steps around the call that creates a tenant, which the cron resumes.
