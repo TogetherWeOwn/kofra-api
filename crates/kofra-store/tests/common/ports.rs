@@ -545,17 +545,16 @@ impl Store for SqlTestStore {
 
     async fn replace_recovery_codes(
         &self,
-        user_id: &str,
         hashes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        created: &SecurityEvent,
     ) -> PortResult<bool> {
-        self.race_credential_write(user_id, now_ms);
-        self.race_session_write(user_id);
+        self.race_credential_write(&created.user_id, created.at);
+        self.race_session_write(&created.user_id);
         self.check()?;
         self.inner
-            .replace_recovery_codes(user_id, hashes, expected_epoch, keep, now_ms)
+            .replace_recovery_codes(hashes, expected_epoch, keep, created)
             .await
     }
 

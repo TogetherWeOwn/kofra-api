@@ -130,6 +130,15 @@ fn added(user: &str, epoch: u64) -> FactorAdded {
     }
 }
 
+fn codes_created(user: &str, epoch: u64) -> SecurityEvent {
+    event(
+        &format!("sev_codes_{user}_{epoch}"),
+        user,
+        EventKind::RecoveryCodesCreated,
+        T0,
+    )
+}
+
 fn event(id: &str, user: &str, kind: EventKind, at: u64) -> SecurityEvent {
     SecurityEvent {
         id: id.into(),
@@ -244,10 +253,12 @@ fn user_security_summary_counts_only_the_requested_users_current_factors() {
         }
     );
     assert!(
-        block_on(
-            s.store
-                .replace_recovery_codes("usr_a", &[[1; 32], [2; 32]], 5, "ses_a", T0)
-        )
+        block_on(s.store.replace_recovery_codes(
+            &[[1; 32], [2; 32]],
+            5,
+            "ses_a",
+            &codes_created("usr_a", 5)
+        ))
         .unwrap()
     );
     s.use_code("usr_a", [1; 32]);
@@ -318,10 +329,12 @@ fn disabling_totp_voids_codes_only_without_a_passkey() {
     s.pending_totp("usr_a", b"x");
     assert_eq!(s.enable_totp(b"x", &[], 3, "ses_a"), Some((4, false)));
     assert!(
-        block_on(
-            s.store
-                .replace_recovery_codes("usr_a", &[[1; 32], [2; 32]], 4, "ses_a", T0)
-        )
+        block_on(s.store.replace_recovery_codes(
+            &[[1; 32], [2; 32]],
+            4,
+            "ses_a",
+            &codes_created("usr_a", 4)
+        ))
         .unwrap()
     );
     for (epoch, keep) in [(3, "ses_a"), (4, "ses_a2"), (4, "ses_b")] {
@@ -357,10 +370,12 @@ fn disabling_totp_voids_codes_only_without_a_passkey() {
     s.pending_totp("usr_a", b"y");
     assert_eq!(s.enable_totp(b"y", &[], 4, "ses_a"), Some((5, false)));
     assert!(
-        block_on(
-            s.store
-                .replace_recovery_codes("usr_a", &[[3; 32]], 5, "ses_a", T0)
-        )
+        block_on(s.store.replace_recovery_codes(
+            &[[3; 32]],
+            5,
+            "ses_a",
+            &codes_created("usr_a", 5)
+        ))
         .unwrap()
     );
     assert_eq!(s.disable_totp(5, "ses_a"), Some((6, false)));
@@ -444,10 +459,12 @@ fn passkey_deletes_tell_not_found_from_stale_and_keep_factors() {
         }
     );
     assert!(
-        block_on(
-            s.store
-                .replace_recovery_codes("usr_a", &[[1; 32]], 5, "ses_a", T0)
-        )
+        block_on(s.store.replace_recovery_codes(
+            &[[1; 32]],
+            5,
+            "ses_a",
+            &codes_created("usr_a", 5)
+        ))
         .unwrap()
     );
     assert_eq!(
@@ -511,15 +528,17 @@ fn epoch_bumps_and_code_sets_refuse_stale_epochs() {
     assert!(!s.unchanged(|| {
         block_on(
             s.store
-                .replace_recovery_codes("usr_a", &[[1; 32]], 3, "ses_a", T0),
+                .replace_recovery_codes(&[[1; 32]], 3, "ses_a", &codes_created("usr_a", 3)),
         )
         .unwrap()
     }));
     assert!(
-        block_on(
-            s.store
-                .replace_recovery_codes("usr_a", &[[1; 32], [2; 32]], 4, "ses_a", T0)
-        )
+        block_on(s.store.replace_recovery_codes(
+            &[[1; 32], [2; 32]],
+            4,
+            "ses_a",
+            &codes_created("usr_a", 4)
+        ))
         .unwrap()
     );
 }
@@ -558,7 +577,13 @@ fn a_new_factor_saves_first_codes_unless_one_is_unused() {
             let rows: Vec<[u8; 32]> = old.iter().map(|(id, _)| [*id; 32]).collect();
             for (user, keep) in [("usr_a", "ses_a"), ("usr_b", "ses_b")] {
                 assert!(
-                    block_on(s.store.replace_recovery_codes(user, &rows, 3, keep, T0)).unwrap()
+                    block_on(s.store.replace_recovery_codes(
+                        &rows,
+                        3,
+                        keep,
+                        &codes_created(user, 3)
+                    ))
+                    .unwrap()
                 );
             }
             for (id, _) in old.iter().filter(|(_, used)| *used) {
@@ -1020,7 +1045,13 @@ fn a_code_or_password_write_stays_with_its_user_and_a_refused_one_writes_nothing
         let s = setup();
         for (user, keep, first) in [("usr_a", "ses_a", 1), ("usr_b", "ses_b", 11)] {
             let set = [[1; 32], [2; 32]];
-            assert!(block_on(s.store.replace_recovery_codes(user, &set, 3, keep, T0)).unwrap());
+            assert!(
+                block_on(
+                    s.store
+                        .replace_recovery_codes(&set, 3, keep, &codes_created(user, 3))
+                )
+                .unwrap()
+            );
             s.add_links(&[
                 link(first, user, Purpose::Reset, 3),
                 link(first + 1, user, Purpose::Verify, 3),
@@ -1405,10 +1436,12 @@ fn revoked_or_stale_sessions_refuse_all_session_bound_writes() {
             block_on(s.store.begin_totp(&pending("usr_a", b"s"), epoch, keep)).unwrap()
         }));
         assert!(!s.unchanged(|| {
-            block_on(
-                s.store
-                    .replace_recovery_codes("usr_a", &[[8; 32]], epoch, keep, T0 + 1),
-            )
+            block_on(s.store.replace_recovery_codes(
+                &[[8; 32]],
+                epoch,
+                keep,
+                &codes_created("usr_a", epoch),
+            ))
             .unwrap()
         }));
         assert_eq!(

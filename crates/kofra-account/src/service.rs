@@ -236,6 +236,10 @@ fn event_text(n: &EventNotice) -> Option<String> {
         (EventKind::PasskeyAdded, Some(name)) => {
             format!("A passkey named \"{name}\" was added to your account on {at}.")
         }
+        (EventKind::RecoveryCodesCreated, _) => format!(
+            "New recovery codes were created for your account on {at}, and the old ones stopped \
+             working."
+        ),
         (EventKind::RecoveryCodeUsed, Some(left)) => format!(
             "A recovery code was used to sign in to your account on {at}. You had {left} left."
         ),
@@ -1571,16 +1575,19 @@ impl<P: Ports> Accounts<P> {
                 .detail("Turn on two-step verification first."));
         }
         let (codes, hashes) = self.make_recovery_codes(&user.id);
-        if !self
-            .ports
-            .store()
-            .replace_recovery_codes(&user.id, &hashes, s.epoch, &s.id, self.now())
-            .await?
-        {
+        let created = self.event(&user.id, EventKind::RecoveryCodesCreated, client);
+        let store = self.ports.store();
+        let answer = store
+            .replace_recovery_codes(&hashes, s.epoch, &s.id, &created)
+            .await;
+        let saved = match answer {
+            Err(_) if self.was_saved(&created).await => true,
+            saved => saved?,
+        };
+        if !saved {
             return Err(Code::SessionInvalid.into());
         }
-        self.log_event_best_effort(&user.id, EventKind::RecoveryCodesCreated, client)
-            .await;
+        self.mail_notice(&created).await;
         Ok(codes)
     }
 

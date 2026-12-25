@@ -1525,37 +1525,32 @@ impl<D: Db> Store for SqlStore<D> {
 
     async fn replace_recovery_codes(
         &self,
-        user_id: &str,
         hashes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        created: &SecurityEvent,
     ) -> PortResult<bool> {
+        let own = params![&created.user_id, expected_epoch, keep, created.at];
+        let current = format!("{USER_AT_E} AND {KEEP_AT_E}");
         let mut stmts = vec![Stmt::new(
-            format!(
-                "DELETE FROM account_recovery_codes WHERE user_id = ?1 AND {USER_AT_E} AND {KEEP_AT_E}"
-            ),
-            params![user_id, expected_epoch, keep],
+            format!("DELETE FROM account_recovery_codes WHERE user_id = ?1 AND {current}"),
+            own.clone(),
         )];
         if !hashes.is_empty() {
-            let mut p = params![user_id, expected_epoch, keep, now_ms];
+            let mut p = own.clone();
             p.extend(hashes.iter().map(Value::from));
             stmts.push(Stmt::new(
                 format!(
                     "INSERT INTO account_recovery_codes (user_id, code_hash, created_at) \
                      SELECT ?1, v.column1, ?4 FROM (VALUES {}) AS v \
-                     WHERE {USER_AT_E} AND {KEEP_AT_E}",
+                     WHERE {current}",
                     value_rows(5, hashes.len())
                 ),
                 p,
             ));
         }
-        stmts.push(Stmt::new(
-            format!(
-                "SELECT 1 AS ok FROM account_users WHERE id = ?1 AND epoch = ?2 AND {KEEP_AT_E}"
-            ),
-            params![user_id, expected_epoch, keep],
-        ));
+        stmts.extend(record(own.clone(), &current, created, None, None));
+        stmts.push(Stmt::new(format!("SELECT 1 AS ok WHERE {current}"), own));
         let done = self.batch(&stmts).await?;
         Ok(!last(&done)?.rows.is_empty())
     }

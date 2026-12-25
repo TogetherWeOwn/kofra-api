@@ -1217,6 +1217,13 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		assert.ok(sessions.json.data.length >= 1);
 	});
 
+	await t.test('new recovery codes replace the old ones', async () => {
+		const r = await call('POST', '/account/v1/recovery-codes', { session });
+		assert.equal(r.status, 200, r.json?.code);
+		assert.equal(r.json.recovery_codes.length, 10);
+		await assertNoticed(email, 'New recovery codes were created for your account on 20');
+	});
+
 	await t.test('signing out ends the session', async () => {
 		assert.equal((await call('POST', '/account/v1/logout', { session })).status, 204);
 		const gone = await call('POST', '/account/v1/session/resolve', { session });
