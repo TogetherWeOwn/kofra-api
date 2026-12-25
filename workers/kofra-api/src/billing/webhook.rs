@@ -30,6 +30,7 @@ struct EventData {
 enum Signal<'a> {
     Checkout(&'a str),
     Subscription(&'a str),
+    Customer,
 }
 
 impl Event {
@@ -80,9 +81,14 @@ impl Event {
                 }
                 Signal::Subscription(id)
             }
+            "customer.updated" => Signal::Customer,
             _ => return Ok(None),
         };
-        let customer = object["customer"]
+        let customer = match signal {
+            Signal::Customer => &object["id"],
+            _ => &object["customer"],
+        };
+        let customer = customer
             .as_str()
             .filter(|id| stripe::object_id(id, "cus_"))
             .ok_or(Fault::Invalid)?;
@@ -132,7 +138,10 @@ pub(super) async fn handle(
         vec![customer.into()],
     )
     .await?
-    {
+    // A checkout links its subscription before it reads Stripe, so it sees this change itself.
+    .filter(|row| {
+        !matches!(signal, Signal::Customer) || !matches!(row.opt_text("subscription_id"), Ok(None))
+    }) {
         let workspace = row.text("workspace_id")?;
         // Asked before the lease is taken, so that a sale never waits for the answer.
         let expired = match &signal {
@@ -214,6 +223,10 @@ async fn reconcile(
             return Err(Fault::Unavailable);
         }
         Signal::Subscription(_) => return Ok(()),
+        Signal::Customer => match linked_sub {
+            Some(id) => id,
+            None => return Ok(()),
+        },
         Signal::Checkout(id) => {
             let Some(attempt) = attempt else {
                 return Ok(());
@@ -321,28 +334,25 @@ async fn reconcile(
             )
             .await?;
     }
-    let sub = if attach {
+    let mut sub = if attach {
         get_subscription(stripe, &subscription_id, customer).await?
     } else {
         sub
     };
+    // Stripe charges the customer's default when the subscription has no method of its own.
+    if plan.capacity_tb.is_none()
+        && sub.default_payment_method.is_none()
+        && sub.default_source.is_none()
+    {
+        sub.default_payment_method = customer_default(stripe, customer).await?;
+    }
     let Some((item, storage_meter)) = verify_items(&sub, &row, &plan)? else {
         return apply_status(lease, &sub, &row, "checkout_pending", None).await;
     };
     let previous = row.text("status")?;
     let _ = previous;
-    let card = sub.default_payment_method.as_ref().is_some_and(|method| {
-        method.kind == "card" && method.customer.as_deref() == Some(customer)
-    });
-    let eligible = sub.status == "active"
-        && sub.collection_method == "charge_automatically"
-        && if plan.capacity_tb.is_some() {
-            paid_until > now()
-        } else {
-            card
-        };
-    if !eligible {
-        return apply_status(lease, &sub, &row, "checkout_pending", None).await;
+    if let Some(status) = pending_status(&sub, &plan, customer, paid_until > now()) {
+        return apply_status(lease, &sub, &row, status, None).await;
     }
     let paid = row.i64("payment_verified")? == 1
         || sub
@@ -405,6 +415,25 @@ async fn reconcile(
         }
     }
     apply_status(lease, &sub, &row, "active", None).await
+}
+
+/// Why a subscription does not run the plan yet, or `None` when it does.
+fn pending_status(
+    sub: &Subscription,
+    plan: &Plan,
+    customer: &str,
+    term_paid: bool,
+) -> Option<&'static str> {
+    if sub.status != "active" || sub.collection_method != "charge_automatically" {
+        return Some("checkout_pending");
+    }
+    if plan.capacity_tb.is_some() {
+        return (!term_paid).then_some("checkout_pending");
+    }
+    let card = sub.default_payment_method.as_ref().is_some_and(|method| {
+        method.kind == "card" && method.customer.as_deref() == Some(customer)
+    });
+    (!card).then_some("card_missing")
 }
 
 fn licensed_payment(
@@ -639,6 +668,7 @@ struct Subscription {
     livemode: bool,
     status: String,
     default_payment_method: Option<PaymentMethod>,
+    default_source: Option<Value>,
     collection_method: String,
     ended_at: Option<i64>,
     start_date: i64,
@@ -720,6 +750,33 @@ async fn get_subscription(
         return Err(Fault::Unavailable);
     }
     Ok(sub)
+}
+
+#[derive(Deserialize)]
+struct Customer {
+    id: String,
+    livemode: bool,
+    invoice_settings: CustomerInvoiceSettings,
+}
+
+#[derive(Deserialize)]
+struct CustomerInvoiceSettings {
+    default_payment_method: Option<PaymentMethod>,
+}
+
+async fn customer_default(
+    stripe: &stripe::Stripe,
+    id: &str,
+) -> BillingResult<Option<PaymentMethod>> {
+    let customer: Customer = stripe
+        .get(&format!(
+            "/customers/{id}?expand%5B%5D=invoice_settings.default_payment_method"
+        ))
+        .await?;
+    if customer.id != id || customer.livemode != stripe.live {
+        return Err(Fault::Unavailable);
+    }
+    Ok(customer.invoice_settings.default_payment_method)
 }
 
 #[derive(Deserialize)]
@@ -1117,6 +1174,53 @@ mod tests {
     }
 
     #[test]
+    fn only_a_metered_plan_without_its_own_card_reports_a_missing_card() {
+        let policy = super::super::tests::test_policy();
+        let metered = Plan::find(&policy, "storage-1m").unwrap();
+        let vault = Plan::find(&policy, "vault-12m").unwrap();
+        let status = |plan: &Plan, edit: fn(&mut Subscription)| {
+            let mut sub = subscription(None, serde_json::json!([]));
+            sub.default_payment_method = Some(PaymentMethod {
+                kind: "card".into(),
+                customer: Some("cus_fixture".into()),
+            });
+            edit(&mut sub);
+            pending_status(&sub, plan, "cus_fixture", false)
+        };
+        let missing = Some("card_missing");
+        let pending = Some("checkout_pending");
+        assert_eq!(status(&metered, |_| {}), None);
+        assert_eq!(
+            status(&metered, |sub| sub.default_payment_method = None),
+            missing
+        );
+        assert_eq!(
+            status(&metered, |sub| {
+                sub.default_payment_method.as_mut().unwrap().customer = Some("cus_other".into());
+            }),
+            missing
+        );
+        assert_eq!(
+            status(&metered, |sub| {
+                sub.default_payment_method = None;
+                sub.status = "incomplete".into();
+            }),
+            pending
+        );
+        assert_eq!(
+            status(&metered, |sub| {
+                sub.default_payment_method = None;
+                sub.collection_method = "send_invoice".into();
+            }),
+            pending
+        );
+        assert_eq!(
+            status(&vault, |sub| sub.default_payment_method = None),
+            pending
+        );
+    }
+
+    #[test]
     fn failure_timestamp_survives_out_of_order_webhooks_and_clock_skew() {
         let mut unpaid: Invoice =
             serde_json::from_value(receipt("price_base", "open", 0, 200)).unwrap();
@@ -1275,6 +1379,24 @@ mod tests {
             got.signal().unwrap(),
             Some(("cus_fixture", Signal::Subscription("sub_fixture")))
         ));
+    }
+
+    #[test]
+    fn a_customer_event_names_its_own_customer() {
+        let signal = |object: &str| {
+            let raw = format!(
+                r#"{{"id":"evt_fixture","created":1,"livemode":false,"type":"customer.updated","data":{{"object":{object}}}}}"#
+            );
+            let raw = raw.as_bytes();
+            let event = Event::parse(KEY, &sign(raw, CLOCK), raw, false, CLOCK).unwrap();
+            event
+                .signal()
+                .map(|found| matches!(found, Some(("cus_fixture", Signal::Customer))))
+                .ok()
+        };
+        assert_eq!(signal(r#"{"id":"cus_fixture"}"#), Some(true));
+        assert_eq!(signal(r#"{"id":"sub_fixture"}"#), None);
+        assert_eq!(signal(r#"{"customer":"cus_fixture"}"#), None);
     }
 
     #[test]

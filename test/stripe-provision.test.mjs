@@ -241,6 +241,14 @@ test('reuses matched Stripe objects and requires the saved secret when Stripe om
 	await assert.rejects(provision(plan, { ...options, prior }), /product statement descriptor/);
 	product.statement_descriptor = plan.statementDescriptor;
 
+	const [hook] = records.get('/webhook_endpoints');
+	hook.enabled_events = hook.enabled_events.filter((event) => event !== 'customer.updated');
+	await assert.rejects(provision(plan, { ...options, prior }), /Kofra webhook/);
+	hook.enabled_events.push('customer.updated');
+	await provision(plan, { ...options, prior });
+	assert.deepEqual(receipt, prior);
+	assert.equal(writes, 22);
+
 	records.get('/prices')[0].unit_amount_decimal = '0.002';
 	await assert.rejects(provision(plan, { ...options, prior }), /STRIPE_PRICE_DOWNLOAD_OVERAGE/);
 	records.get('/billing/meters').pop();
