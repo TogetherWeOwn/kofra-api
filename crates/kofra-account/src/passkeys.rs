@@ -4,7 +4,6 @@ use serde_json::{Value, json};
 use crate::{
     codec,
     error::{AccountError, Code, Result},
-    mail,
     model::{
         ChallengePurpose, ChallengeRecord, EventKind, PasskeyRecord, PasskeyUse, SessionRecord,
         Stage,
@@ -254,7 +253,6 @@ impl<P: Ports> Accounts<P> {
             return Err(AccountError::new(Code::InvalidRequest)
                 .detail("Remove a passkey you no longer use first."));
         }
-        let first_factor = !self.has_second_factor(&user.id).await?;
         let record = PasskeyRecord {
             id: self.id("pk"),
             user_id: user.id.clone(),
@@ -268,37 +266,21 @@ impl<P: Ports> Accounts<P> {
             created_at: self.now(),
             last_used_at: None,
         };
-        let (codes, hashes) = if first_factor {
-            self.make_recovery_codes(&user.id)
-        } else {
-            Default::default()
-        };
+        let (codes, hashes) = self.make_recovery_codes(&user.id);
+        let added = self.factor_added(&user.id, EventKind::PasskeyAdded, client);
         let codes_saved = match store
-            .insert_passkey(&record, &hashes, session.epoch, &session.id, self.now())
-            .await?
+            .insert_passkey(&record, &hashes, session.epoch, &session.id, &added)
+            .await
         {
-            InsertPasskey::Created { codes_saved, .. } => codes_saved,
-            InsertPasskey::Duplicate => {
+            Ok(InsertPasskey::Created { codes_saved, .. }) => codes_saved,
+            Ok(InsertPasskey::Duplicate) => {
                 return Err(AccountError::new(Code::InvalidRequest)
                     .detail("This passkey is already registered."));
             }
-            InsertPasskey::Stale => return Err(Code::SessionInvalid.into()),
+            Ok(InsertPasskey::Stale) => return Err(Code::SessionInvalid.into()),
+            Err(e) => self.factor_was_saved(&added).await.ok_or(e)?,
         };
-        if codes_saved {
-            self.log_event_best_effort(&user.id, EventKind::RecoveryCodesCreated, client)
-                .await;
-        }
-        self.log_event_best_effort(&user.id, EventKind::PasskeyAdded, client)
-            .await;
-        self.send(mail::notice(
-            &user.email,
-            &user.name,
-            &format!(
-                "A passkey named \"{}\" was added to your account.",
-                record.name
-            ),
-        ))
-        .await;
+        self.mail_notice(&added.factor).await;
         Ok((record, codes_saved.then_some(codes)))
     }
 

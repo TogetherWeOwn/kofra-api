@@ -4,8 +4,8 @@ use kofra_account::{
     Accounts, Config, SignupMode, crypto,
     handler::Request,
     model::{
-        ChallengePurpose, ChallengeRecord, EventKind, FactorCode, InviteRecord, PasskeyRecord,
-        SecurityEvent, SessionRecord, Stage, TotpRecord,
+        ChallengePurpose, ChallengeRecord, EventKind, FactorAdded, FactorCode, InviteRecord,
+        PasskeyRecord, SecurityEvent, SessionRecord, Stage, TotpRecord,
     },
     ports::{DeletePasskey, InsertPasskey, NOTICE_RETRY_MS, StepUp, Store},
     recovery,
@@ -453,6 +453,7 @@ impl Harness {
         };
         finish();
         pollster::block_on(self.acc.send_removal_notices(None)).unwrap();
+        pollster::block_on(self.acc.send_event_notices(None)).unwrap();
         finish();
     }
 
@@ -556,13 +557,34 @@ fn receipt(id: &str, user_id: &str, at: u64) -> ChallengeRecord {
     }
 }
 
+fn event_of(user_id: &str, id: &str, kind: EventKind, at: u64) -> SecurityEvent {
+    SecurityEvent {
+        id: id.into(),
+        user_id: user_id.into(),
+        kind,
+        at,
+        ip: None,
+        country: None,
+        user_agent: String::new(),
+    }
+}
+
+fn passkey_added(user_id: &str, at: u64) -> FactorAdded {
+    FactorAdded {
+        factor: event_of(user_id, "sev_factor", EventKind::PasskeyAdded, at),
+        codes: event_of(user_id, "sev_codes", EventKind::RecoveryCodesCreated, at),
+    }
+}
+
 /// Spends a recovery code the way the user's own session would.
 fn use_code(store: &impl Store, user_id: &str, hash: &[u8; 32]) -> bool {
     pollster::block_on(async {
         let session = store.sessions(user_id, T0).await.unwrap().remove(0);
         let code = FactorCode::Recovery { hash: *hash };
         let receipt = receipt(&format!("{hash:?}"), user_id, T0);
-        let done = store.step_up(&session, &session, &code, &receipt).await;
+        let done = store
+            .step_up(&session, &session, &code, None, &receipt)
+            .await;
         let saved = store.take_challenge(&receipt.id, receipt.purpose, T0).await;
         done.unwrap() == StepUp::Done && saved.unwrap() == Some(receipt)
     })
@@ -645,10 +667,15 @@ fn registration_survives_outages(once: bool, unused: &[[u8; 32]]) {
         let logged = |kind| log.iter().filter(|e| e.kind == kind).count();
         let created = usize::from(unused.is_empty());
         assert_eq!(logged(EventKind::PasskeyAdded), 1, "outage after {steps}");
-        assert_eq!(logged(EventKind::RecoveryCodesCreated), created + 1, "outage after {steps}");
+        assert_eq!(
+            logged(EventKind::RecoveryCodesCreated),
+            created + 1,
+            "outage after {steps}"
+        );
         let sent = h.acc.ports().mailer.sent.borrow();
         let told = sent[mailed..].iter().filter(|m| {
-            m.text.contains("A passkey named \"Laptop\" was added to your account")
+            m.text
+                .contains("A passkey named \"Laptop\" was added to your account")
         });
         assert_eq!(told.count(), 1, "outage after {steps}");
         if !store.outage_hit() {
@@ -678,7 +705,11 @@ fn a_later_factor_replaces_recovery_codes_that_are_all_used() {
     let first = h.register(&s, &mut Authenticator::es256(11));
     let codes = first.body["recovery_codes"].as_array().unwrap().clone();
     let second = h.register(&s, &mut Authenticator::es256(12));
-    assert_eq!(second.body["recovery_codes"], Json::Null, "unused codes stay");
+    assert_eq!(
+        second.body["recovery_codes"],
+        Json::Null,
+        "unused codes stay"
+    );
     let store = &h.acc.ports().store;
     let id = h.stored_session(&s).user_id;
     for code in &codes {
@@ -688,8 +719,14 @@ fn a_later_factor_replaces_recovery_codes_that_are_all_used() {
     }
     let third = h.register(&s, &mut Authenticator::es256(13));
     assert_eq!(third.status, 201, "{}", third.body);
-    assert_eq!(third.body["recovery_codes"].as_array().map(Vec::len), Some(10));
-    assert_eq!(pollster::block_on(store.recovery_codes_left(&id)).unwrap(), 10);
+    assert_eq!(
+        third.body["recovery_codes"].as_array().map(Vec::len),
+        Some(10)
+    );
+    assert_eq!(
+        pollster::block_on(store.recovery_codes_left(&id)).unwrap(),
+        10
+    );
 }
 
 #[test]
@@ -707,8 +744,14 @@ fn a_late_passkey_notice_names_the_passkey_as_it_was_added() {
     h.acc.ports().env.advance(NOTICE_RETRY_MS);
     h.cron();
     let sent = mailer.sent.borrow();
-    let added = "A passkey named \"Laptop\" was added to your account on 2025-11-19 at 10:00:00 UTC.";
-    let told = |text: &str| sent[mailed..].iter().filter(|m| m.text.contains(text)).count();
+    let added =
+        "A passkey named \"Laptop\" was added to your account on 2025-11-19 at 10:00:00 UTC.";
+    let told = |text: &str| {
+        sent[mailed..]
+            .iter()
+            .filter(|m| m.text.contains(text))
+            .count()
+    };
     assert_eq!((sent.len() - mailed, told(added)), (2, 1), "{sent:?}");
 }
 
@@ -1538,13 +1581,14 @@ fn passkey_insert_checks_the_epoch_and_stamps_the_enrolling_session() {
     };
     let store = &h.acc.ports().store;
     let user = pollster::block_on(store.user(&session.user_id)).unwrap();
+    let added = passkey_added(&session.user_id, T0 + 1);
     assert_eq!(
         pollster::block_on(store.insert_passkey(
             &rec,
             &[[1; 32]],
             session.epoch + 1,
             &session.id,
-            T0 + 1
+            &added
         ))
         .unwrap(),
         InsertPasskey::Stale
@@ -1562,7 +1606,7 @@ fn passkey_insert_checks_the_epoch_and_stamps_the_enrolling_session() {
 
     let epoch = session.epoch + 1;
     assert_eq!(
-        pollster::block_on(store.insert_passkey(&rec, &[], session.epoch, &session.id, T0 + 1))
+        pollster::block_on(store.insert_passkey(&rec, &[], session.epoch, &session.id, &added))
             .unwrap(),
         InsertPasskey::Created {
             epoch,
@@ -1642,15 +1686,7 @@ fn passkey_delete_under_an_old_epoch_writes_nothing() {
     let mut a = Authenticator::es256(56);
     assert_eq!(h.register(&s, &mut a).status, 201);
     let session = h.stored_session(&s);
-    let removed = SecurityEvent {
-        id: "sev_1".into(),
-        user_id: session.user_id.clone(),
-        kind: EventKind::PasskeyRemoved,
-        at: T0 + 1,
-        ip: None,
-        country: None,
-        user_agent: String::new(),
-    };
+    let removed = event_of(&session.user_id, "sev_1", EventKind::PasskeyRemoved, T0 + 1);
     let store = &h.acc.ports().store;
     pollster::block_on(async {
         let user = store.user(&session.user_id).await.unwrap();
@@ -1813,7 +1849,13 @@ fn a_keep_session_that_is_not_the_users_cannot_add_a_passkey() {
         };
         assert_eq!(
             store
-                .insert_passkey(&record, &[[1; 32]], user.epoch, "ses_missing", T0 + 2)
+                .insert_passkey(
+                    &record,
+                    &[[1; 32]],
+                    user.epoch,
+                    "ses_missing",
+                    &passkey_added(&session.user_id, T0 + 2)
+                )
                 .await
                 .unwrap(),
             InsertPasskey::Stale

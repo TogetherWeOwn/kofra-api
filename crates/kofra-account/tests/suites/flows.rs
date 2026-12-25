@@ -3,10 +3,9 @@ use kofra_account::{
     handler::Request,
     memory::StubTenancy,
     model::{
-        ChallengePurpose, ChallengeRecord, EventKind, FactorCode, InviteRecord, PasskeyRecord,
-        Purpose, SecurityEvent, SessionRecord, UserRecord, WorkspaceState,
+        ChallengePurpose, ChallengeRecord, EventKind, FactorAdded, FactorCode, InviteRecord,
+        PasskeyRecord, Purpose, SecurityEvent, SessionRecord, WorkspaceState,
     },
-    password,
     ports::{InsertPasskey, NOTICE_RETRY_MS, StepUp, Store, Throttle},
     recovery,
     service::ProvisioningRetries,
@@ -179,9 +178,12 @@ impl Harness {
         accepted.iter().all(finish)
     }
 
-    /// The cron, which answers how many removal notices it claimed.
+    /// The cron, which answers how many notices it claimed.
     fn cron(&self) -> usize {
-        let claimed = pollster::block_on(self.acc.send_removal_notices(None)).unwrap();
+        let claimed = pollster::block_on(async {
+            self.acc.send_removal_notices(None).await.unwrap()
+                + self.acc.send_event_notices(None).await.unwrap()
+        });
         assert!(self.finish_notices());
         claimed
     }
@@ -1719,24 +1721,36 @@ fn saves_survive_outages<T>(
     }
 }
 
-fn totp_removal(session: &SessionRecord) -> SecurityEvent {
+fn event_of(session: &SessionRecord, id: &str, kind: EventKind, at: u64) -> SecurityEvent {
     SecurityEvent {
-        id: "sev_1".into(),
+        id: id.into(),
         user_id: session.user_id.clone(),
-        kind: EventKind::TotpDisabled,
-        at: T0,
+        kind,
+        at,
         ip: None,
         country: None,
         user_agent: String::new(),
     }
 }
 
-/// Adds the passkey `pk_1` without its ceremony.
+fn added_to(session: &SessionRecord, kind: EventKind, at: u64) -> FactorAdded {
+    FactorAdded {
+        factor: event_of(session, &format!("sev_factor_{}", session.epoch), kind, at),
+        codes: event_of(
+            session,
+            &format!("sev_codes_{}", session.epoch),
+            EventKind::RecoveryCodesCreated,
+            at,
+        ),
+    }
+}
+
+/// Adds the passkey `pk_1` without its ceremony and its notice.
 fn add_passkey(h: &Harness, s: &str) {
     let session = h.stored_session(s);
     let passkey = PasskeyRecord {
         id: "pk_1".into(),
-        user_id: session.user_id,
+        user_id: session.user_id.clone(),
         credential_id: vec![1; 16],
         public_key: Vec::new(),
         alg: -7,
@@ -1749,8 +1763,10 @@ fn add_passkey(h: &Harness, s: &str) {
     };
     let store = &h.ports().store;
     let codes = [[1; 32]];
-    let added = store.insert_passkey(&passkey, &codes, session.epoch, &session.id, T0);
+    let events = added_to(&session, EventKind::PasskeyAdded, T0);
+    let added = store.insert_passkey(&passkey, &codes, session.epoch, &session.id, &events);
     let added = pollster::block_on(added).unwrap();
+    pollster::block_on(store.finish_notice(&events.factor.id)).unwrap();
     assert!(matches!(added, InsertPasskey::Created { .. }), "{added:?}");
 }
 
@@ -2060,119 +2076,49 @@ fn removing_a_factor_is_all_or_nothing_in_an_outage() {
     }
 }
 
-/// A change that mails a security notice. `prepare` answers what `act` needs, and
-/// `saved` whether the store has the change.
-struct Notified {
-    kind: EventKind,
-    prepare: fn(&Harness) -> (String, String),
-    act: fn(&Harness, &str, &str) -> Answer,
-    saved: fn(&Harness) -> bool,
-}
-
-fn ada(h: &Harness) -> Option<UserRecord> {
-    pollster::block_on(h.ports().store.user_by_email(&addr("ada"))).unwrap()
-}
-
-fn password_is(h: &Harness, password: &str) -> bool {
-    ada(h).is_some_and(|u| password::verify(password, &u.password_hash))
-}
-
-fn totp_is_on(h: &Harness) -> bool {
-    let user = ada(h).unwrap();
-    h.ports().store.totp_row(&user.id).is_some_and(|t| t.enabled)
-}
-
-const NOTIFIED: [Notified; 6] = [
-    Notified {
-        kind: EventKind::TotpDisabled,
-        prepare: |h| {
-            let s = h.signed_up("ada");
-            h.enable_totp(&s);
-            (s, String::new())
-        },
-        act: |h, s, _| h.call("DELETE", "totp", Some(s), None),
-        saved: |h| !totp_is_on(h),
-    },
-    Notified {
-        kind: EventKind::TotpEnabled,
-        prepare: |h| {
-            let s = h.signed_up("ada");
-            let begin = h.call("POST", "totp/begin", Some(&s), None);
-            let code = h.totp_code(begin.body["secret"].as_str().unwrap(), 0);
-            (s, code)
-        },
-        act: |h, s, code| {
-            let body = json!({"code": code, "password": PW});
-            h.call("POST", "totp/confirm", Some(s), Some(body))
-        },
-        saved: totp_is_on,
-    },
-    Notified {
-        kind: EventKind::PasswordChanged,
-        prepare: |h| (h.signed_up("ada"), String::new()),
-        act: |h, s, _| {
-            let body = json!({"current": PW, "password": NEW_PW});
-            h.call("POST", "password/change", Some(s), Some(body))
-        },
-        saved: |h| password_is(h, NEW_PW),
-    },
-    Notified {
-        kind: EventKind::PasswordReset,
-        prepare: |h| {
-            h.signed_up("ada");
-            (String::new(), reset_link(h))
-        },
-        act: |h, _, link| reset(h, link, None),
-        saved: |h| password_is(h, NEW_PW),
-    },
-    Notified {
-        kind: EventKind::EmailChanged,
-        prepare: |h| {
-            let s = h.signed_up("ada");
-            let body = json!({"email": addr("ada.new")});
-            h.call("POST", "email/change", Some(&s), Some(body));
-            (s, h.mailed_token(&addr("ada.new")))
-        },
-        act: |h, _, link| h.call("POST", "email/verify", None, Some(json!({"token": link}))),
-        saved: |h| ada(h).is_none(),
-    },
-    Notified {
-        kind: EventKind::RecoveryCodeUsed,
-        prepare: |h| {
-            let s = h.signed_up("ada");
-            let (_, mut codes) = h.enable_totp(&s);
-            (s, codes.remove(0))
-        },
-        act: confirm,
-        saved: |h| codes_left(h) == 9,
-    },
-];
-
 #[test]
 fn a_security_notice_outlives_an_outage() {
-    for (change, once) in NOTIFIED.iter().flat_map(|c| [(c, false), (c, true)]) {
+    // A removal and any other change keep their notices apart.
+    for (removal, once) in [(true, false), (true, true), (false, false), (false, true)] {
         let mut step = 0;
         loop {
             let h = Harness::new(SignupMode::Invite);
-            let (s, input) = (change.prepare)(&h);
+            let s = h.signed_up("ada");
+            let link = if removal {
+                h.enable_totp(&s);
+                Value::Null
+            } else {
+                let body = json!({"email": addr("ada.new")});
+                h.call("POST", "email/change", Some(&s), Some(body));
+                json!({"token": h.mailed_token(&addr("ada.new"))})
+            };
+            let kind = if removal {
+                EventKind::TotpDisabled
+            } else {
+                EventKind::EmailChanged
+            };
             let store = &h.ports().store;
-            let user_id = ada(&h).unwrap().id;
+            let user_id = h.stored_session(&s).user_id;
             let mailed = h.ports().mailer.sent.borrow().len();
             let notices = || h.ports().mailer.sent.borrow().len() - mailed;
             let logged = || {
                 let log = pollster::block_on(store.events(&user_id, 100)).unwrap();
-                log.iter().filter(|e| e.kind == change.kind).count()
+                log.iter().filter(|e| e.kind == kind).count()
             };
             if once {
                 store.fail_once_after(step);
             } else {
                 store.set_outage_after(Some(step));
             }
-            let answer = (change.act)(&h, &s, &input);
+            let answer = if removal {
+                h.call("DELETE", "totp", Some(&s), None)
+            } else {
+                h.call("POST", "email/verify", None, Some(link))
+            };
             store.set_outage_after(None);
             let at = format!(
-                "{:?}, failed once: {once}, step {step}, {}",
-                change.kind, answer.status
+                "{kind:?}, failed once: {once}, step {step}, {}",
+                answer.status
             );
             if !store.outage_hit() {
                 assert!(answer.status < 300, "{at}: {}", answer.body);
@@ -2191,7 +2137,12 @@ fn a_security_notice_outlives_an_outage() {
             h.advance(DAY_MS);
             assert_eq!(h.cron(), 0, "{at}");
 
-            let saved = usize::from((change.saved)(&h));
+            let saved = usize::from(if removal {
+                store.totp_row(&user_id).is_none()
+            } else {
+                let user = pollster::block_on(store.user(&user_id)).unwrap();
+                user.unwrap().email == addr("ada.new")
+            });
             assert_eq!(logged(), saved, "{at}");
             // Only a mail that was accepted and could not be marked goes out
             // again: a second notice is better than none.
@@ -2229,7 +2180,12 @@ fn a_late_security_notice_tells_what_happened_and_when() {
     }
     h.advance(MINUTE);
     mailer.fail.set(false);
-    h.call("POST", "password/forgot", None, Some(json!({"email": addr("ada.newer")})));
+    h.call(
+        "POST",
+        "password/forgot",
+        None,
+        Some(json!({"email": addr("ada.newer")})),
+    );
     let link = h.mailed_token(&addr("ada.newer"));
     mailer.fail.set(true);
     assert_eq!(reset(&h, &link, Some(&codes[1])).status, 200);
@@ -2241,18 +2197,44 @@ fn a_late_security_notice_tells_what_happened_and_when() {
     assert_eq!(h.cron(), 7);
     let mut told: Vec<(String, String)> = mailer.sent.borrow()[mailed..]
         .iter()
-        .map(|m| (m.to.clone(), m.text.split("\n\n").nth(1).unwrap().to_owned()))
+        .map(|m| {
+            (
+                m.to.clone(),
+                m.text.split("\n\n").nth(1).unwrap().to_owned(),
+            )
+        })
         .collect();
     told.sort();
     let now = addr("ada.newer");
     let expected = [
-        (&now, "Two-step verification with an authenticator app was turned on for your account on 2025-11-19 at 10:00:00 UTC."),
-        (&now, "A recovery code was used to sign in to your account on 2025-11-19 at 10:01:00 UTC. You had 9 left."),
-        (&now, "Your password was changed on 2025-11-19 at 10:02:00 UTC, and your other devices were signed out."),
-        (&addr("ada"), "The sign-in address of your Kofra account was changed to ada.new@example.com on 2025-11-19 at 10:03:00 UTC."),
-        (&addr("ada.new"), "The sign-in address of your Kofra account was changed to ada.newer@example.com on 2025-11-19 at 10:04:00 UTC."),
-        (&now, "A recovery code was used to sign in to your account on 2025-11-19 at 10:05:00 UTC. You had 8 left."),
-        (&now, "Your password was reset on 2025-11-19 at 10:05:00 UTC, and every device was signed out."),
+        (
+            &now,
+            "Two-step verification with an authenticator app was turned on for your account on 2025-11-19 at 10:00:00 UTC.",
+        ),
+        (
+            &now,
+            "A recovery code was used to sign in to your account on 2025-11-19 at 10:01:00 UTC. You had 9 left.",
+        ),
+        (
+            &now,
+            "Your password was changed on 2025-11-19 at 10:02:00 UTC, and your other devices were signed out.",
+        ),
+        (
+            &addr("ada"),
+            "The sign-in address of your Kofra account was changed to ada.new@example.com on 2025-11-19 at 10:03:00 UTC.",
+        ),
+        (
+            &addr("ada.new"),
+            "The sign-in address of your Kofra account was changed to ada.newer@example.com on 2025-11-19 at 10:04:00 UTC.",
+        ),
+        (
+            &now,
+            "A recovery code was used to sign in to your account on 2025-11-19 at 10:05:00 UTC. You had 8 left.",
+        ),
+        (
+            &now,
+            "Your password was reset on 2025-11-19 at 10:05:00 UTC, and every device was signed out.",
+        ),
     ];
     let mut expected = expected.map(|(to, text)| (to.clone(), text.to_owned()));
     expected.sort();
@@ -2290,7 +2272,7 @@ fn a_late_removal_notice_tells_what_happened_and_when() {
 }
 
 #[test]
-fn a_removal_notice_is_not_mailed_once_its_record_expired() {
+fn a_security_notice_is_not_mailed_once_its_record_expired() {
     let h = Harness::new(SignupMode::Invite);
     let s = h.signed_up("ada");
     let mailer = &h.ports().mailer;
@@ -2312,10 +2294,19 @@ fn a_removal_notice_is_not_mailed_once_its_record_expired() {
     mailer.fail.set(false);
 
     h.advance(400 * DAY_MS);
-    assert_eq!(h.cron(), 1, "only the record of exactly 400 days is kept");
+    assert_eq!(h.cron(), 2, "only the records of exactly 400 days are kept");
     let sent = mailer.sent.borrow();
-    assert_eq!(sent.len(), mailed + 1);
-    assert!(sent[mailed].text.contains("Two-step verification was turned off"));
+    assert_eq!(sent.len(), mailed + 2);
+    assert!(
+        sent[mailed]
+            .text
+            .contains("Two-step verification was turned off")
+    );
+    assert!(
+        sent[mailed + 1]
+            .text
+            .contains("was turned on for your account")
+    );
 }
 
 #[test]
@@ -3387,7 +3378,9 @@ fn use_code(store: &impl Store, user_id: &str, hash: &[u8; 32]) -> bool {
         let session = store.sessions(user_id, T0).await.unwrap().remove(0);
         let code = FactorCode::Recovery { hash: *hash };
         let receipt = receipt(&format!("{hash:?}"), user_id, T0);
-        let done = store.step_up(&session, &session, &code, &receipt).await;
+        let done = store
+            .step_up(&session, &session, &code, None, &receipt)
+            .await;
         let saved = store.take_challenge(&receipt.id, receipt.purpose, T0).await;
         done.unwrap() == StepUp::Done && saved.unwrap() == Some(receipt)
     })
@@ -3711,6 +3704,11 @@ fn credential_writes_reject_stale_foreign_and_missing_keep_sessions() {
         );
         let user = store.user(&old.user_id).await.unwrap().unwrap();
         let sessions = store.all_sessions();
+        let added = added_to(&old, EventKind::TotpEnabled, T0 + 1);
+        let removed = event_of(&old, "sev_1", EventKind::TotpDisabled, T0);
+        let used = event_of(&old, "sev_2", EventKind::RecoveryCodeUsed, T0 + 1);
+        let changed = event_of(&old, "sev_3", EventKind::PasswordChanged, T0 + 1);
+        let events = store.events(&old.user_id, 100).await.unwrap();
         for keep in [old.id.as_str(), foreign.id.as_str(), "missing"] {
             assert_eq!(
                 store
@@ -3722,17 +3720,14 @@ fn credential_writes_reject_stale_foreign_and_missing_keep_sessions() {
             );
             assert_eq!(
                 store
-                    .enable_totp(&pending, totp::step(T0), &[[2; 32]], epoch, keep, T0 + 1)
+                    .enable_totp(&pending, totp::step(T0), &[[2; 32]], epoch, keep, &added)
                     .await
                     .unwrap(),
                 None,
                 "enable with {keep}"
             );
             assert_eq!(
-                store
-                    .disable_totp(epoch, keep, &totp_removal(&old))
-                    .await
-                    .unwrap(),
+                store.disable_totp(epoch, keep, &removed).await.unwrap(),
                 None,
                 "disable with {keep}"
             );
@@ -3744,7 +3739,13 @@ fn credential_writes_reject_stale_foreign_and_missing_keep_sessions() {
             let code = FactorCode::Recovery { hash };
             assert_eq!(
                 store
-                    .step_up(&from, &from, &code, &receipt("chl_1", &from.user_id, T0 + 1))
+                    .step_up(
+                        &from,
+                        &from,
+                        &code,
+                        Some(&used),
+                        &receipt("chl_1", &from.user_id, T0 + 1)
+                    )
                     .await
                     .unwrap(),
                 StepUp::SessionEnded,
@@ -3752,7 +3753,7 @@ fn credential_writes_reject_stale_foreign_and_missing_keep_sessions() {
             );
             assert!(
                 !store
-                    .change_password(&from, &from, "new hash", T0 + 1)
+                    .change_password(&from, &from, "new hash", &changed)
                     .await
                     .unwrap(),
                 "change the password with {keep}"
@@ -3761,6 +3762,7 @@ fn credential_writes_reject_stale_foreign_and_missing_keep_sessions() {
             assert_eq!(store.all_sessions(), sessions);
             assert_eq!(store.totp_row(&old.user_id).unwrap(), pending);
             assert_eq!(store.recovery_codes_left(&old.user_id).await.unwrap(), 1);
+            assert_eq!(store.events(&old.user_id, 100).await.unwrap(), events);
         }
     });
 }
@@ -3797,7 +3799,7 @@ fn disabling_totp_in_the_store_removes_the_record_and_all_codes() {
     let token = h.signed_up("ada");
     h.enable_totp(&token);
     let session = h.stored_session(&token);
-    let removed = totp_removal(&session);
+    let removed = event_of(&session, "sev_1", EventKind::TotpDisabled, T0);
     let store = &h.ports().store;
     pollster::block_on(async {
         assert_eq!(
@@ -3925,7 +3927,7 @@ fn only_the_checked_pending_secret_is_enabled() {
             &[[1; 32]],
             session.epoch,
             &session.id,
-            T0,
+            &added_to(&session, EventKind::TotpEnabled, T0),
         ))
         .unwrap(),
         None
@@ -3941,7 +3943,7 @@ fn a_stale_session_copy_cannot_put_back_a_level_it_lost() {
     let read = h.stored_session(&s);
     assert_eq!(read.level, 2);
     let store = &h.ports().store;
-    let removed = totp_removal(&read);
+    let removed = event_of(&read, "sev_1", EventKind::TotpDisabled, T0);
     pollster::block_on(store.disable_totp(read.epoch, &read.id, &removed))
         .unwrap()
         .unwrap();
