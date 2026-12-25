@@ -201,10 +201,11 @@ export function dailyBill(options) {
 				if (meter)
 					return Response.json({
 						id: meterId,
+						livemode: false,
 						status: 'active',
 						event_name: `${meter}_event`,
 						default_aggregation: { formula: 'sum' },
-						customer_mapping: { event_payload_key: 'stripe_customer_id' },
+						customer_mapping: { type: 'by_id', event_payload_key: 'stripe_customer_id' },
 						value_settings: { event_payload_key: 'value' }
 					});
 				if (call === 'POST /v1/billing/meter_events') {
