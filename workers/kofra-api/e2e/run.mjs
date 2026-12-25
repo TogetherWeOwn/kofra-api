@@ -15,6 +15,7 @@ import { dailyBill } from './tests/daily-bill.mjs';
 import { externalMode } from './tests/external-mode.mjs';
 import { journeyTeardown } from './tests/journey-teardown.mjs';
 import { lateUsage } from './tests/late-usage.mjs';
+import { usageReplay } from './tests/usage-replay.mjs';
 import { storageBindingVariables } from './tests/storage-tokens.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -623,6 +624,7 @@ checkoutRetries({ skip: !!EXTERNAL });
 dailyBill({ skip: !!EXTERNAL });
 journeyTeardown({ skip: !!EXTERNAL });
 lateUsage({ skip: !!EXTERNAL });
+usageReplay({ skip: !!EXTERNAL });
 
 test('the account interface does not exist on the public entry point', async () => {
 	for (const m of ['GET', 'POST']) {

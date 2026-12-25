@@ -20,13 +20,13 @@ const FINAL_AFTER = 2 * HOUR;
 const REPORTED = CLOSING_DAYS.map((day) => day + FINAL_AFTER);
 
 const PRICES = JSON.parse(billingSettings.STRIPE_PRICE_IDS);
-const PLAN_PRICE = PRICES.STRIPE_PRICE_PLAN_12M;
-const DOWNLOAD_PRICE = PRICES.STRIPE_PRICE_DOWNLOAD_OVERAGE;
-const STORAGE_PRICE = 'price_storage';
-const METERS = { storage: 'mtr_storage', download: billingSettings.STRIPE_METER_DOWNLOAD };
+export const PLAN_PRICE = PRICES.STRIPE_PRICE_PLAN_12M;
+export const DOWNLOAD_PRICE = PRICES.STRIPE_PRICE_DOWNLOAD_OVERAGE;
+export const STORAGE_PRICE = 'price_storage';
+export const METERS = { storage: 'mtr_storage', download: billingSettings.STRIPE_METER_DOWNLOAD };
 const UNIT_CENTS = { storage: '0.0006', download: '0.001' };
 
-const PREPAID = {
+export const PREPAID = {
 	id: 'plan-12m',
 	label: 'Fixed',
 	setting: 'PLAN_12M',
@@ -38,7 +38,7 @@ const PREPAID = {
 	first_term: null,
 	founders_cap: null
 };
-const PAYG = {
+export const PAYG = {
 	...PREPAID,
 	id: 'payg-1m',
 	label: 'Metered',
@@ -59,6 +59,11 @@ const usage = (day) => {
 		requests_approx: 7_000_000_000_000 + n
 	};
 };
+export const withIds = (one, i) => ({
+	...one,
+	tenant: `t_${String(i + 1).padStart(16, '0')}`,
+	workspace: `ws_${String(i + 1).padStart(26, '0')}`
+});
 const NO_USAGE = { stored_bytes: 0, downloaded_bytes: 0, uploaded_bytes: 0, requests_approx: 0 };
 
 // Worked out from the daily figures above, in MB, for 1 to 27 February and then 28 February to
@@ -89,153 +94,219 @@ const ACCOUNTS = [
 		usage,
 		bill: [{ download: 166_931_626 }, { download: 243_813_027 }]
 	}
-].map((one, i) => ({
-	...one,
-	tenant: `t_${String(i + 1).padStart(16, '0')}`,
-	workspace: `ws_${String(i + 1).padStart(26, '0')}`
-}));
+].map(withIds);
 
-const sum = (values) => values.reduce((total, value) => total + value, 0);
-const sorted = (rows) => rows.map((row) => JSON.stringify(row)).sort();
+export const sum = (values) => values.reduce((total, value) => total + value, 0);
+export const sorted = (rows) => rows.map((row) => JSON.stringify(row)).sort();
+
+export const closed = (day, at) => (at >= day + DAY + FINAL_AFTER ? 'final' : 'provisional');
+
+// An account can be `down`, and its `status` leaves out a day by returning nothing.
+export function fakeStorage(accounts, clock) {
+	return (request) => {
+		const url = new URL(request.url);
+		const [, tenant, route] = /^\/v1\/tenants\/(t_[0-9a-f]{16})(\/.*)$/.exec(url.pathname);
+		const { usage, status = closed, down } = accounts.find((one) => one.tenant === tenant);
+		const now = clock();
+		const today = now - (now % DAY);
+		if (down?.(now)) return new Response(null, { status: 503 });
+		if (route === '/usage')
+			return Response.json({
+				as_of_ms: now * 1000,
+				stored_bytes: usage(today).stored_bytes,
+				object_count: 0,
+				storage_limit_bytes: 1e15,
+				upload_24h: null,
+				downloads: null,
+				open_uploads: null
+			});
+		assert.equal(route, '/usage/days');
+		const items = [];
+		let day = Date.parse(url.searchParams.get('after_day')) / 1000 + DAY;
+		for (; day <= today && items.length < 32; day += DAY) {
+			if (!status(day, now)) continue;
+			const { stored_bytes: peak_stored_bytes, ...rest } = usage(day);
+			items.push({
+				day: new Date(day * 1000).toISOString().slice(0, 10),
+				status: status(day, now),
+				peak_stored_bytes,
+				...rest
+			});
+		}
+		return Response.json({ items, next: null });
+	};
+}
+
+export function fakeSubscription({ name, plan }, start, period) {
+	const item = (price, meter, quantity, [current_period_start, current_period_end]) => ({
+		price: { id: price, unit_amount: null, recurring: { meter } },
+		quantity,
+		current_period_start,
+		current_period_end
+	});
+	const base =
+		plan === PAYG
+			? item(STORAGE_PRICE, METERS.storage, undefined, period)
+			: item(PLAN_PRICE, null, 1, [start, start + 365 * DAY]);
+	return {
+		id: `sub_${name}`,
+		customer: `cus_${name}`,
+		livemode: false,
+		status: 'active',
+		default_payment_method: { type: 'card', customer: `cus_${name}` },
+		collection_method: 'charge_automatically',
+		ended_at: null,
+		cancel_at: null,
+		start_date: start,
+		cancel_at_period_end: true,
+		latest_invoice: null,
+		items: {
+			has_more: false,
+			data: [base, item(DOWNLOAD_PRICE, METERS.download, undefined, period)]
+		}
+	};
+}
+
+// Meters, their events and their summaries. An event whose answer is lost was still recorded.
+export function fakeMeters(subscription, loseAnswer) {
+	const events = [];
+	const keys = new Map();
+	const unexpected = [];
+	const total = (customer, meter, start, end) =>
+		sum(
+			events
+				.filter((one) => one.customer === customer && one.meter === meter)
+				.filter(({ at }) => at >= start && at < end)
+				.map(({ quantity }) => quantity)
+		);
+	const handler = async (request) => {
+		const { origin, pathname, searchParams } = new URL(request.url);
+		const call = `${request.method} ${pathname}`;
+		if (origin === 'https://api.stripe.com') {
+			const [, id] = /^GET \/v1\/subscriptions\/(sub_\w+)$/.exec(call) ?? [];
+			if (id) return Response.json(subscription(id));
+			const [, meterId, summaries] =
+				/^GET \/v1\/billing\/meters\/(\w+)(\/event_summaries)?$/.exec(call) ?? [];
+			const meter = Object.keys(METERS).find((name) => METERS[name] === meterId);
+			if (summaries) {
+				const [start, end] = ['start_time', 'end_time'].map((name) =>
+					Number(searchParams.get(name))
+				);
+				const data = [
+					{
+						meter: meterId,
+						livemode: false,
+						start_time: start,
+						end_time: end,
+						aggregated_value: total(searchParams.get('customer'), meter, start, end)
+					}
+				];
+				return Response.json({ data, has_more: false });
+			}
+			if (meter)
+				return Response.json({
+					id: meterId,
+					livemode: false,
+					status: 'active',
+					event_name: `${meter}_event`,
+					default_aggregation: { formula: 'sum' },
+					customer_mapping: { type: 'by_id', event_payload_key: 'stripe_customer_id' },
+					value_settings: { event_payload_key: 'value' }
+				});
+			if (call === 'POST /v1/billing/meter_events') {
+				const body = await request.text();
+				const form = new URLSearchParams(body);
+				const key = request.headers.get('Idempotency-Key');
+				if (!keys.has(key)) {
+					keys.set(key, body);
+					events.push({
+						customer: form.get('payload[stripe_customer_id]'),
+						meter: form.get('event_name').replace('_event', ''),
+						quantity: Number(form.get('payload[value]')),
+						at: Number(form.get('timestamp'))
+					});
+				} else if (keys.get(key) !== body) unexpected.push(`${key} was reused`);
+				if (loseAnswer(key)) return new Response(null, { status: 500 });
+				return Response.json({ identifier: form.get('identifier'), livemode: false });
+			}
+		}
+		unexpected.push(`${request.method} ${origin}${pathname}`);
+		return new Response(null, { status: 500 });
+	};
+	return { events, unexpected, total, handler };
+}
+
+export function accountRows(db, accounts, start) {
+	return accounts.flatMap(({ name, plan, tenant, workspace }) => [
+		db
+			.prepare(
+				"INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES (?1, ?2, 'active', 1)"
+			)
+			.bind(workspace, tenant),
+		db
+			.prepare(
+				`INSERT INTO billing_accounts (workspace_id, customer_id, subscription_id, status, plan,
+				   plan_snapshot, base_price_id, overage_price_id, contract_started_at, funded_through)
+				 VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7, ?8, ?9)`
+			)
+			.bind(
+				workspace,
+				`cus_${name}`,
+				`sub_${name}`,
+				plan.id,
+				JSON.stringify(plan),
+				plan === PAYG ? STORAGE_PRICE : PLAN_PRICE,
+				DOWNLOAD_PRICE,
+				start,
+				plan === PAYG ? null : start + 365 * DAY
+			)
+	]);
+}
+
+export const WEBHOOK_URL = 'http://console.invalid/billing/v1/webhook';
+
+export function webhook(at, event) {
+	const body = JSON.stringify({ livemode: false, ...event });
+	const tag = createHmac('sha256', billingSettings.STRIPE_WEBHOOK_SECRET)
+		.update(`${at}.${body}`)
+		.digest('hex');
+	return {
+		method: 'POST',
+		headers: { [FIXTURE_TIME]: String(at * 1000), 'Stripe-Signature': `t=${at},v1=${tag}` },
+		body
+	};
+}
+
+export async function compareWithStripe(api, token, workspace, start) {
+	const response = await api.fetch('http://api.invalid/operator/v1/billing/meter-reconciliation', {
+		method: 'POST',
+		headers: { Authorization: `Bearer ${token}` },
+		body: JSON.stringify({ workspace_id: workspace, period_start: start })
+	});
+	return { status: response.status, json: await response.json() };
+}
 
 export function dailyBill(options) {
 	test('two months of daily usage match the bill', options, async (t) => {
 		let clock = START;
 		let loseNextAnswer = true;
-		const events = [];
-		const keys = new Map();
-		const unexpected = [];
 
-		const plane = (request) => {
-			const url = new URL(request.url);
-			const [, tenant, route] = /^\/v1\/tenants\/(t_[0-9a-f]{16})(\/.*)$/.exec(url.pathname);
-			const account = ACCOUNTS.find((one) => one.tenant === tenant);
-			const today = clock - (clock % DAY);
-			if (route === '/usage')
-				return Response.json({
-					as_of_ms: clock * 1000,
-					stored_bytes: account.usage(today).stored_bytes,
-					object_count: 0,
-					storage_limit_bytes: 1e15,
-					upload_24h: null,
-					downloads: null,
-					open_uploads: null
-				});
-			assert.equal(route, '/usage/days');
-			const items = [];
-			let day = Date.parse(url.searchParams.get('after_day')) / 1000 + DAY;
-			for (; day <= today && items.length < 32; day += DAY) {
-				const { stored_bytes: peak_stored_bytes, ...rest } = account.usage(day);
-				items.push({
-					day: new Date(day * 1000).toISOString().slice(0, 10),
-					status: clock >= day + DAY + FINAL_AFTER ? 'final' : 'provisional',
-					peak_stored_bytes,
-					...rest
-				});
-			}
-			return Response.json({ items, next: null });
-		};
-
-		const subscription = (id) => {
-			const { name, plan } = ACCOUNTS.find((one) => id === `sub_${one.name}`);
-			const [start, end] = CYCLES.find(([, close]) => clock < close) ?? [END, END + 30 * DAY];
-			const item = (price, meter, quantity, period) => ({
-				price: { id: price, unit_amount: null, recurring: { meter } },
-				quantity,
-				current_period_start: period[0],
-				current_period_end: period[1]
-			});
-			const base =
-				plan === PAYG
-					? item(STORAGE_PRICE, METERS.storage, undefined, [start, end])
-					: item(PLAN_PRICE, null, 1, [START, START + 365 * DAY]);
-			return {
-				id,
-				customer: `cus_${name}`,
-				livemode: false,
-				status: 'active',
-				default_payment_method: { type: 'card', customer: `cus_${name}` },
-				collection_method: 'charge_automatically',
-				ended_at: null,
-				cancel_at: null,
-				start_date: START,
-				cancel_at_period_end: true,
-				latest_invoice: null,
-				items: {
-					has_more: false,
-					data: [base, item(DOWNLOAD_PRICE, METERS.download, undefined, [start, end])]
-				}
-			};
-		};
-		const total = (customer, meter, start, end) =>
-			sum(
-				events
-					.filter((one) => one.customer === customer && one.meter === meter)
-					.filter(({ at }) => at >= start && at < end)
-					.map(({ quantity }) => quantity)
+		const subscription = (id) =>
+			fakeSubscription(
+				ACCOUNTS.find((one) => id === `sub_${one.name}`),
+				START,
+				CYCLES.find(([, close]) => clock < close) ?? [END, END + 30 * DAY]
 			);
-		const stripe = async (request) => {
-			const { origin, pathname, searchParams } = new URL(request.url);
-			const call = `${request.method} ${pathname}`;
-			if (origin === 'https://api.stripe.com') {
-				const [, id] = /^GET \/v1\/subscriptions\/(sub_\w+)$/.exec(call) ?? [];
-				if (id) return Response.json(subscription(id));
-				const [, meterId, summaries] =
-					/^GET \/v1\/billing\/meters\/(\w+)(\/event_summaries)?$/.exec(call) ?? [];
-				const meter = Object.keys(METERS).find((name) => METERS[name] === meterId);
-				if (summaries) {
-					const [start, end] = ['start_time', 'end_time'].map((name) =>
-						Number(searchParams.get(name))
-					);
-					const data = [
-						{
-							meter: meterId,
-							livemode: false,
-							start_time: start,
-							end_time: end,
-							aggregated_value: total(searchParams.get('customer'), meter, start, end)
-						}
-					];
-					return Response.json({ data, has_more: false });
-				}
-				if (meter)
-					return Response.json({
-						id: meterId,
-						livemode: false,
-						status: 'active',
-						event_name: `${meter}_event`,
-						default_aggregation: { formula: 'sum' },
-						customer_mapping: { type: 'by_id', event_payload_key: 'stripe_customer_id' },
-						value_settings: { event_payload_key: 'value' }
-					});
-				if (call === 'POST /v1/billing/meter_events') {
-					const body = await request.text();
-					const form = new URLSearchParams(body);
-					const key = request.headers.get('Idempotency-Key');
-					if (!keys.has(key)) {
-						keys.set(key, body);
-						events.push({
-							customer: form.get('payload[stripe_customer_id]'),
-							meter: form.get('event_name').replace('_event', ''),
-							quantity: Number(form.get('payload[value]')),
-							at: Number(form.get('timestamp'))
-						});
-					} else if (keys.get(key) !== body) unexpected.push(`${key} was reused`);
-					if (loseNextAnswer) {
-						loseNextAnswer = false;
-						return new Response(null, { status: 500 });
-					}
-					return Response.json({ identifier: form.get('identifier'), livemode: false });
-				}
-			}
-			unexpected.push(`${request.method} ${origin}${pathname}`);
-			return new Response(null, { status: 500 });
-		};
+		const { events, unexpected, total, handler } = fakeMeters(subscription, () => {
+			const lost = loseNextAnswer;
+			loseNextAnswer = false;
+			return lost;
+		});
 
 		const token = randomBytes(32).toString('base64url');
 		const { mf, db } = await startBillingWorker(t, {
-			outbound: { handler: stripe },
-			plane,
+			outbound: { handler },
+			plane: fakeStorage(ACCOUNTS, () => clock),
 			settings: {
 				BILLING_METER_EVENTS_ENABLED: 'true',
 				OPERATOR_TOKEN_SHA256: createHash('sha256').update(token).digest('hex')
@@ -243,29 +314,7 @@ export function dailyBill(options) {
 			fixtureClock: true
 		});
 		const statement = (sql, ...values) => db.prepare(sql).bind(...values);
-		await db.batch(
-			ACCOUNTS.flatMap(({ name, plan, tenant, workspace }) => [
-				statement(
-					"INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES (?1, ?2, 'active', 1)",
-					workspace,
-					tenant
-				),
-				statement(
-					`INSERT INTO billing_accounts (workspace_id, customer_id, subscription_id, status, plan,
-					   plan_snapshot, base_price_id, overage_price_id, contract_started_at, funded_through)
-					 VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7, ?8, ?9)`,
-					workspace,
-					`cus_${name}`,
-					`sub_${name}`,
-					plan.id,
-					JSON.stringify(plan),
-					plan === PAYG ? STORAGE_PRICE : PLAN_PRICE,
-					DOWNLOAD_PRICE,
-					START,
-					plan === PAYG ? null : START + 365 * DAY
-				)
-			])
-		);
+		await db.batch(accountRows(db, ACCOUNTS, START));
 
 		const api = await mf.getWorker('api');
 		const run = async (at) => {
@@ -279,24 +328,15 @@ export function dailyBill(options) {
 		const renew = async (at) => {
 			clock = at;
 			for (const { name } of ACCOUNTS) {
-				const body = JSON.stringify({
-					id: `evt_${name}_${at}`,
-					created: at,
-					livemode: false,
-					type: 'customer.subscription.updated',
-					data: { object: { id: `sub_${name}`, customer: `cus_${name}` } }
-				});
-				const tag = createHmac('sha256', billingSettings.STRIPE_WEBHOOK_SECRET)
-					.update(`${at}.${body}`)
-					.digest('hex');
-				const response = await mf.dispatchFetch('http://console.invalid/billing/v1/webhook', {
-					method: 'POST',
-					headers: {
-						[FIXTURE_TIME]: String(at * 1000),
-						'Stripe-Signature': `t=${at},v1=${tag}`
-					},
-					body
-				});
+				const response = await mf.dispatchFetch(
+					WEBHOOK_URL,
+					webhook(at, {
+						id: `evt_${name}_${at}`,
+						created: at,
+						type: 'customer.subscription.updated',
+						data: { object: { id: `sub_${name}`, customer: `cus_${name}` } }
+					})
+				);
 				assert.equal(response.status, 204, `${name}: ${await response.text()}`);
 			}
 		};
@@ -367,17 +407,9 @@ export function dailyBill(options) {
 			);
 		});
 
-		const compare = async (name, cycle) => {
+		const compare = (name, cycle) => {
 			const { workspace } = ACCOUNTS.find((one) => one.name === name);
-			const response = await api.fetch(
-				'http://api.invalid/operator/v1/billing/meter-reconciliation',
-				{
-					method: 'POST',
-					headers: { Authorization: `Bearer ${token}` },
-					body: JSON.stringify({ workspace_id: workspace, period_start: CYCLES[cycle][0] })
-				}
-			);
-			return { status: response.status, json: await response.json() };
+			return compareWithStripe(api, token, workspace, CYCLES[cycle][0]);
 		};
 		const readback = (name, cycle, period) => {
 			const [start, end] = CYCLES[cycle];
