@@ -4287,6 +4287,36 @@ fn workspace_creation_returns_setting_up_when_provisioning_hits_transient_outage
     }
 }
 
+/// Creates a workspace while one step of the store fails, each step in turn. An
+/// error must mean that nothing was saved, or the caller's retry makes a second
+/// workspace and uses up the limit.
+#[test]
+fn a_retried_workspace_creation_makes_one_workspace() {
+    for step in 0.. {
+        let h = Harness::new(SignupMode::Invite);
+        let s = h.signed_up("ada");
+        let create = || {
+            let body = json!({"name": "Photos"});
+            h.call("POST", "workspaces", Some(&s), Some(body))
+        };
+        h.ports().store.fail_once_after(step);
+        let mut answer = create();
+        h.ports().store.set_outage_after(None);
+        if answer.status != 201 {
+            assert_eq!(answer.code(), "service_unavailable", "step {step}");
+            answer = create();
+        }
+        assert_eq!(answer.status, 201, "step {step}: {}", answer.body);
+        let saved = h.ports().store.all_workspaces();
+        assert_eq!(saved.len(), 1, "step {step} failed: {saved:?}");
+        assert_eq!(answer.body["id"], saved[0].id, "step {step}");
+        if !h.ports().store.outage_hit() {
+            assert!(step > 0, "the outage never reached the store");
+            return;
+        }
+    }
+}
+
 #[test]
 fn rejected_tenant_whose_close_fails_or_loses_reply_never_returns_setting_up() {
     let mut saw_rejected_close_outage = 0;
