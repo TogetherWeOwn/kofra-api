@@ -3,7 +3,8 @@ EXTENDS Naturals
 
 CONSTANTS
     ENFORCE_LIFECYCLE,
-    CLOSE_AFTER_STRIPE
+    CLOSE_AFTER_STRIPE,
+    SAFE_INTERRUPT
 
 VARIABLES
     phase,
@@ -20,7 +21,8 @@ VARIABLES
     neighbourIntact,
     cleanupFailed,
     teardownFailed,
-    cleanupCalledUnready
+    cleanupCalledUnready,
+    interrupted
 
 vars == <<
     phase,
@@ -37,7 +39,8 @@ vars == <<
     neighbourIntact,
     cleanupFailed,
     teardownFailed,
-    cleanupCalledUnready
+    cleanupCalledUnready,
+    interrupted
 >>
 
 Init ==
@@ -56,6 +59,7 @@ Init ==
     /\ cleanupFailed = FALSE
     /\ teardownFailed = FALSE
     /\ cleanupCalledUnready = FALSE
+    /\ interrupted = FALSE
 
 CreateTempDir ==
     /\ phase = "idle"
@@ -63,7 +67,7 @@ CreateTempDir ==
     /\ tempDir' = TRUE
     /\ UNCHANGED <<configFile, workerUp, workerReady, triggerActive, fixtureStage,
                    workspaceState, billingRows, stripeState, leaseHeld,
-                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready>>
+                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready, interrupted>>
 
 WriteConfig ==
     /\ phase = "setup_dir"
@@ -71,7 +75,7 @@ WriteConfig ==
     /\ configFile' = TRUE
     /\ UNCHANGED <<tempDir, workerUp, workerReady, triggerActive, fixtureStage,
                    workspaceState, billingRows, stripeState, leaseHeld,
-                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready>>
+                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready, interrupted>>
 
 StartWorker ==
     /\ phase = "setup_config"
@@ -79,7 +83,7 @@ StartWorker ==
     /\ workerUp' = TRUE
     /\ UNCHANGED <<tempDir, configFile, workerReady, triggerActive, fixtureStage,
                    workspaceState, billingRows, stripeState, leaseHeld,
-                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready>>
+                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready, interrupted>>
 
 WorkerReady ==
     /\ phase = "setup_worker"
@@ -87,7 +91,7 @@ WorkerReady ==
     /\ workerReady' = TRUE
     /\ UNCHANGED <<tempDir, configFile, workerUp, triggerActive, fixtureStage,
                    workspaceState, billingRows, stripeState, leaseHeld,
-                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready>>
+                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready, interrupted>>
 
 SetupFailBeforeReady ==
     /\ phase \in {"setup_dir", "setup_config", "setup_worker"}
@@ -95,7 +99,32 @@ SetupFailBeforeReady ==
     /\ cleanupCalledUnready' = IF ENFORCE_LIFECYCLE THEN FALSE ELSE TRUE
     /\ UNCHANGED <<tempDir, configFile, workerUp, workerReady, triggerActive, fixtureStage,
                    workspaceState, billingRows, stripeState, leaseHeld,
-                   neighbourIntact, cleanupFailed, teardownFailed>>
+                   neighbourIntact, cleanupFailed, teardownFailed, interrupted>>
+
+InterruptDuringMigration ==
+    /\ phase = "setup_config"
+    /\ interrupted' = TRUE
+    /\ phase' = IF SAFE_INTERRUPT THEN "teardown_local" ELSE "done"
+    /\ UNCHANGED <<tempDir, configFile, workerUp, workerReady, triggerActive, fixtureStage,
+                   workspaceState, billingRows, stripeState, leaseHeld,
+                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready>>
+
+InterruptAfterReady ==
+    /\ phase \in {"setup_worker", "ready"}
+    /\ interrupted' = TRUE
+    /\ phase' = IF SAFE_INTERRUPT THEN "teardown_local" ELSE "done"
+    /\ UNCHANGED <<tempDir, configFile, workerUp, workerReady, triggerActive, fixtureStage,
+                   workspaceState, billingRows, stripeState, leaseHeld,
+                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready>>
+
+InterruptDuringBilling ==
+    /\ phase \in {"running", "teardown_journey"}
+    /\ interrupted' = TRUE
+    /\ phase' = IF SAFE_INTERRUPT THEN "teardown_local" ELSE "done"
+    /\ leaseHeld' = IF SAFE_INTERRUPT THEN FALSE ELSE leaseHeld
+    /\ UNCHANGED <<tempDir, configFile, workerUp, workerReady, triggerActive, fixtureStage,
+                   workspaceState, billingRows, stripeState,
+                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready>>
 
 SeedUserOnly ==
     /\ phase = "ready"
@@ -105,7 +134,7 @@ SeedUserOnly ==
     /\ billingRows' = "none"
     /\ stripeState' = "none"
     /\ UNCHANGED <<tempDir, configFile, workerUp, workerReady, triggerActive,
-                   leaseHeld, neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready>>
+                   leaseHeld, neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready, interrupted>>
 
 SeedUnbilled ==
     /\ phase = "ready"
@@ -115,7 +144,7 @@ SeedUnbilled ==
     /\ billingRows' = "none"
     /\ stripeState' = "none"
     /\ UNCHANGED <<tempDir, configFile, workerUp, workerReady, triggerActive,
-                   leaseHeld, neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready>>
+                   leaseHeld, neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready, interrupted>>
 
 SeedReservedNoCustomer ==
     /\ phase = "ready"
@@ -125,7 +154,7 @@ SeedReservedNoCustomer ==
     /\ billingRows' = "present"
     /\ stripeState' = "none"
     /\ UNCHANGED <<tempDir, configFile, workerUp, workerReady, triggerActive,
-                   leaseHeld, neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready>>
+                   leaseHeld, neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready, interrupted>>
 
 SeedPartialCheckout ==
     /\ phase = "ready"
@@ -135,7 +164,7 @@ SeedPartialCheckout ==
     /\ billingRows' = "present"
     /\ stripeState' = "open"
     /\ UNCHANGED <<tempDir, configFile, workerUp, workerReady, triggerActive,
-                   leaseHeld, neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready>>
+                   leaseHeld, neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready, interrupted>>
 
 SeedFullBilled ==
     /\ phase = "ready"
@@ -145,7 +174,7 @@ SeedFullBilled ==
     /\ billingRows' = "present"
     /\ stripeState' = "active"
     /\ UNCHANGED <<tempDir, configFile, workerUp, workerReady, triggerActive,
-                   leaseHeld, neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready>>
+                   leaseHeld, neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready, interrupted>>
 
 InstallTrigger ==
     /\ phase = "running"
@@ -153,7 +182,7 @@ InstallTrigger ==
     /\ triggerActive' = TRUE
     /\ UNCHANGED <<phase, tempDir, configFile, workerUp, workerReady, fixtureStage,
                    workspaceState, billingRows, stripeState, leaseHeld,
-                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready>>
+                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready, interrupted>>
 
 BeginJourneyTeardown ==
     /\ phase = "running"
@@ -162,7 +191,7 @@ BeginJourneyTeardown ==
     /\ leaseHeld' = IF billingRows = "present" THEN TRUE ELSE FALSE
     /\ UNCHANGED <<tempDir, configFile, workerUp, workerReady, fixtureStage,
                    workspaceState, billingRows, stripeState,
-                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready>>
+                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready, interrupted>>
 
 BypassJourneyTeardown ==
     /\ ~ENFORCE_LIFECYCLE
@@ -170,7 +199,7 @@ BypassJourneyTeardown ==
     /\ phase' = "teardown_local"
     /\ UNCHANGED <<tempDir, configFile, workerUp, workerReady, triggerActive, fixtureStage,
                    workspaceState, billingRows, stripeState, leaseHeld,
-                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready>>
+                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready, interrupted>>
 
 JourneyTeardownStripeFail ==
     /\ phase = "teardown_journey"
@@ -180,7 +209,7 @@ JourneyTeardownStripeFail ==
     /\ leaseHeld' = FALSE
     /\ workspaceState' = IF CLOSE_AFTER_STRIPE THEN workspaceState ELSE "closed"
     /\ UNCHANGED <<tempDir, configFile, workerUp, workerReady, triggerActive, fixtureStage,
-                   billingRows, stripeState, neighbourIntact, cleanupFailed, cleanupCalledUnready>>
+                   billingRows, stripeState, neighbourIntact, cleanupFailed, cleanupCalledUnready, interrupted>>
 
 JourneyTeardownCommit ==
     /\ phase = "teardown_journey"
@@ -191,7 +220,7 @@ JourneyTeardownCommit ==
     /\ billingRows' = "none"
     /\ workspaceState' = IF workspaceState = "none" THEN "none" ELSE "closed"
     /\ UNCHANGED <<tempDir, configFile, workerUp, workerReady, triggerActive, fixtureStage,
-                   neighbourIntact, cleanupFailed, cleanupCalledUnready>>
+                   neighbourIntact, cleanupFailed, cleanupCalledUnready, interrupted>>
 
 RetryJourneyTeardown ==
     /\ phase = "teardown_retryable"
@@ -200,14 +229,14 @@ RetryJourneyTeardown ==
     /\ leaseHeld' = IF billingRows = "present" THEN TRUE ELSE FALSE
     /\ UNCHANGED <<tempDir, configFile, workerUp, workerReady, triggerActive, fixtureStage,
                    workspaceState, billingRows, stripeState,
-                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready>>
+                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready, interrupted>>
 
 AbortAfterTeardownFailure ==
     /\ phase = "teardown_retryable"
     /\ phase' = "teardown_local"
     /\ UNCHANGED <<tempDir, configFile, workerUp, workerReady, triggerActive, fixtureStage,
                    workspaceState, billingRows, stripeState, leaseHeld,
-                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready>>
+                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready, interrupted>>
 
 TeardownLocalClean ==
     /\ phase = "teardown_local"
@@ -218,7 +247,7 @@ TeardownLocalClean ==
     /\ configFile' = FALSE
     /\ triggerActive' = IF ENFORCE_LIFECYCLE THEN FALSE ELSE triggerActive
     /\ UNCHANGED <<fixtureStage, workspaceState, billingRows, stripeState, leaseHeld,
-                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready>>
+                   neighbourIntact, cleanupFailed, teardownFailed, cleanupCalledUnready, interrupted>>
 
 TeardownLocalStepError ==
     /\ phase = "teardown_local"
@@ -231,7 +260,7 @@ TeardownLocalStepError ==
     /\ configFile' = IF ENFORCE_LIFECYCLE THEN FALSE ELSE configFile
     /\ triggerActive' = IF ENFORCE_LIFECYCLE THEN FALSE ELSE triggerActive
     /\ UNCHANGED <<fixtureStage, workspaceState, billingRows, stripeState, leaseHeld,
-                   neighbourIntact, teardownFailed, cleanupCalledUnready>>
+                   neighbourIntact, teardownFailed, cleanupCalledUnready, interrupted>>
 
 Done ==
     /\ phase = "done"
@@ -243,6 +272,9 @@ Next ==
     \/ StartWorker
     \/ WorkerReady
     \/ SetupFailBeforeReady
+    \/ InterruptDuringMigration
+    \/ InterruptAfterReady
+    \/ InterruptDuringBilling
     \/ SeedUserOnly
     \/ SeedUnbilled
     \/ SeedReservedNoCustomer
@@ -274,7 +306,7 @@ NeighboursUntouched ==
     neighbourIntact
 
 RestoredOnCleanFinish ==
-    (phase = "done" /\ ~teardownFailed /\ fixtureStage # "none") =>
+    (phase = "done" /\ ~teardownFailed /\ ~interrupted /\ fixtureStage # "none") =>
         ((workspaceState = "none" \/ workspaceState = "closed")
             /\ (fixtureStage = "user_only" \/ workspaceState = "closed")
             /\ billingRows = "none"

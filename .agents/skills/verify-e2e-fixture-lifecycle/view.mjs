@@ -17,6 +17,7 @@ export const group = (v) => {
 export const state = (v) => {
 	if (v.phase === 'done') {
 		if (v.tempDir || v.configFile || v.workerUp || v.triggerActive) {
+			if (v.interrupted) return 'Done: Ctrl-C leaked local worker or temp files';
 			return v.cleanupCalledUnready
 				? 'Done: masked setup error and leaked resources'
 				: 'Done: leaked local resources';
@@ -27,11 +28,13 @@ export const state = (v) => {
 		}
 		if (
 			!v.teardownFailed &&
+			!v.interrupted &&
 			v.fixtureStage !== 'none' &&
 			(v.workspaceState === 'active' || v.billingRows === 'present')
 		) {
 			return 'Done: fixture abandoned without teardown';
 		}
+		if (v.interrupted) return 'Done (interrupted, local cleaned)';
 		return v.teardownFailed ? 'Done (local cleaned, fixture retryable)' : 'Done (restored)';
 	}
 	if (v.cleanupCalledUnready) return 'Setup failed, cleanup masked error';
@@ -64,6 +67,12 @@ export const step = (action) => {
 			return 'worker responds ready';
 		case 'SetupFailBeforeReady':
 			return 'partial setup fails';
+		case 'InterruptDuringMigration':
+			return 'Ctrl-C during migration';
+		case 'InterruptAfterReady':
+			return 'Ctrl-C after worker start or ready';
+		case 'InterruptDuringBilling':
+			return 'Ctrl-C during billing tests';
 		case 'SeedUserOnly':
 		case 'SeedUnbilled':
 		case 'SeedReservedNoCustomer':
