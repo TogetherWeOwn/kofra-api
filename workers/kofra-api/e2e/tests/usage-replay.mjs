@@ -28,7 +28,7 @@ const CYCLES = [
 	[RENEWAL, END]
 ];
 const LAST_RUN = date(3, 14, 7);
-const CHECKED = [date(2, 12, 7, 30), date(2, 26, 7, 30), date(3, 9, 7, 30)];
+const CHECKED = [date(2, 12, 7, 30), date(2, 26, 7, 30), date(3, 13, 7, 30)];
 
 const GB = 1_000_000_000;
 const usage = (day) => {
@@ -54,16 +54,16 @@ const OVERAGE = [{ download: 13_465_000 }, { download: 13_246_000 }];
 const MISSING_USAGE = 'cron: billing usage report is missing daily usage';
 const MISSING_PERIOD = 'cron: billing usage period is missing';
 const FAILED = RENEWAL + HOUR + 10 * MINUTE;
-const RECOVERED = date(3, 2, 12);
+const RECOVERED = date(3, 12, 12);
 const RESENT = date(2, 20, 12);
 
-// `invoicedIn` is the cycle whose invoice carries each cycle's usage. `reported` holds the
-// first and last moment a gap is reported, and `months` what the customer sees on each of the
+// `invoicedIn` is the cycle whose invoice carries each cycle's usage. `gap` holds the message
+// and the time in which every run logs it, and `months` what the customer sees on each of the
 // CHECKED days: whole GB stored on average and requests, both since the start of the month.
 const MONTHS = [
 	[3027, 11_297],
 	[3034, 25_850],
-	[3053, 8_428]
+	[3055, 12_666]
 ];
 const PAID = ['paid', 'paid', 'paid'];
 const MATCH = ['summary_match', 'summary_match'];
