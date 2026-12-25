@@ -797,10 +797,17 @@ impl<P: Ports> Accounts<P> {
             self.limit(OPEN_SIGNUP_COUNTER, self.config.open_signup_daily_cap, DAY)
                 .await?;
         }
+        let existing = store.user_by_email(&email.key).await?;
+        // A new address makes the same write, so the work does not reveal it.
+        let mail_counter = if self.config.signup == SignupMode::Invite && existing.is_none() {
+            "signup:new"
+        } else {
+            "signup:mail"
+        };
         let mail_allowed = self
-            .within(&format!("signup:mail:{}", email.key), 3, HOUR)
+            .within(&format!("{mail_counter}:{}", email.key), 3, HOUR)
             .await?;
-        if let Some(existing) = store.user_by_email(&email.key).await? {
+        if let Some(existing) = existing {
             self.same_work_as_a_new_account(pw, invite_confirms).await?;
             if mail_allowed {
                 let url = format!("{}/sign-in", self.config.console_origin);
