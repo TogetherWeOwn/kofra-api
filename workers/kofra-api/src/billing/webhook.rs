@@ -331,18 +331,8 @@ async fn reconcile(
     };
     let previous = row.text("status")?;
     let _ = previous;
-    let card = sub.default_payment_method.as_ref().is_some_and(|method| {
-        method.kind == "card" && method.customer.as_deref() == Some(customer)
-    });
-    let eligible = sub.status == "active"
-        && sub.collection_method == "charge_automatically"
-        && if plan.capacity_tb.is_some() {
-            paid_until > now()
-        } else {
-            card
-        };
-    if !eligible {
-        return apply_status(lease, &sub, &row, "checkout_pending", None).await;
+    if let Some(status) = pending_status(&sub, &plan, customer, paid_until > now()) {
+        return apply_status(lease, &sub, &row, status, None).await;
     }
     let paid = row.i64("payment_verified")? == 1
         || sub
@@ -405,6 +395,25 @@ async fn reconcile(
         }
     }
     apply_status(lease, &sub, &row, "active", None).await
+}
+
+/// Why a subscription does not run the plan yet, or `None` when it does.
+fn pending_status(
+    sub: &Subscription,
+    plan: &Plan,
+    customer: &str,
+    term_paid: bool,
+) -> Option<&'static str> {
+    if sub.status != "active" || sub.collection_method != "charge_automatically" {
+        return Some("checkout_pending");
+    }
+    if plan.capacity_tb.is_some() {
+        return (!term_paid).then_some("checkout_pending");
+    }
+    let card = sub.default_payment_method.as_ref().is_some_and(|method| {
+        method.kind == "card" && method.customer.as_deref() == Some(customer)
+    });
+    (!card).then_some("card_missing")
 }
 
 fn licensed_payment(
@@ -1114,6 +1123,53 @@ mod tests {
         let mut more = subscription(None, serde_json::json!([base(), over()]));
         more.items.has_more = true;
         assert!(verify_items(&more, &account(None), &vault).is_err());
+    }
+
+    #[test]
+    fn only_a_metered_plan_without_its_own_card_reports_a_missing_card() {
+        let policy = super::super::tests::test_policy();
+        let metered = Plan::find(&policy, "storage-1m").unwrap();
+        let vault = Plan::find(&policy, "vault-12m").unwrap();
+        let status = |plan: &Plan, edit: fn(&mut Subscription)| {
+            let mut sub = subscription(None, serde_json::json!([]));
+            sub.default_payment_method = Some(PaymentMethod {
+                kind: "card".into(),
+                customer: Some("cus_fixture".into()),
+            });
+            edit(&mut sub);
+            pending_status(&sub, plan, "cus_fixture", false)
+        };
+        let missing = Some("card_missing");
+        let pending = Some("checkout_pending");
+        assert_eq!(status(&metered, |_| {}), None);
+        assert_eq!(
+            status(&metered, |sub| sub.default_payment_method = None),
+            missing
+        );
+        assert_eq!(
+            status(&metered, |sub| {
+                sub.default_payment_method.as_mut().unwrap().customer = Some("cus_other".into());
+            }),
+            missing
+        );
+        assert_eq!(
+            status(&metered, |sub| {
+                sub.default_payment_method = None;
+                sub.status = "incomplete".into();
+            }),
+            pending
+        );
+        assert_eq!(
+            status(&metered, |sub| {
+                sub.default_payment_method = None;
+                sub.collection_method = "send_invoice".into();
+            }),
+            pending
+        );
+        assert_eq!(
+            status(&vault, |sub| sub.default_payment_method = None),
+            pending
+        );
     }
 
     #[test]
