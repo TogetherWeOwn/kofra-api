@@ -594,6 +594,21 @@ export function checkoutRetries(options) {
 			assert.equal(stripe.posts.length, posts, 'restoring access sends no Stripe write');
 		});
 
+		await t.test('an account that paid cannot buy again before the webhook', async () => {
+			reset();
+			const [name] = await open('early');
+			await boughtOnce(name, await buy(name));
+			const { subscription, events: sent } = completed(name);
+			assert.equal((await buy(name)).status, 409);
+			assert.equal(sessions(name).length, 1);
+			await deliverAll(sent);
+			assert.equal((await billed(name)).account.subscription_id, subscription.id);
+			assert.equal(
+				stripe.subscriptions.filter(({ customer }) => customer === subscription.customer).length,
+				1
+			);
+		});
+
 		assert.deepEqual(stripe.unexpected, []);
 	});
 }
