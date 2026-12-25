@@ -39,6 +39,13 @@ const BREAKS = [
 		expect: { lint: false, typecheck: true, test: true }
 	},
 	{
+		name: 'copy logicalStorage with spread and calendar-altered tbMonths',
+		file: 'workers/kofra-api/cost-telemetry/report.mjs',
+		from: '...storageUnitRates(\n\t\t\t\tlogicalStorage,',
+		to: '...storageUnitRates(\n\t\t\t\tlogicalStorage ? { ...logicalStorage, tbMonths: (logicalStorage.tbMonths * 30) / 28 } : null,',
+		expect: { lint: false, typecheck: true, test: true }
+	},
+	{
 		name: 'reintroduce local 30e9 divisor in analytics.mjs',
 		file: 'workers/kofra-api/cost-telemetry/analytics.mjs',
 		from: 'const units = storageGbMonthsFromDailyBytes(amount(max.payloadSize) + amount(max.metadataSize));',

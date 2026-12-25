@@ -7,9 +7,9 @@ description: Prove that contracted 30-day logical and physical storage units can
 
 Four checks hold this promise together:
 
-1. `workers/kofra-api/cost-telemetry/storage-units.mjs` owns the only 30-day storage conversion and returns Symbol-branded `ContractedStorageTbMonths` values. `report.mjs` and `analytics.mjs` never receive calendar month length.
+1. `workers/kofra-api/cost-telemetry/storage-units.mjs` owns the only 30-day storage conversion and returns private-field branded `ContractedStorageTbMonths` instances. `report.mjs` and `analytics.mjs` never receive calendar month length.
 2. `pnpm run typecheck:cost-telemetry` enforces the branded type statically with TypeScript across `workers/kofra-api/cost-telemetry/*.mjs`.
-3. `kofra/contracted-storage-units` in `tools/lint/contracted-storage-units.mjs` fails ESLint on local `30e9` constants, calendar month length in storage or report modules, raw storage division, and unbranded arguments to `storageUnitRates`.
+3. `kofra/contracted-storage-units` in `tools/lint/contracted-storage-units.mjs` fails ESLint on local `30e9` constants, calendar month length in storage or report modules, raw storage division, and numeric literals or binary expressions passed directly to `storageUnitRates` (TypeScript and runtime validation cover raw numeric variables and copied objects).
 4. `test/cost-telemetry.test.mjs` checks identical synthetic usage across February (28 days), leap-year February (29 days), November (30 days), and December (31 days) for partial windows, single days, full closed months, both logical storage sources, runtime brand rejection, and margin-gate continuity.
 
 ## Check a change
@@ -20,10 +20,11 @@ Your change matters here if it touches any file in the [coverage table](#coverag
 pnpm run typecheck:cost-telemetry
 pnpm exec eslint workers/kofra-api/cost-telemetry
 node --test test/cost-telemetry.test.mjs
+cargo test --locked -p kofra-api-worker --lib billing::usage
 node .agents/skills/verify-storage-month-units/self-test.mjs
 ```
 
-Run `self-test.mjs` when you change any storage-unit function, lint rule, tsconfig, or test. It copies the repository into `target/verify-storage-month-units`, injects six breaks one at a time, and confirms that the expected layers fail on each break. It never edits the checkout.
+Run `self-test.mjs` when you change any storage-unit function, lint rule, tsconfig, or test. It copies the repository into `target/verify-storage-month-units`, injects seven breaks one at a time, and confirms that the expected layers fail on each break. It never edits the checkout.
 
 | Line | What to do |
 | --- | --- |
@@ -41,12 +42,12 @@ Run `self-test.mjs` when you change any storage-unit function, lint rule, tsconf
 
 ## Coverage
 
-Sync commit: `88e0593f3b6d1ecbe2e51fce8c6a0a796f11158c`.
+Sync commit: `25049aac19ada74650061379729dd7fb058075a0`.
 
 | Guard | Code it covers | What it shows |
 | --- | --- | --- |
-| Architecture and runtime brand | `workers/kofra-api/cost-telemetry/storage-units.mjs`, `report.mjs`, `unit-costs.mjs`, `analytics.mjs`, `runtime.mjs` | Only `storage-units.mjs` converts daily bytes or snapshot TB into 30-day storage units; `storageUnitRates` refuses unbranded numbers and forged objects; `report.mjs` has no calendar month length in scope |
-| Static type check | `tools/tsconfig.cost-telemetry.json`, `workers/kofra-api/cost-telemetry/*.mjs` | Passing a raw number or forged object to `storageUnitRates` or `monthDays` to `buildReport` fails `tsc --noEmit` |
+| Architecture and runtime brand | `workers/kofra-api/cost-telemetry/storage-units.mjs`, `report.mjs`, `unit-costs.mjs`, `analytics.mjs`, `runtime.mjs` | Only `storage-units.mjs` converts daily bytes or snapshot TB into 30-day storage units; `storageUnitRates` refuses unbranded numbers, copied or proxied units, and forged objects; `report.mjs` has no calendar month length in scope |
+| Static type check | `tools/tsconfig.cost-telemetry.json`, `workers/kofra-api/cost-telemetry/*.mjs` | Passing a raw number, copied object, or forged object to `storageUnitRates` or `monthDays` to `buildReport` fails `tsc --noEmit` |
 | Actionable ESLint rule | `tools/lint/contracted-storage-units.mjs`, `eslint.config.js` | Local `30e9` constants, calendar month length in `report.mjs`, `analytics.mjs`, or `storage-units.mjs`, raw storage division, and passing `monthDays` to `buildReport` fail lint with a message naming the replacement |
 | Behavior tests | `test/cost-telemetry.test.mjs`, `workers/kofra-api/src/billing/usage.rs` | Identical usage produces identical R2 unit rates and margin-gate outcomes across 28-, 29-, 30-, and 31-day months; fixed plans retain calendar proration; customer billing keeps per-period average pricing |
 
@@ -61,7 +62,7 @@ Sync commit: `88e0593f3b6d1ecbe2e51fce8c6a0a796f11158c`.
 
 1. Compare changed files against the [coverage table](#coverage) and update the lint rule, tsconfig, tests, or TLA+ model where the code changed shape.
 2. Add any new guard to `BREAKS` in `self-test.mjs`.
-3. Run all four commands above and confirm every break prints `caught`.
+3. Run all five commands above and confirm every break prints `caught`.
 4. Move the sync commit forward only after steps 1 to 3 pass.
 
 Use `/maintain-formal-verification-skill` to reconcile changes that skipped this skill.
