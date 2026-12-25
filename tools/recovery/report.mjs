@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { compareInventories, count, parseUtc } from './inventories.mjs';
+import { compareInventories, count, parseUtc, text } from './inventories.mjs';
 import { checkTransfers, checkUsage } from './transfers.mjs';
 
 const FORMAT = 'kofra-recovery-report/1';
@@ -19,13 +19,11 @@ function checkIsolation(isolation, workspaces) {
 	const reads = isolation?.cross_workspace_reads;
 	const refused = new Set();
 	(Array.isArray(reads) ? reads : []).forEach((read, index) => {
-		if (read?.refused === true) refused.add(JSON.stringify([read.from, read.to]));
-		else
-			flag(
-				read?.refused === false ? 'wrong' : 'unknown',
-				read?.refused === false ? 'cross_workspace_read_allowed' : 'cross_workspace_read_unclear',
-				{ at: `isolation.cross_workspace_reads[${index}]` }
-			);
+		const at = `isolation.cross_workspace_reads[${index}]`;
+		if (read?.refused === false) flag('wrong', 'cross_workspace_read_allowed', { at });
+		else if (read?.refused === true && text(read.from) && text(read.to) && read.from !== read.to)
+			refused.add(JSON.stringify([read.from, read.to]));
+		else flag('unknown', 'cross_workspace_read_unclear', { at });
 	});
 	if (workspaces.length < 2) flag('unknown', 'needs_two_workspaces');
 	const untested = workspaces
@@ -49,10 +47,9 @@ export function checkReport(report) {
 	const inventory = compareInventories(report.source, report.restored, cutoff);
 	const contents = inventory.expectedVersions.filter((version) => !version.delete_marker);
 	const transfers = checkTransfers(contents, report.transfers);
-	const workspaces = new Set(inventory.expectedVersions.map((version) => version.workspace));
 	const findings = [
 		...inventory.findings,
-		...checkIsolation(report.isolation, [...workspaces]),
+		...checkIsolation(report.isolation, inventory.workspaces),
 		...transfers.findings,
 		...checkUsage(report.usage, transfers.usage)
 	];

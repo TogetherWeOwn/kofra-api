@@ -25,10 +25,15 @@ object or key names.
 
 - **`source` and `restored`**: a list of versions and one of grants, both read at or after
   `cutoff`, with the totals that the lister counted. The check compares what existed at the
-  cutoff. Later writes are only counted, under `after_cutoff`. A grant that changed after the
-  cutoff is `unknown`, because the list no longer shows its earlier access.
+  cutoff and counts later rows under `after_cutoff`. A later row that only the source lists passes.
+  One that both lists hold must agree. One that only the restored list holds is `unknown`
+  (`version_unaccounted` or `grant_unaccounted`), because the source list may be older than the
+  write. A grant that changed after the cutoff is `unknown`, because the list no longer shows its
+  earlier access. So is one whose dates the source contradicts (`grant_differs`). A revoked grant
+  may be left out of the restored list.
 - **`isolation`**: the number of versions in the destination before the restore, which must be 0,
-  and one refused read in each direction between every two workspaces.
+  and one refused read in each direction between every two workspaces. This covers every workspace
+  in the restored list and in the source list at the cutoff, also one that has only grants.
 - **`transfers.attempts`**: every download attempt, failed ones included, on one clock in
   milliseconds. The last completed attempt must match the size and SHA-256 in the source list.
 - **`transfers.reported`**: the figures that the report claims. The check recomputes them. It gives

@@ -137,6 +137,66 @@ test('reads permissions as they were at the cutoff', () => {
 	assert.deepEqual(found(changed), ['unknown grant_changed_after_cutoff source.grants[1]']);
 });
 
+test('compares later rows that both lists hold', () => {
+	const at = '2026-03-01T12:01:00Z';
+	const later = (kind, change) =>
+		compare((copy, source) => {
+			const row = { ...source[kind][0], key_id: 'key_new', created_at: at, changed_at: at };
+			if (kind === 'versions') Object.assign(row, { key: 'new.jpg', is_latest: true });
+			for (const side of [source, copy]) {
+				side[kind].push({ ...row });
+				side.totals[kind]++;
+			}
+			Object.assign(copy[kind].at(-1), change);
+		});
+	const same = later('versions', {});
+	assert.deepEqual(same.findings, []);
+	assert.equal(same.versions.matched, 6);
+	assert.deepEqual(found(later('grants', {})), []);
+	const altered = later('versions', { sha256: '0'.repeat(64) });
+	assert.deepEqual(found(altered), ['wrong version_differs restored.versions[6]']);
+	assert.equal(altered.versions.expected, 6);
+	for (const change of [{ access: 'read' }, { revoked_at: '2026-03-01T12:02:00Z' }]) {
+		const result = later('grants', change);
+		assert.deepEqual(found(result), ['unknown grant_differs restored.grants[4]']);
+		assert.deepEqual(result.findings[0].fields, Object.keys(change));
+	}
+});
+
+test('finds an older version served as the latest after a later write', () => {
+	const result = compare((copy, source) => {
+		copy.versions.push({ ...source.versions[5], is_latest: false });
+		copy.totals.versions++;
+	});
+	assert.deepEqual(found(result), ['wrong latest_differs restored.versions[4]']);
+});
+
+test('reports a revoked grant that the source never listed', () => {
+	const result = compare((copy) => (copy.grants[3].key_id = 'key_other'));
+	assert.deepEqual(found(result), ['wrong grant_unaccounted restored.grants[3]']);
+});
+
+test('reports a revoked grant that was given again after the cutoff', () => {
+	const at = '2026-03-01T13:00:00Z';
+	const result = compare((copy) =>
+		Object.assign(copy.grants[3], { created_at: at, changed_at: at, revoked_at: null })
+	);
+	assert.deepEqual(found(result), ['unknown grant_differs restored.grants[3]']);
+	assert.deepEqual(result.findings[0].fields, ['created_at', 'revoked_at']);
+});
+
+test('reports grant dates that the source contradicts although the access agrees', () => {
+	for (const change of [
+		{ created_at: '2026-03-01T07:00:00Z' },
+		{ revoked_at: '2026-03-01T13:00:00Z' }
+	]) {
+		const result = compare((copy) => Object.assign(copy.grants[0], change));
+		assert.deepEqual(found(result), ['unknown grant_differs restored.grants[0]']);
+		assert.deepEqual(result.findings[0].fields, Object.keys(change));
+		assert.equal(result.grants.matched, 2);
+	}
+});
+
 test('reports records it cannot place instead of dropping them', () => {
 	const cases = [
 		[(copy) => delete copy.versions[0].created_at, 'unknown version_unreadable'],
@@ -184,6 +244,11 @@ test('does not call a version missing when the listing itself is incomplete', ()
 	assert.deepEqual(found(unnamed), [
 		'unknown version_unreadable restored.versions[2]',
 		'unknown version_missing source.versions[2]'
+	]);
+	const shortSource = compare((copy, source) => source.versions.splice(2, 1));
+	assert.deepEqual(found(shortSource), [
+		'wrong total_differs source.versions',
+		'unknown version_unaccounted restored.versions[2]'
 	]);
 	const early = compare((copy) => (copy.taken_at = '2026-03-01T11:59:59Z'));
 	assert.deepEqual(found(early), [

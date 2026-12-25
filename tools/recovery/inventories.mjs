@@ -1,7 +1,7 @@
 const VERSION_ID = ['workspace', 'bucket', 'key', 'version_id'];
 const GRANT_ID = ['workspace', 'key_id', 'bucket'];
 
-const text = (value) => typeof value === 'string' && value.length > 0;
+export const text = (value) => typeof value === 'string' && value.length > 0;
 export const count = (value) => Number.isSafeInteger(value) && value >= 0;
 export const digest = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 
@@ -104,6 +104,15 @@ function latestAt(entries) {
 	return candidates.length === 1 ? candidates[0].row.version_id : null;
 }
 
+// With the same rows on both sides, no write explains why another version is now the latest.
+function staleLatest(source, restored) {
+	const latest = new Map(source.map(({ row }) => [row.version_id, row.is_latest]));
+	return source.length === restored.length &&
+		restored.every(({ row }) => latest.has(row.version_id))
+		? restored.find(({ row }) => row.is_latest !== latest.get(row.version_id))
+		: undefined;
+}
+
 function byObject(rows) {
 	return Map.groupBy(rows.values(), ({ row }) =>
 		JSON.stringify([row.workspace, row.bucket, row.key])
@@ -114,12 +123,13 @@ function compareLatest(source, restored, flag) {
 	const copies = byObject(restored.rows);
 	for (const [object, entries] of byObject(source.rows)) {
 		const copy = copies.get(object);
-		if (
-			!copy ||
-			[...entries, ...copy].some((entry) => !entry.valid) ||
-			[entries, copy].some((side) => side.every((entry) => entry.after))
-		)
-			continue;
+		if (!copy || [...entries, ...copy].some((entry) => !entry.valid)) continue;
+		if (entries.some((entry) => entry.after)) {
+			const stale = staleLatest(entries, copy);
+			if (stale) flag('wrong', 'latest_differs', { at: stale.at });
+			if (stale) continue;
+		}
+		if ([entries, copy].some((side) => side.every((entry) => entry.after))) continue;
 		const expected = latestAt(entries);
 		const actual = latestAt(copy);
 		if (expected === null) flag('unknown', 'latest_unclear', { at: entries[0].at });
@@ -137,27 +147,42 @@ function pairs(source, restored) {
 	]);
 }
 
+// The source list may be older than a genuine write after the cutoff, so it cannot rule one out.
+const unaccounted = (source, entry) => (source.whole && !entry.after ? 'wrong' : 'unknown');
+
 function compareVersions(source, restored, flag) {
 	const summary = { expected: 0, matched: 0, after_cutoff: { source: 0, restored: 0 } };
 	for (const [from, to] of pairs(source, restored)) {
 		if (from?.after) summary.after_cutoff.source++;
 		if (to?.after) summary.after_cutoff.restored++;
-		if ((!from || from.after) && (!to || to.after)) continue;
-		if (from && !from.after) summary.expected++;
+		const later = !from || from.after;
+		if (!later) summary.expected++;
 		if (from?.valid === false || to?.valid === false) continue;
 		if (!to) {
-			flag(restored.whole ? 'wrong' : 'unknown', 'version_missing', { at: from.at });
+			if (!later) flag(restored.whole ? 'wrong' : 'unknown', 'version_missing', { at: from.at });
 		} else if (!from) {
-			flag(source.whole ? 'wrong' : 'unknown', 'version_unaccounted', { at: to.at });
+			flag(unaccounted(source, to), 'version_unaccounted', { at: to.at });
 		} else {
 			const fields = sameVersion(from, to);
 			if (from.created !== to.created) fields.push('created_at');
 			if (fields.length) flag('wrong', 'version_differs', { at: to.at, fields });
-			else summary.matched++;
+			else if (!later) summary.matched++;
 		}
 	}
 	compareLatest(source, restored, flag);
 	return summary;
+}
+
+// Both rows give the same access at the cutoff. A restore can stop before the source's latest
+// change, so a later change counts against the restored row only when the source does not list it.
+function differentGrant(source, restored, cutoff) {
+	const revoked = [source, restored].map(({ row }) => parseUtc(row.revoked_at));
+	const fields = [];
+	if (source.created !== restored.created) fields.push('created_at');
+	if (restored.after && source.row.access !== restored.row.access) fields.push('access');
+	if (revoked[0] !== revoked[1] && (restored.after || revoked[1] > cutoff))
+		fields.push('revoked_at');
+	return fields;
 }
 
 function compareGrants(source, restored, cutoff, flag) {
@@ -175,14 +200,17 @@ function compareGrants(source, restored, cutoff, flag) {
 		if (expected === null) flag('unknown', 'grant_changed_after_cutoff', { at: from.at });
 		if (actual === null) flag('unknown', 'grant_changed_after_cutoff', { at: to.at });
 		if (expected === null || actual === null) continue;
-		if (expected === actual) {
-			if (expected !== 'none') summary.matched++;
-		} else if (!to) {
-			flag(restored.whole ? 'wrong' : 'unknown', 'grant_missing', { at: from.at });
+		if (!to) {
+			if (expected !== 'none')
+				flag(restored.whole ? 'wrong' : 'unknown', 'grant_missing', { at: from.at });
 		} else if (!from) {
-			flag(source.whole ? 'wrong' : 'unknown', 'grant_unaccounted', { at: to.at });
-		} else {
+			flag(unaccounted(source, to), 'grant_unaccounted', { at: to.at });
+		} else if (expected !== actual) {
 			flag('wrong', 'grant_access_differs', { at: to.at, expected, actual });
+		} else {
+			const fields = differentGrant(from, to, cutoff);
+			if (fields.length) flag('unknown', 'grant_differs', { at: to.at, fields });
+			else if (expected !== 'none') summary.matched++;
 		}
 	}
 	return summary;
@@ -209,9 +237,15 @@ export function compareInventories(source, restored, cutoff) {
 	for (const kind of Object.keys(KINDS))
 		if (summary[kind].expected === 0)
 			flag('unknown', 'nothing_to_compare', { at: `source.${kind}` });
+	// A workspace that exists only in later source rows is not part of the restore.
+	const present = [versions, grants].flatMap(([from, to]) => [
+		...[...from.rows.values()].filter((entry) => !entry.after),
+		...to.rows.values()
+	]);
 	return {
 		...summary,
 		findings,
+		workspaces: [...new Set(present.map((entry) => entry.row.workspace))],
 		expectedVersions: Array.from(versions[0].rows.values())
 			.filter((entry) => entry.valid && !entry.after)
 			.map((entry) => entry.row)
