@@ -11,6 +11,7 @@ import { scanLine } from '../../../tools/f7/check.mjs';
 import { workerRefusal } from '../../../tools/release/worker-settings.mjs';
 import { checkoutGuard } from './tests/checkout-guard.mjs';
 import { storageBindingVariables } from './tests/storage-tokens.mjs';
+import { returningCustomer } from './tests/returning-customer.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
@@ -613,6 +614,7 @@ test('billing flag off leaves both entry points dark with the base schema', asyn
 	}
 });
 
+returningCustomer({ skip: !!EXTERNAL });
 checkoutGuard({ skip: !!EXTERNAL });
 
 test('the account interface does not exist on the public entry point', async () => {
