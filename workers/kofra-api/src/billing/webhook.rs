@@ -331,7 +331,9 @@ async fn reconcile(
     };
     let previous = row.text("status")?;
     let _ = previous;
-    if let Some(status) = pending_status(&sub, &plan, customer, paid_until > now()) {
+    let term_runs = paid_until > now()
+        || collecting(&sub) && funding::renewal_open(paid_until, policy.dunning_retry_days, now());
+    if let Some(status) = pending_status(&sub, &plan, customer, term_runs) {
         return apply_status(lease, &sub, &row, status, None).await;
     }
     let paid = row.i64("payment_verified")? == 1
@@ -397,18 +399,25 @@ async fn reconcile(
     apply_status(lease, &sub, &row, "active", None).await
 }
 
+/// Stripe may still charge the newest invoice.
+fn collecting(sub: &Subscription) -> bool {
+    sub.latest_invoice
+        .as_ref()
+        .is_some_and(|invoice| matches!(invoice.status.as_str(), "draft" | "open"))
+}
+
 /// Why a subscription does not run the plan yet, or `None` when it does.
 fn pending_status(
     sub: &Subscription,
     plan: &Plan,
     customer: &str,
-    term_paid: bool,
+    term_runs: bool,
 ) -> Option<&'static str> {
     if sub.status != "active" || sub.collection_method != "charge_automatically" {
         return Some("checkout_pending");
     }
     if plan.capacity_tb.is_some() {
-        return (!term_paid).then_some("checkout_pending");
+        return (!term_runs).then_some("checkout_pending");
     }
     let card = sub.default_payment_method.as_ref().is_some_and(|method| {
         method.kind == "card" && method.customer.as_deref() == Some(customer)

@@ -958,4 +958,55 @@ export function returningCustomer(options) {
 			assert.deepEqual(await seen(person), { ...waiting, checkout: true });
 		});
 	});
+	test('an annual plan that renews', options, async (t) => {
+		const seen = async (person) => {
+			const { status, capacity_status, checkout, actions } = await person.state();
+			return { status, capacity_status, checkout, cancel: actions.cancel };
+		};
+		const running = { status: 'active', capacity_status: 'paid', checkout: false, cancel: true };
+		// The paid year ended a minute ago and Stripe has started the next one.
+		const renewed = async (t, invoice) => {
+			const person = await customer(t);
+			await buy(person, 'sub_one', 'active', paidInvoice);
+			const sub = person.remote.subscriptions.get('sub_one');
+			const start = now() - 60;
+			for (const [i, days] of [365, 30].entries())
+				Object.assign(sub.items.data[i], {
+					current_period_start: start,
+					current_period_end: start + days * DAY
+				});
+			sub.latest_invoice = invoice;
+			await person.db.prepare('UPDATE billing_accounts SET funded_through = ?1').bind(start).run();
+			return { person, sub, end: start + 365 * DAY, start };
+		};
+
+		await t.test('keeps running until the renewal is paid', async (t) => {
+			const { person, sub, start, end } = await renewed(t, { ...unpaidInvoice(), status: 'draft' });
+			assert.deepEqual(await seen(person), running, 'before Stripe says so');
+			for (const status of ['draft', 'open']) {
+				sub.latest_invoice.status = status;
+				await person.deliver('customer.subscription.updated', 'sub_one');
+				assert.deepEqual(await seen(person), running, status);
+			}
+			assert.equal((await person.row()).funded_through, start, 'nothing is paid yet');
+			sub.latest_invoice = paidInvoice(start, end);
+			await person.deliver('invoice.paid', 'sub_one');
+			assert.deepEqual(await seen(person), running);
+			assert.equal((await person.row()).funded_through, end);
+		});
+
+		await t.test('says the payment is overdue once the card is refused', async (t) => {
+			const { person, sub } = await renewed(t, unpaidInvoice());
+			sub.status = 'past_due';
+			await person.deliver('invoice.payment_failed', 'sub_one');
+			assert.deepEqual(await seen(person), { ...running, status: 'past_due' });
+		});
+
+		await t.test('stops when Stripe will not collect the renewal', async (t) => {
+			const { person } = await renewed(t, voidInvoice());
+			await person.deliver('customer.subscription.updated', 'sub_one');
+			const { status, capacity_status } = await seen(person);
+			assert.deepEqual([status, capacity_status], ['checkout_pending', 'paused']);
+		});
+	});
 }
