@@ -317,6 +317,15 @@ fn token_recovery_never_crosses_members_requests_or_the_key_lifetime() {
         "idempotency_key_reused"
     );
     h.api.ports.idempotency.forget("ws_a", "same");
+    assert_eq!(
+        code(&make(&member, "member-token")),
+        "idempotency_key_reused"
+    );
+    let recovered = make(&owner, "owner-token");
+    assert_eq!(recovered.status, 201);
+    assert_eq!(recovered.json_body()["id"], c.json_body()["id"]);
+    assert!(recovered.json_body()["token"].is_null());
+    h.api.ports.env.advance(idempotency::TTL_MS);
     let b = make(&member, "member-token");
     assert_eq!(b.status, 201);
     assert_ne!(b.json_body()["id"], c.json_body()["id"]);
@@ -881,4 +890,264 @@ fn a_wrong_method_or_a_near_miss_path_says_what_to_use_instead() {
         assert_eq!(r.header("Allow"), allow, "{method} {path}");
         assert_eq!(r.json_body()["detail"], detail, "{method} {path}");
     }
+}
+
+#[test]
+fn handler_rejected_credential_calls_never_consume_the_workspace_creation_quota() {
+    let h = setup();
+    let viewer = h.with_role("usr_viewer");
+    for _ in 0..30 {
+        h.api.ports.env.advance(500);
+        assert_eq!(
+            code(&h.call(
+                "POST",
+                "/v1/tokens/tok_00000000000000000000000000/roll",
+                &viewer,
+                None,
+            )),
+            "token_not_found"
+        );
+    }
+    for _ in 0..30 {
+        h.api.ports.env.advance(500);
+        assert_eq!(
+            code(&h.call(
+                "POST",
+                "/v1/tokens",
+                &viewer,
+                Some(json!({ "name": "nope", "scopes": ["buckets:write"] })),
+            )),
+            "role_forbidden"
+        );
+    }
+    let owner = h.owner();
+    assert_eq!(
+        h.call(
+            "POST",
+            "/v1/tokens",
+            &owner,
+            Some(json!({ "name": "ok", "scopes": ["usage:read"] })),
+        )
+        .status,
+        201
+    );
+    assert_eq!(
+        h.call(
+            "POST",
+            "/v1/keys",
+            &owner,
+            Some(json!({ "grants": [{ "bucket": "photos", "access": "read" }] })),
+        )
+        .status,
+        201
+    );
+}
+
+#[test]
+fn refused_credential_creations_write_refused_audit_rows_except_rate_limited() {
+    let h = setup();
+    let viewer = h.with_role("usr_viewer");
+    let owner = h.owner();
+
+    let start = h.api.ports.audit.rows().len();
+    let r = h.call(
+        "POST",
+        "/v1/tokens",
+        &viewer,
+        Some(json!({ "name": "nope", "scopes": ["buckets:write"] })),
+    );
+    assert_eq!((r.status, code(&r).as_str()), (403, "role_forbidden"));
+    let r = h.call(
+        "POST",
+        "/v1/tokens/tok_00000000000000000000000000/roll",
+        &viewer,
+        None,
+    );
+    assert_eq!((r.status, code(&r).as_str()), (404, "token_not_found"));
+    let r = h.call(
+        "POST",
+        "/v1/keys",
+        &owner,
+        Some(json!({ "grants": [{ "bucket": "missing", "access": "read" }] })),
+    );
+    assert_eq!((r.status, code(&r).as_str()), (404, "bucket_not_found"));
+
+    let rows = h.api.ports.audit.rows();
+    let added: Vec<_> = rows[start..]
+        .iter()
+        .map(|row| {
+            (
+                row.operation.as_str(),
+                row.outcome,
+                row.status,
+                row.code.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        added,
+        vec![
+            (
+                "tokens.create",
+                kofra_api_core::audit::Outcome::Refused,
+                Some(403),
+                Some("role_forbidden"),
+            ),
+            (
+                "tokens.roll",
+                kofra_api_core::audit::Outcome::Refused,
+                Some(404),
+                Some("token_not_found"),
+            ),
+            (
+                "keys.create",
+                kofra_api_core::audit::Outcome::Refused,
+                Some(404),
+                Some("bucket_not_found"),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn comma_merged_content_type_header_is_refused() {
+    let h = setup();
+    let owner = h.owner();
+    let mut req = h.req("POST", "/v1/buckets", Some(&owner));
+    req.headers.push((
+        "Content-Type".into(),
+        "application/json; charset=utf-8, text/plain".into(),
+    ));
+    req.body = serde_json::to_vec(&json!({ "name": "merged" })).unwrap();
+    let r = h.send(req);
+    assert_eq!(
+        (r.status, code(&r).as_str()),
+        (415, "unsupported_media_type")
+    );
+}
+
+#[test]
+fn rate_limited_credential_creations_write_zero_audit_rows() {
+    let h = setup();
+    let owner = h.owner();
+    for i in 0..30 {
+        h.api.ports.env.advance(1000);
+        let r = h.call(
+            "POST",
+            "/v1/tokens",
+            &owner,
+            Some(json!({ "name": format!("t-{i}"), "scopes": ["usage:read"] })),
+        );
+        assert_eq!(r.status, 201);
+    }
+    let before = h.api.ports.audit.rows().len();
+    for i in 0..20 {
+        h.api.ports.env.advance(500);
+        let r = h.call(
+            "POST",
+            "/v1/tokens",
+            &owner,
+            Some(json!({ "name": format!("over-{i}"), "scopes": ["usage:read"] })),
+        );
+        assert_eq!((r.status, code(&r).as_str()), (429, "rate_limited"));
+    }
+    assert_eq!(
+        h.api.ports.audit.rows().len(),
+        before,
+        "429 rate_limited credential calls must not write audit rows"
+    );
+}
+
+#[test]
+fn idempotency_key_reused_refusals_never_consume_creation_quota_and_recovery_works_at_cap() {
+    let h = setup();
+    let owner = h.owner();
+    let viewer = h.with_role("usr_viewer");
+    let mut seed = H::with_body(
+        h.req("POST", "/v1/tokens", Some(&owner)),
+        &json!({ "name": "seed", "scopes": ["usage:read"] }),
+    );
+    seed.headers
+        .push(("Idempotency-Key".into(), "shared-k".into()));
+    let created = h.send(seed);
+    assert_eq!(created.status, 201);
+    let seed_id = created.json_body()["id"].as_str().expect("id").to_owned();
+    h.api.ports.idempotency.forget("ws_a", "shared-k");
+
+    for _ in 0..30 {
+        h.api.ports.env.advance(500);
+        let mut bad = H::with_body(
+            h.req("POST", "/v1/tokens", Some(&viewer)),
+            &json!({ "name": "other", "scopes": ["usage:read"] }),
+        );
+        bad.headers
+            .push(("Idempotency-Key".into(), "shared-k".into()));
+        assert_eq!(code(&h.send(bad)), "idempotency_key_reused");
+    }
+
+    let mut last_id = seed_id.clone();
+    for i in 1..30 {
+        h.api.ports.env.advance(1000);
+        let mut req = H::with_body(
+            h.req("POST", "/v1/tokens", Some(&owner)),
+            &json!({ "name": format!("cap-{i}"), "scopes": ["usage:read"] }),
+        );
+        req.headers
+            .push(("Idempotency-Key".into(), format!("cap-k-{i}")));
+        let r = h.send(req);
+        assert_eq!(r.status, 201, "owner creation {i} blocked by 422 refusals");
+        last_id = r.json_body()["id"].as_str().expect("id").to_owned();
+    }
+
+    let mut bad_roll = h.req("POST", &format!("/v1/tokens/{last_id}/roll"), Some(&owner));
+    bad_roll
+        .headers
+        .push(("Idempotency-Key".into(), "shared-k".into()));
+    assert_eq!(code(&h.send(bad_roll)), "idempotency_key_reused");
+
+    h.api.ports.idempotency.forget("ws_a", "cap-k-29");
+    let mut retry = H::with_body(
+        h.req("POST", "/v1/tokens", Some(&owner)),
+        &json!({ "name": "cap-29", "scopes": ["usage:read"] }),
+    );
+    retry
+        .headers
+        .push(("Idempotency-Key".into(), "cap-k-29".into()));
+    let recovered = h.send(retry);
+    assert_eq!(recovered.status, 201);
+    assert_eq!(recovered.json_body()["id"], last_id);
+    assert!(recovered.json_body()["token"].is_null());
+}
+
+#[test]
+fn an_address_refused_key_rotation_is_refused_before_touching_storage() {
+    let h = setup();
+    let owner = h.owner();
+    let key = h
+        .call(
+            "POST",
+            "/v1/keys",
+            &owner,
+            Some(json!({ "grants": [{ "bucket": "photos", "access": "read" }] })),
+        )
+        .json_body();
+    let id = key["id"].as_str().expect("id").to_owned();
+    let (limited, _) = h.token(Tok {
+        ips: Some(&["203.0.113.0/24"]),
+        ..Tok::default()
+    });
+    h.api
+        .ports
+        .storage
+        .fail_next
+        .set(Some(StorageError::Unavailable { retry_after: 1 }));
+    h.api.ports.storage.fail_skip.set(1);
+    let r = h.call("POST", &format!("/v1/keys/{id}/rotate"), &limited, None);
+    assert_eq!(code(&r), "ip_not_allowed");
+    let rows = h.api.ports.audit.rows();
+    let last = rows.last().expect("audit row");
+    assert_eq!(
+        (last.operation.as_str(), last.outcome.as_str()),
+        ("keys.rotate", "refused")
+    );
 }

@@ -60,6 +60,11 @@ struct Measured {
     days: u128,
 }
 
+enum Billable {
+    Metered(Measured),
+    Fixed { downloads: u128, days: u128 },
+}
+
 #[derive(Default)]
 struct Traffic {
     requests: u64,
@@ -74,7 +79,11 @@ fn utc_day(timestamp: i64) -> Option<Date> {
 
 fn full_days(start: i64, end: i64) -> Option<usize> {
     let duration = end.checked_sub(start)?;
-    if start <= 0 || start % DAY != 0 || end % DAY != 0 || !(DAY..=31 * DAY).contains(&duration) {
+    if start <= 0
+        || start % DAY != 0
+        || end % DAY != 0
+        || !(DAY..=super::MAX_PERIOD_DAYS * DAY).contains(&duration)
+    {
         return None;
     }
     usize::try_from(duration / DAY).ok()
@@ -137,7 +146,12 @@ struct Days {
 async fn days(storage: &impl Storage, tenant: &str, start: i64) -> Option<Days> {
     let after = utc_day(start - DAY)?.format(DAY_FORMAT).ok()?;
     let rows = storage
-        .usage_days(tenant, Some(&after), None, 32)
+        .usage_days(
+            tenant,
+            Some(&after),
+            None,
+            (super::MAX_PERIOD_DAYS + 1) as usize,
+        )
         .await
         .ok()?
         .items;
@@ -152,24 +166,19 @@ impl Days {
         let mut days = BTreeMap::new();
         for row in &self.rows {
             let date = Date::parse(&row.day, DAY_FORMAT).ok()?;
-            if date >= end {
-                break;
-            }
             if row.day <= self.after {
                 return None;
             }
-            if date < first {
+            if date >= end || date < first {
                 continue;
             }
+            let requests = u64::try_from(row.requests_approx).ok()?;
+            let downloaded = u64::try_from(row.downloaded_bytes)
+                .ok()
+                .filter(|&bytes| bytes <= MAX_SAFE_INT)?;
             if row.status != UsageDayStatus::Final
                 || days
-                    .insert(
-                        date,
-                        (
-                            u64::try_from(row.requests_approx).ok()?,
-                            u128::try_from(row.downloaded_bytes).ok()?,
-                        ),
-                    )
+                    .insert(date, (requests, u128::from(downloaded)))
                     .is_some()
             {
                 return None;
@@ -291,31 +300,70 @@ async fn month_traffic(
 }
 
 fn rounded(value: u128, denominator: u128) -> BillingResult<u64> {
-    u64::try_from((value + denominator / 2) / denominator).map_err(|_| Fault::Unavailable)
+    let out = value
+        .checked_add(denominator / 2)
+        .ok_or(Fault::Unavailable)?
+        / denominator;
+    u64::try_from(out)
+        .ok()
+        .filter(|&mb| mb <= MAX_SAFE_INT)
+        .ok_or(Fault::Unavailable)
 }
 
 fn quantities(
-    measured: &Measured,
+    measured: &Billable,
     plan: Plan,
     policy: &Policy,
 ) -> BillingResult<(Option<u64>, u64)> {
     let multiple = u128::from(policy.download_multiple);
-    let allowance = plan
-        .capacity_tb
-        .map_or(measured.storage_bytes * multiple, |tb| {
-            u128::from(tb) * 1_000_000_000_000 * multiple * measured.days
-        });
-    let overage = (measured.downloads * measured.days).saturating_sub(allowance);
-    let overage_mb = rounded(overage, measured.days * MB)?;
-    let storage_mb = plan.minimum_monthly_cents.map(|minimum| {
-        let floor = (minimum * 1_000_000).div_ceil(plan.cents);
-        measured.storage_mb.max(floor)
-    });
-    Ok((storage_mb, overage_mb))
+    match (measured, plan.capacity_tb) {
+        (Billable::Fixed { downloads, days }, Some(tb)) => {
+            let allowance = u128::from(tb)
+                .checked_mul(1_000_000_000_000)
+                .and_then(|v| v.checked_mul(multiple))
+                .and_then(|v| v.checked_mul(*days))
+                .ok_or(Fault::Unavailable)?;
+            let overage = downloads
+                .checked_mul(*days)
+                .ok_or(Fault::Unavailable)?
+                .saturating_sub(allowance);
+            let overage_mb = rounded(overage, days * MB)?;
+            Ok((None, overage_mb))
+        }
+        (Billable::Metered(measured), None) => {
+            let allowance = measured
+                .storage_bytes
+                .checked_mul(multiple)
+                .ok_or(Fault::Unavailable)?;
+            let overage = measured
+                .downloads
+                .checked_mul(measured.days)
+                .ok_or(Fault::Unavailable)?
+                .saturating_sub(allowance);
+            let overage_mb = rounded(overage, measured.days * MB)?;
+            let minimum = plan.minimum_monthly_cents.ok_or(Fault::Unavailable)?;
+            if plan.cents == 0 {
+                return Err(Fault::Unavailable);
+            }
+            let floor = minimum
+                .checked_mul(1_000_000)
+                .ok_or(Fault::Unavailable)?
+                .div_ceil(plan.cents);
+            let storage_mb = measured.storage_mb.max(floor);
+            if storage_mb > MAX_SAFE_INT {
+                return Err(Fault::Unavailable);
+            }
+            Ok((Some(storage_mb), overage_mb))
+        }
+        _ => Err(Fault::Unavailable),
+    }
 }
 
 pub(super) async fn sample(db: &impl Db, storage: &StoragePlane) -> BillingResult<()> {
-    let time = now();
+    sample_at(db, storage, now()).await
+}
+
+async fn sample_at(db: &impl Db, storage: &StoragePlane, time: i64) -> BillingResult<()> {
     let day = time.div_euclid(DAY) * DAY;
     let rows = db::run(db,
         "SELECT a.workspace_id, w.tenant_id FROM billing_accounts AS a INDEXED BY billing_accounts_sample
@@ -338,9 +386,18 @@ pub(super) async fn sample(db: &impl Db, storage: &StoragePlane) -> BillingResul
         };
         batch.push(Stmt::new(
             "UPDATE billing_accounts SET next_sample_at = max(next_sample_at, ?2) WHERE workspace_id = ?1",
-            vec![workspace.into(), next.into()],
+            vec![(&workspace).into(), next.into()],
         ));
-        db.batch(&batch).await?;
+        if db.batch(&batch).await.is_err() {
+            #[cfg(target_arch = "wasm32")]
+            worker::console_error!("cron: billing storage sample write failed");
+            let _ = db::run(
+                db,
+                "UPDATE billing_accounts SET next_sample_at = max(next_sample_at, ?2) WHERE workspace_id = ?1",
+                vec![workspace.into(), (time + 3600).into()],
+            )
+            .await;
+        }
     }
     Ok(())
 }
@@ -357,7 +414,9 @@ pub(super) async fn report(
         db,
         "SELECT w.tenant_id, p.* FROM billing_usage_periods AS p
          JOIN api_workspaces AS w ON w.id = p.workspace_id AND w.state = 'active'
-         WHERE p.end_at < ?3 AND p.end_at > ?2
+         WHERE min(p.end_at, coalesce((SELECT min(q.start_at) FROM billing_usage_periods AS q
+               WHERE q.workspace_id = p.workspace_id AND q.start_at > p.start_at), p.end_at)) < ?3
+           AND p.end_at > ?2
            AND p.next_check_at BETWEEN 0 AND ?1
            AND NOT EXISTS (SELECT 1 FROM billing_meter_reports AS r
                WHERE r.workspace_id = p.workspace_id AND r.start_at = p.start_at)
@@ -391,6 +450,56 @@ pub(super) async fn report(
         )
         .await?;
     }
+    deliver_pending(db, &stripe, now).await
+}
+
+trait MeterClient {
+    async fn meter_window(
+        &self,
+        subscription_id: &str,
+        customer_id: &str,
+        meter_id: &str,
+    ) -> BillingResult<std::ops::Range<i64>>;
+
+    async fn send_meter_event(
+        &self,
+        identifier: &str,
+        fields: &[(&str, &str)],
+        idempotency_key: &str,
+    ) -> BillingResult<stripe::MeterEventDelivery>;
+}
+
+impl MeterClient for stripe::Stripe {
+    async fn meter_window(
+        &self,
+        subscription_id: &str,
+        customer_id: &str,
+        meter_id: &str,
+    ) -> BillingResult<std::ops::Range<i64>> {
+        webhook::meter_window(self, subscription_id, customer_id, meter_id).await
+    }
+
+    async fn send_meter_event(
+        &self,
+        identifier: &str,
+        fields: &[(&str, &str)],
+        idempotency_key: &str,
+    ) -> BillingResult<stripe::MeterEventDelivery> {
+        let send = self.meter_event(identifier, fields, idempotency_key);
+        let timer = worker::Delay::from(std::time::Duration::from_secs(SEND_DEADLINE_SECS));
+        match futures_util::future::select(Box::pin(send), Box::pin(timer)).await {
+            futures_util::future::Either::Left((answer, _)) => answer,
+            futures_util::future::Either::Right(_) => Err(Fault::Unavailable),
+        }
+    }
+}
+
+async fn deliver_pending(
+    db: &impl Db,
+    client: &impl MeterClient,
+    clock: impl Fn() -> i64,
+) -> BillingResult<()> {
+    let time = clock();
     let pending = db::run(db,
         "SELECT r.*, p.subscription_id,
            CASE r.meter WHEN 'download' THEN p.download_meter_id
@@ -423,7 +532,8 @@ pub(super) async fn report(
          ORDER BY coalesce(d.last_attempt_at, 0), r.event_at, r.identifier LIMIT 8",
         vec![(time - 34 * DAY).into(), (time - RETRY_WINDOW_SECS).into(), time.into()]).await?.rows;
     for row in pending {
-        if deliver(db, &stripe, &row).await.is_err() {
+        if deliver_at(db, client, &row, &clock).await.is_err() {
+            #[cfg(target_arch = "wasm32")]
             worker::console_error!("cron: billing meter event delivery failed");
         }
     }
@@ -433,6 +543,7 @@ pub(super) async fn report(
 #[derive(Deserialize)]
 struct Meter {
     id: String,
+    livemode: bool,
     status: String,
     event_name: String,
     default_aggregation: Aggregation,
@@ -446,6 +557,8 @@ struct Aggregation {
 }
 #[derive(Deserialize)]
 struct CustomerMapping {
+    #[serde(rename = "type")]
+    kind: String,
     event_payload_key: String,
 }
 #[derive(Deserialize)]
@@ -453,19 +566,26 @@ struct ValueSettings {
     event_payload_key: String,
 }
 
+impl Meter {
+    fn valid(&self, id: &str, live: bool) -> bool {
+        self.id == id
+            && self.livemode == live
+            && self.status == "active"
+            && self.default_aggregation.formula == "sum"
+            && self.customer_mapping.kind == "by_id"
+            && self.customer_mapping.event_payload_key == "stripe_customer_id"
+            && self.value_settings.event_payload_key == "value"
+            && !self.event_name.is_empty()
+            && self.event_name.len() <= 100
+    }
+}
+
 async fn meter_name(stripe: &stripe::Stripe, id: &str) -> BillingResult<String> {
     if !stripe::object_id(id, "mtr_") {
         return Err(Fault::Unavailable);
     }
     let meter: Meter = stripe.get(&format!("/billing/meters/{id}")).await?;
-    if meter.id != id
-        || meter.status != "active"
-        || meter.default_aggregation.formula != "sum"
-        || meter.customer_mapping.event_payload_key != "stripe_customer_id"
-        || meter.value_settings.event_payload_key != "value"
-        || meter.event_name.is_empty()
-        || meter.event_name.len() > 100
-    {
+    if !meter.valid(id, stripe.live) {
         return Err(Fault::Unavailable);
     }
     Ok(meter.event_name)
@@ -485,8 +605,12 @@ async fn enqueue(
     let customer = row.text("customer_id")?;
     let bounds = db::one(
         db,
-        "SELECT NOT EXISTS (SELECT 1 FROM billing_usage_periods
-              WHERE workspace_id = ?1 AND subscription_id = ?2 AND start_at < ?3) AS first,
+        "SELECT (NOT EXISTS (SELECT 1 FROM billing_usage_periods
+              WHERE workspace_id = ?1 AND subscription_id = ?2 AND start_at < ?3)
+           AND NOT EXISTS (SELECT 1 FROM billing_accounts
+              WHERE workspace_id = ?1 AND subscription_id = ?2
+                AND contract_started_at IS NOT NULL
+                AND contract_started_at < ?3 - ?3 % 86400)) AS first,
            (SELECT min(start_at) FROM billing_usage_periods
               WHERE workspace_id = ?1 AND start_at > ?3) AS next,
            (SELECT max(p.next_check_at) FROM billing_usage_periods AS p
@@ -518,8 +642,9 @@ async fn enqueue(
         ReportWindow::Retry => return Ok(time + 3600),
         ReportWindow::Empty => return Ok(EMPTY_PERIOD),
     };
+    let plan = Plan::from_row(row)?;
     let measured = match traffic(storage, &row.text("tenant_id")?, days.0, days.1).await {
-        Some(traffic) => measure(db, &workspace, days.0, days.1, traffic).await?,
+        Some(traffic) => measure_for_plan(db, &workspace, days.0, days.1, traffic, &plan).await?,
         None => None,
     };
     let Some(measured) = measured else {
@@ -528,7 +653,6 @@ async fn enqueue(
         }
         return Ok(time + 3600);
     };
-    let plan = Plan::from_row(row)?;
     let (storage_mb, download_mb) = quantities(&measured, plan, policy)?;
     let mut events = vec![(
         "download",
@@ -545,6 +669,28 @@ async fn enqueue(
     let batch = report_batch(&workspace, &customer, start, days, time, events)?;
     db.batch(&batch).await?;
     Ok(time + 3600)
+}
+
+async fn measure_for_plan(
+    db: &impl Db,
+    workspace: &str,
+    start: i64,
+    end: i64,
+    traffic: Traffic,
+    plan: &Plan,
+) -> BillingResult<Option<Billable>> {
+    if plan.capacity_tb.is_some() {
+        let Some(days) = full_days(start, end) else {
+            return Ok(None);
+        };
+        return Ok(Some(Billable::Fixed {
+            downloads: traffic.downloads,
+            days: u128::try_from(days).map_err(|_| Fault::Unavailable)?,
+        }));
+    }
+    Ok(measure(db, workspace, start, end, traffic)
+        .await?
+        .map(Billable::Metered))
 }
 
 fn report_batch(
@@ -576,6 +722,9 @@ fn report_batch(
         ],
     )];
     for (meter, event, quantity) in events {
+        if quantity > MAX_SAFE_INT {
+            return Err(Fault::Unavailable);
+        }
         batch.push(Stmt::new(
             format!("INSERT INTO billing_meter_reports
               (identifier, workspace_id, start_at, meter, event_name, quantity, event_at, customer_id)
@@ -597,9 +746,44 @@ fn sendable(window: &std::ops::Range<i64>, at: i64) -> bool {
     window.contains(&at) && window.end - at > CLOSE_HOLD_SECS
 }
 
-async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingResult<()> {
+#[derive(Debug, PartialEq, Eq)]
+enum DeliveryPlan {
+    Hold,
+    Retry,
+    Send(i64),
+}
+
+fn plan_delivery(
+    original_at: i64,
+    dated_end: Option<i64>,
+    window: &std::ops::Range<i64>,
+    time: i64,
+) -> DeliveryPlan {
+    if closing(Some(window.end), time) {
+        return DeliveryPlan::Hold;
+    }
+    let event_at = if dated_end.is_some_and(|end| time >= end) || original_at < window.start {
+        time
+    } else {
+        original_at
+    };
+    if !window.contains(&event_at) {
+        return DeliveryPlan::Retry;
+    }
+    if !sendable(window, time) {
+        return DeliveryPlan::Hold;
+    }
+    DeliveryPlan::Send(event_at)
+}
+
+async fn deliver_at(
+    db: &impl Db,
+    client: &impl MeterClient,
+    row: &Row,
+    clock: &impl Fn() -> i64,
+) -> BillingResult<()> {
     let identifier = row.text("identifier")?;
-    let time = now();
+    let time = clock();
     let dated_end = row
         .opt_u64("dated_end")?
         .and_then(|end| i64::try_from(end).ok());
@@ -618,42 +802,31 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
     )
     .await?
     .ok_or(Fault::Unavailable)?;
-    // Stripe deduplicates for 24 hours. After that, an ambiguous attempt
-    // requires a manual reconciliation with the meter summary.
-    if delivery.opt_u64("accepted_at")?.is_some()
-        || time >= delivery.i64("first_attempt_at")? + RETRY_WINDOW_SECS
-    {
+    let first_attempt_at = delivery.i64("first_attempt_at")?;
+    if delivery.opt_u64("accepted_at")?.is_some() || time >= first_attempt_at + RETRY_WINDOW_SECS {
         return Ok(());
     }
-    // Only the workspace's live subscription is billed: an ended or replaced
-    // subscription has no next invoice of its own, and a late event would land
-    // on another subscription's. Such an event is left for reconciliation.
     if row.opt_u64("live")? != Some(1) {
         return leave_for_reconciliation(db, identifier, time).await;
     }
-    // A retry keeps its time, and so its idempotent replay, while the period it
-    // is dated in is open. After that Stripe would accept the event without
-    // billing it, so the retry is dated now and billed on the subscription's
-    // next invoice. If the earlier attempt did arrive, Stripe refuses the
-    // repeated identifier, which we can leave for reconciliation immediately.
-    let mut event_at = row.i64("event_at")?;
-    let original_at = event_at;
-    if dated_end.is_some_and(|end| time >= end) {
-        event_at = time;
-    }
+    let original_at = row.i64("event_at")?;
     let customer = row.text("customer_id")?;
-    // Stripe can close a period before a webhook updates D1. Confirm the
-    // timestamp against the actual metered item before sending or re-dating.
-    let window = webhook::meter_window(
-        stripe,
-        &row.text("subscription_id")?,
-        &customer,
-        &row.text("meter_id")?,
-    )
-    .await?;
-    if !window.contains(&event_at) {
-        return Err(Fault::Unavailable);
+    let window = client
+        .meter_window(
+            &row.text("subscription_id")?,
+            &customer,
+            &row.text("meter_id")?,
+        )
+        .await?;
+    let send_at = clock();
+    if send_at >= first_attempt_at + RETRY_WINDOW_SECS {
+        return Ok(());
     }
+    let event_at = match plan_delivery(original_at, dated_end, &window, send_at) {
+        DeliveryPlan::Hold => return Ok(()),
+        DeliveryPlan::Retry => return Err(Fault::Unavailable),
+        DeliveryPlan::Send(at) => at,
+    };
     if event_at != original_at {
         let updated = db::run(
             db,
@@ -677,16 +850,10 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
         ("payload[stripe_customer_id]", &customer),
         ("payload[value]", &quantity),
     ];
-    let send_at = now();
-    if !sendable(&window, send_at) {
+    if !sendable(&window, clock()) {
         return Ok(());
     }
-    let send = stripe.meter_event(&identifier, &fields, &key);
-    let timer = worker::Delay::from(std::time::Duration::from_secs(SEND_DEADLINE_SECS));
-    let answer = match futures_util::future::select(Box::pin(send), Box::pin(timer)).await {
-        futures_util::future::Either::Left((answer, _)) => answer?,
-        futures_util::future::Either::Right(_) => return Err(Fault::Unavailable),
-    };
+    let answer = client.send_meter_event(&identifier, &fields, &key).await?;
     if matches!(answer, stripe::MeterEventDelivery::Duplicate) {
         return leave_for_reconciliation(db, identifier, time).await;
     }
@@ -694,7 +861,7 @@ async fn deliver(db: &impl Db, stripe: &stripe::Stripe, row: &Row) -> BillingRes
         db,
         "UPDATE billing_meter_delivery SET accepted_at = ?2 WHERE identifier = ?1 AND accepted_at IS NULL
          AND EXISTS (SELECT 1 FROM billing_meter_reports WHERE identifier = ?1 AND event_at = ?3)",
-        vec![identifier.into(), now().into(), event_at.into()],
+        vec![identifier.into(), clock().into(), event_at.into()],
     )
     .await?;
     Ok(())
@@ -705,16 +872,17 @@ async fn leave_for_reconciliation(
     identifier: String,
     time: i64,
 ) -> BillingResult<()> {
-    // Expire retries without recording an acknowledgment. A Stripe duplicate
-    // gives us neither the original event time nor the invoice it reached.
     let retired = db::run(
         db,
-        "UPDATE billing_meter_delivery SET first_attempt_at = min(first_attempt_at, ?2)
-         WHERE identifier = ?1 AND accepted_at IS NULL",
+        "INSERT INTO billing_meter_delivery (identifier, first_attempt_at, last_attempt_at)
+         VALUES (?1, ?2, ?2)
+         ON CONFLICT(identifier) DO UPDATE SET first_attempt_at = min(first_attempt_at, ?2)
+         WHERE accepted_at IS NULL",
         vec![identifier.into(), (time - RETRY_WINDOW_SECS).into()],
     )
     .await?;
     if retired.changes > 0 {
+        #[cfg(target_arch = "wasm32")]
         worker::console_error!("cron: billing usage left for reconciliation");
     }
     Ok(())
@@ -725,6 +893,7 @@ mod tests {
     use super::*;
     use kofra_api_core::{memory::Memory, ports::StorageError};
 
+    mod known_broken;
     mod totals;
 
     const NOV_1: i64 = 1_793_491_200;
@@ -829,12 +998,12 @@ mod tests {
 
     #[test]
     fn billing_uses_raw_average_before_the_minimum_and_rounds_once() {
-        let measured = Measured {
+        let measured = Billable::Metered(Measured {
             storage_mb: 100_000,
             storage_bytes: 100_000_000_000 * 31,
             downloads: 301_500_000_000,
             days: 31,
-        };
+        });
         assert_eq!(
             quantities(
                 &measured,
@@ -844,9 +1013,13 @@ mod tests {
             .unwrap(),
             (Some(166_667), 1500)
         );
+        let fixed = Billable::Fixed {
+            downloads: 301_500_000_000,
+            days: 31,
+        };
         assert_eq!(
             quantities(
-                &measured,
+                &fixed,
                 Plan::find(&super::super::tests::test_policy(), "vault-12m").unwrap(),
                 &super::super::tests::test_policy()
             )
@@ -993,8 +1166,19 @@ mod tests {
             );
         }
         assert_eq!(
-            report_window(start, start + 32 * DAY, false, None, None, start + 40 * DAY),
+            report_window(start, start + 33 * DAY, false, None, None, start + 40 * DAY),
             ReportWindow::Retry
+        );
+        assert_eq!(
+            report_window(
+                midnight + DAY - 60,
+                midnight + 32 * DAY + 60,
+                false,
+                None,
+                None,
+                midnight + 33 * DAY
+            ),
+            ReportWindow::Days(midnight, midnight + 32 * DAY)
         );
         assert_eq!(
             report_window(end, start, false, None, None, end + DAY),

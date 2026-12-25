@@ -225,6 +225,11 @@ fn between_backticks(msg: &str) -> Option<&str> {
 
 pub fn check_body_envelope(req: &Request) -> Result<(), Problem> {
     let content_type = req.header("Content-Type").ok().flatten().unwrap_or("");
+    if content_type.contains(',') {
+        return Err(
+            Problem::new("unsupported_media_type").detail("Give the Content-Type header once.")
+        );
+    }
     let media = content_type
         .split(';')
         .next()

@@ -149,7 +149,7 @@ impl MemoryStore {
                 .totp
                 .borrow()
                 .get(user_id)
-                .is_some_and(|r| r.last_step < *step),
+                .is_some_and(|r| r.enabled && r.last_step < *step),
             FactorCode::Recovery { hash } => self
                 .recovery
                 .borrow()
@@ -371,6 +371,14 @@ impl Store for MemoryStore {
             };
             i.used_at = Some(now_ms);
         }
+        for i in self
+            .invites
+            .borrow_mut()
+            .iter_mut()
+            .filter(|i| i.email_key == user.email_key && i.used_at.is_none())
+        {
+            i.used_at = Some(now_ms);
+        }
         users.push(user.clone());
         if let Some(version) = legal_version {
             self.legal_versions
@@ -383,13 +391,30 @@ impl Store for MemoryStore {
         Ok(InsertUser::Created)
     }
 
-    async fn set_name(&self, user_id: &str, name: &str, now_ms: u64) -> PortResult<()> {
+    async fn set_name(
+        &self,
+        user_id: &str,
+        name: &str,
+        expected_epoch: u64,
+        keep: &str,
+        now_ms: u64,
+    ) -> PortResult<bool> {
+        self.race_credential_write(user_id, now_ms);
+        self.race_session_write(user_id);
         self.check()?;
-        if let Some(u) = self.users.borrow_mut().iter_mut().find(|u| u.id == user_id) {
-            name.clone_into(&mut u.name);
-            u.updated_at = now_ms;
+        if !self.keep_at_epoch(keep, user_id, expected_epoch) {
+            return Ok(false);
         }
-        Ok(())
+        let mut users = self.users.borrow_mut();
+        let Some(u) = users
+            .iter_mut()
+            .find(|u| u.id == user_id && u.epoch == expected_epoch)
+        else {
+            return Ok(false);
+        };
+        name.clone_into(&mut u.name);
+        u.updated_at = now_ms;
+        Ok(true)
     }
 
     async fn change_password(
@@ -552,10 +577,19 @@ impl Store for MemoryStore {
         Ok(true)
     }
 
-    async fn insert_session(&self, session: &SessionRecord) -> PortResult<()> {
+    async fn insert_session(&self, session: &SessionRecord) -> PortResult<bool> {
+        self.race_credential_write(&session.user_id, session.created_at);
         self.check()?;
+        if !self
+            .users
+            .borrow()
+            .iter()
+            .any(|u| u.id == session.user_id && u.epoch == session.epoch)
+        {
+            return Ok(false);
+        }
         self.sessions.borrow_mut().push(session.clone());
-        Ok(())
+        Ok(true)
     }
 
     async fn session_by_hash(&self, hash: &[u8; 32]) -> PortResult<Option<SessionRecord>> {
@@ -569,8 +603,17 @@ impl Store for MemoryStore {
     }
 
     async fn update_session(&self, session: &SessionRecord) -> PortResult<bool> {
+        self.race_credential_write(&session.user_id, session.last_seen_at);
         self.race_restamp(session, session.last_seen_at);
         self.check()?;
+        if !self
+            .users
+            .borrow()
+            .iter()
+            .any(|u| u.id == session.user_id && u.epoch == session.epoch)
+        {
+            return Ok(false);
+        }
         let mut sessions = self.sessions.borrow_mut();
         let Some(s) = sessions
             .iter_mut()
@@ -646,29 +689,97 @@ impl Store for MemoryStore {
 
     async fn touch_session(&self, id: &str, epoch: u64, last_seen_at: u64) -> PortResult<bool> {
         self.check()?;
+        let users = self.users.borrow();
         let mut sessions = self.sessions.borrow_mut();
-        let Some(s) = sessions.iter_mut().find(|s| s.id == id && s.epoch == epoch) else {
+        let Some(s) = sessions.iter_mut().find(|s| {
+            s.id == id
+                && s.epoch == epoch
+                && users.iter().any(|u| u.id == s.user_id && u.epoch == epoch)
+        }) else {
             return Ok(false);
         };
         s.last_seen_at = s.last_seen_at.max(last_seen_at);
         Ok(true)
     }
 
-    async fn delete_session(&self, user_id: &str, id: &str) -> PortResult<bool> {
-        self.check()?;
+    async fn check_session(
+        &self,
+        user_id: &str,
+        keep: &str,
+        expected_epoch: u64,
+    ) -> PortResult<bool> {
+        self.race_credential_write(user_id, 0);
         self.race_session_write(user_id);
+        self.check()?;
+        Ok(self.keep_at_epoch(keep, user_id, expected_epoch)
+            && self
+                .users
+                .borrow()
+                .iter()
+                .any(|u| u.id == user_id && u.epoch == expected_epoch))
+    }
+
+    async fn delete_session(
+        &self,
+        user_id: &str,
+        id: &str,
+        caller: Option<(&str, u64)>,
+    ) -> PortResult<crate::ports::DeleteSession> {
+        if let Some((keep, expected_epoch)) = caller {
+            self.race_credential_write(user_id, 0);
+            self.race_session_write(user_id);
+            self.check()?;
+            if !self.keep_at_epoch(keep, user_id, expected_epoch)
+                || !self
+                    .users
+                    .borrow()
+                    .iter()
+                    .any(|u| u.id == user_id && u.epoch == expected_epoch)
+            {
+                return Ok(crate::ports::DeleteSession::Stale);
+            }
+        } else {
+            self.check()?;
+            self.race_session_write(user_id);
+        }
         let mut sessions = self.sessions.borrow_mut();
         let before = sessions.len();
         sessions.retain(|s| !(s.user_id == user_id && s.id == id));
-        Ok(sessions.len() != before)
+        Ok(if sessions.len() != before {
+            crate::ports::DeleteSession::Deleted
+        } else {
+            crate::ports::DeleteSession::NotFound
+        })
     }
 
-    async fn delete_sessions(&self, user_id: &str, keep: Option<&str>) -> PortResult<u32> {
-        self.check()?;
+    async fn delete_sessions(
+        &self,
+        user_id: &str,
+        keep: Option<&str>,
+        expected_epoch: Option<u64>,
+    ) -> PortResult<Option<u32>> {
+        if let (Some(keep_id), Some(epoch)) = (keep, expected_epoch) {
+            self.race_credential_write(user_id, 0);
+            self.race_session_write(user_id);
+            self.check()?;
+            if !self.keep_at_epoch(keep_id, user_id, epoch)
+                || !self
+                    .users
+                    .borrow()
+                    .iter()
+                    .any(|u| u.id == user_id && u.epoch == epoch)
+            {
+                return Ok(None);
+            }
+        } else {
+            self.check()?;
+        }
         let mut sessions = self.sessions.borrow_mut();
         let before = sessions.len();
         sessions.retain(|s| s.user_id != user_id || Some(s.id.as_str()) == keep);
-        Ok(u32::try_from(before - sessions.len()).unwrap_or(u32::MAX))
+        Ok(Some(
+            u32::try_from(before - sessions.len()).unwrap_or(u32::MAX),
+        ))
     }
 
     async fn sessions(&self, user_id: &str, now_ms: u64) -> PortResult<Vec<SessionRecord>> {
@@ -684,10 +795,37 @@ impl Store for MemoryStore {
         Ok(v)
     }
 
-    async fn insert_email_token(&self, token: &EmailToken) -> PortResult<()> {
-        self.check()?;
+    async fn insert_email_token(
+        &self,
+        token: &EmailToken,
+        session: Option<(&str, u64)>,
+    ) -> PortResult<bool> {
+        if let Some((keep, expected_epoch)) = session {
+            self.race_credential_write(&token.user_id, token.created_at);
+            self.race_session_write(&token.user_id);
+            self.check()?;
+            if !self.keep_at_epoch(keep, &token.user_id, expected_epoch)
+                || !self
+                    .users
+                    .borrow()
+                    .iter()
+                    .any(|u| u.id == token.user_id && u.epoch == expected_epoch)
+            {
+                return Ok(false);
+            }
+        } else {
+            self.check()?;
+            if !self
+                .users
+                .borrow()
+                .iter()
+                .any(|u| u.id == token.user_id && u.epoch == token.epoch)
+            {
+                return Ok(false);
+            }
+        }
         self.email_tokens.borrow_mut().push(token.clone());
-        Ok(())
+        Ok(true)
     }
 
     async fn email_token(
@@ -750,14 +888,21 @@ impl Store for MemoryStore {
         Ok(self.totp.borrow().get(user_id).cloned())
     }
 
-    async fn begin_totp(&self, record: &TotpRecord, expected_epoch: u64) -> PortResult<bool> {
+    async fn begin_totp(
+        &self,
+        record: &TotpRecord,
+        expected_epoch: u64,
+        keep: &str,
+    ) -> PortResult<bool> {
         self.race_credential_write(&record.user_id, record.created_at);
+        self.race_session_write(&record.user_id);
         self.check()?;
-        if !self
-            .users
-            .borrow()
-            .iter()
-            .any(|u| u.id == record.user_id && u.epoch == expected_epoch)
+        if !self.keep_at_epoch(keep, &record.user_id, expected_epoch)
+            || !self
+                .users
+                .borrow()
+                .iter()
+                .any(|u| u.id == record.user_id && u.epoch == expected_epoch)
         {
             return Ok(false);
         }
@@ -824,9 +969,10 @@ impl Store for MemoryStore {
         else {
             return Ok(None);
         };
-        if self.totp.borrow_mut().remove(user_id).is_none() {
+        if !self.totp.borrow().get(user_id).is_some_and(|r| r.enabled) {
             return Ok(None);
         }
+        self.totp.borrow_mut().remove(user_id);
         let last_factor = !self.passkeys.borrow().iter().any(|p| p.user_id == user_id);
         if last_factor {
             self.recovery.borrow_mut().retain(|(u, _, _)| u != user_id);
@@ -843,15 +989,18 @@ impl Store for MemoryStore {
         user_id: &str,
         hashes: &[[u8; 32]],
         expected_epoch: u64,
+        keep: &str,
         now_ms: u64,
     ) -> PortResult<bool> {
         self.race_credential_write(user_id, now_ms);
+        self.race_session_write(user_id);
         self.check()?;
-        if !self
-            .users
-            .borrow()
-            .iter()
-            .any(|u| u.id == user_id && u.epoch == expected_epoch)
+        if !self.keep_at_epoch(keep, user_id, expected_epoch)
+            || !self
+                .users
+                .borrow()
+                .iter()
+                .any(|u| u.id == user_id && u.epoch == expected_epoch)
         {
             return Ok(false);
         }
@@ -903,13 +1052,36 @@ impl Store for MemoryStore {
         workspace: &WorkspaceRecord,
         owner: &MemberRecord,
         max_owned: u32,
-    ) -> PortResult<bool> {
+        session: Option<(&str, u64)>,
+    ) -> PortResult<crate::ports::InsertWorkspace> {
+        if owner.workspace_id != workspace.id {
+            return Err(PortError::Internal);
+        }
+        if let Some((keep, expected_epoch)) = session {
+            self.race_credential_write(&owner.user_id, workspace.created_at);
+            self.race_session_write(&owner.user_id);
+            self.check()?;
+            if !self.keep_at_epoch(keep, &owner.user_id, expected_epoch)
+                || !self
+                    .users
+                    .borrow()
+                    .iter()
+                    .any(|u| u.id == owner.user_id && u.epoch == expected_epoch)
+            {
+                return Ok(crate::ports::InsertWorkspace::Stale);
+            }
+        } else {
+            self.check()?;
+            if !self.users.borrow().iter().any(|u| u.id == owner.user_id) {
+                return Ok(crate::ports::InsertWorkspace::LimitReached);
+            }
+        }
         if self.owned_workspaces(&owner.user_id).await? >= max_owned {
-            return Ok(false);
+            return Ok(crate::ports::InsertWorkspace::LimitReached);
         }
         self.workspaces.borrow_mut().push(workspace.clone());
         self.members.borrow_mut().push(owner.clone());
-        Ok(true)
+        Ok(crate::ports::InsertWorkspace::Created)
     }
 
     async fn claim_provisioning(&self, workspace_id: &str, now_ms: u64) -> PortResult<bool> {
@@ -1128,14 +1300,32 @@ impl Store for MemoryStore {
             .collect())
     }
 
-    async fn rename_passkey(&self, user_id: &str, id: &str, name: &str) -> PortResult<bool> {
+    async fn rename_passkey(
+        &self,
+        user_id: &str,
+        id: &str,
+        name: &str,
+        expected_epoch: u64,
+        keep: &str,
+    ) -> PortResult<crate::ports::RenamePasskey> {
+        self.race_credential_write(user_id, 0);
+        self.race_session_write(user_id);
         self.check()?;
+        if !self.keep_at_epoch(keep, user_id, expected_epoch)
+            || !self
+                .users
+                .borrow()
+                .iter()
+                .any(|u| u.id == user_id && u.epoch == expected_epoch)
+        {
+            return Ok(crate::ports::RenamePasskey::Stale);
+        }
         let mut all = self.passkeys.borrow_mut();
         let Some(p) = all.iter_mut().find(|p| p.user_id == user_id && p.id == id) else {
-            return Ok(false);
+            return Ok(crate::ports::RenamePasskey::NotFound);
         };
         name.clone_into(&mut p.name);
-        Ok(true)
+        Ok(crate::ports::RenamePasskey::Renamed)
     }
 
     async fn delete_passkey(
@@ -1175,10 +1365,32 @@ impl Store for MemoryStore {
         Ok(DeletePasskey::Deleted { epoch, last_factor })
     }
 
-    async fn insert_challenge(&self, challenge: &ChallengeRecord) -> PortResult<()> {
-        self.check()?;
+    async fn insert_challenge(
+        &self,
+        challenge: &ChallengeRecord,
+        session: Option<(&str, u64)>,
+    ) -> PortResult<bool> {
+        if let Some((keep, expected_epoch)) = session {
+            let Some(user_id) = challenge.user_id.as_deref() else {
+                return Ok(false);
+            };
+            self.race_credential_write(user_id, challenge.created_at);
+            self.race_session_write(user_id);
+            self.check()?;
+            if !self.keep_at_epoch(keep, user_id, expected_epoch)
+                || !self
+                    .users
+                    .borrow()
+                    .iter()
+                    .any(|u| u.id == user_id && u.epoch == expected_epoch)
+            {
+                return Ok(false);
+            }
+        } else {
+            self.check()?;
+        }
         self.challenges.borrow_mut().push(challenge.clone());
-        Ok(())
+        Ok(true)
     }
 
     async fn delete_expired_challenges(&self, now_ms: u64) -> PortResult<()> {
@@ -1244,6 +1456,7 @@ pub struct StubTenancy {
     pub tenants: RefCell<HashMap<String, String>>,
     pub fail_next: Cell<u32>,
     pub gone: Cell<bool>,
+    pub rejected: Cell<u32>,
 }
 
 impl StubTenancy {
@@ -1256,6 +1469,7 @@ impl StubTenancy {
 impl Tenancy for StubTenancy {
     async fn create_tenant(&self, req: &CreateTenant) -> Result<String, TenancyError> {
         if self.gone.get() {
+            self.rejected.set(self.rejected.get() + 1);
             return Err(TenancyError::Gone);
         }
         if self.fail_next.get() > 0 {

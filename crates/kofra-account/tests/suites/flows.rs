@@ -2192,6 +2192,29 @@ fn a_refused_removal_notice_is_tried_again_at_growing_intervals() {
     assert_eq!(mailer.sent.borrow()[mailed].to, addr("ada"));
 }
 
+/// A18a in the `verify-usage-totals` catalog, issue 236: false today. Drop
+/// `should_panic` once a fix makes it hold.
+#[test]
+#[should_panic(expected = "nobody was told about the password change")]
+fn a_password_change_notice_survives_a_mail_outage() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    let mailer = &h.ports().mailer;
+    let mailed = mailer.sent.borrow().len();
+    mailer.fail.set(true);
+    let change = json!({"current": PW, "password": NEW_PW});
+    let changed = h.call("POST", "password/change", Some(&s), Some(change));
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    mailer.fail.set(false);
+    h.advance(DAY_MS);
+    h.cron();
+    assert_eq!(
+        mailer.sent.borrow().len(),
+        mailed + 1,
+        "nobody was told about the password change"
+    );
+}
+
 #[test]
 fn a_wrong_code_spends_the_reset_link_and_nothing_else() {
     let used = "used";
@@ -2675,7 +2698,7 @@ fn turning_two_step_off_ends_other_sessions() {
         h.call("POST", "session/resolve", Some(&other), None).code(),
         "session_invalid"
     );
-    pollster::block_on(h.ports().store.insert_session(&before)).unwrap();
+    assert!(!pollster::block_on(h.ports().store.insert_session(&before)).unwrap());
     assert_eq!(
         h.call("POST", "session/resolve", Some(&other), None).code(),
         "session_invalid"
@@ -2796,38 +2819,78 @@ fn a_session_issued_under_an_old_epoch_is_refused() {
         .unwrap()
         .unwrap()
         .epoch;
+    let (pre_token, pre_hash) = crypto::new_token([2; 32]);
+    assert!(
+        pollster::block_on(kofra_account::ports::Store::insert_session(
+            &h.ports().store,
+            &SessionRecord {
+                id: "ses_pre".into(),
+                user_id: user_id.clone(),
+                epoch: epoch_before,
+                token_hash: pre_hash,
+                stage: Stage::Full,
+                level: 1,
+                step_at: T0,
+                created_at: T0,
+                last_seen_at: T0,
+                expires_at: T0 + 86_400_000,
+                ip: None,
+                country: None,
+                user_agent: String::new(),
+            },
+        ))
+        .unwrap()
+    );
+    assert_eq!(
+        pollster::block_on(kofra_account::ports::Store::bump_epoch(
+            &h.ports().store,
+            &user_id,
+            epoch_before,
+            None,
+            T0 + 1,
+        ))
+        .unwrap(),
+        Some(epoch_before + 1)
+    );
+    assert_eq!(
+        h.call("POST", "session/resolve", Some(&pre_token), None)
+            .code(),
+        "session_invalid"
+    );
+    assert_eq!(h.stored_session(&pre_token).id, "ses_pre");
     let r = h.call(
         "POST",
         "password/reset",
         None,
         Some(json!({"token": reset, "password": "a brand new pass phrase"})),
     );
-    assert_eq!(r.status, 200);
-    pollster::block_on(kofra_account::ports::Store::insert_session(
-        &h.ports().store,
-        &SessionRecord {
-            id: "ses_late".into(),
-            user_id,
-            epoch: epoch_before,
-            token_hash: late_hash,
-            stage: Stage::Full,
-            level: 1,
-            step_at: T0,
-            created_at: T0,
-            last_seen_at: T0,
-            expires_at: T0 + 86_400_000,
-            ip: None,
-            country: None,
-            user_agent: String::new(),
-        },
-    ))
-    .unwrap();
+    assert_eq!(r.code(), "token_invalid");
+    assert!(
+        !pollster::block_on(kofra_account::ports::Store::insert_session(
+            &h.ports().store,
+            &SessionRecord {
+                id: "ses_late".into(),
+                user_id,
+                epoch: epoch_before,
+                token_hash: late_hash,
+                stage: Stage::Full,
+                level: 1,
+                step_at: T0,
+                created_at: T0,
+                last_seen_at: T0,
+                expires_at: T0 + 86_400_000,
+                ip: None,
+                country: None,
+                user_agent: String::new(),
+            },
+        ))
+        .unwrap()
+    );
     assert_eq!(
         h.call("POST", "session/resolve", Some(&late_token), None)
             .code(),
         "session_invalid"
     );
-    assert_eq!(h.stored_session(&late_token).id, "ses_late");
 }
 
 #[test]
@@ -3252,8 +3315,14 @@ fn totp_confirm_survives_outages(unused: &[[u8; 32]]) {
         let session = h.stored_session(&s);
         let user_id = &session.user_id;
         let store = &h.ports().store;
-        pollster::block_on(store.replace_recovery_codes(user_id, unused, session.epoch, T0))
-            .unwrap();
+        pollster::block_on(store.replace_recovery_codes(
+            user_id,
+            unused,
+            session.epoch,
+            &session.id,
+            T0,
+        ))
+        .unwrap();
         let begin = h.call("POST", "totp/begin", Some(&s), None);
         let code = h.totp_code(begin.body["secret"].as_str().unwrap(), 0);
         let confirm = || {
@@ -3328,7 +3397,14 @@ fn totp_setup_shows_and_logs_only_codes_it_saved() {
         let id = session.user_id;
         let store = &h.ports().store;
         let hashes: Vec<[u8; 32]> = old.iter().map(|(c, _)| *c).collect();
-        pollster::block_on(store.replace_recovery_codes(&id, &hashes, session.epoch, T0)).unwrap();
+        pollster::block_on(store.replace_recovery_codes(
+            &id,
+            &hashes,
+            session.epoch,
+            &session.id,
+            T0,
+        ))
+        .unwrap();
         for (code, _) in old.iter().filter(|(_, used)| *used) {
             assert!(use_code(store, &id, code));
         }
@@ -3498,7 +3574,7 @@ fn beginning_totp_in_the_store_preserves_an_enabled_record() {
     let mut pending = enabled.clone();
     pending.enabled = false;
     pending.last_step = 0;
-    assert!(!pollster::block_on(store.begin_totp(&pending, session.epoch)).unwrap());
+    assert!(!pollster::block_on(store.begin_totp(&pending, session.epoch, &session.id)).unwrap());
     assert_eq!(store.totp_row(&session.user_id).unwrap(), enabled);
 }
 
@@ -3544,7 +3620,7 @@ fn credential_writes_reject_stale_foreign_and_missing_keep_sessions() {
         let hash = [1; 32];
         assert!(
             store
-                .replace_recovery_codes(&old.user_id, &[hash], epoch, T0)
+                .replace_recovery_codes(&old.user_id, &[hash], epoch, &current.id, T0)
                 .await
                 .unwrap()
         );
@@ -3946,16 +4022,19 @@ fn a_pending_email_change_link_cannot_move_an_account_into_or_out_of_the_fixture
         .unwrap()
         .unwrap();
     let (token, hash) = crypto::new_token([9; 32]);
-    pollster::block_on(h.ports().store.insert_email_token(&kofra_account::model::EmailToken {
-        token_hash: hash,
-        purpose: Purpose::EmailChange,
-        user_id: user.clone(),
-        email: fixture_addr("ada"),
-        epoch: stored.epoch,
-        created_at: T0,
-        expires_at: T0 + 60 * MINUTE,
-        used_at: None,
-    }))
+    pollster::block_on(h.ports().store.insert_email_token(
+        &kofra_account::model::EmailToken {
+            token_hash: hash,
+            purpose: Purpose::EmailChange,
+            user_id: user.clone(),
+            email: fixture_addr("ada"),
+            epoch: stored.epoch,
+            created_at: T0,
+            expires_at: T0 + 60 * MINUTE,
+            used_at: None,
+        },
+        None,
+    ))
     .unwrap();
     let v = h.call("POST", "email/verify", None, Some(json!({"token": token})));
     assert_eq!(v.code(), "token_invalid");
@@ -3981,9 +4060,8 @@ fn a_pending_email_change_link_cannot_move_an_account_into_or_out_of_the_fixture
         .unwrap();
     let (token, hash) = crypto::new_token([10; 32]);
     pollster::block_on(
-        h.ports()
-            .store
-            .insert_email_token(&kofra_account::model::EmailToken {
+        h.ports().store.insert_email_token(
+            &kofra_account::model::EmailToken {
                 token_hash: hash,
                 purpose: Purpose::EmailChange,
                 user_id: fid.clone(),
@@ -3992,7 +4070,9 @@ fn a_pending_email_change_link_cannot_move_an_account_into_or_out_of_the_fixture
                 created_at: T0,
                 expires_at: T0 + 60 * MINUTE,
                 used_at: None,
-            }),
+            },
+            None,
+        ),
     )
     .unwrap();
     let v = h.call("POST", "email/verify", None, Some(json!({"token": token})));
@@ -4014,4 +4094,319 @@ fn a_smoke_fixture_invite_expires() {
         Some(json!({"invite": inv, "email": email, "name": "Late", "password": PW})),
     );
     assert_eq!(late.code(), "invite_invalid");
+}
+
+#[test]
+fn disabling_totp_before_confirming_returns_not_found_and_sends_no_notice() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    let before_epoch = h.stored_session(&s).epoch;
+    let begin = h.call("POST", "totp/begin", Some(&s), None);
+    assert_eq!(begin.status, 200, "{}", begin.body);
+    let mail_before = h.ports().mailer.sent.borrow().len();
+
+    let del = h.call("DELETE", "totp", Some(&s), None);
+    assert_eq!(del.code(), "not_found", "{}", del.body);
+    assert_eq!(h.stored_session(&s).epoch, before_epoch);
+    assert_eq!(h.ports().mailer.sent.borrow().len(), mail_before);
+}
+
+#[test]
+fn revoked_session_loses_race_on_profile_email_totp_codes_and_workspace() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    let (_, codes) = h.enable_totp(&s);
+    let store = &h.ports().store;
+
+    store.race_next_session_delete.set(true);
+    let r = h.call(
+        "PATCH",
+        "profile",
+        Some(&s),
+        Some(json!({"name": "Hijacked"})),
+    );
+    assert_eq!(r.code(), "session_invalid", "{}", r.body);
+
+    let s = h.login_second(&codes[0]);
+    let mail_before = h.ports().mailer.sent.borrow().len();
+    store.race_next_session_delete.set(true);
+    let r = h.call(
+        "POST",
+        "email/change",
+        Some(&s),
+        Some(json!({"email": addr("moved")})),
+    );
+    assert_eq!(r.code(), "session_invalid", "{}", r.body);
+    assert_eq!(h.ports().mailer.sent.borrow().len(), mail_before);
+
+    let s = h.login_second(&codes[1]);
+    store.race_next_session_delete.set(true);
+    let r = h.call("POST", "recovery-codes", Some(&s), None);
+    assert_eq!(r.code(), "session_invalid", "{}", r.body);
+
+    let s = h.login_second(&codes[2]);
+    store.race_next_session_delete.set(true);
+    let r = h.call(
+        "POST",
+        "workspaces",
+        Some(&s),
+        Some(json!({"name": "Late"})),
+    );
+    assert_eq!(r.code(), "session_invalid", "{}", r.body);
+    assert!(store.all_workspaces().is_empty());
+
+    let h2 = Harness::new(SignupMode::Invite);
+    let s2 = h2.signed_up("bea");
+    let u2 = h2.stored_session(&s2).user_id;
+    h2.ports().store.race_next_session_delete.set(true);
+    let r = h2.call("POST", "totp/begin", Some(&s2), None);
+    assert_eq!(r.code(), "session_invalid", "{}", r.body);
+    assert!(h2.ports().store.totp_row(&u2).is_none());
+}
+
+#[test]
+fn password_login_and_reauth_refuse_stale_user_epoch() {
+    let h = Harness::new(SignupMode::Invite);
+    let _s = h.signed_up("ada");
+    let before = h.ports().store.all_sessions().len();
+    h.ports().store.raise_epoch_before_next_write.set(true);
+    let login = h.call(
+        "POST",
+        "login/password",
+        None,
+        Some(json!({"email": addr("ada"), "password": PW})),
+    );
+    assert_eq!(login.code(), "invalid_credentials", "{}", login.body);
+    assert_eq!(h.ports().store.all_sessions().len(), before);
+
+    let h2 = Harness::new(SignupMode::Invite);
+    let s2 = h2.signed_up("bea");
+    h2.advance(11 * MINUTE);
+    h2.ports().store.raise_epoch_before_next_write.set(true);
+    let reauth = h2.call("POST", "reauth", Some(&s2), Some(json!({"password": PW})));
+    assert_eq!(reauth.code(), "session_invalid", "{}", reauth.body);
+}
+
+#[test]
+fn duplicate_invites_for_one_email_are_all_retired_on_signup() {
+    let h = Harness::new(SignupMode::Invite);
+    let email = addr("double");
+    let inv1 = h.invite(&email);
+    let (inv2, hash2) = crypto::new_token([77; 32]);
+    h.ports().store.add_invite(InviteRecord {
+        id: "inv_second".into(),
+        token_hash: hash2,
+        email_key: email.clone(),
+        created_at: T0,
+        expires_at: T0 + 60 * MINUTE,
+        used_at: None,
+    });
+    let up = h.call(
+        "POST",
+        "signup",
+        None,
+        Some(json!({"invite": inv1, "email": email, "name": "Ada", "password": PW})),
+    );
+    assert_eq!(up.status, 202, "{}", up.body);
+    let s = h.login(&email);
+    let moved = addr("double-moved");
+    assert_eq!(
+        h.call(
+            "POST",
+            "email/change",
+            Some(&s),
+            Some(json!({"email": moved})),
+        )
+        .status,
+        202
+    );
+    let link = h.mailed_token(&moved);
+    assert_eq!(
+        h.call("POST", "email/verify", None, Some(json!({"token": link})))
+            .status,
+        200
+    );
+    let reuse = h.call(
+        "POST",
+        "signup",
+        None,
+        Some(json!({"invite": inv2, "email": email, "name": "Clone", "password": PW})),
+    );
+    assert_eq!(reuse.code(), "invite_invalid", "{}", reuse.body);
+}
+
+#[test]
+fn workspace_creation_returns_setting_up_when_provisioning_hits_transient_outage() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    h.ports().tenancy.fail_next.set(1);
+    let res = h.call(
+        "POST",
+        "workspaces",
+        Some(&s),
+        Some(json!({"name": "Alpha"})),
+    );
+    assert_eq!(res.status, 201, "{}", res.body);
+    assert_eq!(res.body["state"], "setting_up");
+    assert_eq!(h.ports().store.all_workspaces().len(), 1);
+
+    let mut saw_503_after_save = 0;
+    let mut saw_201_setting_up = 0;
+    for steps in 0.. {
+        let h = Harness::new(SignupMode::Invite);
+        let s = h.signed_up("bea");
+        h.ports().store.set_outage_after(Some(steps));
+        let res = h.call(
+            "POST",
+            "workspaces",
+            Some(&s),
+            Some(json!({"name": "Beta"})),
+        );
+        h.ports().store.set_outage_after(None);
+        let saved = h.ports().store.all_workspaces();
+        if saved.is_empty() {
+            assert_eq!(res.code(), "service_unavailable", "outage after {steps}");
+        } else if res.status == 503 {
+            saw_503_after_save += 1;
+            assert!(
+                saw_503_after_save <= 1,
+                "at most the lost commit response may answer 503 (outage after {steps}): {}",
+                res.body
+            );
+        } else {
+            assert_eq!(res.status, 201, "outage after {steps}: {}", res.body);
+            assert_eq!(saved.len(), 1);
+            if res.body["state"] == "setting_up" {
+                saw_201_setting_up += 1;
+            }
+            if res.body["state"] == "active" {
+                assert!(saw_201_setting_up >= 1, "no provisioning outage hit");
+                return;
+            }
+        }
+    }
+}
+
+#[test]
+fn rejected_tenant_whose_close_fails_or_loses_reply_never_returns_setting_up() {
+    let mut saw_rejected_close_outage = 0;
+    for once in [true, false] {
+        for steps in 0.. {
+            let h = Harness::new(SignupMode::Invite);
+            let s = h.signed_up("cat");
+            h.ports().tenancy.gone.set(true);
+            if once {
+                h.ports().store.fail_once_after(steps);
+            } else {
+                h.ports().store.set_outage_after(Some(steps));
+            }
+            let res = h.call(
+                "POST",
+                "workspaces",
+                Some(&s),
+                Some(json!({"name": "Rejected"})),
+            );
+            let hit = h.ports().store.outage_hit();
+            let rejected = h.ports().tenancy.rejected.get() > 0;
+            h.ports().store.set_outage_after(None);
+            if rejected {
+                assert_eq!(
+                    res.status, 503,
+                    "rejected tenant must never return 201 setting_up (once={once}, steps={steps}): {}",
+                    res.body
+                );
+                assert_eq!(res.code(), "service_unavailable");
+                if hit {
+                    saw_rejected_close_outage += 1;
+                } else {
+                    assert!(
+                        h.ports()
+                            .store
+                            .all_workspaces()
+                            .into_iter()
+                            .any(|w| w.state == WorkspaceState::Closed),
+                        "without outage the rejected workspace closes"
+                    );
+                    break;
+                }
+            } else {
+                assert!(hit, "create_tenant must run when no outage occurred");
+                let saved = h.ports().store.all_workspaces();
+                if saved.is_empty() {
+                    assert_eq!(res.status, 503);
+                    assert_eq!(res.code(), "service_unavailable");
+                } else {
+                    assert!(
+                        res.status == 503
+                            || (res.status == 201 && res.body["state"] == "setting_up"),
+                        "pre-tenancy transient outage must keep 503 or 201 setting_up (once={once}, steps={steps}): {}",
+                        res.body
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        saw_rejected_close_outage >= 2,
+        "must hit close_workspace outages for both single-fault and persistent modes"
+    );
+}
+
+#[test]
+fn revoked_session_loses_race_on_session_revocation_and_taken_email_change() {
+    let h = Harness::new(SignupMode::Invite);
+    let s1 = h.signed_up("ada");
+    let _other_user = h.signed_up("bob");
+    let s2 = h.login(&addr("ada"));
+    let s2_id = h.stored_session(&s2).id;
+    let user_id = h.stored_session(&s1).user_id;
+
+    let mail_before = h.ports().mailer.sent.borrow().len();
+    let events_before = pollster::block_on(h.ports().store.events(&user_id, 50))
+        .unwrap()
+        .len();
+    h.ports().store.race_next_session_delete.set(true);
+    let r = h.call(
+        "POST",
+        "email/change",
+        Some(&s1),
+        Some(json!({"email": addr("bob")})),
+    );
+    assert_eq!(r.code(), "session_invalid", "{}", r.body);
+    assert_eq!(h.ports().mailer.sent.borrow().len(), mail_before);
+    assert_eq!(
+        pollster::block_on(h.ports().store.events(&user_id, 50))
+            .unwrap()
+            .len(),
+        events_before
+    );
+
+    let s1 = h.login(&addr("ada"));
+    let s2 = h.login(&addr("ada"));
+    let live_s2_id = h.stored_session(&s2).id;
+    assert_ne!(live_s2_id, s2_id);
+    h.ports().store.raise_epoch_before_next_write.set(true);
+    let r = h.call("POST", "sessions/revoke-others", Some(&s1), None);
+    assert_eq!(r.code(), "session_invalid", "{}", r.body);
+    assert!(
+        h.ports()
+            .store
+            .all_sessions()
+            .iter()
+            .any(|s| s.id == live_s2_id)
+    );
+
+    let s1 = h.login(&addr("ada"));
+    let s2 = h.login(&addr("ada"));
+    let target_id = h.stored_session(&s2).id;
+    h.ports().store.raise_epoch_before_next_write.set(true);
+    let r = h.call("DELETE", &format!("sessions/{target_id}"), Some(&s1), None);
+    assert_eq!(r.code(), "session_invalid", "{}", r.body);
+    assert!(
+        h.ports()
+            .store
+            .all_sessions()
+            .iter()
+            .any(|s| s.id == target_id)
+    );
 }

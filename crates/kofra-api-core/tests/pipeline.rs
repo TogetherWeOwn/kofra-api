@@ -912,3 +912,96 @@ fn a_bucket_limited_cursor_does_not_show_hidden_buckets() {
     );
     assert_eq!(r.json_body()["data"][0]["name"], "zzz-last");
 }
+
+#[test]
+fn keys_rotate_and_tokens_roll_record_the_new_credential_id_in_audit() {
+    let h = setup();
+    let owner = h.owner();
+    let key = h
+        .call(
+            "POST",
+            "/v1/keys",
+            &owner,
+            Some(json!({ "grants": [{ "bucket": "photos", "access": "read" }] })),
+        )
+        .json_body();
+    let old_key = key["id"].as_str().expect("id").to_owned();
+    let rotated = h
+        .call("POST", &format!("/v1/keys/{old_key}/rotate"), &owner, None)
+        .json_body();
+    let new_key = rotated["id"].as_str().expect("new id").to_owned();
+    assert_ne!(old_key, new_key);
+    let rows = h.api.ports.audit.rows();
+    let rotate_row = rows
+        .iter()
+        .rev()
+        .find(|row| row.operation == "keys.rotate")
+        .expect("keys.rotate audit row");
+    assert_eq!(rotate_row.target.as_deref(), Some(new_key.as_str()));
+
+    let tok = h
+        .call(
+            "POST",
+            "/v1/tokens",
+            &owner,
+            Some(json!({ "name": "roll-audit", "scopes": ["usage:read"] })),
+        )
+        .json_body();
+    let old_tok = tok["id"].as_str().expect("id").to_owned();
+    let rolled = h
+        .call("POST", &format!("/v1/tokens/{old_tok}/roll"), &owner, None)
+        .json_body();
+    let new_tok = rolled["id"].as_str().expect("new id").to_owned();
+    assert_ne!(old_tok, new_tok);
+    let rows = h.api.ports.audit.rows();
+    let roll_row = rows
+        .iter()
+        .rev()
+        .find(|row| row.operation == "tokens.roll")
+        .expect("tokens.roll audit row");
+    assert_eq!(roll_row.target.as_deref(), Some(new_tok.as_str()));
+
+    h.api.ports.audit.fail_skip.set(1);
+    h.api
+        .ports
+        .audit
+        .fail_next
+        .set(Some(kofra_api_core::ports::PortError::Unavailable {
+            retry_after: 1,
+        }));
+    let r2 = h.call("POST", &format!("/v1/keys/{new_key}/rotate"), &owner, None);
+    assert_eq!(r2.status, 201);
+    let rows = h.api.ports.audit.rows();
+    let pending_rotate = rows
+        .iter()
+        .rev()
+        .find(|row| row.operation == "keys.rotate")
+        .expect("pending keys.rotate row");
+    assert_eq!(
+        pending_rotate.target.as_deref(),
+        Some(new_key.as_str()),
+        "pending keys.rotate row must keep source ID when audit finish fails"
+    );
+
+    h.api.ports.audit.fail_skip.set(1);
+    h.api
+        .ports
+        .audit
+        .fail_next
+        .set(Some(kofra_api_core::ports::PortError::Unavailable {
+            retry_after: 1,
+        }));
+    let r3 = h.call("POST", &format!("/v1/tokens/{new_tok}/roll"), &owner, None);
+    assert_eq!(r3.status, 201);
+    let rows = h.api.ports.audit.rows();
+    let pending_roll = rows
+        .iter()
+        .rev()
+        .find(|row| row.operation == "tokens.roll")
+        .expect("pending tokens.roll row");
+    assert_eq!(
+        pending_roll.target.as_deref(),
+        Some(new_tok.as_str()),
+        "pending tokens.roll row must keep source ID when audit finish fails"
+    );
+}

@@ -429,7 +429,9 @@ impl<P: Ports> Accounts<P> {
         client: &Client,
     ) -> Result<Issued> {
         let (issued, s) = self.new_session(user, stage, level, step_at, client);
-        self.ports.store().insert_session(&s).await?;
+        if !self.ports.store().insert_session(&s).await? {
+            return Err(invalid_credentials());
+        }
         Ok(issued)
     }
 
@@ -450,7 +452,7 @@ impl<P: Ports> Accounts<P> {
         let now = self.now();
         let idle = s.stage == Stage::Full && now.saturating_sub(s.last_seen_at) >= SESSION_IDLE_MS;
         if now >= s.expires_at || idle {
-            store.delete_session(&s.user_id, &s.id).await?;
+            store.delete_session(&s.user_id, &s.id, None).await?;
             return Err(invalid());
         }
         let ok = match want {
@@ -467,7 +469,9 @@ impl<P: Ports> Accounts<P> {
         }
         if now.saturating_sub(s.last_seen_at) >= TOUCH_MS {
             s.last_seen_at = now;
-            store.touch_session(&s.id, s.epoch, now).await?;
+            if !store.touch_session(&s.id, s.epoch, now).await? {
+                return Err(invalid());
+            }
         }
         Ok((s, user))
     }
@@ -639,9 +643,25 @@ impl<P: Ports> Accounts<P> {
         (codes, hashes)
     }
 
-    async fn send_link(&self, user: &UserRecord, purpose: Purpose, to: &str) -> Result<()> {
+    async fn send_link(
+        &self,
+        user: &UserRecord,
+        purpose: Purpose,
+        to: &str,
+        session: Option<&SessionRecord>,
+    ) -> Result<()> {
         let (token, link) = self.new_link(user, purpose, to);
-        self.ports.store().insert_email_token(&link).await?;
+        if !self
+            .ports
+            .store()
+            .insert_email_token(&link, session.map(|s| (s.id.as_str(), s.epoch)))
+            .await?
+        {
+            if session.is_some() {
+                return Err(Code::SessionInvalid.into());
+            }
+            return Ok(());
+        }
         self.mail_link(user, &link, &token).await;
         Ok(())
     }
@@ -872,7 +892,7 @@ impl<P: Ports> Accounts<P> {
         }
         match self.ports.store().user_by_email(&email.key).await? {
             Some(u) if u.email_verified_at.is_none() => {
-                self.send_link(&u, Purpose::Verify, &u.email).await?;
+                self.send_link(&u, Purpose::Verify, &u.email, None).await?;
             }
             _ => self.ports.store().equalise().await?,
         }
@@ -1065,7 +1085,10 @@ impl<P: Ports> Accounts<P> {
 
     pub async fn logout(&self, token: Option<&str>, client: &Client) -> Result<()> {
         let (s, user) = self.session(token, Want::Any).await?;
-        self.ports.store().delete_session(&user.id, &s.id).await?;
+        self.ports
+            .store()
+            .delete_session(&user.id, &s.id, None)
+            .await?;
         self.log_event_best_effort(&user.id, EventKind::SignedOut, client)
             .await;
         Ok(())
@@ -1095,9 +1118,16 @@ impl<P: Ports> Accounts<P> {
         id: &str,
         client: &Client,
     ) -> Result<()> {
-        let (_, user) = self.session(token, Want::Full).await?;
-        if !self.ports.store().delete_session(&user.id, id).await? {
-            return Err(Code::NotFound.into());
+        let (s, user) = self.session(token, Want::Full).await?;
+        match self
+            .ports
+            .store()
+            .delete_session(&user.id, id, Some((&s.id, s.epoch)))
+            .await?
+        {
+            crate::ports::DeleteSession::Deleted => {}
+            crate::ports::DeleteSession::NotFound => return Err(Code::NotFound.into()),
+            crate::ports::DeleteSession::Stale => return Err(Code::SessionInvalid.into()),
         }
         self.log_event_best_effort(&user.id, EventKind::SessionsRevoked, client)
             .await;
@@ -1106,10 +1136,15 @@ impl<P: Ports> Accounts<P> {
 
     pub async fn revoke_other_sessions(&self, token: Option<&str>, client: &Client) -> Result<()> {
         let (s, user) = self.session(token, Want::Full).await?;
-        self.ports
+        if self
+            .ports
             .store()
-            .delete_sessions(&user.id, Some(&s.id))
-            .await?;
+            .delete_sessions(&user.id, Some(&s.id), Some(s.epoch))
+            .await?
+            .is_none()
+        {
+            return Err(Code::SessionInvalid.into());
+        }
         self.log_event_best_effort(&user.id, EventKind::SessionsRevoked, client)
             .await;
         Ok(())
@@ -1164,7 +1199,7 @@ impl<P: Ports> Accounts<P> {
             return Ok(());
         }
         match self.ports.store().user_by_email(&email.key).await? {
-            Some(u) => self.send_link(&u, Purpose::Reset, &u.email).await?,
+            Some(u) => self.send_link(&u, Purpose::Reset, &u.email, None).await?,
             None => self.ports.store().equalise().await?,
         }
         Ok(())
@@ -1306,7 +1341,7 @@ impl<P: Ports> Accounts<P> {
         new_in: &str,
         client: &Client,
     ) -> Result<()> {
-        let (_, user) = self.fresh(token).await?;
+        let (s, user) = self.fresh(token).await?;
         let new = email::parse(new_in).ok_or(Code::InvalidEmail)?;
         if email::is_fixture(&new.key) || email::is_fixture(&user.email_key) {
             return Err(Code::InvalidEmail.into());
@@ -1319,9 +1354,17 @@ impl<P: Ports> Accounts<P> {
         self.limit(&format!("email-change:{}", user.id), 5, HOUR)
             .await?;
         if self.ports.store().user_by_email(&new.key).await?.is_some() {
+            if !self
+                .ports
+                .store()
+                .check_session(&user.id, &s.id, s.epoch)
+                .await?
+            {
+                return Err(Code::SessionInvalid.into());
+            }
             self.send(mail::email_taken(&new.display)).await;
         } else {
-            self.send_link(&user, Purpose::EmailChange, &new.display)
+            self.send_link(&user, Purpose::EmailChange, &new.display, Some(&s))
                 .await?;
         }
         self.log_event_best_effort(&user.id, EventKind::EmailChangeRequested, client)
@@ -1336,13 +1379,17 @@ impl<P: Ports> Accounts<P> {
     }
 
     pub async fn update_profile(&self, token: Option<&str>, name: &str) -> Result<UserView> {
-        let (_, mut user) = self.full_verified(token).await?;
+        let (s, mut user) = self.full_verified(token).await?;
         user.name = clean_name(name)?;
         user.updated_at = self.now();
-        self.ports
+        if !self
+            .ports
             .store()
-            .set_name(&user.id, &user.name, user.updated_at)
-            .await?;
+            .set_name(&user.id, &user.name, s.epoch, &s.id, user.updated_at)
+            .await?
+        {
+            return Err(Code::SessionInvalid.into());
+        }
         self.user_view(user).await
     }
 
@@ -1375,6 +1422,7 @@ impl<P: Ports> Accounts<P> {
                     created_at: self.now(),
                 },
                 s.epoch,
+                &s.id,
             )
             .await?
         {
@@ -1439,7 +1487,7 @@ impl<P: Ports> Accounts<P> {
     pub async fn totp_disable(&self, token: Option<&str>, client: &Client) -> Result<()> {
         let (s, user) = self.fresh(token).await?;
         let store = self.ports.store();
-        if store.totp(&user.id).await?.is_none() {
+        if self.totp_enabled(&user.id).await?.is_none() {
             return Err(Code::NotFound.into());
         }
         let removed = self.event(&user.id, EventKind::TotpDisabled, client);
@@ -1464,7 +1512,7 @@ impl<P: Ports> Accounts<P> {
         if !self
             .ports
             .store()
-            .replace_recovery_codes(&user.id, &hashes, s.epoch, self.now())
+            .replace_recovery_codes(&user.id, &hashes, s.epoch, &s.id, self.now())
             .await?
         {
             return Err(Code::SessionInvalid.into());
@@ -1479,7 +1527,7 @@ impl<P: Ports> Accounts<P> {
         token: Option<&str>,
         name: &str,
     ) -> Result<(WorkspaceRecord, MemberRecord)> {
-        let (_, user) = self.full_verified(token).await?;
+        let (s, user) = self.full_verified(token).await?;
         let name = clean_name(name)?;
         if name.chars().count() > 64 {
             return Err(AccountError::new(Code::InvalidRequest)
@@ -1507,39 +1555,72 @@ impl<P: Ports> Accounts<P> {
             active: true,
             created_at: now,
         };
-        if !store
-            .insert_workspace(&ws, &member, self.config.max_owned_workspaces)
+        match store
+            .insert_workspace(
+                &ws,
+                &member,
+                self.config.max_owned_workspaces,
+                Some((&s.id, s.epoch)),
+            )
             .await?
         {
-            return Err(Code::WorkspaceLimitReached.into());
+            crate::ports::InsertWorkspace::Created => {}
+            crate::ports::InsertWorkspace::LimitReached => {
+                return Err(Code::WorkspaceLimitReached.into());
+            }
+            crate::ports::InsertWorkspace::Stale => return Err(Code::SessionInvalid.into()),
         }
-        if self.provision(&ws.id).await? == Provisioned::Closed {
+        let rejected = matches!(
+            self.provision_attempt(&ws.id).await,
+            Ok(Provisioned::Closed) | Err(ProvisionFailure::CloseFailed(_))
+        );
+        if rejected {
             let mut e = AccountError::new(Code::ServiceUnavailable)
                 .detail("The workspace could not be set up. Try again.");
             e.retry_after = Some(5);
             return Err(e);
         }
-        let found = store
-            .memberships(&user.id)
-            .await
-            .ok()
-            .and_then(|all| all.into_iter().find(|(w, _)| w.id == ws.id))
-            .unwrap_or((ws, member));
+        let found = match store.memberships(&user.id).await {
+            Ok(all) => match all.into_iter().find(|(w, _)| w.id == ws.id) {
+                Some(found) => found,
+                None => {
+                    let mut e = AccountError::new(Code::ServiceUnavailable)
+                        .detail("The workspace could not be set up. Try again.");
+                    e.retry_after = Some(5);
+                    return Err(e);
+                }
+            },
+            Err(_) => (ws, member),
+        };
         Ok(found)
     }
 
-    pub async fn provision(&self, workspace_id: &str) -> Result<Provisioned> {
+    async fn provision_attempt(
+        &self,
+        workspace_id: &str,
+    ) -> std::result::Result<Provisioned, ProvisionFailure> {
         let store = self.ports.store();
-        if !store.claim_provisioning(workspace_id, self.now()).await? {
+        if !store
+            .claim_provisioning(workspace_id, self.now())
+            .await
+            .map_err(|e| ProvisionFailure::Transient(e.into()))?
+        {
             return Ok(Provisioned::Pending);
         }
-        let owners = store.owners(workspace_id).await?;
+        let owners = store
+            .owners(workspace_id)
+            .await
+            .map_err(|e| ProvisionFailure::Transient(e.into()))?;
         if owners.is_empty() {
             return Ok(Provisioned::Pending);
         }
         let mut smoke_fixture = false;
         for owner in owners {
-            let Some(user) = store.user(&owner).await? else {
+            let Some(user) = store
+                .user(&owner)
+                .await
+                .map_err(|e| ProvisionFailure::Transient(e.into()))?
+            else {
                 return Ok(Provisioned::Pending);
             };
             smoke_fixture |= email::is_fixture(&user.email_key);
@@ -1559,12 +1640,26 @@ impl<P: Ports> Accounts<P> {
             Ok(t) => t,
             Err(TenancyError::Retry) => return Ok(Provisioned::Pending),
             Err(TenancyError::Gone) => {
-                store.close_workspace(workspace_id).await?;
+                store
+                    .close_workspace(workspace_id)
+                    .await
+                    .map_err(|e| ProvisionFailure::CloseFailed(e.into()))?;
                 return Ok(Provisioned::Closed);
             }
         };
-        store.set_tenant(workspace_id, &tenant_id).await?;
+        store
+            .set_tenant(workspace_id, &tenant_id)
+            .await
+            .map_err(|e| ProvisionFailure::Transient(e.into()))?;
         Ok(Provisioned::Active)
+    }
+
+    pub async fn provision(&self, workspace_id: &str) -> Result<Provisioned> {
+        self.provision_attempt(workspace_id)
+            .await
+            .map_err(|e| match e {
+                ProvisionFailure::Transient(e) | ProvisionFailure::CloseFailed(e) => e,
+            })
     }
 
     pub async fn retry_provisioning(&self, limit: usize) -> Result<ProvisioningRetries> {
@@ -1588,4 +1683,9 @@ impl<P: Ports> Accounts<P> {
         let (_, user) = self.session(token, Want::Full).await?;
         Ok(self.ports.store().events(&user.id, 50).await?)
     }
+}
+
+enum ProvisionFailure {
+    Transient(AccountError),
+    CloseFailed(AccountError),
 }

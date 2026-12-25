@@ -6,7 +6,7 @@ use crate::{
     cursor::{parse_time_position, time_position},
     ids,
     pipeline::{Ctx, Reply, ReplyBody},
-    ports::{Directory, Env, Ports, Reach, TokenRecord},
+    ports::{Directory, Env, InsertToken, Ports, Reach, RollToken, TokenRecord},
     problem::{FieldError, Problem},
     scope::{Scope, ScopeSet},
     timefmt::{self, DAY_MS},
@@ -264,6 +264,13 @@ pub(super) async fn create<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
         expires_at_ms = limit;
     }
 
+    let name = body.name.to_string();
+    let agent = body.agent;
+    if let Some(reply) = recover_token_idempotency(ctx).await? {
+        return Ok(reply);
+    }
+    ctx.begin_creation().await?;
+    let p = &ctx.principal;
     let mut r = [0u8; 10];
     ctx.api.ports.env().fill_random(&mut r);
     let body_id = ids::body(ctx.now_ms, r);
@@ -272,12 +279,12 @@ pub(super) async fn create<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
         id: format!("tok_{body_id}"),
         workspace_id: p.workspace.id.clone(),
         user_id: p.user_id.clone(),
-        name: body.name.to_string(),
+        name,
         secret_hash: token::hash(&secret),
         scopes: requested,
         buckets,
         allowed_ips,
-        agent: body.agent,
+        agent,
         created_at_ms: ctx.now_ms,
         expires_at_ms,
         last_used_at_ms: None,
@@ -285,16 +292,43 @@ pub(super) async fn create<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
         idempotency_key: ctx.idempotency_key.clone(),
         idempotency_fingerprint: ctx.idempotency_fingerprint,
     };
-    if let Some(existing) = ctx.api.ports.directory().insert_token(&record).await? {
-        let mut shown = to_json(&existing);
-        shown["token"] = Value::Null;
-        return Ok(Reply {
-            replay_body: Some(shown.clone()),
-            created: Some(existing.id),
-            ..Reply::json(201, shown)
-        });
+    match ctx.api.ports.directory().insert_token(&record).await? {
+        InsertToken::Created => Ok(reveal(&record, secret)),
+        InsertToken::Replayed(existing) => Ok(replay_existing(*existing)),
+        InsertToken::KeyReused => Err(Problem::new("idempotency_key_reused")),
     }
-    Ok(reveal(&record, secret))
+}
+
+fn replay_existing(existing: TokenRecord) -> Reply {
+    let mut shown = to_json(&existing);
+    shown["token"] = Value::Null;
+    Reply {
+        replay_body: Some(shown.clone()),
+        created: Some(existing.id),
+        ..Reply::json(201, shown)
+    }
+}
+
+async fn recover_token_idempotency<P: Ports>(ctx: &Ctx<'_, P>) -> Result<Option<Reply>, Problem> {
+    let Some(key) = ctx.idempotency_key.as_deref() else {
+        return Ok(None);
+    };
+    let Some(existing) = ctx
+        .api
+        .ports
+        .directory()
+        .token_by_idempotency(&ctx.principal.workspace.id, key, ctx.now_ms)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if existing.user_id == ctx.principal.user_id
+        && existing.idempotency_fingerprint == ctx.idempotency_fingerprint
+    {
+        Ok(Some(replay_existing(existing)))
+    } else {
+        Err(Problem::new("idempotency_key_reused"))
+    }
 }
 
 fn reveal(record: &TokenRecord, secret: String) -> Reply {
@@ -311,15 +345,19 @@ fn reveal(record: &TokenRecord, secret: String) -> Reply {
 
 pub(super) async fn roll<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {
     let id = param(ctx, "token_id")?;
-    let p = &ctx.principal;
-    let dir = ctx.api.ports.directory();
     let not_found = || Problem::new("token_not_found");
-    let Some(mut target) = dir.token(&id).await? else {
+    let Some(mut target) = ctx.api.ports.directory().token(&id).await? else {
         return Err(not_found());
     };
-    if target.workspace_id != p.workspace.id
-        || target.user_id != p.user_id
-        || target.revoked_at_ms.is_some()
+    let p = &ctx.principal;
+    if target.workspace_id != p.workspace.id || target.user_id != p.user_id {
+        return Err(not_found());
+    }
+    if let Some(reply) = recover_token_idempotency(ctx).await? {
+        return Ok(reply);
+    }
+    let p = &ctx.principal;
+    if target.revoked_at_ms.is_some()
         || target.expires_at_ms <= ctx.now_ms
         || !buckets_covered(p, &target)
     {
@@ -345,27 +383,40 @@ pub(super) async fn roll<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Proble
         return Err(Problem::new("validation_failed")
             .detail("The replacement would outlive the caller's token."));
     }
+    ctx.begin_creation().await?;
     let mut random = [0; 10];
     ctx.api.ports.env().fill_random(&mut random);
     let body_id = ids::body(ctx.now_ms, random);
     let new_id = format!("tok_{body_id}");
     let secret = token::mint(&body_id, |buf| ctx.api.ports.env().fill_random(buf));
-    if !dir
+    let idempotency = ctx
+        .idempotency_key
+        .as_deref()
+        .zip(ctx.idempotency_fingerprint.as_ref());
+    match ctx
+        .api
+        .ports
+        .directory()
         .roll_token(
-            &p.workspace.id,
+            &ctx.principal.workspace.id,
             &id,
             &new_id,
             &token::hash(&secret),
             ctx.now_ms,
+            idempotency,
         )
         .await?
     {
-        return Err(not_found());
+        RollToken::Rolled => {
+            target.id = new_id;
+            target.created_at_ms = ctx.now_ms;
+            target.last_used_at_ms = None;
+            Ok(reveal(&target, secret))
+        }
+        RollToken::Replayed(existing) => Ok(replay_existing(*existing)),
+        RollToken::KeyReused => Err(Problem::new("idempotency_key_reused")),
+        RollToken::NotFound => Err(not_found()),
     }
-    target.id = new_id;
-    target.created_at_ms = ctx.now_ms;
-    target.last_used_at_ms = None;
-    Ok(reveal(&target, secret))
 }
 
 pub(super) async fn revoke<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Problem> {

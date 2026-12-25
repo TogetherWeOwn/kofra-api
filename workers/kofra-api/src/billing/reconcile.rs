@@ -11,7 +11,7 @@ use super::{BillingResult, Fault, db, now, stripe, stripe_config};
 pub(crate) const PATH: &str = "/operator/v1/billing/meter-reconciliation";
 const MINUTE: i64 = 60;
 const DAY: i64 = 86_400;
-const MAX_PERIOD: i64 = 32 * DAY;
+const MAX_PERIOD: i64 = super::MAX_PERIOD_DAYS * DAY;
 const MAX_QUANTITY: u64 = (1 << 53) - 1;
 
 #[derive(Deserialize)]
@@ -22,9 +22,9 @@ struct Input {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Window {
-    start: i64,
-    end: i64,
+pub(super) struct Window {
+    pub(super) start: i64,
+    pub(super) end: i64,
 }
 
 impl Window {
@@ -110,7 +110,7 @@ fn summary_quantity(value: &serde_json::Number) -> Option<u64> {
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Outcome {
+pub(super) enum Outcome {
     SummaryMatch,
     QuantityMismatch,
     BoundaryUsage,
@@ -118,15 +118,15 @@ enum Outcome {
     DeliveryUnconfirmed,
 }
 
-#[derive(Serialize)]
-struct MeterResult {
-    meter: &'static str,
-    report_mb: Option<u64>,
-    stripe_inner_mb: Option<u64>,
-    stripe_outer_mb: Option<u64>,
-    delivery_accepted_before_close: Option<bool>,
-    event_in_period: Option<bool>,
-    outcome: Outcome,
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(super) struct MeterResult {
+    pub(super) meter: &'static str,
+    pub(super) report_mb: Option<u64>,
+    pub(super) stripe_inner_mb: Option<u64>,
+    pub(super) stripe_outer_mb: Option<u64>,
+    pub(super) delivery_accepted_before_close: Option<bool>,
+    pub(super) event_in_period: Option<bool>,
+    pub(super) outcome: Outcome,
 }
 
 fn compare(expected: u64, inner: u64, outer: u64, accepted_in_period: bool) -> Outcome {
@@ -163,6 +163,39 @@ async fn summary(
     list.quantity(meter, stripe.live(), window)
 }
 
+pub(super) fn reconcile_row(
+    window: Window,
+    customer: &str,
+    kind: &'static str,
+    report: &Row,
+    stripe_inner_mb: u64,
+    stripe_outer_mb: u64,
+) -> BillingResult<MeterResult> {
+    if report.text("report_customer")? != customer {
+        return Err(Fault::Unavailable);
+    }
+    let quantity = report.u64("quantity")?;
+    let accepted = report
+        .opt_u64("accepted_at")?
+        .and_then(|at| i64::try_from(at).ok())
+        .is_some_and(|at| at < window.end);
+    let event_in_period = (window.start..window.end).contains(&report.i64("event_at")?);
+    Ok(MeterResult {
+        meter: kind,
+        report_mb: Some(quantity),
+        stripe_inner_mb: Some(stripe_inner_mb),
+        stripe_outer_mb: Some(stripe_outer_mb),
+        delivery_accepted_before_close: Some(accepted),
+        event_in_period: Some(event_in_period),
+        outcome: compare(
+            quantity,
+            stripe_inner_mb,
+            stripe_outer_mb,
+            accepted && event_in_period,
+        ),
+    })
+}
+
 async fn reconcile_meter(
     stripe: Option<&stripe::ReadOnly<'_>>,
     period: &Period,
@@ -185,13 +218,6 @@ async fn reconcile_meter(
     if report.text("report_customer")? != period.customer {
         return Err(Fault::Unavailable);
     }
-    let quantity = report.u64("quantity")?;
-    let accepted = report
-        .opt_u64("accepted_at")?
-        .and_then(|at| i64::try_from(at).ok())
-        .is_some_and(|at| at < period.window.end);
-    let event_in_period =
-        (period.window.start..period.window.end).contains(&report.i64("event_at")?);
     let (inner, outer) = period.window.summary_windows()?;
     let stripe_inner_mb = summary(stripe, &period.customer, meter, inner).await?;
     let stripe_outer_mb = if outer == inner {
@@ -199,20 +225,14 @@ async fn reconcile_meter(
     } else {
         summary(stripe, &period.customer, meter, outer).await?
     };
-    Ok(MeterResult {
-        meter: kind,
-        report_mb: Some(quantity),
-        stripe_inner_mb: Some(stripe_inner_mb),
-        stripe_outer_mb: Some(stripe_outer_mb),
-        delivery_accepted_before_close: Some(accepted),
-        event_in_period: Some(event_in_period),
-        outcome: compare(
-            quantity,
-            stripe_inner_mb,
-            stripe_outer_mb,
-            accepted && event_in_period,
-        ),
-    })
+    reconcile_row(
+        period.window,
+        &period.customer,
+        kind,
+        report,
+        stripe_inner_mb,
+        stripe_outer_mb,
+    )
 }
 
 pub(crate) async fn read(
@@ -423,5 +443,70 @@ mod tests {
         assert_eq!(quantity("-1"), None);
         assert_eq!(quantity("9007199254740991"), Some(MAX_QUANTITY));
         assert_eq!(quantity("9007199254740992"), None);
+    }
+
+    #[test]
+    fn reconcile_row_reports_event_in_period_and_accepted_before_close_flags() {
+        let window = Window {
+            start: 1_000,
+            end: 2_000,
+        };
+        let row = |event_at: i64, accepted_at: Option<i64>| {
+            Row(vec![
+                ("report_customer".into(), "cus_a".into()),
+                ("quantity".into(), 5_i64.into()),
+                ("event_at".into(), event_at.into()),
+                (
+                    "accepted_at".into(),
+                    accepted_at.map_or(kofra_store::Value::Null, kofra_store::Value::Int),
+                ),
+            ])
+        };
+
+        // Confirmed inside the period matches the summary.
+        let confirmed =
+            reconcile_row(window, "cus_a", "download", &row(1_500, Some(1_600)), 5, 5).unwrap();
+        assert_eq!(confirmed.delivery_accepted_before_close, Some(true));
+        assert_eq!(confirmed.event_in_period, Some(true));
+        assert_eq!(confirmed.outcome, Outcome::SummaryMatch);
+
+        // Lost reply with original event_at preserved inside the period keeps event_in_period true
+        // while still flagging DeliveryUnconfirmed because accepted_at is absent.
+        let unconfirmed_preserved =
+            reconcile_row(window, "cus_a", "download", &row(1_500, None), 5, 5).unwrap();
+        assert_eq!(
+            unconfirmed_preserved.delivery_accepted_before_close,
+            Some(false)
+        );
+        assert_eq!(unconfirmed_preserved.event_in_period, Some(true));
+        assert_eq!(unconfirmed_preserved.outcome, Outcome::DeliveryUnconfirmed);
+
+        // If event_at was rewritten at or past period end, event_in_period flips false even when
+        // Stripe's summary for the closed period contains the originally accepted quantity.
+        let unconfirmed_rewritten =
+            reconcile_row(window, "cus_a", "download", &row(2_000, None), 5, 5).unwrap();
+        assert_eq!(
+            unconfirmed_rewritten.delivery_accepted_before_close,
+            Some(false)
+        );
+        assert_eq!(unconfirmed_rewritten.event_in_period, Some(false));
+        assert_eq!(unconfirmed_rewritten.outcome, Outcome::DeliveryUnconfirmed);
+
+        // Accepted on or after close never counts as accepted before close.
+        let accepted_at_close =
+            reconcile_row(window, "cus_a", "download", &row(1_500, Some(2_000)), 5, 5).unwrap();
+        assert_eq!(
+            accepted_at_close.delivery_accepted_before_close,
+            Some(false)
+        );
+        assert_eq!(accepted_at_close.event_in_period, Some(true));
+        assert_eq!(accepted_at_close.outcome, Outcome::DeliveryUnconfirmed);
+
+        // Re-dated never-sent report billed on the next period leaves 0 in the closed summary.
+        let redated_next =
+            reconcile_row(window, "cus_a", "download", &row(2_100, Some(2_100)), 0, 0).unwrap();
+        assert_eq!(redated_next.delivery_accepted_before_close, Some(false));
+        assert_eq!(redated_next.event_in_period, Some(false));
+        assert_eq!(redated_next.outcome, Outcome::QuantityMismatch);
     }
 }

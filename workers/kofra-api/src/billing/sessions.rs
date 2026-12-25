@@ -156,11 +156,32 @@ struct CouponScope {
     products: Vec<String>,
 }
 
+fn needs_consent_before_recovery(started_at: i64, clock: i64) -> bool {
+    clock < started_at + 23 * 3600
+}
+
+fn first_term_matches(
+    full_cents: u64,
+    expected_cents: u64,
+    percent_off: Option<f64>,
+    amount_off: Option<u64>,
+    currency: Option<&str>,
+) -> bool {
+    let actual = match (percent_off, amount_off) {
+        (Some(percent), None) => super::catalog::basis_points(percent)
+            .filter(|&bps| bps > 0)
+            .map(|bps| super::catalog::discounted(full_cents, bps)),
+        (None, Some(amount)) if currency == Some("usd") => full_cents.checked_sub(amount),
+        _ => None,
+    };
+    actual == Some(expected_cents)
+}
+
 async fn verify_first_term(
     stripe: &stripe::Stripe,
     first: &FirstTerm,
     product: &str,
-    full_cents: f64,
+    full_cents: u64,
 ) -> BillingResult<()> {
     if !stripe::object_id(&first.coupon_id, "") {
         return Err(Fault::Unavailable);
@@ -171,20 +192,19 @@ async fn verify_first_term(
             first.coupon_id
         ))
         .await?;
-    let discount = match (coupon.percent_off, coupon.amount_off) {
-        (Some(percent), None) if (0.0..100.0).contains(&percent) && percent != 0.0 => {
-            (full_cents * percent / 100.0).round()
-        }
-        (None, Some(amount)) if coupon.currency.as_deref() == Some("usd") => amount as f64,
-        _ => return Err(Fault::Unavailable),
-    };
     if coupon.id != first.coupon_id
         || !coupon.valid
         || coupon.duration != "once"
         || !coupon
             .applies_to
             .is_some_and(|scope| scope.products.as_slice() == [product])
-        || (full_cents - discount - first.cents as f64).abs() > 1e-9
+        || !first_term_matches(
+            full_cents,
+            first.cents,
+            coupon.percent_off,
+            coupon.amount_off,
+            coupon.currency.as_deref(),
+        )
     {
         return Err(Fault::Unavailable);
     }
@@ -304,7 +324,9 @@ async fn checkout_locked(
         && row.opt_text("customer_id")?.is_none()
         && now() >= row.i64("attempt_started_at")? + 25 * 60
     {
-        require_consent(lease.db, &attempt, selection).await?;
+        if needs_consent_before_recovery(row.i64("attempt_started_at")?, now()) {
+            require_consent(lease.db, &attempt, selection).await?;
+        }
         recover_customer(lease, stripe, &row).await?;
         row = db::account(lease.db, lease.workspace)
             .await?
@@ -392,23 +414,35 @@ async fn checkout_locked(
         .await?;
         let first = plan.first_term.as_ref();
         if let Some(first) = first {
-            verify_first_term(stripe, first, &product, cents).await?;
+            verify_first_term(stripe, first, &product, plan.cents).await?;
         }
         let attempt = nonce();
+        let terms = serde_json::to_string(disclosures.terms).map_err(|_| Fault::Unavailable)?;
         let reserved = lease
-            .reserve_checkout(vec![
-                (&plan.id).into(),
-                base.into(),
-                overage.into(),
-                attempt.into(),
-                now().into(),
-                i64::from(plan.founders_cap.is_some()).into(),
-                plan.founders_cap
-                    .map_or(Value::Null, |cap| i64::from(cap).into()),
-                first.map_or(Value::Null, |discount| (&discount.coupon_id).into()),
-                plan.founder_group().map_or(Value::Null, Value::from),
-                plan.snapshot()?.into(),
-            ])
+            .reserve_checkout_with_consent(
+                vec![
+                    (&plan.id).into(),
+                    base.into(),
+                    overage.into(),
+                    (&attempt).into(),
+                    now().into(),
+                    i64::from(plan.founders_cap.is_some()).into(),
+                    plan.founders_cap
+                        .map_or(Value::Null, |cap| i64::from(cap).into()),
+                    first.map_or(Value::Null, |discount| (&discount.coupon_id).into()),
+                    plan.founder_group().map_or(Value::Null, Value::from),
+                    plan.snapshot()?.into(),
+                ],
+                vec![
+                    attempt.into(),
+                    disclosures.owner.into(),
+                    (&selection.plan).into(),
+                    (&selection.terms_revision).into(),
+                    i64::from(selection.start_now).into(),
+                    (&selection.tax_region).into(),
+                    terms.into(),
+                ],
+            )
             .await?;
         if !reserved {
             return Err(Fault::Conflict);
@@ -424,7 +458,7 @@ async fn checkout_locked(
         return Err(Fault::Unavailable);
     }
     let attempt = row.text("attempt_id")?;
-    record_consent(lease, &attempt, selection, disclosures).await?;
+    require_consent(lease.db, &attempt, selection).await?;
     let customer = customer(lease, stripe, &row).await?;
     set_invoice_footer(stripe, &customer, disclosures.terms).await?;
     let plan_id = plan.id.clone();
@@ -485,9 +519,10 @@ async fn existing_checkout(stripe: &stripe::Stripe, row: &Row) -> BillingResult<
     if !stripe::object_id(&customer, "cus_") {
         return Err(Fault::Unavailable);
     }
+    let since = started.saturating_sub(600);
     let sessions: SessionList = stripe
         .get(&format!(
-            "/checkout/sessions?customer={customer}&created%5Bgte%5D={started}&limit=100"
+            "/checkout/sessions?customer={customer}&created%5Bgte%5D={since}&limit=100"
         ))
         .await?;
     if sessions.has_more {
@@ -504,26 +539,6 @@ async fn existing_checkout(stripe: &stripe::Stripe, row: &Row) -> BillingResult<
         return Err(Fault::Conflict);
     }
     Ok(None)
-}
-
-async fn record_consent(
-    lease: &db::Lease<'_, impl Db>,
-    attempt: &str,
-    selection: &Selection,
-    disclosures: &Disclosures<'_>,
-) -> BillingResult<()> {
-    let terms = serde_json::to_string(disclosures.terms).map_err(|_| Fault::Unavailable)?;
-    db::run(lease.db,
-        "INSERT INTO billing_checkout_consent
-         (attempt_id, workspace_id, owner_id, plan, terms_revision, start_now, tax_region, consented_at, terms_snapshot)
-         SELECT attempt_id, workspace_id, ?3, ?4, ?5, ?6, ?7, ?8, ?9 FROM billing_accounts
-         WHERE workspace_id = ?1 AND attempt_id = ?2 AND lease_token = ?10 AND lease_until > ?8
-         ON CONFLICT(attempt_id) DO NOTHING",
-        vec![lease.workspace.into(), attempt.into(), disclosures.owner.into(),
-             (&selection.plan).into(), (&selection.terms_revision).into(), i64::from(selection.start_now).into(),
-             (&selection.tax_region).into(), now().into(), terms.into(), lease.token().into()],
-    ).await?;
-    require_consent(lease.db, attempt, selection).await
 }
 
 async fn require_consent(db: &impl Db, attempt: &str, selection: &Selection) -> BillingResult<()> {
@@ -563,15 +578,21 @@ async fn recover_customer(
         lease.workspace
     );
     let search: CustomerSearch = stripe.get(&query).await?;
-    let [found] = search.data.as_slice() else {
-        return Err(Fault::Unavailable);
-    };
-    if search.has_more || found.livemode != stripe.live || !stripe::object_id(&found.id, "cus_") {
+    if search.has_more {
         return Err(Fault::Unavailable);
     }
-    lease
-        .update("customer_id = ?4", vec![(&found.id).into()])
-        .await
+    match search.data.as_slice() {
+        [] => {
+            let (set, args) = reset_checkout();
+            lease.update(set, args).await
+        }
+        [found] if found.livemode == stripe.live && stripe::object_id(&found.id, "cus_") => {
+            lease
+                .update("customer_id = ?4", vec![(&found.id).into()])
+                .await
+        }
+        _ => Err(Fault::Unavailable),
+    }
 }
 
 async fn customer(
@@ -782,5 +803,60 @@ mod tests {
         assert!(check(false, "cus_other", "ws_fixture", "attempt_new").is_err());
         assert!(check(false, "cus_fixture", "ws_other", "attempt_new").is_err());
         assert!(check(true, "cus_fixture", "ws_fixture", "attempt_new").is_err());
+    }
+
+    #[test]
+    fn first_term_percent_off_matches_catalog_rounding_on_half_cents() {
+        for full_cents in 1..=1000_u64 {
+            for bps in [50_u16, 125, 1250, 2500, 3333] {
+                let expected = super::super::catalog::discounted(full_cents, bps);
+                let pct = Some(f64::from(bps) / 100.0);
+                assert!(
+                    first_term_matches(full_cents, expected, pct, None, None),
+                    "full_cents={full_cents} bps={bps} expected={expected}"
+                );
+                assert!(
+                    !first_term_matches(full_cents, expected + 1, pct, None, None),
+                    "off by +1 accepted: full_cents={full_cents} bps={bps} expected={expected}"
+                );
+                if expected > 0 {
+                    assert!(
+                        !first_term_matches(full_cents, expected - 1, pct, None, None),
+                        "off by -1 accepted: full_cents={full_cents} bps={bps} expected={expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn first_term_amount_off_requires_exact_usd_difference() {
+        assert!(first_term_matches(1000, 750, None, Some(250), Some("usd")));
+        assert!(first_term_matches(1000, 0, None, Some(1000), Some("usd")));
+        assert!(!first_term_matches(1000, 749, None, Some(250), Some("usd")));
+        assert!(!first_term_matches(1000, 751, None, Some(250), Some("usd")));
+        assert!(!first_term_matches(1000, 750, None, Some(250), Some("eur")));
+        assert!(!first_term_matches(1000, 750, None, Some(250), Some("USD")));
+        assert!(!first_term_matches(1000, 750, None, Some(250), None));
+        assert!(!first_term_matches(1000, 0, None, Some(1001), Some("usd")));
+        assert!(!first_term_matches(
+            1000,
+            750,
+            Some(25.0),
+            Some(250),
+            Some("usd")
+        ));
+        assert!(!first_term_matches(1000, 1000, None, None, Some("usd")));
+    }
+
+    #[test]
+    fn customer_recovery_past_retry_window_is_not_blocked_by_old_consent_revision() {
+        let started = 1_795_000_000;
+        assert!(needs_consent_before_recovery(started, started + 25 * 60));
+        assert!(needs_consent_before_recovery(
+            started,
+            started + 23 * 3600 - 1
+        ));
+        assert!(!needs_consent_before_recovery(started, started + 23 * 3600));
     }
 }

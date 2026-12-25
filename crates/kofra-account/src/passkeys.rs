@@ -159,11 +159,14 @@ impl<P: Ports> Accounts<P> {
         &self,
         purpose: ChallengePurpose,
         user_id: Option<&str>,
+        session: Option<(&str, u64)>,
     ) -> Result<ChallengeRecord> {
         let c = self.challenge(purpose, user_id);
         let store = self.ports.store();
         store.delete_expired_challenges(c.created_at).await?;
-        store.insert_challenge(&c).await?;
+        if !store.insert_challenge(&c, session).await? {
+            return Err(Code::SessionInvalid.into());
+        }
         Ok(c)
     }
 
@@ -189,7 +192,7 @@ impl<P: Ports> Accounts<P> {
     }
 
     pub async fn passkey_register_begin(&self, token: Option<&str>) -> Result<(String, Value)> {
-        let (_, user) = self.fresh(token).await?;
+        let (s, user) = self.fresh(token).await?;
         self.limit(&format!("passkey-begin:{}", user.id), 30, 15 * 60_000)
             .await?;
         let existing = self.ports.store().passkeys(&user.id).await?;
@@ -198,7 +201,11 @@ impl<P: Ports> Accounts<P> {
                 .detail("Remove a passkey you no longer use first."));
         }
         let c = self
-            .new_challenge(ChallengePurpose::Register, Some(&user.id))
+            .new_challenge(
+                ChallengePurpose::Register,
+                Some(&user.id),
+                Some((&s.id, s.epoch)),
+            )
             .await?;
         let options = json!({
             "rp": { "id": self.config.rp_id, "name": self.config.issuer },
@@ -309,8 +316,10 @@ impl<P: Ports> Accounts<P> {
     ) -> Result<(String, Value)> {
         self.limit(&Self::ip_key("passkey", client), 60, 15 * 60_000)
             .await?;
-        let user_id = self.half_session(token).await?.map(|(_, u)| u.id);
-        let allow = match &user_id {
+        let half = self.half_session(token).await?;
+        let user_id = half.as_ref().map(|(_, u)| u.id.as_str());
+        let session = half.as_ref().map(|(s, _)| (s.id.as_str(), s.epoch));
+        let allow = match user_id {
             Some(u) => self.ports.store().passkeys(u).await?,
             None => Vec::new(),
         };
@@ -320,7 +329,7 @@ impl<P: Ports> Accounts<P> {
             return Err(Code::NotFound.into());
         }
         let c = self
-            .new_challenge(ChallengePurpose::Login, user_id.as_deref())
+            .new_challenge(ChallengePurpose::Login, user_id, session)
             .await?;
         Ok((c.id.clone(), self.request_options(&c, &allow)))
     }
@@ -425,7 +434,9 @@ impl<P: Ports> Accounts<P> {
             }
         };
         let user = self.ports.store().user(&used.user_id).await?;
-        let user = user.ok_or_else(refused)?;
+        let user = user
+            .filter(|u| u.email_verified_at.is_some())
+            .ok_or_else(refused)?;
         let (issued, full) = self.new_session(&user, Stage::Full, 2, None, client);
         self.step_up_with_passkey(half.as_ref(), &full, &used, client)
             .await?;
@@ -435,7 +446,7 @@ impl<P: Ports> Accounts<P> {
     }
 
     pub async fn passkey_reauth_begin(&self, token: Option<&str>) -> Result<(String, Value)> {
-        let (_, user) = self.session(token, Want::Full).await?;
+        let (s, user) = self.session(token, Want::Full).await?;
         self.limit(&format!("passkey-begin:{}", user.id), 30, 15 * 60_000)
             .await?;
         let allow = self.ports.store().passkeys(&user.id).await?;
@@ -443,7 +454,11 @@ impl<P: Ports> Accounts<P> {
             return Err(Code::NotFound.into());
         }
         let c = self
-            .new_challenge(ChallengePurpose::Reauth, Some(&user.id))
+            .new_challenge(
+                ChallengePurpose::Reauth,
+                Some(&user.id),
+                Some((&s.id, s.epoch)),
+            )
             .await?;
         Ok((c.id.clone(), self.request_options(&c, &allow)))
     }
@@ -490,11 +505,16 @@ impl<P: Ports> Accounts<P> {
         id: &str,
         name: &str,
     ) -> Result<PasskeyRecord> {
-        let (_, user) = self.full_verified(token).await?;
+        let (s, user) = self.full_verified(token).await?;
         let name = clean_name(name)?;
         let store = self.ports.store();
-        if !store.rename_passkey(&user.id, id, &name).await? {
-            return Err(Code::NotFound.into());
+        match store
+            .rename_passkey(&user.id, id, &name, s.epoch, &s.id)
+            .await?
+        {
+            crate::ports::RenamePasskey::Renamed => {}
+            crate::ports::RenamePasskey::NotFound => return Err(Code::NotFound.into()),
+            crate::ports::RenamePasskey::Stale => return Err(Code::SessionInvalid.into()),
         }
         store
             .passkeys(&user.id)

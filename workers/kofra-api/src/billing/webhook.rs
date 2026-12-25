@@ -177,6 +177,9 @@ async fn reconcile(
     let attempt = row.opt_text("attempt_id")?;
     let subscription_id = match signal {
         Signal::Subscription(id) if linked_sub.as_deref() == Some(id) => id.to_owned(),
+        Signal::Subscription(_) if linked_sub.is_none() && attempt.is_some() => {
+            return Err(Fault::Unavailable);
+        }
         Signal::Subscription(_) => return Ok(()),
         Signal::Checkout(id) => {
             let Some(attempt) = attempt else {
@@ -231,14 +234,20 @@ async fn reconcile(
             "incomplete" => "checkout_pending",
             _ => "suspended",
         };
-        let failed_at = (event.kind == "invoice.payment_failed"
-            && matches!(status, "past_due" | "unpaid")
-            && sub.latest_invoice.as_ref().is_some_and(|invoice| {
-                event.data.object["id"] == invoice.id && invoice.status != "paid"
-            }))
-        .then_some(event.created);
+        let existing_failed = row
+            .opt_u64("payment_failed_at")?
+            .and_then(|at| i64::try_from(at).ok());
+        let failed_at = failure_timestamp(
+            &event.kind,
+            event.created,
+            event.data.object["id"].as_str(),
+            status,
+            sub.latest_invoice.as_ref(),
+            existing_failed,
+            now(),
+        );
         apply_status(lease, &sub, &row, status, failed_at).await?;
-        if let Some(at) = failed_at {
+        if let Some(at) = payment_failure_notice_at(status, failed_at, existing_failed) {
             lease
                 .queue_payment_failure_notice(&subscription_id, at)
                 .await?;
@@ -287,6 +296,7 @@ async fn reconcile(
         return apply_status(lease, &sub, &row, "checkout_pending", None).await;
     };
     let previous = row.text("status")?;
+    let _ = previous;
     let card = sub.default_payment_method.as_ref().is_some_and(|method| {
         method.kind == "card" && method.customer.as_deref() == Some(customer)
     });
@@ -336,32 +346,16 @@ async fn reconcile(
     let renewal = time::OffsetDateTime::from_unix_timestamp(base.current_period_end)
         .map_err(|_| Fault::Unavailable)?
         .date();
-    if previous == "checkout_pending" {
-        let attempt = row.text("attempt_id")?;
-        let consent = db::one(
-            lease.db,
-            "SELECT terms_snapshot FROM billing_checkout_consent WHERE attempt_id = ?1",
-            vec![attempt.into()],
-        )
-        .await?
-        .ok_or(Fault::Unavailable)?;
-        let terms: Terms = serde_json::from_str(&consent.text("terms_snapshot")?)
-            .map_err(|_| Fault::Unavailable)?;
-        let message = format!(
-            "Your Kofra plan is {}. Your next renewal date is {renewal}.\n\nOpen Billing in the Kofra console to cancel or withdraw from your contract within the applicable withdrawal period.\n\n{}",
-            plan.label,
-            terms.plain_text(),
-        );
-        lease
-            .queue_notice(
-                &subscription_id,
-                "subscription_confirmation",
-                sub.start_date,
-                &message,
-            )
-            .await?;
-    }
-    if plan.interval() == "year" && !sub.cancel_at_period_end {
+    queue_confirmation_if_first_activation(
+        lease,
+        &row,
+        &subscription_id,
+        &plan,
+        sub.start_date,
+        renewal,
+    )
+    .await?;
+    if plan.interval() == "year" && should_queue_renewal_reminder(&sub) {
         let remind = base.current_period_end - policy.renewal_reminder_days * 86_400;
         if remind > item.current_period_start
             && let Some(cents) = base.price.unit_amount
@@ -431,6 +425,106 @@ async fn record_period(
         .await
 }
 
+fn failure_timestamp(
+    event_kind: &str,
+    event_created: i64,
+    event_object_id: Option<&str>,
+    status: &str,
+    latest_invoice: Option<&Invoice>,
+    existing_failed_at: Option<i64>,
+    clock: i64,
+) -> Option<i64> {
+    if !matches!(status, "past_due" | "unpaid") {
+        return None;
+    }
+    let unpaid = latest_invoice.filter(|invoice| invoice.status != "paid");
+    if event_kind == "invoice.payment_failed"
+        && unpaid.is_some_and(|invoice| event_object_id == Some(invoice.id.as_str()))
+    {
+        return Some(event_created.min(clock));
+    }
+    if existing_failed_at.is_none() {
+        let fallback = unpaid
+            .and_then(|invoice| invoice.created)
+            .filter(|&created| created > 0)
+            .unwrap_or(clock);
+        return Some(fallback.min(clock));
+    }
+    None
+}
+
+fn payment_failure_notice_at(
+    status: &str,
+    failed_at: Option<i64>,
+    existing_failed_at: Option<i64>,
+) -> Option<i64> {
+    if !matches!(status, "past_due" | "unpaid") {
+        return None;
+    }
+    existing_failed_at.into_iter().chain(failed_at).min()
+}
+
+fn should_queue_renewal_reminder(sub: &Subscription) -> bool {
+    !sub.cancel_at_period_end && sub.cancel_at.is_none()
+}
+
+async fn queue_confirmation_if_first_activation(
+    lease: &db::Lease<'_, impl Db>,
+    row: &Row,
+    subscription_id: &str,
+    plan: &Plan,
+    start_date: i64,
+    renewal: time::Date,
+) -> BillingResult<()> {
+    if row.opt_u64("contract_started_at")?.is_none()
+        && let Some(attempt) = row.opt_text("attempt_id")?
+    {
+        let consent = db::one(
+            lease.db,
+            "SELECT terms_snapshot FROM billing_checkout_consent WHERE attempt_id = ?1",
+            vec![attempt.into()],
+        )
+        .await?
+        .ok_or(Fault::Unavailable)?;
+        let terms: Terms = serde_json::from_str(&consent.text("terms_snapshot")?)
+            .map_err(|_| Fault::Unavailable)?;
+        let message = format!(
+            "Your Kofra plan is {}. Your next renewal date is {renewal}.\n\nOpen Billing in the Kofra console to cancel or withdraw from your contract within the applicable withdrawal period.\n\n{}",
+            plan.label,
+            terms.plain_text(),
+        );
+        lease
+            .queue_notice(
+                subscription_id,
+                "subscription_confirmation",
+                start_date,
+                &message,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+fn recorded_contract_start(status: &str, start_date: i64, clock: i64) -> Option<i64> {
+    (status == "active" && (1..=clock + 300).contains(&start_date)).then_some(start_date)
+}
+
+fn scheduled_cancellation(sub: &Subscription) -> Option<i64> {
+    sub.cancel_at
+        .or_else(|| {
+            sub.cancel_at_period_end
+                .then(|| {
+                    sub.items
+                        .data
+                        .iter()
+                        .map(|item| item.current_period_end)
+                        .max()
+                })
+                .flatten()
+        })
+        .filter(|&at| at > 0)
+}
+
 async fn apply_status(
     lease: &db::Lease<'_, impl Db>,
     sub: &Subscription,
@@ -449,7 +543,7 @@ async fn apply_status(
             .opt_u64("payment_failed_at")?
             .and_then(|at| i64::try_from(at).ok());
         old.into_iter()
-            .chain(failed_at)
+            .chain(failed_at.map(|at| at.min(clock)))
             .min()
             .map_or(kofra_store::Value::Null, kofra_store::Value::from)
     } else {
@@ -462,17 +556,18 @@ async fn apply_status(
     } else {
         kofra_store::Value::Null
     };
-    let start = if status == "active" && (1..=clock).contains(&sub.start_date) {
-        sub.start_date.into()
-    } else {
-        kofra_store::Value::Null
-    };
+    let start = recorded_contract_start(status, sub.start_date, clock)
+        .map_or(kofra_store::Value::Null, kofra_store::Value::from);
+    let cancel_scheduled =
+        scheduled_cancellation(sub).map_or(kofra_store::Value::Null, kofra_store::Value::from);
     let next = lifecycle_due(billed, &failed, &ended, clock);
     lease.update(
         "status = ?4, ever_billed = ?5, payment_failed_at = ?6, billing_ended_at = ?7, next_lifecycle_at = ?8,
          contract_started_at = coalesce(contract_started_at, ?9),
-         founding_state = CASE WHEN founding_state = 1 AND ?4 = 'active' AND ?5 = 1 THEN 2 ELSE founding_state END",
-        vec![status.into(), i64::from(billed).into(), failed, ended, next, start],
+         cancellation_scheduled_at = ?10,
+         founding_state = CASE WHEN founding_state = 1 AND ?4 = 'active' AND ?5 = 1 THEN 2 WHEN founding_state = 1 AND ?4 = 'canceled' THEN 0 ELSE founding_state END,
+         founder_group = CASE WHEN founding_state = 1 AND ?4 = 'canceled' THEN NULL ELSE founder_group END",
+        vec![status.into(), i64::from(billed).into(), failed, ended, next, start, cancel_scheduled],
     ).await
 }
 
@@ -512,6 +607,8 @@ struct Subscription {
     collection_method: String,
     ended_at: Option<i64>,
     start_date: i64,
+    #[serde(default)]
+    cancel_at: Option<i64>,
     cancel_at_period_end: bool,
     latest_invoice: Option<Invoice>,
     items: Items,
@@ -662,7 +759,11 @@ fn verify_items<'a>(
             || metered.price.meter() == storage_meter
             || metered.current_period_start <= 0
             || metered.current_period_end <= metered.current_period_start
-            || metered.current_period_end - metered.current_period_start > 32 * 86_400
+            || metered.current_period_end - metered.current_period_start
+                > super::MAX_PERIOD_DAYS * 86_400
+            || (storage_meter.is_some()
+                && (base.current_period_start != metered.current_period_start
+                    || base.current_period_end != metered.current_period_end))
         {
             return Err(Fault::Unavailable);
         }
@@ -810,6 +911,77 @@ mod tests {
     }
 
     #[test]
+    fn a_subscription_event_before_its_checkout_is_linked_is_retried() {
+        struct Account(Vec<(String, kofra_store::Value)>);
+
+        impl Db for Account {
+            async fn run(
+                &self,
+                _: &kofra_store::Stmt,
+            ) -> Result<kofra_store::Done, kofra_store::DbError> {
+                Ok(kofra_store::Done {
+                    rows: vec![Row(self.0.clone())],
+                    changes: 0,
+                })
+            }
+
+            async fn batch(
+                &self,
+                _: &[kofra_store::Stmt],
+            ) -> Result<Vec<kofra_store::Done>, kofra_store::DbError> {
+                Err(kofra_store::DbError::Other)
+            }
+        }
+
+        let stripe = stripe::Stripe::offline(false);
+        let policy = super::super::tests::test_policy();
+        let event = Event::parse(KEY, &sign(INVOICE, CLOCK), INVOICE, false, CLOCK).unwrap();
+        let handled = |subscription: Option<&str>, attempt: Option<&str>| {
+            let text = |value: Option<&str>| value.map_or(kofra_store::Value::Null, Into::into);
+            let db = Account(vec![
+                ("subscription_id".into(), text(subscription)),
+                ("checkout_id".into(), kofra_store::Value::Null),
+                ("attempt_id".into(), text(attempt)),
+            ]);
+            pollster::block_on(reconcile(
+                &db::Lease::held(&db, "ws_1"),
+                &stripe,
+                "cus_fixture",
+                Signal::Subscription("sub_fixture"),
+                &policy,
+                &event,
+            ))
+        };
+        assert!(matches!(
+            handled(None, Some("att_1")),
+            Err(Fault::Unavailable)
+        ));
+        assert!(handled(None, None).is_ok(), "no checkout to wait for");
+        assert!(
+            handled(Some("sub_other"), Some("att_1")).is_ok(),
+            "another subscription is linked"
+        );
+    }
+
+    /// A16c in the `verify-usage-totals` catalog, issue 234: false today. Drop
+    /// `should_panic` once a fix makes it hold.
+    #[test]
+    #[should_panic(expected = "a paid renewal behind a newer invoice is lost")]
+    fn a_paid_renewal_counts_even_when_a_newer_invoice_is_the_latest() {
+        let vault = Plan::find(&super::super::tests::test_policy(), "vault-12m").unwrap();
+        let newer = receipt("price_over", "paid", 60_000, 200);
+        let sub = subscription(
+            Some(newer),
+            serde_json::json!([item("price_base", None, Some(1), 200)]),
+        );
+        assert_eq!(
+            licensed_payment(&sub, &account(Some(100)), &vault, "price_base").unwrap(),
+            200,
+            "a paid renewal behind a newer invoice is lost"
+        );
+    }
+
+    #[test]
     fn a_malformed_or_edited_price_is_not_a_usable_subscription() {
         let policy = super::super::tests::test_policy();
         let vault = Plan::find(&policy, "vault-12m").unwrap();
@@ -855,9 +1027,139 @@ mod tests {
             &metered,
             serde_json::json!([item("price_base", Some("mtr_storage"), None, 200), over()])
         ));
+        assert!(!usable(
+            &metered,
+            serde_json::json!([item("price_base", Some("mtr_storage"), None, 250), over()])
+        ));
         let mut more = subscription(None, serde_json::json!([base(), over()]));
         more.items.has_more = true;
         assert!(verify_items(&more, &account(None), &vault).is_err());
+    }
+
+    #[test]
+    fn failure_timestamp_survives_out_of_order_webhooks_and_clock_skew() {
+        let mut unpaid: Invoice =
+            serde_json::from_value(receipt("price_base", "open", 0, 200)).unwrap();
+        unpaid.created = Some(990);
+        assert_eq!(
+            failure_timestamp(
+                "customer.subscription.updated",
+                1_050,
+                Some("sub_fixture"),
+                "past_due",
+                Some(&unpaid),
+                None,
+                1_000,
+            ),
+            Some(990)
+        );
+        assert_eq!(
+            failure_timestamp(
+                "invoice.payment_failed",
+                1_250,
+                Some("in_fixture"),
+                "past_due",
+                Some(&unpaid),
+                None,
+                1_000,
+            ),
+            Some(1_000)
+        );
+        assert_eq!(
+            failure_timestamp(
+                "invoice.payment_failed",
+                1_000,
+                Some("in_fixture"),
+                "active",
+                Some(&unpaid),
+                None,
+                1_000,
+            ),
+            None
+        );
+        assert_eq!(
+            failure_timestamp(
+                "customer.subscription.updated",
+                1_050,
+                Some("sub_fixture"),
+                "past_due",
+                Some(&unpaid),
+                Some(990),
+                1_100,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn renewal_reminder_is_suppressed_when_cancel_at_is_set() {
+        let mut sub = subscription(None, serde_json::json!([]));
+        assert!(should_queue_renewal_reminder(&sub));
+        sub.cancel_at = Some(2_000);
+        assert!(!should_queue_renewal_reminder(&sub));
+        sub.cancel_at = None;
+        sub.cancel_at_period_end = true;
+        assert!(!should_queue_renewal_reminder(&sub));
+    }
+
+    #[test]
+    fn failure_timestamp_ignores_paid_latest_invoice_created_at() {
+        let mut paid: Invoice =
+            serde_json::from_value(receipt("price_base", "paid", 1000, 200)).unwrap();
+        paid.created = Some(1_763_546_400);
+        let clock = 1_795_082_400;
+        assert_eq!(
+            failure_timestamp(
+                "customer.subscription.updated",
+                clock,
+                Some("sub_fixture"),
+                "past_due",
+                Some(&paid),
+                None,
+                clock,
+            ),
+            Some(clock)
+        );
+        assert_eq!(
+            failure_timestamp(
+                "invoice.payment_failed",
+                clock,
+                Some("in_fixture"),
+                "past_due",
+                Some(&paid),
+                None,
+                clock,
+            ),
+            Some(clock)
+        );
+    }
+
+    #[test]
+    fn contract_start_preserves_exact_start_date_within_skew_and_cancel_at_persists() {
+        let clock = 1_795_082_400;
+        assert_eq!(
+            recorded_contract_start("active", clock + 5, clock),
+            Some(clock + 5)
+        );
+        assert_eq!(recorded_contract_start("active", clock + 301, clock), None);
+        assert_eq!(recorded_contract_start("active", 0, clock), None);
+        assert_eq!(recorded_contract_start("past_due", clock, clock), None);
+
+        let mut sub = subscription(
+            None,
+            serde_json::json!([{
+                "id": "si_1",
+                "price": {"id": "price_base", "recurring": {"interval": "year", "interval_count": 1}},
+                "current_period_start": clock,
+                "current_period_end": clock + 365 * 86_400,
+            }]),
+        );
+        assert_eq!(scheduled_cancellation(&sub), None);
+        sub.cancel_at = Some(clock + 365 * 86_400);
+        assert_eq!(scheduled_cancellation(&sub), Some(clock + 365 * 86_400));
+        sub.cancel_at = None;
+        sub.cancel_at_period_end = true;
+        assert_eq!(scheduled_cancellation(&sub), Some(clock + 365 * 86_400));
     }
 
     use std::fmt::Write;
@@ -954,5 +1256,221 @@ mod tests {
             Event::parse(KEY, &repeated, CHECKOUT, false, CLOCK),
             Err(Fault::Invalid)
         ));
+    }
+
+    #[test]
+    fn purchase_confirmation_queues_once_on_first_activation_even_after_out_of_order_status() {
+        use std::cell::RefCell;
+
+        struct RecordingDb {
+            terms_snapshot: String,
+            notices: RefCell<Vec<(String, String, i64, String)>>,
+        }
+
+        impl Db for RecordingDb {
+            async fn run(
+                &self,
+                stmt: &kofra_store::Stmt,
+            ) -> Result<kofra_store::Done, kofra_store::DbError> {
+                if stmt.sql.contains("FROM billing_checkout_consent") {
+                    return Ok(kofra_store::Done {
+                        rows: vec![Row(vec![(
+                            "terms_snapshot".into(),
+                            self.terms_snapshot.clone().into(),
+                        )])],
+                        changes: 0,
+                    });
+                }
+                if stmt
+                    .sql
+                    .contains("INSERT OR IGNORE INTO billing_lifecycle_jobs")
+                {
+                    let sub = match &stmt.params[3] {
+                        kofra_store::Value::Text(s) => s.clone(),
+                        _ => panic!("subscription param"),
+                    };
+                    let kind = match &stmt.params[4] {
+                        kofra_store::Value::Text(s) => s.clone(),
+                        _ => panic!("kind param"),
+                    };
+                    let due = match stmt.params[5] {
+                        kofra_store::Value::Int(n) => n,
+                        _ => panic!("due param"),
+                    };
+                    let body = match &stmt.params[6] {
+                        kofra_store::Value::Text(s) => s.clone(),
+                        _ => panic!("body param"),
+                    };
+                    self.notices.borrow_mut().push((sub, kind, due, body));
+                    return Ok(kofra_store::Done {
+                        rows: Vec::new(),
+                        changes: 1,
+                    });
+                }
+                panic!("unexpected SQL: {}", stmt.sql);
+            }
+
+            async fn batch(
+                &self,
+                _: &[kofra_store::Stmt],
+            ) -> Result<Vec<kofra_store::Done>, kofra_store::DbError> {
+                Err(kofra_store::DbError::Other)
+            }
+        }
+
+        let terms = serde_json::json!({
+            "seller_legal_name": "Test Seller",
+            "seller_address": "1 Test Street",
+            "support_email": "support@example.com",
+            "clauses": [{ "title": "Withdrawal", "text": "Cancel any time." }],
+            "revision": "rev_1"
+        })
+        .to_string();
+        let db = RecordingDb {
+            terms_snapshot: terms,
+            notices: RefCell::new(Vec::new()),
+        };
+        let lease = db::Lease::held(&db, "ws_1");
+        let plan = Plan::find(&super::super::tests::test_policy(), "vault-12m").unwrap();
+        let renewal = time::Date::from_calendar_date(2027, time::Month::November, 1).unwrap();
+        let make_row = |started: Option<i64>, attempt: Option<&str>, status: &str| {
+            Row(vec![
+                (
+                    "contract_started_at".into(),
+                    started.map_or(kofra_store::Value::Null, kofra_store::Value::Int),
+                ),
+                (
+                    "attempt_id".into(),
+                    attempt.map_or(kofra_store::Value::Null, Into::into),
+                ),
+                ("status".into(), status.into()),
+            ])
+        };
+
+        // First activation with out-of-order status still queues purchase confirmation once.
+        let first = make_row(None, Some("att_1"), "past_due");
+        pollster::block_on(queue_confirmation_if_first_activation(
+            &lease,
+            &first,
+            "sub_1",
+            &plan,
+            1_795_000_000,
+            renewal,
+        ))
+        .unwrap();
+        assert_eq!(db.notices.borrow().len(), 1);
+        let (sub, kind, due, body) = &db.notices.borrow()[0];
+        assert_eq!(sub, "sub_1");
+        assert_eq!(kind, "subscription_confirmation");
+        assert_eq!(*due, 1_795_000_000);
+        assert!(body.contains(&plan.label));
+        assert!(body.contains("2027-11-01"));
+        assert!(body.contains("Cancel any time."));
+
+        // Subsequent renewals (contract_started_at set) or missing attempt_id do not re-queue.
+        for skip in [
+            make_row(Some(1_795_000_000), Some("att_1"), "active"),
+            make_row(None, None, "checkout_pending"),
+        ] {
+            pollster::block_on(queue_confirmation_if_first_activation(
+                &lease,
+                &skip,
+                "sub_1",
+                &plan,
+                1_795_000_000,
+                renewal,
+            ))
+            .unwrap();
+        }
+        assert_eq!(db.notices.borrow().len(), 1);
+    }
+
+    #[test]
+    fn payment_failure_notice_retries_from_stored_timestamp_without_shifting_billing_state() {
+        use std::cell::RefCell;
+
+        let invoice_json = serde_json::json!({
+            "id": "in_unpaid",
+            "status": "open",
+            "amount_paid": 0,
+            "created": 1_795_000_000,
+            "collection_method": "charge_automatically",
+            "total_taxes": [],
+            "payments": { "has_more": false, "data": [] },
+            "lines": { "data": [] }
+        });
+        let invoice: Invoice = serde_json::from_value(invoice_json.clone()).unwrap();
+        let clock = 1_795_000_600;
+        let stored_failed = Some(1_795_000_000);
+        let new_failed = failure_timestamp(
+            "customer.subscription.updated",
+            clock,
+            Some("sub_1"),
+            "past_due",
+            Some(&invoice),
+            stored_failed,
+            clock,
+        );
+        assert_eq!(new_failed, None);
+        assert_eq!(
+            payment_failure_notice_at("past_due", new_failed, stored_failed),
+            stored_failed
+        );
+        assert_eq!(
+            payment_failure_notice_at("unpaid", None, stored_failed),
+            stored_failed
+        );
+        assert_eq!(
+            payment_failure_notice_at("past_due", Some(1_795_000_300), stored_failed),
+            stored_failed
+        );
+        assert_eq!(
+            payment_failure_notice_at("past_due", Some(1_794_999_500), stored_failed),
+            Some(1_794_999_500)
+        );
+        assert_eq!(
+            payment_failure_notice_at("canceled", None, stored_failed),
+            None
+        );
+        assert_eq!(
+            payment_failure_notice_at("suspended", None, stored_failed),
+            None
+        );
+
+        // Verify apply_status preserves the stored payment_failed_at verbatim on retry.
+        struct CaptureUpdate(RefCell<Vec<kofra_store::Value>>);
+        impl Db for CaptureUpdate {
+            async fn run(
+                &self,
+                stmt: &kofra_store::Stmt,
+            ) -> Result<kofra_store::Done, kofra_store::DbError> {
+                *self.0.borrow_mut() = stmt.params.clone();
+                Ok(kofra_store::Done {
+                    rows: Vec::new(),
+                    changes: 1,
+                })
+            }
+
+            async fn batch(
+                &self,
+                _: &[kofra_store::Stmt],
+            ) -> Result<Vec<kofra_store::Done>, kofra_store::DbError> {
+                Err(kofra_store::DbError::Other)
+            }
+        }
+        let db = CaptureUpdate(RefCell::new(Vec::new()));
+        let lease = db::Lease::held(&db, "ws_1");
+        let sub = subscription(
+            Some(invoice_json),
+            serde_json::json!([item("price_base", None, Some(1), 200)]),
+        );
+        let row = Row(vec![
+            ("ever_billed".into(), 1_i64.into()),
+            ("payment_failed_at".into(), 1_795_000_000_i64.into()),
+            ("billing_ended_at".into(), kofra_store::Value::Null),
+        ]);
+        pollster::block_on(apply_status(&lease, &sub, &row, "past_due", new_failed)).unwrap();
+        // Param 5 (SQL ?6) is payment_failed_at; it stays at the original 1_795_000_000.
+        assert_eq!(db.0.borrow()[5], kofra_store::Value::Int(1_795_000_000));
     }
 }
