@@ -5,9 +5,9 @@ use crate::{
     error::{AccountError, Code, Result},
     mail,
     model::{
-        ChallengePurpose, ChallengeRecord, EmailToken, EventKind, FactorCode, MemberRecord,
-        Purpose, Role, SecurityEvent, SessionRecord, Stage, TotpRecord, UserRecord,
-        WorkspaceRecord, WorkspaceState,
+        ChallengePurpose, ChallengeRecord, EmailToken, EventKind, EventNotice, FactorAdded,
+        FactorCode, MemberRecord, Purpose, Role, SecurityEvent, SessionRecord, Stage, TotpRecord,
+        UserRecord, WorkspaceRecord, WorkspaceState,
     },
     password,
     ports::{
@@ -212,6 +212,37 @@ pub(crate) fn clean_name(name: &str) -> Result<String> {
     Ok(n.to_owned())
 }
 
+fn notice_time(at: u64) -> String {
+    codec::rfc3339(at).replace('T', " at ").replace('Z', " UTC")
+}
+
+/// The mail may arrive late, so it only tells what happened and when. `None` is
+/// an event this version has no text for: its notice waits for one that does.
+fn event_text(n: &EventNotice) -> Option<String> {
+    let at = notice_time(n.at);
+    Some(match (n.kind, n.detail.as_deref()) {
+        (EventKind::EmailChanged, Some(new)) => {
+            format!("The sign-in address of your Kofra account was changed to {new} on {at}.")
+        }
+        (EventKind::PasswordChanged, _) => {
+            format!("Your password was changed on {at}, and your other devices were signed out.")
+        }
+        (EventKind::PasswordReset, _) => {
+            format!("Your password was reset on {at}, and every device was signed out.")
+        }
+        (EventKind::TotpEnabled, _) => format!(
+            "Two-step verification with an authenticator app was turned on for your account on {at}."
+        ),
+        (EventKind::PasskeyAdded, Some(name)) => {
+            format!("A passkey named \"{name}\" was added to your account on {at}.")
+        }
+        (EventKind::RecoveryCodeUsed, Some(left)) => format!(
+            "A recovery code was used to sign in to your account on {at}. You had {left} left."
+        ),
+        _ => return None,
+    })
+}
+
 fn invalid_credentials() -> AccountError {
     AccountError::new(Code::InvalidCredentials)
 }
@@ -322,10 +353,7 @@ impl<P: Ports> Accounts<P> {
                 let _ = store.finish_notice(&n.event_id).await;
                 continue;
             }
-            // The mail may arrive late, so it only tells what happened and when.
-            let at = codec::rfc3339(n.at)
-                .replace('T', " at ")
-                .replace('Z', " UTC");
+            let at = notice_time(n.at);
             let what = if n.kind == EventKind::PasskeyRemoved {
                 format!("A passkey was removed from your account on {at}.")
             } else if n.last_factor {
@@ -341,6 +369,58 @@ impl<P: Ports> Accounts<P> {
             self.ports.mailer().send_notice(&mail, &n.event_id);
         }
         Ok(due.len())
+    }
+
+    /// Mails the notices of other security events that are due, or only the one
+    /// of event `only`, and answers how many it claimed.
+    pub async fn send_event_notices(&self, only: Option<&str>) -> Result<usize> {
+        let store = self.ports.store();
+        let due = store
+            .claim_event_notices(only, self.now(), NOTICE_BATCH)
+            .await?;
+        for n in &due {
+            if email::is_fixture(&n.to) {
+                let _ = store.finish_notice(&n.event_id).await;
+            } else if let Some(what) = event_text(n) {
+                let mail = mail::notice(&n.to, &n.name, &what);
+                self.ports.mailer().send_notice(&mail, &n.event_id);
+            }
+        }
+        Ok(due.len())
+    }
+
+    /// Mails the notice of `event`, which is saved. One that cannot be claimed
+    /// here is left to the cron.
+    pub(crate) async fn mail_notice(&self, event: &SecurityEvent) {
+        let _ = self.send_event_notices(Some(&event.id)).await;
+    }
+
+    /// Whether the change that records `event` was saved although the store
+    /// failed to answer.
+    async fn was_saved(&self, event: &SecurityEvent) -> bool {
+        matches!(self.ports.store().has_event(&event.id).await, Ok(true))
+    }
+
+    pub(crate) fn factor_added(
+        &self,
+        user_id: &str,
+        kind: EventKind,
+        client: &Client,
+    ) -> FactorAdded {
+        FactorAdded {
+            factor: self.event(user_id, kind, client),
+            codes: self.event(user_id, EventKind::RecoveryCodesCreated, client),
+        }
+    }
+
+    /// Whether first codes were saved with a second factor, when only the
+    /// store's answer was lost. `None`: the factor is not known to be saved.
+    pub(crate) async fn factor_was_saved(&self, added: &FactorAdded) -> Option<bool> {
+        match self.ports.store().has_event(&added.codes.id).await {
+            Ok(false) => self.was_saved(&added.factor).await.then_some(false),
+            Ok(true) => Some(true),
+            Err(_) => None,
+        }
     }
 
     pub(crate) fn link(&self, path: &str, token: &str) -> String {
@@ -565,12 +645,18 @@ impl<P: Ports> Accounts<P> {
         let Some(code) = self.read_code(user, code).await? else {
             return Ok(false);
         };
+        let used = self.recovery_use(user, &code, client);
         let receipt = self.step_receipt(&user.id);
-        let answer = self.ports.store().step_up(from, to, &code, &receipt).await;
+        let store = self.ports.store();
+        let answer = store
+            .step_up(from, to, &code, used.as_ref(), &receipt)
+            .await;
         if !self.step_was_saved(answer, &receipt).await? {
             return Ok(false);
         }
-        self.report_code_use(user, &code, client).await;
+        if let Some(used) = &used {
+            self.mail_notice(used).await;
+        }
         Ok(true)
     }
 
@@ -604,20 +690,15 @@ impl<P: Ports> Accounts<P> {
         }
     }
 
-    async fn report_code_use(&self, user: &UserRecord, code: &FactorCode, client: &Client) {
-        let FactorCode::Recovery { .. } = code else {
-            return;
-        };
-        self.log_event_best_effort(&user.id, EventKind::RecoveryCodeUsed, client)
-            .await;
-        let store = self.ports.store();
-        let left = store.recovery_codes_left(&user.id).await.unwrap_or(0);
-        self.send(mail::notice(
-            &user.email,
-            &user.name,
-            &format!("A recovery code was used to sign in to your account. You have {left} left."),
-        ))
-        .await;
+    /// The event of using `code`, if it is a recovery code.
+    fn recovery_use(
+        &self,
+        user: &UserRecord,
+        code: &FactorCode,
+        client: &Client,
+    ) -> Option<SecurityEvent> {
+        matches!(code, FactorCode::Recovery { .. })
+            .then(|| self.event(&user.id, EventKind::RecoveryCodeUsed, client))
     }
 
     /// Whether a password write that failed was saved and only its answer was
@@ -923,20 +1004,18 @@ impl<P: Ports> Accounts<P> {
             if email::is_fixture(&new.key) || email::is_fixture(&user.email_key) {
                 return Err(Code::TokenInvalid.into());
             }
-            if !store.change_email(&t, &new.display, &new.key, now).await? {
+            let changed = self.event(&user.id, EventKind::EmailChanged, client);
+            let answer = store
+                .change_email(&t, &user.email, &new.display, &new.key, &changed)
+                .await;
+            let saved = match answer {
+                Err(_) if self.was_saved(&changed).await => true,
+                saved => saved?,
+            };
+            if !saved {
                 return Err(Code::TokenInvalid.into());
             }
-            self.log_event_best_effort(&user.id, EventKind::EmailChanged, client)
-                .await;
-            self.send(mail::notice(
-                &user.email,
-                &user.name,
-                &format!(
-                    "The sign-in address of your Kofra account was changed to {}.",
-                    new.display
-                ),
-            ))
-            .await;
+            self.mail_notice(&changed).await;
             return Ok(Verified::EmailChanged);
         }
         Err(Code::TokenInvalid.into())
@@ -1221,6 +1300,10 @@ impl<P: Ports> Accounts<P> {
             Some(c) if needs_factor => self.read_code(&user, c).await?,
             _ => None,
         };
+        let used = code
+            .as_ref()
+            .and_then(|c| self.recovery_use(&user, c, client));
+        let done = self.event(&user.id, EventKind::PasswordReset, client);
         let store = self.ports.store();
         let outcome = if needs_factor && code.is_none() {
             let link = store
@@ -1230,7 +1313,7 @@ impl<P: Ports> Accounts<P> {
         } else {
             let hash = self.hash_password(pw)?;
             match store
-                .reset_password(&t, code.as_ref(), &hash, self.now())
+                .reset_password(&t, code.as_ref(), used.as_ref(), &hash, &done)
                 .await
             {
                 Err(_) if self.password_was_saved(&user.id, &hash).await => ResetPassword::Saved,
@@ -1247,17 +1330,9 @@ impl<P: Ports> Accounts<P> {
                     .detail("The code was wrong, and the link is now used. Ask for a new one."));
             }
         }
-        if let Some(code) = &code {
-            self.report_code_use(&user, code, client).await;
+        for event in used.iter().chain([&done]) {
+            self.mail_notice(event).await;
         }
-        self.log_event_best_effort(&user.id, EventKind::PasswordReset, client)
-            .await;
-        self.send(mail::notice(
-            &user.email,
-            &user.name,
-            "Your password was reset, and every device was signed out.",
-        ))
-        .await;
         Ok(())
     }
 
@@ -1288,22 +1363,16 @@ impl<P: Ports> Accounts<P> {
             ..user
         };
         let (issued, next) = self.new_session(&user, Stage::Full, s.level, Some(s.step_at), client);
+        let changed = self.event(&user.id, EventKind::PasswordChanged, client);
         let store = self.ports.store();
-        let saved = match store.change_password(&s, &next, &hash, self.now()).await {
+        let saved = match store.change_password(&s, &next, &hash, &changed).await {
             Err(_) if self.password_was_saved(&user.id, &hash).await => true,
             saved => saved?,
         };
         if !saved {
             return Err(Code::SessionInvalid.into());
         }
-        self.log_event_best_effort(&user.id, EventKind::PasswordChanged, client)
-            .await;
-        self.send(mail::notice(
-            &user.email,
-            &user.name,
-            "Your password was changed, and your other devices were signed out.",
-        ))
-        .await;
+        self.mail_notice(&changed).await;
         Ok(issued)
     }
 
@@ -1424,22 +1493,15 @@ impl<P: Ports> Accounts<P> {
             .and_then(|c| totp::verify(&secret, c, self.now(), 0))
             .ok_or(Code::CodeInvalid)?;
         let (codes, hashes) = self.make_recovery_codes(&user.id);
-        let (_, codes_saved) = store
-            .enable_totp(&rec, step, &hashes, s.epoch, &s.id, self.now())
-            .await?
-            .ok_or(Code::SessionInvalid)?;
-        if codes_saved {
-            self.log_event_best_effort(&user.id, EventKind::RecoveryCodesCreated, client)
-                .await;
-        }
-        self.log_event_best_effort(&user.id, EventKind::TotpEnabled, client)
+        let added = self.factor_added(&user.id, EventKind::TotpEnabled, client);
+        let answer = store
+            .enable_totp(&rec, step, &hashes, s.epoch, &s.id, &added)
             .await;
-        self.send(mail::notice(
-            &user.email,
-            &user.name,
-            "Two-step verification with an authenticator app was turned on for your account.",
-        ))
-        .await;
+        let codes_saved = match answer {
+            Ok(saved) => saved.ok_or(Code::SessionInvalid)?.1,
+            Err(e) => self.factor_was_saved(&added).await.ok_or(e)?,
+        };
+        self.mail_notice(&added.factor).await;
         Ok(codes_saved.then_some(codes))
     }
 

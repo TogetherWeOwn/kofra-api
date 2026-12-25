@@ -4,10 +4,10 @@ use kofra_account::{
     Accounts, Config, SignupMode, crypto,
     handler::Request,
     model::{
-        ChallengePurpose, ChallengeRecord, EventKind, FactorCode, InviteRecord, PasskeyRecord,
-        SecurityEvent, SessionRecord, Stage, TotpRecord,
+        ChallengePurpose, ChallengeRecord, EventKind, FactorAdded, FactorCode, InviteRecord,
+        PasskeyRecord, SecurityEvent, SessionRecord, Stage, TotpRecord,
     },
-    ports::{DeletePasskey, InsertPasskey, StepUp, Store},
+    ports::{DeletePasskey, InsertPasskey, NOTICE_RETRY_MS, StepUp, Store},
     recovery,
     service::SESSION_ABSOLUTE_MS,
     webauthn::{self, Refused, Rp},
@@ -443,6 +443,20 @@ impl Harness {
         }
     }
 
+    /// The cron, after the accepted mails of earlier responses finished theirs.
+    fn cron(&self) {
+        let ports = self.acc.ports();
+        let finish = || {
+            for id in ports.mailer.accepted.take() {
+                pollster::block_on(ports.store.finish_notice(&id)).unwrap();
+            }
+        };
+        finish();
+        pollster::block_on(self.acc.send_removal_notices(None)).unwrap();
+        pollster::block_on(self.acc.send_event_notices(None)).unwrap();
+        finish();
+    }
+
     fn signed_up(&self, local: &str) -> String {
         let email = addr(local);
         let (token, hash) = crypto::new_token([7; 32]);
@@ -543,19 +557,41 @@ fn receipt(id: &str, user_id: &str, at: u64) -> ChallengeRecord {
     }
 }
 
+fn event_of(user_id: &str, id: &str, kind: EventKind, at: u64) -> SecurityEvent {
+    SecurityEvent {
+        id: id.into(),
+        user_id: user_id.into(),
+        kind,
+        at,
+        ip: None,
+        country: None,
+        user_agent: String::new(),
+    }
+}
+
+fn passkey_added(user_id: &str, at: u64) -> FactorAdded {
+    FactorAdded {
+        factor: event_of(user_id, "sev_factor", EventKind::PasskeyAdded, at),
+        codes: event_of(user_id, "sev_codes", EventKind::RecoveryCodesCreated, at),
+    }
+}
+
 /// Spends a recovery code the way the user's own session would.
 fn use_code(store: &impl Store, user_id: &str, hash: &[u8; 32]) -> bool {
     pollster::block_on(async {
         let session = store.sessions(user_id, T0).await.unwrap().remove(0);
         let code = FactorCode::Recovery { hash: *hash };
         let receipt = receipt(&format!("{hash:?}"), user_id, T0);
-        let done = store.step_up(&session, &session, &code, &receipt).await;
+        let done = store
+            .step_up(&session, &session, &code, None, &receipt)
+            .await;
         let saved = store.take_challenge(&receipt.id, receipt.purpose, T0).await;
         done.unwrap() == StepUp::Done && saved.unwrap() == Some(receipt)
     })
 }
 
-fn registration_survives_outages(unused: &[[u8; 32]]) {
+/// `once` loses one answer only, which the request must then make up for.
+fn registration_survives_outages(once: bool, unused: &[[u8; 32]]) {
     for steps in 0.. {
         let h = Harness::new();
         let s = h.signed_up("ada");
@@ -586,7 +622,12 @@ fn registration_survives_outages(unused: &[[u8; 32]]) {
         };
 
         let before = state();
-        store.set_outage_after(Some(steps));
+        if once {
+            store.fail_once_after(steps);
+        } else {
+            store.set_outage_after(Some(steps));
+        }
+        let mailed = h.acc.ports().mailer.sent.borrow().len();
         let first = h.call("POST", "passkeys/register/finish", Some(&s), Some(finish));
         store.set_outage_after(None);
         if first.status == 201 {
@@ -594,7 +635,12 @@ fn registration_survives_outages(unused: &[[u8; 32]]) {
         } else {
             assert_eq!(first.code(), "service_unavailable", "outage after {steps}");
         }
-        if state().2.is_empty() {
+        let saved = !state().2.is_empty();
+        assert!(
+            !(once && saved) || first.status == 201,
+            "the codes were saved and nobody saw them; outage after {steps}"
+        );
+        if !saved {
             assert_eq!(state(), before, "outage after {steps}");
             let retry = h.register(&s, &mut a);
             assert_eq!((retry.status, shown(&retry)), (201, new), "{}", retry.body);
@@ -614,7 +660,26 @@ fn registration_survives_outages(unused: &[[u8; 32]]) {
             "a lost answer is replaced: {}",
             again.body
         );
-        if first.status == 201 {
+
+        h.acc.ports().env.advance(NOTICE_RETRY_MS);
+        h.cron();
+        let log = pollster::block_on(store.events(user_id, 100)).unwrap();
+        let logged = |kind| log.iter().filter(|e| e.kind == kind).count();
+        let created = usize::from(unused.is_empty());
+        assert_eq!(logged(EventKind::PasskeyAdded), 1, "outage after {steps}");
+        assert_eq!(
+            logged(EventKind::RecoveryCodesCreated),
+            created + 1,
+            "outage after {steps}"
+        );
+        let sent = h.acc.ports().mailer.sent.borrow();
+        let told = sent[mailed..].iter().filter(|m| {
+            m.text
+                .contains("A passkey named \"Laptop\" was added to your account")
+        });
+        assert_eq!(told.count(), 1, "outage after {steps}");
+        if !store.outage_hit() {
+            assert_eq!(first.status, 201, "{}", first.body);
             assert!(steps > 0, "the outage never reached the store");
             return;
         }
@@ -623,12 +688,71 @@ fn registration_survives_outages(unused: &[[u8; 32]]) {
 
 #[test]
 fn the_first_passkey_saves_its_recovery_codes_or_nothing_in_an_outage() {
-    registration_survives_outages(&[]);
+    registration_survives_outages(false, &[]);
+    registration_survives_outages(true, &[]);
 }
 
 #[test]
 fn the_first_passkey_keeps_unused_codes_in_an_outage() {
-    registration_survives_outages(&[[1; 32], [2; 32]]);
+    registration_survives_outages(false, &[[1; 32], [2; 32]]);
+    registration_survives_outages(true, &[[1; 32], [2; 32]]);
+}
+
+#[test]
+fn a_later_factor_replaces_recovery_codes_that_are_all_used() {
+    let h = Harness::new();
+    let s = h.signed_up("ada");
+    let first = h.register(&s, &mut Authenticator::es256(11));
+    let codes = first.body["recovery_codes"].as_array().unwrap().clone();
+    let second = h.register(&s, &mut Authenticator::es256(12));
+    assert_eq!(
+        second.body["recovery_codes"],
+        Json::Null,
+        "unused codes stay"
+    );
+    let store = &h.acc.ports().store;
+    let id = h.stored_session(&s).user_id;
+    for code in &codes {
+        let code = recovery::normalise(code.as_str().unwrap()).unwrap();
+        let hash = crypto::Keys::derive(&[42; 32]).recovery_hash(&id, &code);
+        assert!(use_code(store, &id, &hash));
+    }
+    let third = h.register(&s, &mut Authenticator::es256(13));
+    assert_eq!(third.status, 201, "{}", third.body);
+    assert_eq!(
+        third.body["recovery_codes"].as_array().map(Vec::len),
+        Some(10)
+    );
+    assert_eq!(
+        pollster::block_on(store.recovery_codes_left(&id)).unwrap(),
+        10
+    );
+}
+
+#[test]
+fn a_late_passkey_notice_names_the_passkey_as_it_was_added() {
+    let h = Harness::new();
+    let s = h.signed_up("ada");
+    let mailer = &h.acc.ports().mailer;
+    mailer.fail.set(true);
+    let added = h.register(&s, &mut Authenticator::es256(11));
+    let path = format!("passkeys/{}", added.body["passkey"]["id"].as_str().unwrap());
+    h.call("PATCH", &path, Some(&s), Some(json!({"name": "Renamed"})));
+    assert_eq!(h.call("DELETE", &path, Some(&s), None).status, 204);
+    mailer.fail.set(false);
+    let mailed = mailer.sent.borrow().len();
+    h.acc.ports().env.advance(NOTICE_RETRY_MS);
+    h.cron();
+    let sent = mailer.sent.borrow();
+    let added =
+        "A passkey named \"Laptop\" was added to your account on 2025-11-19 at 10:00:00 UTC.";
+    let told = |text: &str| {
+        sent[mailed..]
+            .iter()
+            .filter(|m| m.text.contains(text))
+            .count()
+    };
+    assert_eq!((sent.len() - mailed, told(added)), (2, 1), "{sent:?}");
 }
 
 #[test]
@@ -1457,13 +1581,14 @@ fn passkey_insert_checks_the_epoch_and_stamps_the_enrolling_session() {
     };
     let store = &h.acc.ports().store;
     let user = pollster::block_on(store.user(&session.user_id)).unwrap();
+    let added = passkey_added(&session.user_id, T0 + 1);
     assert_eq!(
         pollster::block_on(store.insert_passkey(
             &rec,
             &[[1; 32]],
             session.epoch + 1,
             &session.id,
-            T0 + 1
+            &added
         ))
         .unwrap(),
         InsertPasskey::Stale
@@ -1481,7 +1606,7 @@ fn passkey_insert_checks_the_epoch_and_stamps_the_enrolling_session() {
 
     let epoch = session.epoch + 1;
     assert_eq!(
-        pollster::block_on(store.insert_passkey(&rec, &[], session.epoch, &session.id, T0 + 1))
+        pollster::block_on(store.insert_passkey(&rec, &[], session.epoch, &session.id, &added))
             .unwrap(),
         InsertPasskey::Created {
             epoch,
@@ -1561,15 +1686,7 @@ fn passkey_delete_under_an_old_epoch_writes_nothing() {
     let mut a = Authenticator::es256(56);
     assert_eq!(h.register(&s, &mut a).status, 201);
     let session = h.stored_session(&s);
-    let removed = SecurityEvent {
-        id: "sev_1".into(),
-        user_id: session.user_id.clone(),
-        kind: EventKind::PasskeyRemoved,
-        at: T0 + 1,
-        ip: None,
-        country: None,
-        user_agent: String::new(),
-    };
+    let removed = event_of(&session.user_id, "sev_1", EventKind::PasskeyRemoved, T0 + 1);
     let store = &h.acc.ports().store;
     pollster::block_on(async {
         let user = store.user(&session.user_id).await.unwrap();
@@ -1732,7 +1849,13 @@ fn a_keep_session_that_is_not_the_users_cannot_add_a_passkey() {
         };
         assert_eq!(
             store
-                .insert_passkey(&record, &[[1; 32]], user.epoch, "ses_missing", T0 + 2)
+                .insert_passkey(
+                    &record,
+                    &[[1; 32]],
+                    user.epoch,
+                    "ses_missing",
+                    &passkey_added(&session.user_id, T0 + 2)
+                )
                 .await
                 .unwrap(),
             InsertPasskey::Stale

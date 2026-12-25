@@ -430,6 +430,22 @@ async function operatorCall(method, { body, token, path = '/operator/v1/invites'
 	return answer;
 }
 
+/** Checks that `email` was told `what` and that no notice of theirs is left to mail. */
+async function assertNoticed(email, what) {
+	if (EXTERNAL) return;
+	const to = encodeURIComponent(email);
+	let seen;
+	for (let tries = 0; tries < 30; tries++) {
+		const mail = await fetch(`${BASE}/__test/outbox?to=${to}`);
+		const notices = await fetch(`${BASE}/__test/notices?to=${to}`);
+		const { text } = mail.ok ? await mail.json() : { text: '' };
+		seen = { text, ...(await notices.json()) };
+		if (text.includes(what) && seen.pending === 0) return;
+		await delay(100);
+	}
+	assert.fail(`not mailed and cleared: ${what}: ${JSON.stringify(seen)}`);
+}
+
 async function call(method, p, { session, body, token, base = BASE } = {}) {
 	const headers = { 'Kofra-Client-IP': '203.0.113.9', 'Kofra-User-Agent': 'e2e' };
 	if (session) headers['Kofra-Session'] = session;
@@ -1155,6 +1171,7 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		assert.equal(confirm.status, 200, confirm.json?.code);
 		codes = confirm.json.recovery_codes;
 		assert.equal(codes.length, 10);
+		await assertNoticed(email, 'an authenticator app was turned on for your account on 20');
 		me = (await call('POST', '/account/v1/session/resolve', { session })).json;
 		assert.equal(me.session.level, 2);
 		assert.equal(me.user.totp, true);
@@ -1188,6 +1205,7 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 			body: { code: codes[0] }
 		});
 		assert.equal(ok.status, 200);
+		await assertNoticed(email, 'UTC. You had 9 left.');
 		const r2 = await call('POST', '/account/v1/login/password', { body: { email, password: PW } });
 		const reuse = await call('POST', '/account/v1/login/recovery', {
 			session: r2.json.session.token,
