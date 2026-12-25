@@ -255,8 +255,8 @@ export async function startBillingWorker(
 	return { mf, db, calls: outbound.calls };
 }
 
-function assertion(workspace, user) {
-	const exp = Math.floor(Date.now() / 1000) + 50;
+export function assertion(workspace, user, now = Date.now()) {
+	const exp = Math.floor(now / 1000) + 50;
 	const payload = Buffer.from(`v1|${workspace}|${user}|ses_fixture|${exp}`).toString('base64url');
 	const tag = createHmac('sha256', Buffer.from(assertionKey, 'hex'))
 		.update(`kofra-console-assertion-v1\n${payload}`)
