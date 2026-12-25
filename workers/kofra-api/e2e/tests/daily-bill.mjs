@@ -217,8 +217,7 @@ export function fakeMeters(subscription, loseAnswer) {
 				const body = await request.text();
 				const form = new URLSearchParams(body);
 				const key = request.headers.get('Idempotency-Key');
-				const repeated = keys.has(key);
-				if (!repeated) {
+				if (!keys.has(key)) {
 					keys.set(key, body);
 					events.push({
 						customer: form.get('payload[stripe_customer_id]'),
@@ -227,7 +226,7 @@ export function fakeMeters(subscription, loseAnswer) {
 						at: Number(form.get('timestamp'))
 					});
 				} else if (keys.get(key) !== body) unexpected.push(`${key} was reused`);
-				if (loseAnswer(repeated)) return new Response(null, { status: 500 });
+				if (loseAnswer(key)) return new Response(null, { status: 500 });
 				return Response.json({ identifier: form.get('identifier'), livemode: false });
 			}
 		}

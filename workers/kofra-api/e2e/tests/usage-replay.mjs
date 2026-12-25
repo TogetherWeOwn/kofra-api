@@ -162,9 +162,9 @@ const history = ACCOUNTS.flatMap(({ name, failed, renewed }) => {
 	];
 }).sort((a, b) => a.at - b.at);
 
-// The same history, delivered either once or as Stripe and Cron can also deliver it: every
-// webhook and every run twice at the same time and then again, under a second event ID as
-// well, with the first answer to every meter event lost.
+// The same history, delivered either once or as Stripe and Cron can also deliver it: every run
+// and webhook twice at the same time and then again, each webhook under a second event ID as
+// well, and every answer lost in the hour in which a meter event first arrives.
 async function replay(t, repeats) {
 	let clock = START;
 	const subscription = (id) => {
@@ -184,10 +184,11 @@ async function replay(t, repeats) {
 			})
 		};
 	};
-	const { events, unexpected, handler } = fakeMeters(
-		subscription,
-		(repeated) => repeats && !repeated
-	);
+	const arrived = new Map();
+	const { events, unexpected, handler } = fakeMeters(subscription, (key) => {
+		if (!arrived.has(key)) arrived.set(key, clock);
+		return repeats && arrived.get(key) === clock;
+	});
 	const token = randomBytes(32).toString('base64url');
 	const { mf, db } = await startBillingWorker(t, {
 		outbound: { handler },
