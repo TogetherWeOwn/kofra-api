@@ -1,0 +1,3 @@
+#!/bin/sh
+case "$1" in metadata) echo "{\"packages\":[]}";; esac
+exit 0

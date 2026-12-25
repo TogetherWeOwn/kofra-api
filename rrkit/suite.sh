@@ -1,0 +1,1 @@
+bash rrkit/setup.sh || exit 9; cd $HOME/v/kofra-api; timeout 900 node --test .github/scripts/*.test.cjs 2>&1 | tee /tmp/o | grep -E '^(not ok|# |ℹ|✖)|error:|expected|took' | head -60; exit ${PIPESTATUS[0]}
