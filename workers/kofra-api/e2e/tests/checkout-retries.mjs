@@ -9,6 +9,8 @@ const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 const START = Date.UTC(2027, 0, 15, 13) / 1000;
 const YEAR_CENTS = 6000;
+// For tests that wait until the Worker makes a certain Stripe call.
+const HELD = { timeout: 60_000 };
 const PRICES = JSON.parse(billingSettings.STRIPE_PRICE_IDS);
 const PLAN_PRICE = PRICES.STRIPE_PRICE_PLAN_12M;
 const OVERAGE_PRICE = PRICES.STRIPE_PRICE_DOWNLOAD_OVERAGE;
@@ -155,6 +157,7 @@ function fakeStripe() {
 					subscription: null,
 					client_reference_id: form.get('client_reference_id'),
 					metadata: { kofra_attempt: form.get('metadata[kofra_attempt]') },
+					submitted: [...form].filter(([field]) => field.startsWith('line_items')),
 					url: `https://checkout.stripe.com/c/pay/${id}`
 				});
 				return session(stripe.sessions.at(-1));
@@ -323,6 +326,14 @@ export function checkoutRetries(options) {
 			const [session, ...more] = payable(name);
 			assert.deepEqual(more, [], `${name} has one payable session`);
 			assert.deepEqual(answer.json, { url: session.url }, `${name} is sent to its own session`);
+			assert.deepEqual(
+				session.submitted,
+				[
+					['line_items[0][price]', PLAN_PRICE],
+					['line_items[0][quantity]', '1']
+				],
+				`${name} is charged for one plan`
+			);
 			const [account] = await rows(
 				`SELECT customer_id, attempt_id, lease_token,
 				   (SELECT count(*) FROM billing_checkout_consent AS c
@@ -355,7 +366,7 @@ export function checkoutRetries(options) {
 			}
 		});
 
-		await t.test('a purchase waiting on Stripe blocks its own account only', async () => {
+		await t.test('a purchase waiting on Stripe blocks its own account only', HELD, async () => {
 			reset();
 			const [slow, other] = await open('slow', 'other');
 			const reached = Promise.withResolvers();
@@ -376,25 +387,29 @@ export function checkoutRetries(options) {
 			await boughtOnce(slow, await buy(slow));
 		});
 
-		await t.test('a request that outlives its reservation cannot finish a second one', async () => {
-			reset();
-			const [name] = await open('stalled');
-			const reached = Promise.withResolvers();
-			const release = Promise.withResolvers();
-			stripe.before = async (call) => {
-				if (call !== 'POST /checkout/sessions') return;
-				reached.resolve();
-				await release.promise;
-			};
-			const first = buy(name);
-			await reached.promise;
-			stripe.clock += 61;
-			assert.equal((await buy(name)).status, 503, 'Stripe is still working on the same key');
-			release.resolve();
-			assert.equal((await first).status, 503, 'the late answer no longer holds the reservation');
-			await boughtOnce(name, await buy(name));
-			assert.equal(sessions(name).length, 1);
-		});
+		await t.test(
+			'a request that outlives its reservation cannot finish a second one',
+			HELD,
+			async () => {
+				reset();
+				const [name] = await open('stalled');
+				const reached = Promise.withResolvers();
+				const release = Promise.withResolvers();
+				stripe.before = async (call) => {
+					if (call !== 'POST /checkout/sessions') return;
+					reached.resolve();
+					await release.promise;
+				};
+				const first = buy(name);
+				await reached.promise;
+				stripe.clock += 61;
+				assert.equal((await buy(name)).status, 503, 'Stripe is still working on the same key');
+				release.resolve();
+				assert.equal((await first).status, 503, 'the late answer no longer holds the reservation');
+				await boughtOnce(name, await buy(name));
+				assert.equal(sessions(name).length, 1);
+			}
+		);
 
 		// While Stripe may still hold an open session that cannot be found, no other one is made.
 		const delays = [
@@ -506,33 +521,37 @@ export function checkoutRetries(options) {
 			return { account, periods, notices: notices.map(({ kind }) => kind) };
 		};
 
-		await t.test('a payment that outlives its reservation meters downloads once', async () => {
-			reset();
-			const [name] = await open('overtaken');
-			await boughtOnce(name, await buy(name));
-			const { subscription, events: sent } = completed(name);
-			const reached = Promise.withResolvers();
-			const release = Promise.withResolvers();
-			let held = false;
-			stripe.before = async (call) => {
-				if (call !== 'POST /subscription_items' || held) return;
-				held = true;
-				reached.resolve();
-				await release.promise;
-			};
-			const first = deliver(sent[0]);
-			await reached.promise;
-			stripe.clock += 61;
-			await deliver(sent[0]);
-			release.resolve();
-			await first;
-			await deliverAll(sent);
-			assert.deepEqual(
-				subscription.items.data.map(({ price }) => price.id),
-				[PLAN_PRICE, OVERAGE_PRICE]
-			);
-			assert.equal((await billed(name)).account.status, 'active');
-		});
+		await t.test(
+			'a payment that outlives its reservation meters downloads once',
+			HELD,
+			async () => {
+				reset();
+				const [name] = await open('overtaken');
+				await boughtOnce(name, await buy(name));
+				const { subscription, events: sent } = completed(name);
+				const reached = Promise.withResolvers();
+				const release = Promise.withResolvers();
+				let held = false;
+				stripe.before = async (call) => {
+					if (call !== 'POST /subscription_items' || held) return;
+					held = true;
+					reached.resolve();
+					await release.promise;
+				};
+				const first = deliver(sent[0]);
+				await reached.promise;
+				stripe.clock += 61;
+				await deliver(sent[0]);
+				release.resolve();
+				await first;
+				await deliverAll(sent);
+				assert.deepEqual(
+					subscription.items.data.map(({ price }) => price.id),
+					[PLAN_PRICE, OVERAGE_PRICE]
+				);
+				assert.equal((await billed(name)).account.status, 'active');
+			}
+		);
 
 		await t.test('payments and restored access are recorded once per account', async () => {
 			reset();
