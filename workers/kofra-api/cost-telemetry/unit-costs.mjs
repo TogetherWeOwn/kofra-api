@@ -1,3 +1,4 @@
+import { readContractedTbMonths } from './storage-units.mjs';
 import prices from './prices.json' with { type: 'json' };
 
 const capacitiesTb = [1, 10, 50, 100];
@@ -48,7 +49,56 @@ export function r2ReadRates(usage, covered, streamedObjectGb) {
 	return { modeled, measured, r2BucketGetUsdPerStreamedGb };
 }
 
-export function storageUnitRates(logicalTbMonths, variableUsd, storageBackend, planetScale) {
+/**
+ * @typedef {Readonly<{
+ *   workersBase: number;
+ *   planetScale: number;
+ *   storageBackend: number | null;
+ * }>} ProratedFixedPlanUsd
+ */
+
+/**
+ * @param {{
+ *   calendarMonthDays: number;
+ *   dayCount: number;
+ *   planetScaleUsdPerMonth: number;
+ *   storageBackendUsdPerMonth: number | undefined;
+ * }} input
+ * @returns {ProratedFixedPlanUsd}
+ */
+export function prorateCalendarMonthFixedUsd({
+	calendarMonthDays,
+	dayCount,
+	planetScaleUsdPerMonth,
+	storageBackendUsdPerMonth
+}) {
+	if (
+		!Number.isSafeInteger(calendarMonthDays) ||
+		calendarMonthDays < 28 ||
+		calendarMonthDays > 31
+	) {
+		throw new RangeError('calendarMonthDays must be an integer from 28 to 31');
+	}
+	if (!Number.isSafeInteger(dayCount) || dayCount < 0 || dayCount > calendarMonthDays) {
+		throw new RangeError('dayCount must be an integer within the calendar month');
+	}
+	const prorate = (monthlyUsd) => (monthlyUsd * dayCount) / calendarMonthDays;
+	return Object.freeze({
+		workersBase: prorate(prices.workersBaseUsdPerMonth),
+		planetScale: prorate(planetScaleUsdPerMonth),
+		storageBackend:
+			storageBackendUsdPerMonth === undefined ? null : prorate(storageBackendUsdPerMonth)
+	});
+}
+
+/**
+ * @param {import('./storage-units.mjs').ContractedStorageTbMonths | null} logicalStorage
+ * @param {{ hotCache: number | null; safety: number | null }} variableUsd
+ * @param {number | undefined} storageBackend
+ * @param {number} planetScale
+ */
+export function storageUnitRates(logicalStorage, variableUsd, storageBackend, planetScale) {
+	const logicalTbMonths = readContractedTbMonths(logicalStorage);
 	const workersSubscription = prices.workersBaseUsdPerMonth;
 	const fixed =
 		storageBackend === undefined ? null : workersSubscription + planetScale + storageBackend;
