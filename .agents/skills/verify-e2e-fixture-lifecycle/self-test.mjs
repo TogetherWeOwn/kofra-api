@@ -18,6 +18,109 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
+const activeDetachedPids = new Set();
+const activeTempDirs = new Set();
+let shuttingDown = false;
+let shutdownPromise = null;
+
+function makeTempDir(prefix) {
+	const dir = mkdtempSync(path.join(tmpdir(), prefix));
+	activeTempDirs.add(dir);
+	return dir;
+}
+
+function removeTempDir(dir) {
+	activeTempDirs.delete(dir);
+	rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+}
+
+function signalDetachedPid(pid, signal) {
+	if (!pid || pid <= 0) return;
+	try {
+		if (process.platform !== 'win32') process.kill(-pid, signal);
+		else process.kill(pid, signal);
+	} catch {
+		void 0;
+	}
+}
+
+function isDetachedTreeAlive(pid) {
+	if (!pid || pid <= 0) return false;
+	try {
+		if (process.platform !== 'win32') process.kill(-pid, 0);
+		else process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function trackDetachedChild(child) {
+	if (child.pid) activeDetachedPids.add(child.pid);
+	return child;
+}
+
+function untrackDetachedChild(child) {
+	if (child.pid) activeDetachedPids.delete(child.pid);
+}
+
+function cleanupSelfSync() {
+	for (const pid of [...activeDetachedPids]) {
+		signalDetachedPid(pid, 'SIGKILL');
+	}
+	activeDetachedPids.clear();
+	for (const dir of [...activeTempDirs]) {
+		try {
+			rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+		} catch {
+			void 0;
+		}
+	}
+	activeTempDirs.clear();
+}
+
+async function stopActiveChildren() {
+	const live = [...activeDetachedPids].filter((pid) => isDetachedTreeAlive(pid));
+	if (live.length === 0) return;
+	for (const pid of live) signalDetachedPid(pid, 'SIGINT');
+	const graceDeadline = Date.now() + 2_500;
+	while (Date.now() < graceDeadline && live.some((pid) => isDetachedTreeAlive(pid))) {
+		await new Promise((r) => setTimeout(r, 50));
+	}
+	const remaining = live.filter((pid) => isDetachedTreeAlive(pid));
+	if (remaining.length > 0) {
+		for (const pid of remaining) signalDetachedPid(pid, 'SIGKILL');
+		const killDeadline = Date.now() + 500;
+		while (Date.now() < killDeadline && remaining.some((pid) => isDetachedTreeAlive(pid))) {
+			await new Promise((r) => setTimeout(r, 50));
+		}
+	}
+}
+
+function onSelfSignal(signal) {
+	if (shuttingDown) return;
+	shuttingDown = true;
+	shutdownPromise = stopActiveChildren()
+		.catch(() => undefined)
+		.finally(() => {
+			cleanupSelfSync();
+			process.off('SIGINT', onSelfSignal);
+			process.off('SIGTERM', onSelfSignal);
+			process.off('exit', cleanupSelfSync);
+			try {
+				process.kill(process.pid, signal);
+			} catch {
+				process.exit(signal === 'SIGINT' ? 130 : 143);
+			}
+		});
+}
+
+process.on('SIGINT', onSelfSignal);
+process.on('SIGTERM', onSelfSignal);
+process.on('exit', cleanupSelfSync);
+
+class InconclusiveError extends Error {}
+
 const BREAKS = [
 	{
 		name: 'skip-remaining-cleanups-on-error',
@@ -179,23 +282,55 @@ function allocatePort() {
 	});
 }
 
+function listAllProcesses() {
+	if (process.platform === 'linux') {
+		const entries = readdirSync('/proc');
+		const procs = [];
+		for (const entry of entries) {
+			if (!/^\d+$/.test(entry)) continue;
+			const pid = Number(entry);
+			if (!pid || pid === process.pid) continue;
+			try {
+				const raw = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+				if (!raw) continue;
+				const args = raw.replaceAll('\0', ' ').trim();
+				if (args) procs.push({ pid, args });
+			} catch {
+				void 0;
+			}
+		}
+		return procs;
+	}
+	const out = execFileSync('ps', ['-eo', 'pid,args'], {
+		encoding: 'utf8',
+		maxBuffer: 64 * 1024 * 1024
+	});
+	const procs = [];
+	for (const line of out.split('\n')) {
+		const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+		if (!match) continue;
+		const pid = Number(match[1]);
+		if (!pid || pid === process.pid) continue;
+		procs.push({ pid, args: match[2].trim() });
+	}
+	return procs;
+}
+
 function listScopedProcesses(isoTmp, port) {
 	if (process.platform === 'win32') return [];
 	try {
-		const out = execFileSync('ps', ['-eo', 'pid,args'], { encoding: 'utf8' });
-		return out
-			.split('\n')
-			.filter((line) => {
-				const pid = Number(line.trim().split(/\s+/)[0]);
-				if (!pid || pid === process.pid) return false;
-				return (
-					/(wrangler|workerd|esbuild|e2e\/run\.mjs)/.test(line) &&
-					(line.includes(isoTmp) || line.includes(String(port)))
-				);
-			})
-			.map((line) => line.trim());
-	} catch {
-		return [];
+		return listAllProcesses()
+			.filter(
+				({ args }) =>
+					/(wrangler|workerd|esbuild|e2e\/run\.mjs)/.test(args) &&
+					(args.includes(isoTmp) || args.includes(String(port)))
+			)
+			.map(({ pid, args }) => `${pid} ${args}`);
+	} catch (error) {
+		throw new InconclusiveError(
+			`process inspection failed (${error instanceof Error ? error.message : String(error)})`,
+			{ cause: error }
+		);
 	}
 }
 
@@ -205,6 +340,7 @@ async function runRealInterruptCheck() {
 		return {
 			ok: false,
 			status: 2,
+			label: 'UNBUILT',
 			detail: 'workers/kofra-api/build absent; run ./workers/kofra-api/build.sh'
 		};
 	}
@@ -213,18 +349,38 @@ async function runRealInterruptCheck() {
 	const cases = [
 		{
 			name: 'migration',
-			wait: async ({ isoTmp }) => {
-				for (let i = 0; i < 200; i++) {
-					if (readdirSync(isoTmp).some((f) => f.startsWith('kofra-api-e2e-'))) return;
-					await new Promise((r) => setTimeout(r, 50));
+			wait: async ({ isoTmp, child }) => {
+				for (let i = 0; i < 400; i++) {
+					if (shuttingDown) return;
+					if (child.exitCode !== null || child.signalCode !== null) {
+						throw new InconclusiveError(
+							'migration: runner exited before active wrangler d1 migrations apply was observed'
+						);
+					}
+					const scoped = listScopedProcesses(isoTmp, port);
+					if (scoped.some((line) => /\bd1\s+migrations\s+apply\b/.test(line))) {
+						return;
+					}
+					if (scoped.some((line) => /\bwrangler\b.*\bdev\b/.test(line))) {
+						throw new InconclusiveError(
+							'migration: wrangler dev started before active d1 migrations apply was observed'
+						);
+					}
+					await new Promise((r) => setTimeout(r, 25));
 				}
-				throw new Error('migration state directory did not appear');
+				throw new InconclusiveError(
+					'migration: did not observe active wrangler d1 migrations apply process'
+				);
 			}
 		},
 		{
 			name: 'after-ready',
-			wait: async () => {
+			wait: async ({ child }) => {
 				for (let i = 0; i < 200; i++) {
+					if (shuttingDown) return;
+					if (child.exitCode !== null || child.signalCode !== null) {
+						throw new Error('local Worker runner exited before becoming ready');
+					}
 					try {
 						if ((await fetch(`http://127.0.0.1:${port}/public/`)).status === 404) return;
 					} catch {
@@ -237,8 +393,12 @@ async function runRealInterruptCheck() {
 		},
 		{
 			name: 'during-billing',
-			wait: async ({ out }) => {
+			wait: async ({ out, child }) => {
 				for (let i = 0; i < 300; i++) {
+					if (shuttingDown) return;
+					if (child.exitCode !== null || child.signalCode !== null) {
+						throw new Error('runner exited before reaching active Miniflare billing tests');
+					}
 					const text = out();
 					if (
 						text.includes('refused when the fixture owns the workspace') ||
@@ -254,20 +414,27 @@ async function runRealInterruptCheck() {
 	];
 
 	for (const item of cases) {
-		const isoTmp = mkdtempSync(path.join(tmpdir(), `kofra-self-int-${item.name}-`));
-		const child = spawn(process.execPath, ['--test', 'e2e/run.mjs'], {
-			cwd: workerDir,
-			detached: true,
-			stdio: ['ignore', 'pipe', 'pipe'],
-			env: { ...process.env, TMPDIR: isoTmp, KOFRA_E2E_PORT: String(port) }
-		});
+		if (shuttingDown) return { ok: false, status: 2, label: 'INTERRUPTED', detail: 'interrupted' };
+		const isoTmp = makeTempDir(`kofra-self-int-${item.name}-`);
+		const child = trackDetachedChild(
+			spawn(process.execPath, ['--test', 'e2e/run.mjs'], {
+				cwd: workerDir,
+				detached: true,
+				stdio: ['ignore', 'pipe', 'pipe'],
+				env: { ...process.env, TMPDIR: isoTmp, KOFRA_E2E_PORT: String(port) }
+			})
+		);
 		let stdout = '';
 		child.stdout.on('data', (chunk) => {
 			stdout += chunk.toString();
 		});
+		child.stderr.resume();
 		try {
-			await item.wait({ isoTmp, out: () => stdout });
-			process.kill(-child.pid, 'SIGINT');
+			await item.wait({ isoTmp, out: () => stdout, child });
+			if (shuttingDown) {
+				return { ok: false, status: 2, label: 'INTERRUPTED', detail: 'interrupted' };
+			}
+			signalDetachedPid(child.pid, 'SIGINT');
 			const runnerExited = await new Promise((resolve) => {
 				const timer = setTimeout(() => resolve(false), 10_000);
 				child.once('close', () => {
@@ -312,47 +479,72 @@ async function runRealInterruptCheck() {
 					detail: `${item.name}: leftTmp=${JSON.stringify(lastLeft)} leftProcs=${lastProcs.length} portOpen=${portOpen}`
 				};
 			}
-		} finally {
-			try {
-				process.kill(-child.pid, 'SIGKILL');
-			} catch {
-				void 0;
+		} catch (error) {
+			if (error instanceof InconclusiveError) {
+				return { ok: false, status: 2, label: 'INCONCLUSIVE', detail: error.message };
 			}
-			rmSync(isoTmp, { recursive: true, force: true });
+			throw error;
+		} finally {
+			if (!shuttingDown) {
+				signalDetachedPid(child.pid, 'SIGKILL');
+				untrackDetachedChild(child);
+				removeTempDir(isoTmp);
+			}
 		}
 	}
 
-	const rerunTmp = mkdtempSync(path.join(tmpdir(), 'kofra-self-rerun-'));
+	if (shuttingDown) return { ok: false, status: 2, label: 'INTERRUPTED', detail: 'interrupted' };
+	const rerunTmp = makeTempDir('kofra-self-rerun-');
+	const rerunChild = trackDetachedChild(
+		spawn(process.execPath, ['--test', '--test-name-pattern', 'billing flag off', 'e2e/run.mjs'], {
+			cwd: workerDir,
+			detached: process.platform !== 'win32',
+			stdio: 'ignore',
+			env: { ...process.env, TMPDIR: rerunTmp, KOFRA_E2E_PORT: String(port) }
+		})
+	);
 	try {
-		const rerun = spawnSync(
-			process.execPath,
-			['--test', '--test-name-pattern', 'billing flag off', 'e2e/run.mjs'],
-			{
-				cwd: workerDir,
-				encoding: 'utf8',
-				timeout: 30_000,
-				env: { ...process.env, TMPDIR: rerunTmp, KOFRA_E2E_PORT: String(port) }
-			}
-		);
+		const rerunStatus = await new Promise((resolve) => {
+			let done = false;
+			const finish = (code) => {
+				if (done) return;
+				done = true;
+				clearTimeout(timer);
+				resolve(code);
+			};
+			const timer = setTimeout(() => {
+				signalDetachedPid(rerunChild.pid, 'SIGKILL');
+				finish(null);
+			}, 30_000);
+			rerunChild.once('close', (code) => finish(code));
+		});
+		if (shuttingDown) {
+			return { ok: false, status: 2, label: 'INTERRUPTED', detail: 'interrupted' };
+		}
 		const left = readdirSync(rerunTmp).filter((f) => f !== 'update-check');
 		const checkoutWrangler =
 			existsSync(path.join(workerDir, '.wrangler')) ||
 			existsSync(path.join(workerDir, 'e2e/.wrangler'));
-		if (rerun.status !== 0 || left.length > 0 || checkoutWrangler) {
+		if (rerunStatus !== 0 || left.length > 0 || checkoutWrangler) {
 			return {
 				ok: false,
-				detail: `same-port rerun failed (status=${rerun.status}, left=${JSON.stringify(left)}, checkoutWrangler=${checkoutWrangler})`
+				detail: `same-port rerun failed (status=${rerunStatus}, left=${JSON.stringify(left)}, checkoutWrangler=${checkoutWrangler})`
 			};
 		}
 		return { ok: true, detail: `3 phases + same-port rerun on ${port}` };
 	} finally {
-		rmSync(rerunTmp, { recursive: true, force: true });
+		if (!shuttingDown) {
+			signalDetachedPid(rerunChild.pid, 'SIGKILL');
+			untrackDetachedChild(rerunChild);
+			removeTempDir(rerunTmp);
+		}
 	}
 }
 
 async function runWorkerDisposeMutation() {
 	if (!existsSync(path.join(root, 'workers/kofra-api/build'))) return 'unbuilt';
-	const scratch = mkdtempSync(path.join(tmpdir(), 'kofra-dispose-break-'));
+	if (shuttingDown) return 'interrupted';
+	const scratch = makeTempDir('kofra-dispose-break-');
 	try {
 		cpSync(path.join(root, 'workers/kofra-api/e2e'), path.join(scratch, 'workers/kofra-api/e2e'), {
 			recursive: true
@@ -399,11 +591,13 @@ async function runWorkerDisposeMutation() {
 				`}`
 			].join('\n')
 		);
-		const child = spawn(process.execPath, [probe], {
-			cwd: scratch,
-			stdio: ['ignore', 'pipe', 'pipe'],
-			detached: process.platform !== 'win32'
-		});
+		const child = trackDetachedChild(
+			spawn(process.execPath, [probe], {
+				cwd: scratch,
+				stdio: ['ignore', 'pipe', 'ignore'],
+				detached: process.platform !== 'win32'
+			})
+		);
 		let stdout = '';
 		let caughtSqlError = false;
 		let hungAfterCatch = false;
@@ -431,28 +625,28 @@ async function runWorkerDisposeMutation() {
 				});
 			});
 		} finally {
-			if (child.exitCode === null && child.signalCode === null && child.pid) {
-				try {
-					if (process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL');
-					else child.kill('SIGKILL');
-				} catch {
-					void 0;
+			if (!shuttingDown) {
+				if (child.exitCode === null && child.signalCode === null && child.pid) {
+					signalDetachedPid(child.pid, 'SIGKILL');
+					await new Promise((resolve) => child.once('exit', resolve));
 				}
-				await new Promise((resolve) => child.once('exit', resolve));
+				untrackDetachedChild(child);
 			}
 		}
+		if (shuttingDown) return 'interrupted';
 		if (!caughtSqlError) return 'inconclusive';
 		return hungAfterCatch ? 'caught' : 'missed';
 	} finally {
-		rmSync(scratch, { recursive: true, force: true });
+		if (!shuttingDown) removeTempDir(scratch);
 	}
 }
 
-const base = mkdtempSync(path.join(tmpdir(), 'kofra-verify-e2e-lifecycle-'));
+const base = makeTempDir('kofra-verify-e2e-lifecycle-');
 let exitCode = 0;
 try {
 	copyWorkspace(base);
 	for (const kind of ['unit', 'lint', 'typecheck']) {
+		if (shuttingDown) break;
 		const res = runCheck(base, kind);
 		if (res.status !== 0) {
 			console.error(`BROKEN ${kind}\n${res.stdout}\n${res.stderr}`);
@@ -462,20 +656,21 @@ try {
 			console.log(`ok ${kind}`);
 		}
 	}
-	if (exitCode === 0) {
+	if (exitCode === 0 && !shuttingDown) {
 		const interruptResult = await runRealInterruptCheck();
 		if (interruptResult.ok) {
 			console.log(`ok real-interrupt (${interruptResult.detail})`);
 		} else {
 			console.error(
-				`${interruptResult.status === 2 ? 'UNBUILT' : 'BROKEN'} real-interrupt (${interruptResult.detail})`
+				`${interruptResult.label ?? 'BROKEN'} real-interrupt (${interruptResult.detail})`
 			);
 			exitCode = interruptResult.status ?? 1;
 		}
 	}
-	if (exitCode === 0) {
+	if (exitCode === 0 && !shuttingDown) {
 		for (const item of BREAKS) {
-			const dir = mkdtempSync(path.join(tmpdir(), `kofra-break-${item.name}-`));
+			if (shuttingDown) break;
+			const dir = makeTempDir(`kofra-break-${item.name}-`);
 			try {
 				copyWorkspace(dir);
 				const file = path.join(dir, item.file);
@@ -503,18 +698,27 @@ try {
 					console.log(`caught ${item.name} (${item.check})`);
 				}
 			} finally {
-				rmSync(dir, { recursive: true, force: true });
+				removeTempDir(dir);
 			}
 		}
-		const disposeResult = await runWorkerDisposeMutation();
-		if (disposeResult === 'caught') {
-			console.log('caught drop-miniflare-dispose (worker-exit)');
-		} else {
-			console.error(`${disposeResult.toUpperCase()} drop-miniflare-dispose`);
-			exitCode = 2;
+		if (!shuttingDown) {
+			const disposeResult = await runWorkerDisposeMutation();
+			if (disposeResult === 'caught') {
+				console.log('caught drop-miniflare-dispose (worker-exit)');
+			} else {
+				console.error(`${disposeResult.toUpperCase()} drop-miniflare-dispose`);
+				exitCode = 2;
+			}
 		}
 	}
 } finally {
-	rmSync(base, { recursive: true, force: true });
+	if (shutdownPromise) {
+		await shutdownPromise;
+	} else {
+		removeTempDir(base);
+		process.off('SIGINT', onSelfSignal);
+		process.off('SIGTERM', onSelfSignal);
+		process.off('exit', cleanupSelfSync);
+	}
 }
 process.exit(exitCode);
