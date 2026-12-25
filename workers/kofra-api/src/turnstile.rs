@@ -1,9 +1,9 @@
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 use kofra_account::ports::{Captcha, PortError, PortResult};
 use serde::Deserialize;
 
-use crate::outbound::{self, Miss};
+use crate::outbound::{self, Check, Sink, Transport};
 
 const SITEVERIFY: &str = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -54,8 +54,35 @@ fn form(secret: Option<&str>, token: &str, ip: Option<&str>) -> Option<String> {
     Some(form.to_string())
 }
 
-fn verdict(answer: Result<String, Miss>, hostname: &str) -> Result<bool, Miss> {
-    passes(&answer?, hostname).ok_or(Miss::Invalid)
+struct Query<'a> {
+    secret: Option<&'a str>,
+    hostname: &'a str,
+    token: &'a str,
+    ip: Option<&'a str>,
+}
+
+async fn run_check<F, T>(
+    query: Query<'_>,
+    fetch: impl FnOnce(String) -> F,
+    timer: impl FnOnce() -> T,
+    sink: &mut impl Sink,
+) -> PortResult<bool>
+where
+    F: Future<Output = Transport>,
+    T: Future<Output = ()>,
+{
+    let Some(body) = form(query.secret, query.token, query.ip) else {
+        return Ok(false);
+    };
+    outbound::run(
+        Check::Turnstile,
+        fetch(body),
+        timer(),
+        |answer| passes(answer, query.hostname),
+        sink,
+    )
+    .await
+    .map_err(|_| PortError::Unavailable { retry_after: 5 })
 }
 
 fn request(body: String) -> worker::Result<worker::Request> {
@@ -72,19 +99,28 @@ fn request(body: String) -> worker::Result<worker::Request> {
 
 impl Captcha for Turnstile {
     async fn passed(&self, token: &str, ip: Option<&str>) -> PortResult<bool> {
-        let Some(body) = form(self.secret.as_deref(), token, ip) else {
-            return Ok(false);
-        };
-        let answer = outbound::text(&self.env, request(body), TIMEOUT).await;
-        verdict(answer, &self.hostname).map_err(|miss| {
-            worker::console_error!("turnstile: check unavailable ({miss}); sign-up refused");
-            PortError::Unavailable { retry_after: 5 }
-        })
+        run_check(
+            Query {
+                secret: self.secret.as_deref(),
+                hostname: &self.hostname,
+                token,
+                ip,
+            },
+            |body| outbound::fetch(&self.env, request(body)),
+            || worker::Delay::from(TIMEOUT),
+            &mut outbound::Console,
+        )
+        .await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::BTreeSet,
+        future::{pending, ready},
+    };
+
     use super::*;
 
     #[test]
@@ -97,6 +133,7 @@ mod tests {
             r#"{"success":"true"}"#,
             "not json",
             "",
+            r#"{"success":false,"error-codes":["missing-input-secret"]}"#,
             r#"{"success":false,"error-codes":["invalid-input-secret"]}"#,
             r#"{"success":false,"error-codes":["internal-error"]}"#,
         ] {
@@ -118,10 +155,178 @@ mod tests {
             sent.contains("0xsecret") && sent.contains("203.0.113.9"),
             "{sent}"
         );
-        assert_eq!(verdict(Ok(ok.to_owned()), host), Ok(true));
-        assert_eq!(verdict(Ok("not json".to_owned()), host), Err(Miss::Invalid));
-        for miss in [Miss::Timeout, Miss::Failed] {
-            assert_eq!(verdict(Err(miss), host), Err(miss));
+        let without_ip = form(Some("0xsecret"), "tok", None).unwrap();
+        assert!(!without_ip.contains("remoteip"), "{without_ip}");
+    }
+
+    #[test]
+    fn missing_secret_skips_fetch_and_emits_no_diagnostic() {
+        let mut called = false;
+        let mut timer_called = false;
+        let mut logs = Vec::new();
+        let outcome = pollster::block_on(run_check(
+            Query {
+                secret: None,
+                hostname: "console-marker-3e19.example.invalid",
+                token: "token-marker-9d42",
+                ip: Some("203.0.113.77"),
+            },
+            |_| {
+                called = true;
+                ready(Transport::error())
+            },
+            || {
+                timer_called = true;
+                pending()
+            },
+            &mut logs,
+        ));
+        assert_eq!(outcome, Ok(false));
+        assert!(!called);
+        assert!(!timer_called);
+        assert!(logs.is_empty());
+    }
+
+    #[test]
+    fn turnstile_diagnostics_distinguish_failure_modes_preserve_outcomes_and_redact_inputs() {
+        let secret = "secret-marker-8b31";
+        let token = "token-marker-9d42";
+        let ip = "203.0.113.77";
+        let hostname = "console-marker-3e19.example.invalid";
+        let body_marker = "turnstile-body-marker-6f50";
+        let markers = [secret, token, ip, hostname, body_marker];
+        let assert_no_markers = |line: &str| {
+            let lower = line.to_ascii_lowercase();
+            for marker in markers {
+                assert!(
+                    !lower.contains(&marker.to_ascii_lowercase()),
+                    "diagnostic leaked marker {marker:?}: {line}"
+                );
+            }
+        };
+
+        let query = || Query {
+            secret: Some(secret),
+            hostname,
+            token,
+            ip: Some(ip),
+        };
+
+        let ok_body = format!(
+            r#"{{"success":true,"hostname":"{hostname}","action":"signup","error-codes":[]}}"#
+        );
+        let upper_host_body = format!(
+            r#"{{"success":true,"hostname":"{}","action":"signup","error-codes":[]}}"#,
+            hostname.to_ascii_uppercase()
+        );
+        let rejected_body =
+            r#"{"success":false,"error-codes":["timeout-or-duplicate"]}"#.to_owned();
+        let wrong_action_body = format!(
+            r#"{{"success":true,"hostname":"{hostname}","action":"login","error-codes":[]}}"#
+        );
+        for (body, expected) in [
+            (ok_body, Ok(true)),
+            (upper_host_body, Ok(true)),
+            (rejected_body, Ok(false)),
+            (wrong_action_body, Ok(false)),
+        ] {
+            let mut seen_body = None;
+            let mut logs = Vec::new();
+            let outcome = pollster::block_on(run_check(
+                query(),
+                |sent| {
+                    seen_body = Some(sent);
+                    ready(Transport::response(200, Some(body.clone())))
+                },
+                pending,
+                &mut logs,
+            ));
+            let sent = seen_body.unwrap();
+            assert!(sent.contains(secret) && sent.contains(token) && sent.contains(ip));
+            assert_eq!(outcome, expected, "{body}");
+            assert!(logs.is_empty(), "unexpected log for {body:?}: {logs:?}");
+        }
+
+        let mut timeout_logs = Vec::new();
+        let timeout = pollster::block_on(run_check(
+            query(),
+            |_| pending(),
+            || ready(()),
+            &mut timeout_logs,
+        ));
+        assert_eq!(timeout, Err(PortError::Unavailable { retry_after: 5 }));
+        assert_eq!(
+            timeout_logs,
+            vec!["turnstile: check unavailable (timeout); sign-up refused"]
+        );
+
+        let mut transport_lines = BTreeSet::new();
+        for transport in [
+            Transport::error(),
+            Transport::response(503, Some(body_marker.to_owned())),
+            Transport::response(302, Some(body_marker.to_owned())),
+            Transport::response(200, None),
+        ] {
+            let mut logs = Vec::new();
+            let failed =
+                pollster::block_on(run_check(query(), |_| ready(transport), pending, &mut logs));
+            assert_eq!(failed, Err(PortError::Unavailable { retry_after: 5 }));
+            assert_eq!(
+                logs,
+                vec!["turnstile: check unavailable (request failed); sign-up refused"]
+            );
+            transport_lines.insert(logs[0]);
+        }
+
+        let not_run_missing = format!(
+            r#"{{"success":false,"hostname":"{body_marker}","error-codes":["missing-input-secret"]}}"#
+        );
+        let not_run_invalid = format!(
+            r#"{{"success":false,"hostname":"{body_marker}","error-codes":["invalid-input-secret"]}}"#
+        );
+        let not_run_internal = format!(
+            r#"{{"success":false,"hostname":"{body_marker}","error-codes":["internal-error"]}}"#
+        );
+        let mut invalid_lines = BTreeSet::new();
+        for broken in [
+            "",
+            "not json",
+            body_marker,
+            r#"{"success":"true"}"#,
+            not_run_missing.as_str(),
+            not_run_invalid.as_str(),
+            not_run_internal.as_str(),
+        ] {
+            let mut logs = Vec::new();
+            let invalid = pollster::block_on(run_check(
+                query(),
+                |_| ready(Transport::response(200, Some(broken.to_owned()))),
+                pending,
+                &mut logs,
+            ));
+            assert_eq!(
+                invalid,
+                Err(PortError::Unavailable { retry_after: 5 }),
+                "{broken}"
+            );
+            assert_eq!(
+                logs,
+                vec!["turnstile: check unavailable (invalid answer); sign-up refused"],
+                "{broken}"
+            );
+            invalid_lines.insert(logs[0]);
+        }
+
+        let distinct: BTreeSet<&str> = [
+            timeout_logs[0],
+            *transport_lines.iter().next().unwrap(),
+            *invalid_lines.iter().next().unwrap(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(distinct.len(), 3);
+        for line in distinct {
+            assert_no_markers(line);
         }
     }
 }
