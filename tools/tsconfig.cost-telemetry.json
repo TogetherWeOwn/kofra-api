@@ -1,0 +1,21 @@
+{
+	"compilerOptions": {
+		"allowJs": true,
+		"checkJs": true,
+		"noEmit": true,
+		"target": "ES2024",
+		"module": "NodeNext",
+		"moduleResolution": "NodeNext",
+		"resolveJsonModule": true,
+		"strict": true,
+		"noImplicitAny": false,
+		"lib": ["ES2024", "DOM"]
+	},
+	"include": [
+		"../workers/kofra-api/cost-telemetry/storage-units.mjs",
+		"../workers/kofra-api/cost-telemetry/unit-costs.mjs",
+		"../workers/kofra-api/cost-telemetry/report.mjs",
+		"../workers/kofra-api/cost-telemetry/analytics.mjs",
+		"../workers/kofra-api/cost-telemetry/runtime.mjs"
+	]
+}
