@@ -31,7 +31,7 @@ ingress). Refused on the public host. JSON in, JSON out. Times are RFC 3339 UTC.
 | `step_required` | 403 | the action needs a sign-in step in the last 10 minutes: send the user to `/confirm-identity` |
 | `signup_closed` | 403 | sign-up is closed |
 | `captcha_failed` | 400 | open sign-up without an invite: the Turnstile token is missing, used or not passed |
-| `invite_invalid` | 403 | the invite is unknown, used, expired or for another address |
+| `invite_invalid` | 403 | the invite is unknown, expired, for another address, or used and its address has no account. If that address has an account, the answer is `202`, as for any taken address. A smoke fixture's used invite is always refused |
 | `token_invalid` | 400 | an e-mail link token is unknown, used or expired |
 | `email_unverified` | 403 | the e-mail address must be confirmed first |
 | `already_enabled` | 409 | e.g. the authenticator app is already set up |
