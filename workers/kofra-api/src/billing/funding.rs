@@ -136,11 +136,15 @@ pub(super) fn capacity_status(
         let paid = account
             .opt_u64("funded_through")?
             .and_then(|value| i64::try_from(value).ok());
-        return Ok(if paid.is_some_and(|end| end > clock || retrying) {
-            "paid"
-        } else {
-            "awaiting_payment"
-        });
+        let renewing = account.opt_u64("cancellation_scheduled_at")?.is_none()
+            && paid.is_some_and(|end| renewal_open(end, policy.dunning_retry_days, clock));
+        return Ok(
+            if paid.is_some_and(|end| end > clock || retrying || renewing) {
+                "paid"
+            } else {
+                "awaiting_payment"
+            },
+        );
     }
     Ok(if account.i64("payment_verified")? == 1 {
         "paid"
@@ -168,6 +172,13 @@ pub(super) fn write_allowed(
         policy,
         clock,
     )? == "paid")
+}
+
+/// Stripe collects a renewal an hour or more after the paid term ended, and keeps the
+/// subscription active until the card is refused. Until then the plan runs on, for no longer
+/// than it does after a refusal.
+pub(super) fn renewal_open(paid_until: i64, retry_days: i64, clock: i64) -> bool {
+    paid_until > 0 && clock < paid_until + retry_days * 86_400
 }
 
 fn within_retry(status: &str, failed: Option<i64>, days: i64, clock: i64) -> bool {
@@ -277,6 +288,31 @@ mod tests {
         assert!(within_retry("past_due", Some(10), 14, 10 + 14 * 86_400 - 1));
         assert!(!within_retry("past_due", Some(10), 14, 10 + 14 * 86_400));
         assert!(!within_retry("unpaid", Some(10), 14, 11));
+    }
+
+    #[test]
+    fn a_renewing_plan_runs_until_its_retry_days_are_over() {
+        let policy = super::super::tests::test_policy();
+        let plan = Plan::find(&policy, "vault-12m").unwrap();
+        let end = 100 * 86_400;
+        let last = end + policy.dunning_retry_days * 86_400;
+        let at = |funded: Option<i64>, cancellation: Option<i64>, clock| {
+            let account = Row(vec![
+                ("status".into(), "active".into()),
+                ("payment_failed_at".into(), kofra_store::Value::Null),
+                ("funded_through".into(), funded.into()),
+                ("cancellation_scheduled_at".into(), cancellation.into()),
+            ]);
+            capacity_status(Some(&account), Some(&plan), &policy, clock).unwrap()
+        };
+        assert_eq!(at(Some(end), None, end - 1), "paid");
+        assert_eq!(at(Some(end), None, end), "paid");
+        assert_eq!(at(Some(end), None, last - 1), "paid");
+        assert_eq!(at(Some(end), None, last), "awaiting_payment");
+        assert_eq!(at(Some(end), Some(end), end - 1), "paid");
+        assert_eq!(at(Some(end), Some(end), end), "awaiting_payment");
+        assert_eq!(at(None, None, end), "awaiting_payment");
+        assert_eq!(at(Some(0), None, 1), "awaiting_payment");
     }
 
     #[test]
