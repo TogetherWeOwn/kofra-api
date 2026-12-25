@@ -1555,15 +1555,25 @@ impl<P: Ports> Accounts<P> {
             active: true,
             created_at: now,
         };
-        match store
+        let saved = store
             .insert_workspace(
                 &ws,
                 &member,
                 self.config.max_owned_workspaces,
                 Some((&s.id, s.epoch)),
             )
-            .await?
-        {
+            .await;
+        // Only the answer may be lost: the workspace's ID is new to this request.
+        let created = match saved {
+            Ok(created) => created,
+            Err(e) => match store.memberships(&user.id).await {
+                Ok(all) if all.iter().any(|(w, _)| w.id == ws.id) => {
+                    crate::ports::InsertWorkspace::Created
+                }
+                _ => return Err(e.into()),
+            },
+        };
+        match created {
             crate::ports::InsertWorkspace::Created => {}
             crate::ports::InsertWorkspace::LimitReached => {
                 return Err(Code::WorkspaceLimitReached.into());

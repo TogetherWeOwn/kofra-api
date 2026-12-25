@@ -1081,6 +1081,8 @@ impl Store for MemoryStore {
         }
         self.workspaces.borrow_mut().push(workspace.clone());
         self.members.borrow_mut().push(owner.clone());
+        // An outage here loses the answer of a workspace that was saved.
+        self.check()?;
         Ok(crate::ports::InsertWorkspace::Created)
     }
 
