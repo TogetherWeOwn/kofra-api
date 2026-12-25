@@ -38,6 +38,7 @@ pub struct SqlTestStore {
     pub fail_next_step_up: Cell<bool>,
     pub race_next_passkey_use: Cell<bool>,
     pub race_next_session_delete: Cell<bool>,
+    pub race_next_workspace: Cell<bool>,
     pub fail: Cell<Option<PortError>>,
 }
 
@@ -583,6 +584,11 @@ impl Store for SqlTestStore {
             self.race_session_write(&owner.user_id);
         }
         self.check()?;
+        if self.race_next_workspace.replace(false) {
+            self.inner
+                .insert_workspace(workspace, owner, max_owned, session)
+                .await?;
+        }
         self.inner
             .insert_workspace(workspace, owner, max_owned, session)
             .await
@@ -771,6 +777,7 @@ impl TestPorts {
                 fail_next_step_up: Cell::new(false),
                 race_next_passkey_use: Cell::new(false),
                 race_next_session_delete: Cell::new(false),
+                race_next_workspace: Cell::new(false),
                 fail: Cell::new(None),
             },
             mailer: MemoryMailer::default(),

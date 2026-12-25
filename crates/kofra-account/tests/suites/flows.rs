@@ -111,6 +111,18 @@ impl Harness {
         body: Option<Value>,
         console: bool,
     ) -> Answer {
+        self.send_with(&[], method, path, session, body, console)
+    }
+
+    fn send_with(
+        &self,
+        extra: &[(&str, &str)],
+        method: &str,
+        path: &str,
+        session: Option<&str>,
+        body: Option<Value>,
+        console: bool,
+    ) -> Answer {
         let mut headers = vec![
             ("Kofra-Client-IP".to_owned(), "203.0.113.9".to_owned()),
             ("Kofra-Client-Country".to_owned(), "us".to_owned()),
@@ -122,6 +134,11 @@ impl Harness {
         if let Some(s) = session {
             headers.push(("Kofra-Session".to_owned(), s.to_owned()));
         }
+        headers.extend(
+            extra
+                .iter()
+                .map(|(n, v)| ((*n).to_owned(), (*v).to_owned())),
+        );
         let req = Request {
             method: method.to_owned(),
             path: format!("/account/v1/{path}"),
@@ -167,6 +184,20 @@ impl Harness {
 
     fn call(&self, method: &str, path: &str, session: Option<&str>, body: Option<Value>) -> Answer {
         self.send(method, path, session, body, true)
+    }
+
+    /// Sends a workspace creation form. `keys` are its `Idempotency-Key` headers.
+    fn create_workspace(&self, session: &str, keys: &[&str], name: &str) -> Answer {
+        let extra: Vec<_> = keys.iter().map(|k| ("Idempotency-Key", *k)).collect();
+        let body = json!({"name": name});
+        self.send_with(
+            &extra,
+            "POST",
+            "workspaces",
+            Some(session),
+            Some(body),
+            true,
+        )
     }
 
     /// The work after a response: accepted mails finish their notices. Answers
@@ -4315,6 +4346,135 @@ fn a_retried_workspace_creation_makes_one_workspace() {
             return;
         }
     }
+}
+
+/// The first answer never reaches the person, whatever it was, while the store
+/// goes down for good at each step in turn. The same form is then sent again.
+#[test]
+fn a_form_sent_again_after_its_answer_is_lost_makes_one_workspace() {
+    let mut saved_before_retry = 0;
+    for step in 0.. {
+        let h = Harness::new(SignupMode::Invite);
+        let s = h.signed_up("ada");
+        h.ports().store.set_outage_after(Some(step));
+        drop(h.create_workspace(&s, &["form-1"], "Photos"));
+        let hit = h.ports().store.outage_hit();
+        h.ports().store.set_outage_after(None);
+        saved_before_retry += h.ports().store.all_workspaces().len();
+
+        let answer = h.create_workspace(&s, &["form-1"], "Photos");
+        assert_eq!(answer.status, 201, "step {step}: {}", answer.body);
+        // Provisioning that failed is due again after its retry delay.
+        h.advance(DAY_MS);
+        pollster::block_on(h.acc.retry_provisioning(10)).unwrap();
+        let saved = h.ports().store.all_workspaces();
+        assert_eq!(saved.len(), 1, "step {step}: {saved:?}");
+        assert_eq!(answer.body["id"], saved[0].id, "step {step}");
+        assert_eq!(saved[0].state, WorkspaceState::Active, "step {step}");
+        assert_eq!(h.ports().tenancy.tenants.borrow().len(), 1, "step {step}");
+        if !hit {
+            assert!(step > 0, "the outage never reached the store");
+            break;
+        }
+    }
+    assert!(saved_before_retry > 1, "no outage came after the save");
+}
+
+#[test]
+fn only_the_same_form_of_the_same_person_finds_its_workspace() {
+    let h = Harness::new(SignupMode::Invite);
+    let ada = h.signed_up("ada");
+    let bob = h.signed_up("bob");
+    let first = h.create_workspace(&ada, &["form-1"], "Photos");
+    let second = h.create_workspace(&ada, &["form-2"], "Photos");
+    let other = h.create_workspace(&bob, &["form-1"], "Photos");
+    for a in [&first, &second, &other] {
+        assert_eq!(a.status, 201, "{}", a.body);
+    }
+    assert_eq!(h.ports().store.all_workspaces().len(), 3);
+    assert_eq!(h.ports().tenancy.tenants.borrow().len(), 3);
+
+    // Two is the limit, so a new form is refused and a repeated one is not. It
+    // is found from a new session too, and does not use up the daily limit.
+    let ada = h.login(&addr("ada"));
+    for _ in 0..12 {
+        let again = h.create_workspace(&ada, &["form-1"], "Photos");
+        assert_eq!(again.status, 201, "{}", again.body);
+        assert_eq!(again.body, first.body);
+    }
+    let third = h.create_workspace(&ada, &["form-3"], "Photos");
+    assert_eq!(third.code(), "workspace_limit_reached", "{}", third.body);
+}
+
+#[test]
+fn requests_without_a_key_each_make_a_workspace() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    let first = h.create_workspace(&s, &[], "Photos");
+    let second = h.create_workspace(&s, &[], "Photos");
+    assert_eq!((first.status, second.status), (201, 201));
+    assert_ne!(first.body["id"], second.body["id"]);
+    assert_eq!(h.ports().tenancy.tenants.borrow().len(), 2);
+}
+
+/// Both requests look for the workspace before either saves it. The second save
+/// meets the first one's row, or the limit that the first one reached.
+#[test]
+fn two_requests_of_one_form_at_once_make_one_workspace() {
+    for at_limit in [false, true] {
+        let h = Harness::new(SignupMode::Invite);
+        let s = h.signed_up("ada");
+        if at_limit {
+            assert_eq!(h.create_workspace(&s, &[], "Older").status, 201);
+        }
+        h.ports().store.race_next_workspace.set(true);
+        let answer = h.create_workspace(&s, &["form-1"], "Photos");
+        assert_eq!(answer.status, 201, "at limit {at_limit}: {}", answer.body);
+        let saved = h.ports().store.all_workspaces();
+        assert_eq!(saved.len(), 1 + usize::from(at_limit), "{saved:?}");
+        assert!(saved.iter().any(|w| answer.body["id"] == w.id));
+        assert_eq!(h.ports().tenancy.tenants.borrow().len(), saved.len());
+    }
+}
+
+/// The answer to a rejected workspace says to try again, so the same form must
+/// be able to make a new one.
+#[test]
+fn a_form_whose_workspace_was_rejected_can_be_sent_again() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    h.ports().tenancy.gone.set(true);
+    for _ in 0..2 {
+        let rejected = h.create_workspace(&s, &["form-1"], "Photos");
+        assert_eq!(rejected.code(), "service_unavailable", "{}", rejected.body);
+    }
+    h.ports().tenancy.gone.set(false);
+    let made = h.create_workspace(&s, &["form-1"], "Photos");
+    assert_eq!(made.status, 201, "{}", made.body);
+    assert_eq!(made.body["state"], "active");
+    let again = h.create_workspace(&s, &["form-1"], "Photos");
+    assert_eq!(again.body, made.body);
+    assert_eq!(h.ports().tenancy.tenants.borrow().len(), 1);
+}
+
+#[test]
+fn an_unusable_idempotency_key_is_refused_before_anything_is_saved() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    let long = "k".repeat(256);
+    for keys in [
+        &[""][..],
+        &["has space"],
+        &["caf\u{e9}"],
+        &[long.as_str()],
+        &["form-1", "form-1"],
+    ] {
+        let refused = h.create_workspace(&s, keys, "Photos");
+        assert_eq!(refused.code(), "invalid_request", "{keys:?}");
+    }
+    assert!(h.ports().store.all_workspaces().is_empty());
+    let longest = h.create_workspace(&s, &[&long[1..]], "Photos");
+    assert_eq!(longest.status, 201, "{}", longest.body);
 }
 
 #[test]
