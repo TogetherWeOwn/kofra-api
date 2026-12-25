@@ -19,7 +19,7 @@ on:
         type: string
         required: true
       start_by:
-        description: Unix time after which the job must do nothing
+        description: Unix time after which Admit skips all later steps
         type: string
         required: true
 
