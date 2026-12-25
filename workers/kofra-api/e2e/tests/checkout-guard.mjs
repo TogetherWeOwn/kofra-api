@@ -27,10 +27,13 @@ const text = (values) =>
 	);
 
 export const FIXTURE_TIME = 'X-Fixture-Time-Ms';
+export const FIXTURE_ERRORS = '/fixture-errors';
 const clockModule = `import Entry, { Console as ConsoleEntry } from './entry.mjs';
 export * from './entry.mjs';
 let now = 0;
+const errors = [];
 Date.now = () => now;
+console.error = (message) => errors.push({ at: now / 1000, message });
 export default class extends Entry {
 	scheduled(event) {
 		now = Number(event.scheduledTime);
@@ -39,6 +42,7 @@ export default class extends Entry {
 }
 export class Console extends ConsoleEntry {
 	fetch(request) {
+		if (new URL(request.url).pathname === '${FIXTURE_ERRORS}') return Response.json(errors);
 		now = Number(request.headers.get('${FIXTURE_TIME}'));
 		return super.fetch(request);
 	}
