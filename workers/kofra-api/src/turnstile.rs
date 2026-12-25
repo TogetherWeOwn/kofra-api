@@ -1,8 +1,9 @@
 use std::time::Duration;
 
-use futures_util::future::{Either, select};
 use kofra_account::ports::{Captcha, PortError, PortResult};
 use serde::Deserialize;
+
+use crate::outbound::{self, Miss};
 
 const SITEVERIFY: &str = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -53,11 +54,20 @@ fn form(secret: Option<&str>, token: &str, ip: Option<&str>) -> Option<String> {
     Some(form.to_string())
 }
 
-fn verdict(raced: Either<Option<String>, ()>, hostname: &str) -> Option<bool> {
-    match raced {
-        Either::Left(Some(answer)) => passes(&answer, hostname),
-        Either::Left(None) | Either::Right(()) => None,
-    }
+fn verdict(answer: Result<String, Miss>, hostname: &str) -> Result<bool, Miss> {
+    passes(&answer?, hostname).ok_or(Miss::Invalid)
+}
+
+fn request(body: String) -> worker::Result<worker::Request> {
+    let headers = worker::Headers::new();
+    headers.set("Content-Type", "application/json")?;
+    let mut init = worker::RequestInit::new();
+    // The pinned Worker runtime supports manual redirects.
+    init.with_redirect(worker::RequestRedirect::Manual)
+        .with_method(worker::Method::Post)
+        .with_headers(headers)
+        .with_body(Some(body.into()));
+    worker::Request::new_with_init(SITEVERIFY, &init)
 }
 
 impl Captcha for Turnstile {
@@ -65,33 +75,11 @@ impl Captcha for Turnstile {
         let Some(body) = form(self.secret.as_deref(), token, ip) else {
             return Ok(false);
         };
-        let fetch = Box::pin(async move {
-            let headers = worker::Headers::new();
-            headers.set("Content-Type", "application/json").ok()?;
-            let mut init = worker::RequestInit::new();
-            // The pinned Worker runtime supports manual redirects. The status
-            // check below rejects them without sending the secret to a new URL.
-            init.with_redirect(worker::RequestRedirect::Manual)
-                .with_method(worker::Method::Post)
-                .with_headers(headers)
-                .with_body(Some(body.into()));
-            let req = worker::Request::new_with_init(SITEVERIFY, &init).ok()?;
-            let mut resp = crate::private_fetch::send(&self.env, &req).await.ok()?;
-            if resp.status_code() != 200 {
-                return None;
-            }
-            resp.text().await.ok()
-        });
-        let timer = Box::pin(worker::Delay::from(TIMEOUT));
-        let raced = match select(fetch, timer).await {
-            Either::Left((answer, _)) => Either::Left(answer),
-            Either::Right(_) => Either::Right(()),
-        };
-        if let Some(passed) = verdict(raced, &self.hostname) {
-            return Ok(passed);
-        }
-        worker::console_error!("turnstile: check unavailable; sign-up refused");
-        Err(PortError::Unavailable { retry_after: 5 })
+        let answer = outbound::text(&self.env, request(body), TIMEOUT).await;
+        verdict(answer, &self.hostname).map_err(|miss| {
+            worker::console_error!("turnstile: check unavailable ({miss}); sign-up refused");
+            PortError::Unavailable { retry_after: 5 }
+        })
     }
 }
 
@@ -130,8 +118,10 @@ mod tests {
             sent.contains("0xsecret") && sent.contains("203.0.113.9"),
             "{sent}"
         );
-        assert_eq!(verdict(Either::Left(Some(ok.to_owned())), host), Some(true));
-        assert_eq!(verdict(Either::Left(None), host), None);
-        assert_eq!(verdict(Either::Right(()), host), None);
+        assert_eq!(verdict(Ok(ok.to_owned()), host), Ok(true));
+        assert_eq!(verdict(Ok("not json".to_owned()), host), Err(Miss::Invalid));
+        for miss in [Miss::Timeout, Miss::Failed] {
+            assert_eq!(verdict(Err(miss), host), Err(miss));
+        }
     }
 }

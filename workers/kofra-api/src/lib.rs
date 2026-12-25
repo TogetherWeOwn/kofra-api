@@ -17,6 +17,7 @@ mod funnel;
 mod journey_teardown;
 pub mod mail;
 mod operator;
+mod outbound;
 mod private_fetch;
 pub mod route;
 pub mod storage;
@@ -693,6 +694,11 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
         Ok(0) => {}
         Ok(sent) => worker::console_log!("cron: retried {sent} removal notices"),
         Err(_) => worker::console_error!("cron: removal notices failed"),
+    }
+    match acc.send_event_notices(None).await {
+        Ok(0) => {}
+        Ok(sent) => worker::console_log!("cron: retried {sent} security notices"),
+        Err(_) => worker::console_error!("cron: security notices failed"),
     }
     match acc.retry_provisioning(10).await {
         Ok(outcomes) if hourly || outcomes.active + outcomes.pending + outcomes.closed > 0 => {
