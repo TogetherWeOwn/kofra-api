@@ -30,3 +30,4 @@ Start with the [development runbook](./operations/00_development.md),
 - [Self-serve funnel readback](./operations/conversion-report.md)
 - [Internal cost telemetry](./operations/cost-telemetry.md)
 - [Stripe metering rollout report](./operations/meter-rollout-report.md)
+- [Recovery report check](./operations/recovery-report.md)
