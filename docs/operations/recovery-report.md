@@ -30,8 +30,13 @@ object or key names.
   (`version_unaccounted` or `grant_unaccounted`), because the source list may be older than the
   write. A grant that changed after the cutoff is `unknown`, because the list no longer shows its
   earlier access. So is one whose dates the source contradicts (`grant_differs`). A revoked grant
-  may be left out of the restored list. For each object, exactly one restored version must have
-  `is_latest: true`: the latest one at the cutoff, or the newest one that came back.
+  may be left out of the restored list. A row with a date later than its own list's `taken_at` is
+  `unknown` (`version_after_listing` or `grant_after_listing`), because one of the two dates is wrong.
+- **Latest version**: for each object, exactly one restored version must have `is_latest: true`: the
+  latest one at the cutoff, or the newest one that came back. If the object has later versions and
+  both lists hold the same versions of it, only the source's latest one passes, and the one at the
+  cutoff is `wrong` (`latest_differs`). If the newest ones that came back have equal times, serving
+  one of them is `unknown` (`latest_unclear`), unless it is the source's latest.
 - **`isolation`**: the number of versions in the destination before the restore, which must be 0,
   and one refused read in each direction between every two workspaces. This covers every workspace
   in the restored list and in the source list at the cutoff, also one that has only grants.
@@ -53,6 +58,14 @@ object or key names.
   that is not empty.
 - `retry_wait_ms` adds up, for each object, the time from its first attempt to the start of its last
   completed one. Objects restored in parallel each count in full.
+
+## A good restore can be `unknown`
+
+If a grant was created after the cutoff, came back, and was revoked in the source after the restore
+stopped, the result is `unknown` (`grant_differs` on `revoked_at`). A restore that lost the
+revocation looks the same, and its key still has access. Check that grant by hand.
+
+## Limits
 
 The check compares the records it is given. It cannot find a version that is missing from both
 lists and their totals. If a version is deleted for good after the cutoff but before the source
