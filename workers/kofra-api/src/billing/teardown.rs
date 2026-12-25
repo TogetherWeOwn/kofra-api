@@ -3,7 +3,7 @@ use serde::Deserialize;
 use serde_json::json;
 use worker::Env;
 
-use super::{BillingResult, Fault, db, stripe_config};
+use super::{BillingResult, Fault, db, ended, stripe_config};
 
 const GUARD: &str = include_str!("journey-teardown-guard.sql");
 
@@ -44,10 +44,6 @@ const ONLY_JOURNEY: &str = "EXISTS (SELECT 1 FROM api_members WHERE workspace_id
      AND NOT EXISTS (SELECT 1 FROM api_members AS m WHERE m.workspace_id = ?1 \
        AND NOT EXISTS (SELECT 1 FROM account_users AS u \
          WHERE u.id = m.user_id AND u.email_key LIKE ?2))";
-
-fn ended(status: &str) -> bool {
-    matches!(status, "canceled" | "incomplete_expired")
-}
 
 async fn end_subscription(stripe: &super::stripe::TestMode<'_>, sub: &str) -> BillingResult<bool> {
     if !super::stripe::object_id(sub, "sub_") {

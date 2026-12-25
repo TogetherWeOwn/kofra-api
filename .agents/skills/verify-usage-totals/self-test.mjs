@@ -142,8 +142,8 @@ const SUITES = [
 			{
 				name: 'permanently ineligible notice keeps deferring instead of retiring',
 				file: 'workers/kofra-api/src/billing/notices.rs',
-				from: 'if account_subscription != Some(job_subscription) || status == "canceled" {\n        return NoticeAction::Retire;\n    }',
-				to: 'if account_subscription != Some(job_subscription) || status == "canceled" {\n        return NoticeAction::Defer;\n    }',
+				from: 'if account_subscription != Some(job_subscription) || ended(status) {\n        return NoticeAction::Retire;\n    }',
+				to: 'if account_subscription != Some(job_subscription) || ended(status) {\n        return NoticeAction::Defer;\n    }',
 				says: 'permanently_ineligible_notices_are_retired_from_the_queue'
 			},
 			{
@@ -177,7 +177,7 @@ const SUITES = [
 			{
 				name: 'subscription event before its checkout link is dropped',
 				file: 'workers/kofra-api/src/billing/webhook.rs',
-				from: 'Signal::Subscription(_) if linked_sub.is_none() && attempt.is_some() => {',
+				from: 'Signal::Subscription(_) if awaits_link(&row)? => {',
 				to: 'Signal::Subscription(_) if false => {',
 				says: 'a_subscription_event_before_its_checkout_is_linked_is_retried'
 			},
@@ -205,7 +205,7 @@ const SUITES = [
 			{
 				name: 'unpaid canceled founders reservation holds seat forever',
 				file: 'workers/kofra-api/src/billing/webhook.rs',
-				from: "WHEN founding_state = 1 AND ?4 = 'canceled' THEN 0 ELSE founding_state END",
+				from: "WHEN founding_state = 1 AND ?4 IN ('canceled', 'incomplete_expired') THEN 0 ELSE founding_state END",
 				to: 'ELSE founding_state END',
 				says: 'unpaid canceled founders reservation'
 			},

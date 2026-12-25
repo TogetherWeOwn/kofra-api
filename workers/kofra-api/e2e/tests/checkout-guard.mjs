@@ -42,7 +42,7 @@ function modules() {
 	);
 }
 
-function billingVariables(t) {
+export function billingVariables(t) {
 	const dir = mkdtempSync(path.join(tmpdir(), 'kofra-checkout-guard-'));
 	t.after(() => rmSync(dir, { recursive: true }));
 	writeFileSync(path.join(dir, 'defaults.json'), JSON.stringify(billingDefaults));
@@ -81,10 +81,14 @@ function storage(request) {
 		});
 	if (route === '/usage/days') {
 		const after = Date.parse(url.searchParams.get('after_day'));
-		const day = new Date(after + 86_400_000).toISOString().slice(0, 10);
 		const measured = { peak_stored_bytes: 0, uploaded_bytes: 0, downloaded_bytes: 0 };
+		const items = [];
+		for (let at = after + 86_400_000; at + 86_400_000 <= Date.now(); at += 86_400_000) {
+			const day = new Date(at).toISOString().slice(0, 10);
+			items.push({ day, status: 'final', requests_approx: 0, ...measured });
+		}
 		return Response.json({
-			items: [{ day, status: 'final', requests_approx: 0, ...measured }],
+			items,
 			next: null
 		});
 	}
@@ -105,9 +109,9 @@ function storage(request) {
 	});
 }
 
-const checkoutUrl = 'https://checkout.stripe.com/c/pay/fixture';
+export const checkoutUrl = 'https://checkout.stripe.com/c/pay/fixture';
 
-function stripe(variables) {
+export function stripe(variables) {
 	const price = (id, unit_amount_decimal, recurring) => ({
 		id,
 		active: true,
@@ -162,7 +166,7 @@ function stripe(variables) {
 	};
 }
 
-async function start(t) {
+export async function startBillingWorker(t, { outbound, settings } = {}) {
 	const wrangler = createRequire(import.meta.url).resolve('wrangler');
 	const { Miniflare } = await import(pathToFileURL(createRequire(wrangler).resolve('miniflare')));
 	const variables = {
@@ -176,9 +180,10 @@ async function start(t) {
 		ASSERTION_KEY: assertionKey,
 		CURSOR_KEY: randomBytes(32).toString('hex'),
 		...storageBindingVariables,
-		...billingVariables(t)
+		...billingVariables(t),
+		...settings
 	};
-	const outbound = stripe(variables);
+	outbound ??= stripe(variables);
 	const dev = { outboundService: { type: 'fetcher', handler: outbound.handler } };
 	const mf = new Miniflare({
 		workers: [
@@ -229,7 +234,7 @@ async function start(t) {
 	return { mf, db, calls: outbound.calls };
 }
 
-function assertion(workspace, user) {
+export function assertion(workspace, user) {
 	const exp = Math.floor(Date.now() / 1000) + 50;
 	const payload = Buffer.from(`v1|${workspace}|${user}|ses_fixture|${exp}`).toString('base64url');
 	const tag = createHmac('sha256', Buffer.from(assertionKey, 'hex'))
@@ -240,7 +245,7 @@ function assertion(workspace, user) {
 
 export function checkoutGuard(options) {
 	test('a release smoke fixture never reaches Stripe through checkout', options, async (t) => {
-		const { mf, db, calls } = await start(t);
+		const { mf, db, calls } = await startBillingWorker(t);
 		const now = Date.now();
 		const user = (id, email) =>
 			db

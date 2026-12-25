@@ -7,5 +7,5 @@ WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3
   AND (?9 = 0 OR (
     SELECT count(*) FROM billing_accounts
     WHERE founder_group = ?12 AND founding_state > 0
-      AND (founding_state = 1 OR status <> 'canceled')
+      AND (founding_state = 1 OR status NOT IN ('canceled', 'incomplete_expired'))
   ) < ?10)

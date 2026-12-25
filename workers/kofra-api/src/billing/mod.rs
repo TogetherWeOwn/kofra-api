@@ -175,6 +175,15 @@ fn now() -> i64 {
     i64::try_from(WorkerEnv.now_ms() / 1000).unwrap_or(i64::MAX)
 }
 
+fn ended(status: &str) -> bool {
+    matches!(status, "canceled" | "incomplete_expired")
+}
+
+/// The console knows one ended status.
+fn public_status(status: &str) -> &str {
+    if ended(status) { "canceled" } else { status }
+}
+
 fn nonce() -> String {
     let mut bytes = [0; 16];
     WorkerEnv.fill_random(&mut bytes);
@@ -437,8 +446,14 @@ async fn state(
     } else {
         Vec::new()
     };
-    let can_start_checkout =
-        configured && !options.is_empty() && matches!(status.as_str(), "none" | "checkout_pending");
+    let can_start_checkout = configured
+        && !options.is_empty()
+        && (matches!(status.as_str(), "none" | "checkout_pending")
+            || account
+                .as_ref()
+                .map(sessions::first_payment_expired)
+                .transpose()?
+                .unwrap_or(false));
     let (usage_ready, measured) =
         usage::overview(db, storage, workspace, tenant, current.as_ref()).await?;
     let ready = usage_ready
@@ -460,7 +475,7 @@ async fn state(
         funding::capacity_status(account.as_ref(), active_plan.as_ref(), policy, now())?;
     let actions = actions::status(db, workspace, account.as_ref(), policy).await?;
     Ok(json!({
-        "status": status,
+        "status": public_status(&status),
         "plan": active_plan.map(|plan| plan.label),
         "capacity_status": capacity_status,
         "checkout": ready && can_start_checkout,
