@@ -1,7 +1,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -429,10 +429,11 @@ async function operatorCall(method, { body, token, path = '/operator/v1/invites'
 	return answer;
 }
 
-async function call(method, p, { session, body, token, base = BASE } = {}) {
+async function call(method, p, { session, body, token, key, base = BASE } = {}) {
 	const headers = { 'Kofra-Client-IP': '203.0.113.9', 'Kofra-User-Agent': 'e2e' };
 	if (session) headers['Kofra-Session'] = session;
 	if (token) headers.Authorization = `Bearer ${token}`;
+	if (key) headers['Idempotency-Key'] = key;
 	if (body !== undefined) headers['Content-Type'] = 'application/json';
 	const r = await fetch(`${base}${p}`, {
 		redirect: 'error',
@@ -965,12 +966,13 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		assert.equal(me.needs, 'workspace');
 		assert.ok(typeof me.csrf === 'string' && me.csrf.length > 0, 'a CSRF token');
 		if (EXTERNAL) return;
-		const ws = await call('POST', '/account/v1/workspaces', {
-			session,
-			body: { name: "Owner's workspace" }
-		});
+		const form = { session, key: randomUUID(), body: { name: "Owner's workspace" } };
+		const ws = await call('POST', '/account/v1/workspaces', form);
 		assert.equal(ws.status, 201);
 		assert.equal(ws.json.state, 'active');
+		const again = await call('POST', '/account/v1/workspaces', form);
+		assert.equal(again.status, 201);
+		assert.deepEqual(again.json, ws.json, 'the same form finds its workspace');
 		me = (await call('POST', '/account/v1/session/resolve', { session })).json;
 		assert.equal(me.needs, null);
 		assert.equal(me.workspaces.length, 1);

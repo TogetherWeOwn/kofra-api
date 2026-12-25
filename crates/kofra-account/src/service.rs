@@ -11,8 +11,8 @@ use crate::{
     },
     password,
     ports::{
-        BreachCheck, Captcha, CreateTenant, Env, InsertUser, Mail, Mailer, PortResult, Ports,
-        ResetPassword, StepUp, Store, Tenancy, TenancyError, Throttle,
+        BreachCheck, Captcha, CreateTenant, Env, InsertUser, InsertWorkspace, Mail, Mailer,
+        PortResult, Ports, ResetPassword, StepUp, Store, Tenancy, TenancyError, Throttle,
     },
     recovery, totp,
 };
@@ -1522,10 +1522,13 @@ impl<P: Ports> Accounts<P> {
         Ok(codes)
     }
 
+    /// Creates a workspace. A request with the `key` of an earlier one of the
+    /// same person gets the workspace that request made, whatever its name.
     pub async fn create_workspace(
         &self,
         token: Option<&str>,
         name: &str,
+        key: Option<&str>,
     ) -> Result<(WorkspaceRecord, MemberRecord)> {
         let (s, user) = self.full_verified(token).await?;
         let name = clean_name(name)?;
@@ -1533,15 +1536,20 @@ impl<P: Ports> Accounts<P> {
             return Err(AccountError::new(Code::InvalidRequest)
                 .detail("Use a workspace name of 1 to 64 characters."));
         }
+        let id = match key {
+            None => codec::random_id("ws", self.random()),
+            Some(key) => match self.workspace_of_key(&user.id, key).await? {
+                (_, Some(made)) => return self.set_up(made).await,
+                (id, None) => id,
+            },
+        };
         self.limit(&format!("workspace:{}", user.id), 10, DAY)
             .await?;
         let store = self.ports.store();
-        if store.owned_workspaces(&user.id).await? >= self.config.max_owned_workspaces {
-            return Err(Code::WorkspaceLimitReached.into());
-        }
+        let max_owned = self.config.max_owned_workspaces;
         let now = self.now();
         let ws = WorkspaceRecord {
-            id: codec::random_id("ws", self.random()),
+            id,
             name,
             tenant_id: None,
             state: WorkspaceState::SettingUp,
@@ -1555,31 +1563,65 @@ impl<P: Ports> Accounts<P> {
             active: true,
             created_at: now,
         };
-        let saved = store
-            .insert_workspace(
-                &ws,
-                &member,
-                self.config.max_owned_workspaces,
-                Some((&s.id, s.epoch)),
-            )
-            .await;
-        // Only the answer may be lost: the workspace's ID is new to this request.
-        let created = match saved {
-            Ok(created) => created,
-            Err(e) => match store.memberships(&user.id).await {
-                Ok(all) if all.iter().any(|(w, _)| w.id == ws.id) => {
-                    crate::ports::InsertWorkspace::Created
-                }
-                _ => return Err(e.into()),
-            },
+        let saved = if store.owned_workspaces(&user.id).await? >= max_owned {
+            Ok(InsertWorkspace::LimitReached)
+        } else {
+            store
+                .insert_workspace(&ws, &member, max_owned, Some((&s.id, s.epoch)))
+                .await
         };
-        match created {
-            crate::ports::InsertWorkspace::Created => {}
-            crate::ports::InsertWorkspace::LimitReached => {
-                return Err(Code::WorkspaceLimitReached.into());
-            }
-            crate::ports::InsertWorkspace::Stale => return Err(Code::SessionInvalid.into()),
+        let refused: AccountError = match saved {
+            Ok(InsertWorkspace::Created) => return self.set_up((ws, member)).await,
+            Ok(InsertWorkspace::Stale) => return Err(Code::SessionInvalid.into()),
+            Ok(InsertWorkspace::LimitReached) => Code::WorkspaceLimitReached.into(),
+            Err(e) => e.into(),
+        };
+        // The workspace may be there all the same: this request saved it and
+        // only the answer was lost, or another request with this key was faster.
+        match store.memberships(&user.id).await {
+            Ok(all) => match all.into_iter().find(|(w, _)| w.id == ws.id) {
+                Some(found) => self.set_up(found).await,
+                None => Err(refused),
+            },
+            Err(_) => Err(refused),
         }
+    }
+
+    /// The ID of the workspace that `key` stands for, and that workspace once it
+    /// is there. The ID follows from the user and the key, so the store cannot
+    /// save it twice. A closed workspace gives way to the next ID: the person was
+    /// told to try again.
+    async fn workspace_of_key(
+        &self,
+        user_id: &str,
+        key: &str,
+    ) -> Result<(String, Option<(WorkspaceRecord, MemberRecord)>)> {
+        let store = self.ports.store();
+        let mut closed = 0u32;
+        loop {
+            let hash = crypto::sha256(format!("workspace\n{user_id}\n{closed}\n{key}").as_bytes());
+            let mut seed = [0u8; codec::ID_LEN];
+            seed.copy_from_slice(&hash[..codec::ID_LEN]);
+            let id = codec::random_id("ws", seed);
+            // In this order: a workspace that another request saves in between
+            // must not pass for a closed one.
+            if store.owners(&id).await?.is_empty() {
+                return Ok((id, None));
+            }
+            let all = store.memberships(user_id).await?;
+            if let Some(made) = all.into_iter().find(|(w, _)| w.id == id) {
+                return Ok((id, Some(made)));
+            }
+            closed += 1;
+        }
+    }
+
+    /// Gives a saved workspace its storage tenant, unless it has one or a try is
+    /// under way, and answers its current state.
+    async fn set_up(
+        &self,
+        (ws, member): (WorkspaceRecord, MemberRecord),
+    ) -> Result<(WorkspaceRecord, MemberRecord)> {
         let rejected = matches!(
             self.provision_attempt(&ws.id).await,
             Ok(Provisioned::Closed) | Err(ProvisionFailure::CloseFailed(_))
@@ -1590,7 +1632,7 @@ impl<P: Ports> Accounts<P> {
             e.retry_after = Some(5);
             return Err(e);
         }
-        let found = match store.memberships(&user.id).await {
+        let found = match self.ports.store().memberships(&member.user_id).await {
             Ok(all) => match all.into_iter().find(|(w, _)| w.id == ws.id) {
                 Some(found) => found,
                 None => {

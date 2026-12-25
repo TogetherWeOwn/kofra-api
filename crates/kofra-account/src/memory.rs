@@ -56,6 +56,8 @@ pub struct MemoryStore {
     pub fail_next_step_up: Cell<bool>,
     pub race_next_passkey_use: Cell<bool>,
     pub race_next_session_delete: Cell<bool>,
+    /// The next workspace is saved by another request just before this one.
+    pub race_next_workspace: Cell<bool>,
 }
 
 impl MemoryStore {
@@ -1076,8 +1078,20 @@ impl Store for MemoryStore {
                 return Ok(crate::ports::InsertWorkspace::LimitReached);
             }
         }
+        if self.race_next_workspace.replace(false) {
+            self.workspaces.borrow_mut().push(workspace.clone());
+            self.members.borrow_mut().push(owner.clone());
+        }
         if self.owned_workspaces(&owner.user_id).await? >= max_owned {
             return Ok(crate::ports::InsertWorkspace::LimitReached);
+        }
+        if self
+            .workspaces
+            .borrow()
+            .iter()
+            .any(|w| w.id == workspace.id)
+        {
+            return Err(PortError::Internal);
         }
         self.workspaces.borrow_mut().push(workspace.clone());
         self.members.borrow_mut().push(owner.clone());

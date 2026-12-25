@@ -17,6 +17,13 @@ can hold a function, so no configuration can turn a public request into a
 console one. The account interface does not exist on the public entry point
 (`404`).
 
+`POST /account/v1/workspaces` takes an optional `Idempotency-Key` header (1 to
+255 printable ASCII characters). The console sends a new key with each creation
+form and the same key when that form is sent again. A person who repeats a key
+gets the workspace it already made, even when the name in the form has changed.
+The key does not expire. It makes a new workspace only after the first one has
+closed. Without a key, each request makes a workspace.
+
 ## Settings
 
 | Name                                                | Kind        | Value                                                                                                                                                                                       |
