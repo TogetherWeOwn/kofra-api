@@ -82,6 +82,33 @@ test('finds content that differs, also when an earlier attempt was good', () => 
 	assert.ok(found(overwritten).includes('results wrong content_differs'));
 });
 
+test('does not trust a good attempt that ended together with a bad one', () => {
+	const bad = { ...sample.transfers.attempts[0], sha256: '0'.repeat(64) };
+	for (const place of [0, 1]) {
+		const result = check((run) => run.attempts.splice(place, 0, bad));
+		assert.ok(found(result).includes('results wrong content_differs'));
+	}
+});
+
+test('takes percentiles by nearest rank', () => {
+	const versions = Array.from({ length: 20 }, (_, index) => ({
+		...expected[0],
+		version_id: `v${index + 1}`
+	}));
+	const attempts = versions.map(({ size, ...version }, index) => ({
+		...version,
+		started_ms: 0,
+		first_byte_ms: (index + 1) * 10,
+		ended_ms: 1000,
+		downloaded_bytes: size,
+		completed: true,
+		cached: false
+	}));
+	const { figures } = checkTransfers(versions, { attempts });
+	assert.equal(figures.first_byte_p50_ms, 100);
+	assert.equal(figures.first_byte_p95_ms, 190);
+});
+
 test('gives no figures for a partial run but keeps its usage', () => {
 	const unsupported = Array(8).fill('timings unknown figure_unsupported');
 	for (const [change, problem, usage] of [
@@ -107,6 +134,8 @@ test('does not count an unreadable attempt as zero', () => {
 	for (const change of [
 		{ downloaded_bytes: null },
 		{ first_byte_ms: null },
+		{ first_byte_ms: 701 },
+		{ started_ms: 101 },
 		{ ended_ms: 1 },
 		{ started_ms: undefined },
 		{ version_id: '' }

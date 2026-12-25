@@ -30,13 +30,17 @@ object or key names.
   (`version_unaccounted` or `grant_unaccounted`), because the source list may be older than the
   write. A grant that changed after the cutoff is `unknown`, because the list no longer shows its
   earlier access. So is one whose dates the source contradicts (`grant_differs`). A revoked grant
-  may be left out of the restored list.
+  may be left out of the restored list. For each object, exactly one restored version must have
+  `is_latest: true`: the latest one at the cutoff, or the newest one that came back.
 - **`isolation`**: the number of versions in the destination before the restore, which must be 0,
   and one refused read in each direction between every two workspaces. This covers every workspace
   in the restored list and in the source list at the cutoff, also one that has only grants.
 - **`transfers.attempts`**: every download attempt, failed ones included, on one clock in
   milliseconds. The last completed attempt must match the size and SHA-256 in the source list.
-- **`transfers.reported`**: the figures that the report claims. The check recomputes them. It gives
+  A version written after the cutoff needs no attempt. If both lists hold it, its attempts are
+  checked like any other.
+- **`transfers.reported`**: the figures that the report claims. The check recomputes them. Bytes
+  and retry counts must be exact. Times and throughput may be off by 1, for rounding. It gives
   none for a partial run, and no latency unless every object's last completed attempt has `cached: false`.
 - **`usage`**: requests and downloaded bytes for `restore`, `customer` and `total`. Restore usage
   must equal the attempts, retries included, and the two parts must add up to the total.

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { checkReport } from '../tools/recovery/report.mjs';
@@ -183,6 +185,33 @@ test('accepts later rows that both lists hold and later rows that only the sourc
 	}
 });
 
+test('checks the download of a later version that both lists hold', () => {
+	const { workspace, bucket, key, version_id, size, sha256 } = laterVersion;
+	const downloaded = (sides, change) =>
+		check((report) => {
+			add(report, 'versions', laterVersion, sides);
+			report.transfers.attempts.push({
+				...{ workspace, bucket, key, version_id, sha256, completed: true, cached: false },
+				...{ started_ms: 0, first_byte_ms: 150, ended_ms: 2600, downloaded_bytes: size },
+				...change
+			});
+			const { reported } = report.transfers;
+			reported.restored_bytes += size;
+			reported.throughput_bytes_per_second = (reported.restored_bytes * 1000) / 2600;
+			for (const part of ['restore', 'total']) {
+				report.usage[part].requests++;
+				report.usage[part].downloaded_bytes += size;
+			}
+		});
+	const good = downloaded(['source', 'restored']);
+	assert.deepEqual(good.findings, []);
+	assert.deepEqual(good.objects, { expected: 6, verified: 6 });
+	const altered = downloaded(['source', 'restored'], { sha256: '0'.repeat(64) });
+	assert.equal(altered.sections.results, 'wrong');
+	const absent = downloaded(['source']);
+	assert.ok(absent.findings.some((finding) => finding.problem === 'attempt_unaccounted'));
+});
+
 test('does not skip an isolation read that names no pair of workspaces', () => {
 	for (const pair of [{ to: 'ws_a' }, { from: 'ws_a' }, { from: 'ws_a', to: 'ws_a' }]) {
 		const result = check((report) =>
@@ -225,6 +254,12 @@ test('exits 0 only for a verified report and prints no customer names', () => {
 	assert.equal(JSON.parse(incomplete.stdout).status, 'wrong');
 	assert.doesNotMatch(incomplete.stdout, /ws_|key_(?:editor|viewer)|-example|a\.jpg/);
 
+	const partial = structuredClone(sample);
+	delete partial.usage;
+	const unproven = run(JSON.stringify(partial));
+	assert.equal(unproven.status, 2);
+	assert.equal(JSON.parse(unproven.stdout).status, 'unknown');
+
 	for (const invalid of [
 		'{"private": secret',
 		'null',
@@ -237,4 +272,16 @@ test('exits 0 only for a verified report and prints no customer names', () => {
 		assert.doesNotMatch(refused.stderr, /secret/);
 	}
 	assert.equal(run(input, 'extra').status, 1);
+});
+
+test('runs through a symbolic link', (t) => {
+	const directory = mkdtempSync(join(tmpdir(), 'recovery-report-'));
+	t.after(() => rmSync(directory, { recursive: true }));
+	symlinkSync(path('../tools'), join(directory, 'tools'));
+	const linked = spawnSync(process.execPath, [join(directory, 'tools/recovery/report.mjs')], {
+		input: '{}',
+		encoding: 'utf8'
+	});
+	assert.equal(linked.status, 1);
+	assert.match(linked.stderr, /kofra-recovery-report/);
 });

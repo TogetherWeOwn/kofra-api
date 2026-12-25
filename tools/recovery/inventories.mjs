@@ -93,7 +93,7 @@ function accessAt(entry, cutoff) {
 	return parseUtc(entry.row.changed_at) > cutoff ? null : entry.row.access;
 }
 
-// `is_latest` describes the moment of the listing. Once a key has a later version, only the
+// `is_latest` describes the moment of the source list. Once a key has a later version, only the
 // creation times can say which version was the latest at the cutoff, and equal times cannot.
 function latestAt(entries) {
 	const before = entries.filter((entry) => !entry.after);
@@ -124,19 +124,27 @@ function compareLatest(source, restored, flag) {
 	for (const [object, entries] of byObject(source.rows)) {
 		const copy = copies.get(object);
 		if (!copy || [...entries, ...copy].some((entry) => !entry.valid)) continue;
-		if (entries.some((entry) => entry.after)) {
-			const stale = staleLatest(entries, copy);
-			if (stale) flag('wrong', 'latest_differs', { at: stale.at });
-			if (stale) continue;
+		const later = entries.some((entry) => entry.after);
+		const stale = later && staleLatest(entries, copy);
+		if (stale) {
+			flag('wrong', 'latest_differs', { at: stale.at });
+			continue;
 		}
-		if ([entries, copy].some((side) => side.every((entry) => entry.after))) continue;
-		const expected = latestAt(entries);
-		const actual = latestAt(copy);
+		const written = entries.some((entry) => !entry.after);
+		const expected = written ? latestAt(entries) : undefined;
 		if (expected === null) flag('unknown', 'latest_unclear', { at: entries[0].at });
-		if (actual === null) flag('unknown', 'latest_unclear', { at: copy[0].at });
-		if (expected === null || actual === null || expected === actual) continue;
+		const latest = copy.filter((entry) => entry.row.is_latest);
+		if (latest.length !== 1) flag('unknown', 'latest_unclear', { at: copy[0].at });
+		if (expected === null || latest.length !== 1) continue;
+
+		// A restore can stop at the cutoff or after some later writes. Either way the latest version
+		// is the one at the cutoff or the newest one that came back.
+		const [served] = latest;
+		if (served.row.version_id === expected) continue;
+		const partial = copy.some((entry) => entry.after);
+		if (partial && copy.every((entry) => entry.created <= served.created)) continue;
 		const target = copy.find((entry) => entry.row.version_id === expected);
-		if (target) flag('wrong', 'latest_differs', { at: target.at });
+		if (target || partial) flag('wrong', 'latest_differs', { at: (target ?? served).at });
 	}
 }
 
@@ -242,12 +250,14 @@ export function compareInventories(source, restored, cutoff) {
 		...[...from.rows.values()].filter((entry) => !entry.after),
 		...to.rows.values()
 	]);
+	const contents = Array.from(versions[0].rows)
+		.filter(([, entry]) => entry.valid && !entry.row.delete_marker)
+		.map(([key, { row, after }]) => ({ row, after, restored: versions[1].rows.has(key) }));
 	return {
 		...summary,
 		findings,
 		workspaces: [...new Set(present.map((entry) => entry.row.workspace))],
-		expectedVersions: Array.from(versions[0].rows.values())
-			.filter((entry) => entry.valid && !entry.after)
-			.map((entry) => entry.row)
+		expectedContents: contents.filter(({ after }) => !after).map(({ row }) => row),
+		laterContents: contents.filter(({ after, restored }) => after && restored).map(({ row }) => row)
 	};
 }

@@ -1,6 +1,6 @@
-import { readFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
-import { compareInventories, count, parseUtc, text } from './inventories.mjs';
+import { readFileSync, realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { compareInventories, count, parseUtc, text, versionIdentity } from './inventories.mjs';
 import { checkTransfers, checkUsage } from './transfers.mjs';
 
 const FORMAT = 'kofra-recovery-report/1';
@@ -45,8 +45,13 @@ export function checkReport(report) {
 	if (cutoff === null) throw new ReportError('Supply the cutoff as a UTC timestamp.');
 
 	const inventory = compareInventories(report.source, report.restored, cutoff);
-	const contents = inventory.expectedVersions.filter((version) => !version.delete_marker);
-	const transfers = checkTransfers(contents, report.transfers);
+	// A later version needs no download, but one that was made must bring back the right content.
+	const attempts = report.transfers?.attempts;
+	const attempted = new Set(Array.isArray(attempts) ? attempts.map(versionIdentity) : []);
+	const later = inventory.laterContents.filter((version) =>
+		attempted.has(versionIdentity(version))
+	);
+	const transfers = checkTransfers([...inventory.expectedContents, ...later], report.transfers);
 	const findings = [
 		...inventory.findings,
 		...checkIsolation(report.isolation, inventory.workspaces),
@@ -70,7 +75,7 @@ export function checkReport(report) {
 	};
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	try {
 		if (process.argv.length > 2)
 			throw new ReportError('Use tools/recovery/report.mjs with a report as JSON on stdin.');

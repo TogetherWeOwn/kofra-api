@@ -48,12 +48,14 @@ test('finds a missing version that equal counts and bytes hide', () => {
 	assert.equal(result.versions.matched, 5);
 });
 
-test('finds a version restored to another workspace', () => {
-	const result = compare((copy) => (copy.versions[4].workspace = 'ws_north_example'));
-	assert.deepEqual(found(result), [
-		'wrong version_missing source.versions[4]',
-		'wrong version_unaccounted restored.versions[4]'
-	]);
+test('finds a version restored to another workspace or bucket', () => {
+	for (const place of [{ workspace: 'ws_north_example' }, { bucket: 'photos-example' }]) {
+		const result = compare((copy) => Object.assign(copy.versions[4], place));
+		assert.deepEqual(found(result), [
+			'wrong version_missing source.versions[4]',
+			'wrong version_unaccounted restored.versions[4]'
+		]);
+	}
 });
 
 test('finds changed content, dates and delete markers', () => {
@@ -171,6 +173,83 @@ test('finds an older version served as the latest after a later write', () => {
 	assert.deepEqual(found(result), ['wrong latest_differs restored.versions[4]']);
 });
 
+test('checks which version is the latest when only some later versions came back', () => {
+	const at = (minute) => ({ created_at: `2026-03-01T12:0${minute}:00Z`, is_latest: false });
+	const partial = (latest) =>
+		compare((copy, source) => {
+			const [, second] = source.versions;
+			const later = { ...second, ...at(1), version_id: 'v3' };
+			source.versions.push(later, { ...second, ...at(4), version_id: 'v4', is_latest: true });
+			source.totals.versions += 2;
+			second.is_latest = false;
+			copy.versions.push({ ...later });
+			copy.totals.versions++;
+			for (const row of copy.versions)
+				if (row.key === 'a.jpg') row.is_latest = latest.includes(row.version_id);
+		});
+	assert.deepEqual(found(partial(['v3'])), []);
+	assert.deepEqual(found(partial(['v2'])), []);
+	assert.deepEqual(found(partial(['v1'])), ['wrong latest_differs restored.versions[1]']);
+	for (const latest of [[], ['v2', 'v3']])
+		assert.deepEqual(found(partial(latest)), ['unknown latest_unclear restored.versions[0]']);
+});
+
+test('finds a deleted object that is readable again', () => {
+	const result = compare((copy, source) => {
+		const marker = {
+			...source.versions[3],
+			version_id: 'v3',
+			created_at: '2026-03-01T12:01:00Z',
+			is_latest: false
+		};
+		const back = { ...source.versions[2], version_id: 'v4', is_latest: true };
+		back.created_at = '2026-03-01T12:04:00Z';
+		source.versions[3].is_latest = false;
+		source.versions.push(marker, back);
+		source.totals.versions += 2;
+		copy.versions.push(marker);
+		copy.totals.versions++;
+		copy.versions[2].is_latest = true;
+		copy.versions[3].is_latest = false;
+	});
+	assert.deepEqual(found(result), ['wrong latest_differs restored.versions[3]']);
+});
+
+test('checks the latest version of an object written only after the cutoff', () => {
+	const partial = (latest) =>
+		compare((copy, source) => {
+			for (const minute of [1, 2, 3]) {
+				const row = {
+					...source.versions[0],
+					key: 'new.jpg',
+					version_id: `v${minute}`,
+					created_at: `2026-03-01T12:0${minute}:00Z`
+				};
+				source.versions.push({ ...row, is_latest: minute === 3 });
+				source.totals.versions++;
+				if (minute === 3) continue;
+				copy.versions.push({ ...row, is_latest: row.version_id === latest });
+				copy.totals.versions++;
+			}
+		});
+	assert.deepEqual(found(partial('v2')), []);
+	assert.deepEqual(found(partial('v1')), ['wrong latest_differs restored.versions[6]']);
+});
+
+test('counts what happened exactly at the cutoff', () => {
+	const at = sample.cutoff;
+	const written = compare((copy, source) => {
+		for (const side of [copy, source]) side.versions[0].created_at = at;
+		for (const side of [copy, source]) side.grants[0].created_at = side.grants[0].changed_at = at;
+	});
+	assert.equal(written.versions.expected, 6);
+	assert.equal(written.grants.expected, 3);
+	assert.equal(written.grants.matched, 3);
+	const revoked = compare((copy, source) => (source.grants[0].revoked_at = at));
+	assert.deepEqual(found(revoked), ['wrong grant_access_differs restored.grants[0]']);
+	assert.equal(revoked.findings[0].expected, 'none');
+});
+
 test('reports a revoked grant that the source never listed', () => {
 	const result = compare((copy) => (copy.grants[3].key_id = 'key_other'));
 	assert.deepEqual(found(result), ['wrong grant_unaccounted restored.grants[3]']);
@@ -207,7 +286,9 @@ test('reports records it cannot place instead of dropping them', () => {
 		[(copy) => (copy.versions[0].size = null), 'unknown version_unreadable'],
 		[(copy) => (copy.versions[0].sha256 = null), 'unknown version_unreadable'],
 		[(copy) => (copy.grants[0].access = 'admin'), 'unknown grant_unreadable'],
-		[(copy) => delete copy.grants[0].revoked_at, 'unknown grant_unreadable']
+		[(copy) => delete copy.grants[0].revoked_at, 'unknown grant_unreadable'],
+		[(copy) => (copy.grants[0].changed_at = '2026-03-01T07:59:59Z'), 'unknown grant_unreadable'],
+		[(copy) => (copy.grants[0].revoked_at = '2026-03-01T07:59:59Z'), 'unknown grant_unreadable']
 	];
 	for (const [change, problem] of cases) {
 		const result = compare(change);

@@ -96,11 +96,14 @@ export function checkTransfers(expected, run) {
 			missing.object_not_attempted++;
 			continue;
 		}
-		// The destination holds what the last completed attempt wrote.
-		const final = rows
-			.filter((row) => row.completed)
-			.reduce((last, row) => (last && last.ended_ms > row.ended_ms ? last : row), undefined);
-		const verified = final?.sha256 === version.sha256 && final?.downloaded_bytes === version.size;
+		const matches = (row) => row.sha256 === version.sha256 && row.downloaded_bytes === version.size;
+		// The destination holds what the last completed attempt wrote. When two ended together, either
+		// one can be the last, so a mismatch decides.
+		const completed = rows.filter((row) => row.completed);
+		const ended = completed.reduce((time, row) => Math.max(time, row.ended_ms), 0);
+		const last = completed.filter((row) => row.ended_ms === ended);
+		const final = last.find((row) => !matches(row)) ?? last[0];
+		const verified = final !== undefined && matches(final);
 		restores.push({ attempts: rows, final, verified });
 		if (verified) tally.verified++;
 		if (!final) missing.object_not_restored++;
