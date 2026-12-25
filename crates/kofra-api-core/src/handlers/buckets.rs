@@ -110,7 +110,7 @@ pub(super) async fn delete<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
         return Ok(plan(
             "buckets.delete",
             format!(
-                "Deletes the empty bucket \"{name}\" and its grants on {with_grant} access keys. This cannot be undone."
+                "Deletes the bucket \"{name}\" and its grants on {with_grant} access keys, unless the bucket has ever held an object or a multipart upload, finished or not. Storage keeps such a bucket, and this dry run cannot tell if this is one. A deletion cannot be undone."
             ),
             false,
             vec![("bucket", name.clone(), "delete")],

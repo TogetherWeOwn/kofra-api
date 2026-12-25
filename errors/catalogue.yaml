@@ -155,8 +155,8 @@ errors:
     status: 409
     title: Bucket is not empty
     retryable: false
-    meaning: Object versions, delete markers and unfinished multipart uploads can block bucket deletion even when no objects are listed. If all of those S3 listings are empty, wait for cleanup to finish before trying again.
-    hint: Remove objects, versions and delete markers, and abort unfinished multipart uploads with your S3 tool before retrying with a new idempotency key.
+    meaning: The bucket holds data, or held some before. Storage keeps a bucket that has ever held an object or a multipart upload, finished or not, even when nothing is listed in it any more.
+    hint: Emptying the bucket does not make it deletable; to remove only its data, remove objects, versions and delete markers and abort unfinished multipart uploads with your S3 tool.
     detail_example: 'Bucket "photos" still holds 1,204 objects.'
   - code: key_limit_reached
     status: 409
