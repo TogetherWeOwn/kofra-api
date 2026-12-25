@@ -9,6 +9,7 @@ const version = '2026-11-18.endive';
 const events = [
 	'checkout.session.completed',
 	'checkout.session.expired',
+	'customer.updated',
 	'customer.subscription.updated',
 	'customer.subscription.deleted',
 	'invoice.paid',

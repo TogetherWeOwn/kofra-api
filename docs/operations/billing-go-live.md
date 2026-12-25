@@ -70,6 +70,14 @@ matching Stripe mode. Through the protected release gate, update only `statement
 on the existing product to the value shown by `--plan`. Rerun verification with the original
 receipt. Keep the existing product, price and subscription IDs.
 
+An endpoint provisioned before `customer.updated` was added to the event list fails
+verification with `Stripe object does not match Kofra webhook`. In the matching Stripe mode,
+add `customer.updated` to the events of the existing endpoint. Keep its URL, API version and
+signing secret. Rerun verification with the original receipt. Until the event is added, a
+customer who adds a card in the Portal gets storage back only at the next subscription or
+invoice event. A Worker that does not know the event acknowledges and ignores it, so add it
+before or after the deployment.
+
 For any approved first-term discount, provision the product and price first.
 Create the coupon with the catalog's `coupon_id`, a duration of `once`, and
 eligibility limited to the exact product shown in the plan. Set the USD amount
@@ -336,7 +344,7 @@ in the Stripe Dashboard. Write access includes the reads on that resource.
 
 | Runtime resource             | Access                                  | Calls                                                                                                              |
 | ---------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| Customers                    | Write                                   | Search, create, and update the invoice footer on `/customers`                                                      |
+| Customers                    | Write                                   | Search, create, and update the invoice footer on `/customers`, and read the default payment method                 |
 | Checkout Sessions            | Write                                   | List, retrieve, and create `/checkout/sessions`                                                                    |
 | Prices                       | Read                                    | Retrieve `/prices/{id}` and check its amount, recurrence and tax behavior                                          |
 | Coupons                      | Read, if a first-term coupon is offered | Retrieve `/coupons/{id}` with the eligible products expanded                                                       |
