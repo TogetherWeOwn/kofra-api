@@ -17,12 +17,45 @@ function insideFunctionNamed(ancestors, name) {
 	);
 }
 
-function calleeName(node) {
-	if (node.type === 'Identifier') return node.name;
-	if (node.type === 'MemberExpression' && !node.computed && node.property.type === 'Identifier') {
-		return node.property.name;
+function memberPropertyName(node) {
+	if (node.type !== 'MemberExpression') return null;
+	if (!node.computed && node.property.type === 'Identifier') return node.property.name;
+	if (
+		node.computed &&
+		node.property.type === 'Literal' &&
+		typeof node.property.value === 'string'
+	) {
+		return node.property.value;
 	}
 	return null;
+}
+
+function calleeName(node, aliases) {
+	if (node.type === 'Identifier') return aliases.get(node.name) ?? node.name;
+	return memberPropertyName(node);
+}
+
+function recordPatternAliases(pattern, aliases) {
+	if (!pattern || pattern.type !== 'ObjectPattern') return;
+	for (const prop of pattern.properties) {
+		if (prop.type !== 'Property' || prop.computed) continue;
+		const key =
+			prop.key.type === 'Identifier'
+				? prop.key.name
+				: prop.key.type === 'Literal' && typeof prop.key.value === 'string'
+					? prop.key.value
+					: null;
+		if (!key) continue;
+		if (prop.value.type === 'Identifier' && prop.value.name !== key) {
+			aliases.set(prop.value.name, key);
+		} else if (
+			prop.value.type === 'AssignmentPattern' &&
+			prop.value.left.type === 'Identifier' &&
+			prop.value.left.name !== key
+		) {
+			aliases.set(prop.value.left.name, key);
+		}
+	}
 }
 
 function stringLiteralValue(node) {
@@ -63,10 +96,34 @@ export const e2eFixtureLifecyclePlugin = {
 				if (filename.endsWith(LIFECYCLE_OWNER)) return {};
 				const isBillingOwner = filename.endsWith(BILLING_WORKER_OWNER);
 				const sourceCode = context.sourceCode;
+				const aliases = new Map();
 
 				return {
+					ImportDeclaration(node) {
+						for (const spec of node.specifiers) {
+							if (spec.type !== 'ImportSpecifier') continue;
+							const imported =
+								spec.imported.type === 'Identifier'
+									? spec.imported.name
+									: typeof spec.imported.value === 'string'
+										? spec.imported.value
+										: null;
+							if (imported && spec.local.name !== imported) {
+								aliases.set(spec.local.name, imported);
+							}
+						}
+					},
+					VariableDeclarator(node) {
+						recordPatternAliases(node.id, aliases);
+						if (node.id.type === 'Identifier' && node.init) {
+							const target = calleeName(node.init, aliases);
+							if (target && node.id.name !== target) {
+								aliases.set(node.id.name, target);
+							}
+						}
+					},
 					CallExpression(node) {
-						const name = calleeName(node.callee);
+						const name = calleeName(node.callee, aliases);
 						if (name === 'mkdtempSync' || name === 'mkdtemp') {
 							context.report({ node, messageId: 'tempDir', data: { name } });
 							return;
@@ -80,7 +137,7 @@ export const e2eFixtureLifecyclePlugin = {
 						}
 					},
 					NewExpression(node) {
-						if (calleeName(node.callee) !== 'Miniflare') return;
+						if (calleeName(node.callee, aliases) !== 'Miniflare') return;
 						if (
 							isBillingOwner &&
 							insideFunctionNamed(sourceCode.getAncestors(node), 'withBillingWorker')
