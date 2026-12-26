@@ -333,6 +333,27 @@ async fn reconcile(
         .iter()
         .find(|item| item.price.id == base_price)
         .ok_or(Fault::Unavailable)?;
+    if sub.cancel_at.is_none() && !sub.cancel_at_period_end {
+        if row.opt_u64("cancellation_scheduled_at")?.is_some() {
+            lease
+                .update("cancellation_scheduled_at = NULL", vec![])
+                .await?;
+        }
+        // A legacy cancel can be manual even after its refund window has closed.
+        // On renewed annual plans the old row alone cannot prove which path ran.
+        if let Some(start) = row
+            .opt_u64("contract_started_at")?
+            .and_then(|at| i64::try_from(at).ok())
+            && (plan.interval() != "year" || base.current_period_start == start)
+        {
+            lease
+                .classify_legacy_cancel(
+                    &subscription_id,
+                    start + policy.refund_window_days * 86_400,
+                )
+                .await?;
+        }
+    }
     let renewal = time::OffsetDateTime::from_unix_timestamp(base.current_period_end)
         .map_err(|_| Fault::Unavailable)?
         .date();
@@ -512,6 +533,8 @@ struct Subscription {
     collection_method: String,
     ended_at: Option<i64>,
     start_date: i64,
+    #[serde(default)]
+    cancel_at: Option<i64>,
     cancel_at_period_end: bool,
     latest_invoice: Option<Invoice>,
     items: Items,

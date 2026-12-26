@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { scanLine } from '../../../tools/f7/check.mjs';
 import { workerRefusal } from '../../../tools/release/worker-settings.mjs';
+import { pendingActions } from './tests/pending.mjs';
 import { checkoutGuard } from './tests/checkout-guard.mjs';
 import { externalMode } from './tests/external-mode.mjs';
 import { journeyTeardown } from './tests/journey-teardown.mjs';
@@ -615,6 +616,7 @@ test('billing flag off leaves both entry points dark with the base schema', asyn
 	}
 });
 
+pendingActions({ skip: !!EXTERNAL });
 checkoutGuard({ skip: !!EXTERNAL });
 journeyTeardown({ skip: !!EXTERNAL });
 
