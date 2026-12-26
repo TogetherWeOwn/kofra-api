@@ -190,6 +190,37 @@ export function pendingActions(options) {
 		await deliver('evt_active');
 		assert.deepEqual(await shown(), { pending: false, ends_at: null });
 	});
+	test(
+		'an annual cancellation during rollback stays pending after redeploy',
+		options,
+		async (t) => {
+			const { db, deliver, shown } = await subscriber(t, { age: 400 });
+			await db
+				.prepare(
+					`INSERT INTO billing_customer_actions
+				   (workspace_id, subscription_id, owner_id, kind, requested_at, manual_review)
+				 VALUES ('ws_owner', 'sub_fixture', 'usr_owner', 'cancel', ?, 0)`
+				)
+				.bind(now() - 300 * DAY)
+				.run();
+			assert.deepEqual(await shown(), { pending: false, ends_at: null });
+
+			// The pre-0012 Worker accepts a renewed annual request by updating only kind.
+			const retry = await db
+				.prepare(
+					`INSERT INTO billing_customer_actions
+				   (workspace_id, subscription_id, owner_id, kind, requested_at)
+				 VALUES ('ws_owner', 'sub_fixture', 'usr_owner', 'cancel', ?)
+				 ON CONFLICT(workspace_id, subscription_id, kind) DO UPDATE SET kind = excluded.kind`
+				)
+				.bind(now())
+				.run();
+			assert.equal(retry.meta.changes, 1);
+			assert.deepEqual(await shown(), { pending: true, ends_at: null });
+			await deliver('evt_renewed');
+			assert.deepEqual(await shown(), { pending: true, ends_at: null });
+		}
+	);
 	for (const [name, age, action] of [
 		['withdrawal', 2, 'withdraw'],
 		['refund-window cancellation', 2, 'cancel'],
