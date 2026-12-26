@@ -4,12 +4,14 @@
 
 mod common;
 
+use std::cell::{Cell, RefCell};
+
 use common::{TestEnv, adapter};
 use kofra_api_core::{
     Api, Config, auth,
     http::{Ingress, Request as ApiRequest, Response as ApiResponse},
     memory::{Memory, MemoryAudit, MemoryDirectory, MemoryEnv, MemoryIdempotency, MemoryRate},
-    ports::{MemberStatus, Ports, WorkspaceState},
+    ports::{Env, MemberStatus, Ports, StorageError, WorkspaceState},
     scope::Role,
 };
 use kofra_api_types as t;
@@ -49,17 +51,17 @@ impl Transport for Canned {
 }
 
 /// The in-memory ports, with storage answered by the management plane.
-struct Plane {
+struct Plane<T: Transport> {
     memory: Memory,
-    storage: MgmtStorage<Canned, TestEnv>,
+    storage: MgmtStorage<T, TestEnv>,
 }
 
-impl Ports for Plane {
+impl<T: Transport> Ports for Plane<T> {
     type Directory = MemoryDirectory;
     type Idempotency = MemoryIdempotency;
     type Audit = MemoryAudit;
     type Rate = MemoryRate;
-    type Storage = MgmtStorage<Canned, TestEnv>;
+    type Storage = MgmtStorage<T, TestEnv>;
     type Env = MemoryEnv;
 
     fn directory(&self) -> &Self::Directory {
@@ -92,7 +94,11 @@ fn memory() -> Memory {
 }
 
 fn get_usage<P: Ports>(ports: P) -> ApiResponse {
-    let api = Api::new(
+    call(&api(ports), "GET", "/v1/usage", None)
+}
+
+fn api<P: Ports>(ports: P) -> Api<P> {
+    Api::new(
         ports,
         Config {
             s3_endpoint: common::S3.into(),
@@ -100,14 +106,29 @@ fn get_usage<P: Ports>(ports: P) -> ApiResponse {
             cursor_key: [7; 32],
             console_key: Some(CONSOLE_KEY),
         },
-    );
-    let bearer =
-        auth::console_assertion(&CONSOLE_KEY, "ws_a", "usr_owner", "sess1", NOW / 1000 + 30);
-    let mut r = ApiRequest::new("GET", "/v1/usage");
+    )
+}
+
+/// Calls the API as the owner. `create` is an idempotency key and a body.
+fn call<P: Ports>(
+    api: &Api<P>,
+    method: &str,
+    path: &str,
+    create: Option<(&str, Value)>,
+) -> ApiResponse {
+    let expires = api.ports.env().now_ms() / 1000 + 30;
+    let bearer = auth::console_assertion(&CONSOLE_KEY, "ws_a", "usr_owner", "sess1", expires);
+    let mut r = ApiRequest::new(method, path);
     r.ingress = Ingress::Console;
     r.client_ip = Some("203.0.113.7".parse().unwrap());
     r.headers
         .push(("Authorization".into(), format!("Bearer {bearer}")));
+    if let Some((key, body)) = create {
+        r.headers.push(("Idempotency-Key".into(), key.into()));
+        r.headers
+            .push(("Content-Type".into(), "application/json".into()));
+        r.body = serde_json::to_vec(&body).unwrap();
+    }
     block_on(api.handle(r))
 }
 
@@ -214,6 +235,24 @@ fn stored_bytes_the_plane_did_not_measure_fail_instead_of_reading_as_zero() {
 }
 
 #[test]
+fn a_missing_object_count_or_measurement_time_fails_but_zero_is_reported() {
+    for (sent, reported, zero) in [
+        ("object_count", "object_count", json!(0)),
+        ("as_of_ms", "as_of", json!("1970-01-01T00:00:00Z")),
+    ] {
+        let mut answer = plane_answer(0, Some(10));
+        answer[sent] = json!(0);
+        let body = usage_body(&from_plane(answer.clone()));
+        assert_eq!(body[reported], zero, "{sent} is zero");
+
+        answer.as_object_mut().unwrap().remove(sent);
+        let r = from_plane(answer);
+        assert_eq!(r.status, 500, "{sent} is missing");
+        assert_eq!(r.json_body()["code"], "internal_error", "{sent} is missing");
+    }
+}
+
+#[test]
 fn a_plane_answer_without_a_limit_field_reports_no_limit_and_omits_remaining() {
     let mut answer = plane_answer(11, None);
     answer
@@ -222,4 +261,203 @@ fn a_plane_answer_without_a_limit_field_reports_no_limit_and_omits_remaining() {
         .remove("storage_limit_bytes");
     let body = usage_body(&from_plane(answer));
     check_storage("plane, limit field missing", &body, 11, None, None);
+}
+
+/// A plane whose usage changes between reads, and that can fail the next one.
+struct Live {
+    usage: RefCell<Value>,
+    fail: Cell<bool>,
+}
+
+impl Transport for Live {
+    async fn send(&self, req: &Request) -> Result<Response, TransportError> {
+        if req.path.ends_with("/usage") && self.fail.take() {
+            return Err(TransportError::Unreachable);
+        }
+        let usage = self.usage.borrow().clone();
+        Canned(usage).send(req).await
+    }
+}
+
+/// Changes the stored bytes and the limit of one API over and over, and checks
+/// that each `GET /v1/usage` answers the figures of that moment.
+fn check_changes<P: Ports>(
+    backend: &str,
+    api: &Api<P>,
+    clock: &MemoryEnv,
+    set: impl Fn(i64, Option<i64>),
+    fail_next_read: impl Fn(),
+) {
+    let read = |case: &str, stored, limit, left| {
+        let case = format!("{backend}, {case}");
+        let body = usage_body(&call(api, "GET", "/v1/usage", None));
+        check_storage(&case, &body, stored, limit, left);
+        assert_eq!(body["object_count"], 1, "{case}: objects");
+        assert_eq!(
+            body["as_of"],
+            kofra_api_core::timefmt::format(clock.now_ms()),
+            "{case}: as_of"
+        );
+        if limit.is_some_and(|limit| stored <= limit) {
+            assert_eq!(body["over_limit"], Value::Null, "{case}: over_limit");
+        }
+        let account = call(api, "GET", "/v1/account", None).json_body();
+        assert_eq!(
+            account["limits"]["storage_bytes"],
+            json!(limit),
+            "{case}: account limit"
+        );
+    };
+    for (case, stored, limit, left) in [
+        ("under", 9, Some(10), Some(1)),
+        ("grown to the limit", 10, Some(10), Some(0)),
+        ("grown over the limit", 11, Some(10), Some(0)),
+        ("over, limit raised", 11, Some(20), Some(9)),
+        ("over, limit lowered", 11, Some(5), Some(0)),
+        ("shrunk back to the limit", 5, Some(5), Some(0)),
+        ("shrunk under the limit", 4, Some(5), Some(1)),
+        ("limit removed", 4, None, None),
+        ("emptied", 0, Some(5), Some(5)),
+    ] {
+        set(stored, limit);
+        read(case, stored, limit, left);
+        read(&format!("{case}, read again"), stored, limit, left);
+        clock.advance(1000);
+    }
+    for (stored, left) in [(9, 1), (10, 0), (11, 0)] {
+        set(stored, Some(10));
+        fail_next_read();
+        let failed = call(api, "GET", "/v1/usage", None);
+        assert_eq!(failed.status, 503, "{backend}: failed read");
+        read("retried", stored, Some(10), Some(left));
+        for turn in 1..=2 {
+            clock.advance(32 * 86_400_000);
+            set(stored, Some(10));
+            read(&format!("{turn} periods on"), stored, Some(10), Some(left));
+        }
+        set(stored + 1, Some(10));
+        read(
+            "changed in the new period",
+            stored + 1,
+            Some(10),
+            Some((9 - stored).max(0)),
+        );
+    }
+}
+
+#[test]
+fn memory_usage_follows_stored_byte_changes_retries_and_new_periods() {
+    const OTHER: &str = "t_other";
+    let m = memory();
+    for tenant in [TENANT, OTHER] {
+        m.storage.add_tenant(tenant);
+        m.storage.add_bucket(tenant, "backups", 0, 0);
+    }
+    m.storage.add_object(OTHER, "backups", "k", 7);
+    m.storage.set_storage_limit(OTHER, Some(8));
+    let api = api(m);
+    let storage = &api.ports.storage;
+    check_changes(
+        "memory",
+        &api,
+        &api.ports.env,
+        |stored, limit| {
+            storage.add_object(TENANT, "backups", "k", stored);
+            storage.set_storage_limit(TENANT, limit);
+        },
+        || {
+            // The handler reads the tenant first, then the usage.
+            storage.fail_skip.set(1);
+            storage
+                .fail_next
+                .set(Some(StorageError::Unavailable { retry_after: 1 }));
+        },
+    );
+    let other = block_on(kofra_api_core::ports::Storage::usage(storage, OTHER)).unwrap();
+    assert_eq!(
+        (other.stored_bytes, other.storage_limit_bytes),
+        (7, Some(8)),
+        "another tenant's figures moved"
+    );
+}
+
+#[test]
+fn plane_usage_follows_stored_byte_changes_retries_and_new_periods() {
+    let live = Live {
+        usage: RefCell::default(),
+        fail: Cell::default(),
+    };
+    let api = api(Plane {
+        memory: memory(),
+        storage: adapter(&live),
+    });
+    let clock = &api.ports.memory.env;
+    check_changes(
+        "plane",
+        &api,
+        clock,
+        |stored, limit| {
+            let mut answer = plane_answer(stored, limit);
+            answer["as_of_ms"] = json!(clock.now_ms());
+            *live.usage.borrow_mut() = answer;
+        },
+        || live.fail.set(true),
+    );
+}
+
+#[test]
+fn plane_counters_restart_with_a_period_and_leave_the_storage_figures() {
+    let mut answer = plane_answer(9, Some(10));
+    for (start, downloaded, uploaded, over, left) in
+        [(NOW, 45, 20, 15, 30), (NOW + 32 * 86_400_000, 0, 0, 0, 50)]
+    {
+        answer["downloads"] =
+            json!({ "period_start_ms": start, "allowance_bytes": 30, "used_bytes": downloaded });
+        answer["upload_24h"] =
+            json!({ "limit_bytes": 50, "used_bytes": uploaded, "resets_at_ms": start + 5000 });
+        let body = usage_body(&from_plane(answer.clone()));
+        check_storage("plane, counters", &body, 9, Some(10), Some(1));
+        let time = kofra_api_core::timefmt::format;
+        assert_eq!(
+            body["downloads"],
+            json!({ "measured": true, "period_start": time(start), "allowance_bytes": 30,
+                    "used_bytes": downloaded, "over_bytes": over })
+        );
+        assert_eq!(
+            body["upload_24h"],
+            json!({ "measured": true, "resets_at": time(start + 5000), "limit_bytes": 50,
+                    "used_bytes": uploaded, "remaining_bytes": left })
+        );
+    }
+}
+
+#[test]
+fn a_retried_bucket_create_leaves_the_bytes_stored_since() {
+    let m = memory();
+    m.storage.add_tenant(TENANT);
+    let api = api(m);
+    let storage = &api.ports.storage;
+    storage.set_storage_limit(TENANT, Some(10));
+    let create = || {
+        let body = json!({ "name": "backups" });
+        call(&api, "POST", "/v1/buckets", Some(("create-1", body)))
+    };
+    let check = |case: &str, stored, left| {
+        let body = usage_body(&call(&api, "GET", "/v1/usage", None));
+        check_storage(case, &body, stored, Some(10), Some(left));
+    };
+    assert_eq!(create().status, 201);
+    for (stored, left) in [(9, 1), (10, 0), (11, 0)] {
+        storage.add_object(TENANT, "backups", "k", stored);
+        assert_eq!(create().status, 201);
+        check("answer replayed", stored, left);
+        api.ports.idempotency.forget("ws_a", "create-1");
+        assert_eq!(create().status, 201);
+        check("answer recovered from storage", stored, left);
+    }
+    api.ports
+        .env
+        .advance(kofra_api_core::idempotency::TTL_MS + 1);
+    assert_eq!(create().status, 409);
+    check("key expired", 11, 0);
 }
