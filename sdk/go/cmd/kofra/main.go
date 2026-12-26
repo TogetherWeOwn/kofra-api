@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -397,8 +398,7 @@ func table(w io.Writer, items []any) error {
 		_, err := fmt.Fprintln(w, "(none)")
 		return err
 	}
-	first, ok := items[0].(*object)
-	if !ok {
+	if _, ok := items[0].(*object); !ok {
 		for _, it := range items {
 			if _, err := fmt.Fprintln(w, scalar(it)); err != nil {
 				return err
@@ -406,12 +406,7 @@ func table(w io.Writer, items []any) error {
 		}
 		return nil
 	}
-	var cols []string
-	for i, k := range first.keys {
-		if isScalar(first.values[i]) {
-			cols = append(cols, k)
-		}
-	}
+	cols := columns(items)
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, strings.ToUpper(strings.Join(cols, "\t")))
 	for _, it := range items {
@@ -425,6 +420,33 @@ func table(w io.Writer, items []any) error {
 		fmt.Fprintln(tw, strings.Join(row, "\t"))
 	}
 	return tw.Flush()
+}
+
+// columns names the fields of all rows. The first row that has a field decides
+// whether it is scalar and gets a column. A field that the rows above lack goes
+// after the field before it, so a flag stays next to the number it describes.
+func columns(items []any) []string {
+	var cols []string
+	seen := map[string]bool{}
+	for _, it := range items {
+		o, ok := it.(*object)
+		if !ok {
+			continue
+		}
+		next := 0
+		for i, k := range o.keys {
+			if !seen[k] {
+				seen[k] = true
+				if isScalar(o.values[i]) {
+					cols = slices.Insert(cols, next, k)
+				}
+			}
+			if at := slices.Index(cols, k); at >= 0 {
+				next = at + 1
+			}
+		}
+	}
+	return cols
 }
 
 func flatten(w io.Writer, prefix string, v any) {
