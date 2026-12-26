@@ -44,6 +44,9 @@ pub struct State {
     principals: BTreeMap<String, Principal>,
     reservations: BTreeMap<(String, [u8; 32]), Reservation>,
     pub objects: BTreeMap<String, BTreeMap<String, u64>>,
+    /// Ids of the buckets that ever held an object or a multipart upload.
+    /// The plane keeps them, and no answer but a refused delete says so.
+    pub used: BTreeSet<String>,
     pub events: Vec<w::Event>,
     next_id: u64,
     change_before_patch: u32,
@@ -617,7 +620,7 @@ impl Fake {
         let Some(i) = s.buckets.iter().position(|x| x.id == b) else {
             return err(Code::BucketNotFound);
         };
-        if s.objects.get(b).is_some_and(|o| !o.is_empty()) {
+        if s.used.contains(b) || s.objects.get(b).is_some_and(|o| !o.is_empty()) {
             return err(Code::BucketNotEmpty);
         }
         let gone = s.buckets.remove(i);

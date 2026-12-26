@@ -196,6 +196,15 @@ const BREAKS = [
 			/✖ SIGINT followed by SIGHUP \(session-leader exit\) finishes cleanup before exiting[\s\S]*ERR_ASSERTION/
 	},
 	{
+		name: 'detach-signals-before-exit-cleanups',
+		file: 'workers/kofra-api/e2e/lifecycle.mjs',
+		from: '\t\t\t\tif (signalHandled && signals === process) runActiveExitCleanups();\n\t\t\t\tdetachSignals();',
+		to: '\t\t\t\tdetachSignals();\n\t\t\t\tif (signalHandled && signals === process) runActiveExitCleanups();',
+		check: 'unit',
+		expect:
+			/✖ signal handlers stay attached through stop\(\) and active exit cleanups before detaching[\s\S]*ERR_ASSERTION/
+	},
+	{
 		name: 'drop-cleanup-abort',
 		file: 'workers/kofra-api/e2e/lifecycle.mjs',
 		from: '\t\tcleanupAbort?.abort();',

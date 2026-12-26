@@ -11,6 +11,7 @@ import { createLocalWorkerLifecycle, withTempDir } from './lifecycle.mjs';
 import { checkoutGuard } from './tests/checkout-guard.mjs';
 import { externalMode } from './tests/external-mode.mjs';
 import { journeyTeardown } from './tests/journey-teardown.mjs';
+import { lateUsage } from './tests/late-usage.mjs';
 import { storageBindingVariables } from './tests/storage-tokens.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -548,6 +549,7 @@ test('billing flag off leaves both entry points dark with the base schema', asyn
 
 checkoutGuard({ skip: !!EXTERNAL });
 journeyTeardown({ skip: !!EXTERNAL });
+lateUsage({ skip: !!EXTERNAL });
 
 test('the account interface does not exist on the public entry point', async () => {
 	for (const m of ['GET', 'POST']) {

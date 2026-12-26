@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync
+} from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -642,6 +650,87 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 			assert.equal(signals.listenerCount('SIGHUP'), 0);
 		});
 
+		await test('signal handlers stay attached through stop() and active exit cleanups before detaching', async () => {
+			const baselineListeners = {
+				SIGINT: process.listenerCount('SIGINT'),
+				SIGTERM: process.listenerCount('SIGTERM'),
+				SIGHUP: process.listenerCount('SIGHUP')
+			};
+			const child = makeFakeChild({ exitOn: 'SIGINT' });
+			const exitedWith = [];
+			let observedDuringActiveCleanup = null;
+			let resolveDone;
+			const done = new Promise((resolve) => {
+				resolveDone = resolve;
+			});
+			const lifecycle = createLocalWorkerLifecycle({
+				base: 'http://127.0.0.1:20002',
+				port: 20002,
+				runId: 'babe5678',
+				root,
+				wrangler: '/bin/wrangler',
+				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
+				baseDir: tempBase,
+				deps: {
+					execFileSync() {},
+					spawn: () => child,
+					fetch: async () => new Response(null, { status: 404 }),
+					sleep: async () => {},
+					stdout: null,
+					stderr: null,
+					exit: (sig) => {
+						exitedWith.push({
+							sig,
+							listenersAtExit: {
+								SIGINT: process.listenerCount('SIGINT') - baselineListeners.SIGINT,
+								SIGTERM: process.listenerCount('SIGTERM') - baselineListeners.SIGTERM,
+								SIGHUP: process.listenerCount('SIGHUP') - baselineListeners.SIGHUP
+							}
+						});
+						resolveDone();
+					}
+				}
+			});
+			await lifecycle.start();
+			const watchedFs = {
+				mkdtempSync,
+				rmSync(target, options) {
+					if (
+						observedDuringActiveCleanup === null &&
+						String(target).includes('kofra-active-cleanup-')
+					) {
+						observedDuringActiveCleanup = {
+							SIGINT: process.listenerCount('SIGINT') - baselineListeners.SIGINT,
+							SIGTERM: process.listenerCount('SIGTERM') - baselineListeners.SIGTERM,
+							SIGHUP: process.listenerCount('SIGHUP') - baselineListeners.SIGHUP
+						};
+					}
+					return rmSync(target, options);
+				}
+			};
+			let releaseActiveDir;
+			const activeDirReady = new Promise((resolve) => {
+				releaseActiveDir = resolve;
+			});
+			const activeDirTask = withTempDir(
+				'kofra-active-cleanup-',
+				async () => {
+					releaseActiveDir();
+					await done;
+				},
+				{ fs: watchedFs, baseDir: tempBase }
+			);
+			await activeDirReady;
+			process.emit('SIGINT', 'SIGINT');
+			await done;
+			await activeDirTask;
+			assert.deepEqual(observedDuringActiveCleanup, { SIGINT: 1, SIGTERM: 1, SIGHUP: 1 });
+			assert.deepEqual(exitedWith, [
+				{ sig: 'SIGINT', listenersAtExit: { SIGINT: 0, SIGTERM: 0, SIGHUP: 0 } }
+			]);
+			assert.deepEqual(readdirSync(tempBase), []);
+		});
+
 		await test('rejects occupied port before spawning and never accepts an existing server as ready', async () => {
 			const blocker = net.createServer();
 			await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
@@ -823,6 +912,7 @@ test('real node --test Ctrl-C SIGINT cleans subprocesses, temp dirs, and allows 
 				}
 				await runnerClosed;
 				let cleaned = false;
+				let childPid = 0;
 				for (let i = 0; i < 40; i++) {
 					const left = readdirSync(isoTmp);
 					let portOpen = false;
@@ -831,7 +921,11 @@ test('real node --test Ctrl-C SIGINT cleans subprocesses, temp dirs, and allows 
 					} catch {
 						portOpen = false;
 					}
-					if (left.length === 0 && !portOpen) {
+					if (!childPid && existsSync(pidFile)) {
+						childPid = Number(readFileSync(pidFile, 'utf8').trim());
+					}
+					const childAlive = childPid > 0 && isPidAlive(childPid);
+					if (left.length === 0 && !portOpen && !childAlive) {
 						cleaned = true;
 						break;
 					}
@@ -842,8 +936,7 @@ test('real node --test Ctrl-C SIGINT cleans subprocesses, temp dirs, and allows 
 					true,
 					`${scenarioName}: left files ${JSON.stringify(readdirSync(isoTmp))}`
 				);
-				if (existsSync(pidFile)) {
-					const childPid = Number((await import('node:fs')).readFileSync(pidFile, 'utf8').trim());
+				if (childPid > 0) {
 					assert.equal(isPidAlive(childPid), false, `${scenarioName}: child ${childPid} exited`);
 				}
 

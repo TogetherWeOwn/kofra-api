@@ -459,7 +459,7 @@ fn a_retry_after_a_lost_record_never_deletes_data() {
 }
 
 #[test]
-fn bucket_delete_conflict_explains_how_to_recover_when_no_objects_are_visible() {
+fn bucket_delete_conflict_says_that_a_used_bucket_is_kept() {
     let h = setup();
     let owner = h.owner();
     let bucket = h.call("GET", "/v1/buckets/photos", &owner, None);
@@ -486,7 +486,7 @@ fn bucket_delete_conflict_explains_how_to_recover_when_no_objects_are_visible() 
     for action in [
         "versions and delete markers",
         "abort unfinished multipart uploads",
-        "new idempotency key",
+        "does not make it deletable",
     ] {
         assert!(hint.contains(action), "missing {action:?} in {hint:?}");
     }

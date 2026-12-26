@@ -692,8 +692,8 @@ export function createLocalWorkerLifecycle({
 		void stop({ failedSetup: true })
 			.catch(() => undefined)
 			.finally(() => {
-				detachSignals();
 				if (signals === process) runActiveExitCleanups();
+				detachSignals();
 				exitOnSignal(signal);
 			});
 	};
@@ -770,7 +770,13 @@ export function createLocalWorkerLifecycle({
 		signals.on('exit', cleanupSync);
 		stdoutStream?.on('error', onPipeError);
 		stderrStream?.on('error', onPipeError);
-		cleanups.push({ label: 'signals', undo: detachSignals });
+		cleanups.push({
+			label: 'signals',
+			undo: () => {
+				if (signalHandled && signals === process) runActiveExitCleanups();
+				detachSignals();
+			}
+		});
 		try {
 			stateDir = fs.mkdtempSync(path.join(baseDir, 'kofra-api-e2e-'));
 			const ownedState = stateDir;
