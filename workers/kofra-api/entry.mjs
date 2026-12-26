@@ -66,7 +66,11 @@ function scrubIngressSpan(ctx, method, route = 'unrouted') {
 async function forwardHttp({ ctx, env }, request, entry, dispatch, route = 'unrouted') {
 	const rootSpan = scrubIngressSpan(ctx, request.method, route);
 	try {
-		const { response, operation } = await dispatch();
+		const answer = dispatch();
+		// Workers cancels the request when its client hangs up. Without this, a
+		// write stops halfway and its Idempotency-Key stays claimed.
+		ctx.waitUntil(answer.catch(() => {}));
+		const { response, operation } = await answer;
 		rootSpan?.setAttribute('http.route', operation);
 		return response;
 	} catch {
