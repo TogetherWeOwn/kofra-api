@@ -628,6 +628,62 @@ fn sign_up_does_not_reveal_existing_accounts() {
 }
 
 #[test]
+fn only_duplicate_invite_sign_ups_use_up_the_already_registered_mails() {
+    for (first_id, raced) in [
+        (kofra_account::email::CONFIRMING_INVITE_PREFIX, false),
+        ("inv_", false),
+        (kofra_account::email::CONFIRMING_INVITE_PREFIX, true),
+    ] {
+        let h = Harness::new(SignupMode::Invite);
+        let email = addr("ada");
+        let signup = |id: &str| {
+            let invite = h.invite_with_id(&email, id);
+            let a = h.call(
+                "POST",
+                "signup",
+                None,
+                Some(json!({"invite": invite, "email": email, "name": "Ada", "password": PW})),
+            );
+            assert_eq!((a.status, a.body), (202, json!({"state": "verify_email"})));
+        };
+        let notices = || {
+            let sent = h.ports().mailer.sent.borrow();
+            sent.iter()
+                .filter(|m| m.to == email && m.subject == "You already have a Kofra account")
+                .count()
+        };
+        h.ports().store.race_next_sign_up.set(raced);
+        signup(&format!("{first_id}first"));
+        assert_eq!(notices(), 0);
+        let sent = [1, 2, 3, 4].map(|n| {
+            signup(&format!("inv_conf_again{n}"));
+            notices()
+        });
+        assert_eq!(sent, [1, 2, 3, 3], "first invite {first_id}, raced: {raced}");
+        h.advance(60 * MINUTE);
+        signup("inv_conf_later");
+        assert_eq!(notices(), 4, "a new hour, a new allowance");
+    }
+}
+
+#[test]
+fn an_open_sign_up_shares_its_mail_limit_with_the_duplicates() {
+    let h = Harness::new(SignupMode::Open);
+    let email = addr("ada");
+    let sent = [1, 2, 3, 4].map(|_| {
+        let a = h.call(
+            "POST",
+            "signup",
+            None,
+            Some(json!({"email": email, "name": "Ada", "password": PW})),
+        );
+        assert_eq!(a.status, 202);
+        h.ports().mailer.sent.borrow().len()
+    });
+    assert_eq!(sent, [1, 2, 3, 3]);
+}
+
+#[test]
 fn password_policy_and_breach_list_apply() {
     let h = Harness::new(SignupMode::Open);
     let short = h.call(
