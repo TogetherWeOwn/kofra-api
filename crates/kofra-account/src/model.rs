@@ -229,6 +229,28 @@ pub struct SecurityEvent {
     pub user_agent: String,
 }
 
+/// The notice of an event other than a removal, claimed for one try. `to` is the
+/// user's current address, except after a change of address. `detail` is what the
+/// change was about: the new address, the passkey's name or the recovery codes
+/// left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventNotice {
+    pub event_id: String,
+    pub kind: EventKind,
+    pub at: u64,
+    pub to: String,
+    pub name: String,
+    pub detail: Option<String>,
+}
+
+/// What the security log gets when a second factor is added: `factor`, and
+/// `codes` when first recovery codes are saved with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactorAdded {
+    pub factor: SecurityEvent,
+    pub codes: SecurityEvent,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasskeyRecord {
     pub id: String,
