@@ -223,25 +223,31 @@ function isReadOnlyDevVarsCheck(node, sourceCode) {
 function stripSqlComments(sql) {
 	let out = '';
 	let i = 0;
-	let quote = null;
+	let closeQuote = null;
 	while (i < sql.length) {
 		const ch = sql[i];
 		const next = sql[i + 1];
-		if (quote) {
+		if (closeQuote) {
 			out += ch;
-			if (ch === quote) {
-				if (next === quote) {
+			if (ch === closeQuote) {
+				if (closeQuote !== ']' && next === closeQuote) {
 					out += next;
 					i += 2;
 					continue;
 				}
-				quote = null;
+				closeQuote = null;
 			}
 			i++;
 			continue;
 		}
-		if (ch === "'" || ch === '"') {
-			quote = ch;
+		if (ch === "'" || ch === '"' || ch === '`') {
+			closeQuote = ch;
+			out += ch;
+			i++;
+			continue;
+		}
+		if (ch === '[') {
+			closeQuote = ']';
 			out += ch;
 			i++;
 			continue;

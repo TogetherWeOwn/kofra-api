@@ -864,6 +864,25 @@ test('real node --test Ctrl-C SIGINT cleans subprocesses, temp dirs, and allows 
 			});
 			const killRunnerOnAbort = () => {
 				try {
+					if (existsSync(pidFile)) {
+						const childPid = Number(readFileSync(pidFile, 'utf8').trim());
+						if (childPid > 0 && childPid !== process.pid) {
+							try {
+								process.kill(-childPid, 'SIGKILL');
+							} catch {
+								void 0;
+							}
+							try {
+								process.kill(childPid, 'SIGKILL');
+							} catch {
+								void 0;
+							}
+						}
+					}
+				} catch {
+					void 0;
+				}
+				try {
 					if (runner.pid) process.kill(-runner.pid, 'SIGKILL');
 				} catch {
 					void 0;
@@ -1160,6 +1179,21 @@ test('kofra/e2e-fixture-lifecycle ESLint rule rejects unscoped and aliased resou
 			/withTrigger/
 		],
 		[
+			'CREATE TRIGGER after bracket-quoted SQL identifier containing --',
+			"export const sql = 'SELECT [--]; CREATE TRIGGER bad BEFORE INSERT ON x BEGIN SELECT 1; END';\n",
+			/withTrigger/
+		],
+		[
+			'CREATE TRIGGER after backtick-quoted SQL identifier containing -- and escaped backtick',
+			'export const sql = "SELECT `a``--b`; CREATE TRIGGER bad BEFORE INSERT ON x BEGIN SELECT 1; END";\n',
+			/withTrigger/
+		],
+		[
+			'CREATE TRIGGER after bracket-quoted SQL identifier containing /*',
+			"export const sql = 'SELECT [/*]; CREATE TRIGGER bad BEFORE INSERT ON x BEGIN SELECT 1; END';\n",
+			/withTrigger/
+		],
+		[
 			'CREATE TEMP TRIGGER with inline block comment',
 			"export const sql = 'CREATE/*x*/TEMP TRIGGER bad BEFORE INSERT ON x BEGIN SELECT 1; END';\n",
 			/withTrigger/
@@ -1230,8 +1264,8 @@ test('kofra/e2e-fixture-lifecycle ESLint rule rejects unscoped and aliased resou
 		"export function permitted(cb) { return execFile(process.execPath, ['probe.mjs'], cb); }",
 		"export const hasVars = existsSync('.dev.vars') || existsSync(path.join('/tmp', '.dev.vars'));",
 		"export const readVars = readFileSync(path.resolve('/tmp', '.dev.vars'), 'utf8');",
-		"export const sqlLineComment = '-- note: CREATE TRIGGER is forbidden here\\nSELECT 1;';",
-		"export const sqlBlockComment = '/* CREATE TRIGGER example */ SELECT 1;';"
+		"export const sqlLineComment = '-- [note] CREATE TRIGGER is forbidden here\\nSELECT 1;';",
+		"export const sqlBlockComment = '/* [CREATE TRIGGER] and `CREATE TRIGGER` */ SELECT 1;';"
 	].join('\n');
 	const [reverseClean] = await eslint.lintText(reverseScope, {
 		filePath: path.resolve('workers/kofra-api/e2e/tests/sample-probe.mjs')

@@ -64,9 +64,97 @@ function untrackDetachedChild(child) {
 	if (child.pid) activeDetachedPids.delete(child.pid);
 }
 
+function readLinuxProcStat(pid) {
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+		const closeParen = stat.lastIndexOf(')');
+		if (closeParen === -1) return null;
+		const fields = stat.slice(closeParen + 2).split(' ');
+		const state = fields[0];
+		const ppid = Number(fields[1]);
+		const pgrp = Number(fields[2]);
+		if (!Number.isFinite(ppid) || !Number.isFinite(pgrp)) return null;
+		return { state, ppid, pgrp };
+	} catch {
+		return null;
+	}
+}
+
+function getSelfPgid() {
+	if (process.platform !== 'linux') return 0;
+	return readLinuxProcStat(process.pid)?.pgrp ?? 0;
+}
+
+function isOwnedPidAlive(pid) {
+	if (!pid || pid <= 0) return false;
+	if (process.platform === 'linux') {
+		const info = readLinuxProcStat(pid);
+		return info !== null && info.state !== 'Z';
+	}
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function signalOwnedPid(pid, signal) {
+	if (!pid || pid <= 0 || pid === process.pid || pid === process.ppid) return;
+	try {
+		process.kill(pid, signal);
+	} catch {
+		void 0;
+	}
+}
+
+function collectOwnedTree(seedPids, ownedGroups, ownedPids) {
+	if (process.platform !== 'linux' || seedPids.size === 0) return;
+	const selfPgid = getSelfPgid();
+	const childrenByParent = new Map();
+	let entries;
+	try {
+		entries = readdirSync('/proc');
+	} catch {
+		return;
+	}
+	for (const entry of entries) {
+		if (!/^\d+$/.test(entry)) continue;
+		const pid = Number(entry);
+		if (!pid || pid === process.pid || pid === process.ppid) continue;
+		const info = readLinuxProcStat(pid);
+		if (!info || info.state === 'Z') continue;
+		const list = childrenByParent.get(info.ppid);
+		if (list) list.push({ pid, pgrp: info.pgrp });
+		else childrenByParent.set(info.ppid, [{ pid, pgrp: info.pgrp }]);
+	}
+	const queue = [...seedPids];
+	const visited = new Set(queue);
+	while (queue.length > 0) {
+		const parent = queue.shift();
+		const kids = childrenByParent.get(parent);
+		if (!kids) continue;
+		for (const { pid, pgrp } of kids) {
+			if (visited.has(pid)) continue;
+			visited.add(pid);
+			ownedPids.add(pid);
+			if (pgrp === pid && pgrp !== selfPgid) {
+				ownedGroups.add(pgrp);
+			}
+			queue.push(pid);
+		}
+	}
+}
+
 function cleanupSelfSync() {
-	for (const pid of [...activeDetachedPids]) {
-		signalDetachedPid(pid, 'SIGKILL');
+	const ownedGroups = new Set(activeDetachedPids);
+	const ownedPids = new Set(activeDetachedPids);
+	collectOwnedTree(ownedPids, ownedGroups, ownedPids);
+	for (const pgid of ownedGroups) {
+		signalDetachedPid(pgid, 'SIGKILL');
+	}
+	for (const pid of ownedPids) {
+		signalOwnedPid(pid, 'SIGKILL');
 	}
 	activeDetachedPids.clear();
 	for (const dir of [...activeTempDirs]) {
@@ -80,18 +168,39 @@ function cleanupSelfSync() {
 }
 
 async function stopActiveChildren() {
-	const live = [...activeDetachedPids].filter((pid) => isDetachedTreeAlive(pid));
-	if (live.length === 0) return;
-	for (const pid of live) signalDetachedPid(pid, 'SIGINT');
+	const ownedGroups = new Set(activeDetachedPids);
+	const ownedPids = new Set(activeDetachedPids);
+	const signaledGroups = new Set();
+	const signaledPids = new Set();
+	const signalOwned = (signal, force = false) => {
+		collectOwnedTree(ownedPids, ownedGroups, ownedPids);
+		let alive = false;
+		for (const pgid of ownedGroups) {
+			if (!isDetachedTreeAlive(pgid)) continue;
+			alive = true;
+			if (force || !signaledGroups.has(pgid)) {
+				signaledGroups.add(pgid);
+				signalDetachedPid(pgid, signal);
+			}
+		}
+		for (const pid of ownedPids) {
+			if (!isOwnedPidAlive(pid)) continue;
+			alive = true;
+			if (force || !signaledPids.has(pid)) {
+				signaledPids.add(pid);
+				signalOwnedPid(pid, signal);
+			}
+		}
+		return alive;
+	};
+	if (!signalOwned('SIGINT')) return;
 	const graceDeadline = Date.now() + 2_500;
-	while (Date.now() < graceDeadline && live.some((pid) => isDetachedTreeAlive(pid))) {
+	while (Date.now() < graceDeadline && signalOwned('SIGINT')) {
 		await new Promise((r) => setTimeout(r, 25));
 	}
-	const remaining = live.filter((pid) => isDetachedTreeAlive(pid));
-	if (remaining.length > 0) {
-		for (const pid of remaining) signalDetachedPid(pid, 'SIGKILL');
+	if (signalOwned('SIGKILL', true)) {
 		const killDeadline = Date.now() + 500;
-		while (Date.now() < killDeadline && remaining.some((pid) => isDetachedTreeAlive(pid))) {
+		while (Date.now() < killDeadline && signalOwned('SIGKILL', true)) {
 			await new Promise((r) => setTimeout(r, 25));
 		}
 	}
