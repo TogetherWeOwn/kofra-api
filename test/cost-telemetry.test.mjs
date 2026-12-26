@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -587,10 +589,43 @@ test('cost analytics bridge type contract rejects AbortSignal statically', () =>
 	const tsc = createRequire(new URL('../sdk/typescript/package.json', import.meta.url)).resolve(
 		'typescript/bin/tsc'
 	);
-	const config = fileURLToPath(
+	const configPath = fileURLToPath(
 		new URL('../tools/tsconfig.cost-telemetry-bridge.json', import.meta.url)
 	);
-	execFileSync(process.execPath, [tsc, '-p', config], { encoding: 'utf8' });
+	execFileSync(process.execPath, [tsc, '-p', configPath], { encoding: 'utf8' });
+
+	const scratch = mkdtempSync(join(tmpdir(), 'kofra-bridge-type-'));
+	try {
+		const analyticsPath = fileURLToPath(
+			new URL('../workers/kofra-api/cost-telemetry/analytics.mjs', import.meta.url)
+		);
+		const probePath = join(scratch, 'negative-signal.mjs');
+		const probeConfigPath = join(scratch, 'tsconfig.json');
+		const baseConfig = JSON.parse(readFileSync(configPath, 'utf8'));
+		writeFileSync(
+			probePath,
+			`/** @typedef {import(${JSON.stringify(analyticsPath)}).BridgeRequestInit} BridgeRequestInit */\n` +
+				`/** @type {BridgeRequestInit} */\n` +
+				`export const invalidBridgeInit = {\n` +
+				`\tmethod: 'POST',\n` +
+				`\theaders: { Authorization: 'Bearer fixture', 'Content-Type': 'application/json' },\n` +
+				`\tbody: '{}',\n` +
+				`\tredirect: 'manual',\n` +
+				`\tsignal: AbortSignal.timeout(15_000)\n` +
+				`};\n`
+		);
+		writeFileSync(
+			probeConfigPath,
+			JSON.stringify({ compilerOptions: baseConfig.compilerOptions, files: [probePath] })
+		);
+		const negative = spawnSync(process.execPath, [tsc, '-p', probeConfigPath], {
+			encoding: 'utf8'
+		});
+		assert.notEqual(negative.status, 0, 'BridgeRequestInit must reject a supplied AbortSignal');
+		assert.match(`${negative.stdout}\n${negative.stderr}`, /TS2322/);
+	} finally {
+		rmSync(scratch, { recursive: true, force: true });
+	}
 });
 
 test('the deployed spend-alert off setting skips the report during the daily refresh', async (t) => {
