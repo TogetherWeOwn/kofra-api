@@ -347,6 +347,19 @@ in the Stripe Dashboard. Write access includes the reads on that resource.
 Meter Events Write is needed only for `POST /billing/meter_events` when meter
 delivery is released. The runtime verifies webhooks with `STRIPE_WEBHOOK_SECRET`.
 
+After a failed Stripe request, Checkout answers `503` or `409` for a while, to keep a
+workspace from getting a second customer or a second payable session:
+
+- Customer: a new request goes to Stripe ten minutes after the first try, and then in the
+  first eight minutes of every ten. First the Worker lists the customers created since the
+  try. It answers `503` when there are more than 1,000, or when the list takes so long that
+  its 60-second reservation or the eight minutes end.
+- Checkout Session: the next one opens about an hour after the try, when a session that
+  Stripe may have made can no longer be paid.
+
+If Stripe works on one customer request for more than two minutes, a workspace can still
+get two customers. Kofra uses only the one in `billing_accounts.customer_id`.
+
 | Provisioning resource          | Access | Calls                                               |
 | ------------------------------ | ------ | --------------------------------------------------- |
 | Accounts                       | Read   | `GET /account` to verify the account and activation |

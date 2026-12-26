@@ -722,9 +722,10 @@ async fn customer(
         };
     }
     let started = row.i64("attempt_started_at")?;
-    let age = (now() - started).max(0);
-    let key = customer_key(lease.workspace, &row.text("attempt_id")?, age);
-    let found = if age < CUSTOMER_CREATE_SECONDS {
+    let attempt = row.text("attempt_id")?;
+    let age = || (now() - started).max(0);
+    let key = customer_key(lease.workspace, &attempt, age());
+    let found = if age() < CUSTOMER_CREATE_SECONDS {
         None
     } else {
         listed_customer(stripe, lease.workspace, started - 600).await?
@@ -732,11 +733,17 @@ async fn customer(
     let customer = match found {
         Some(found) => found,
         None => {
+            // The scan can take minutes. By now another try may have made the customer, on a
+            // page that was already read, so only the key's own window may still create one.
+            lease.ensure_held().await?;
+            let key = key
+                .filter(|key| customer_key(lease.workspace, &attempt, age()).as_ref() == Some(key))
+                .ok_or(Fault::Unavailable)?;
             stripe
                 .post(
                     "/customers",
                     &[("metadata[kofra_workspace]", lease.workspace)],
-                    Some(&key.ok_or(Fault::Unavailable)?),
+                    Some(&key),
                 )
                 .await?
         }

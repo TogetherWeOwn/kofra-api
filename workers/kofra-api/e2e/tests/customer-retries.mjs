@@ -1,7 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { billingSettings } from '../../../../test/fixtures/billing.mjs';
-import { assertion, checkoutUrl, startBillingWorker, stripe } from './checkout-guard.mjs';
+import {
+	assertion,
+	checkoutUrl,
+	FIXTURE_TIME,
+	startBillingWorker,
+	stripe
+} from './checkout-guard.mjs';
 
 const MINUTE = 60;
 const HOUR = 60 * MINUTE;
@@ -24,11 +30,12 @@ function fakeStripe() {
 		faults: [],
 		searchable: () => true,
 		pageSize: 100,
-		add(workspace, age = 0) {
+		beforePage: async () => {},
+		add(workspace) {
 			const customer = {
 				id: `cus_${remote.customers.length + 1}`,
 				livemode: false,
-				created: now() - age,
+				created: now(),
 				metadata: workspace ? { kofra_workspace: workspace } : {}
 			};
 			remote.customers.unshift(customer);
@@ -50,6 +57,7 @@ function fakeStripe() {
 				return Response.json({ data, has_more: false });
 			}
 			if (call === 'GET /v1/customers') {
+				await remote.beforePage();
 				const since = Number(searchParams.get('created[gte]'));
 				const after = searchParams.get('starting_after');
 				const listed = remote.customers.filter(({ created }) => created >= since);
@@ -105,8 +113,9 @@ function fakeStripe() {
 
 async function buyer(t) {
 	const remote = fakeStripe();
-	const { mf, db } = await startBillingWorker(t, { outbound: remote });
+	const { mf, db } = await startBillingWorker(t, { outbound: remote, fixtureClock: true });
 	const at = Date.now();
+	t.mock.timers.enable({ apis: ['Date'], now: at });
 	await db.batch([
 		db
 			.prepare(
@@ -131,7 +140,10 @@ async function buyer(t) {
 	const call = async (method, route, body) => {
 		const response = await mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
 			method,
-			headers: { Authorization: `Bearer ${assertion('ws_buyer', 'usr_buyer')}` },
+			headers: {
+				[FIXTURE_TIME]: String(Date.now()),
+				Authorization: `Bearer ${assertion('ws_buyer', 'usr_buyer')}`
+			},
 			body: body && JSON.stringify(body)
 		});
 		return { status: response.status, json: await response.json() };
@@ -153,17 +165,16 @@ async function buyer(t) {
 		remote,
 		customers,
 		checkout,
-		// Ages everything both sides remember, which is the same as waiting.
+		// Moves the clock of both sides. Any request carries it into the Worker.
 		async wait(seconds) {
-			for (const saved of remote.keys.values()) saved.at -= seconds;
-			for (const customer of remote.customers) customer.created -= seconds;
-			await db
-				.prepare('UPDATE billing_accounts SET attempt_started_at = attempt_started_at - ?1')
-				.bind(seconds)
-				.run();
+			t.mock.timers.tick(seconds * 1000);
+			await call('GET', 'state');
 		},
 		async bought() {
 			assert.equal(await checkout(), 200, remote.calls.slice(-6).join('\n'));
+			await this.boughtOnce();
+		},
+		async boughtOnce() {
 			assert.equal(customers().length, 1, 'one customer for the workspace');
 			assert.equal(remote.sessions.length, 1, 'one checkout to pay');
 			const row = await db.prepare('SELECT customer_id, attempt_id FROM billing_accounts').first();
@@ -247,6 +258,48 @@ export function customerRetries(options) {
 			assert.equal(await person.checkout(), 503);
 			person.remote.searchable = ({ created }) => created < now() - HOUR;
 			await person.wait(35 * MINUTE);
+			await person.bought();
+		});
+
+		await t.test('a slow scan makes no customer after another retry made one', async (t) => {
+			const person = await buyer(t);
+			person.remote.faults.push('failed');
+			assert.equal(await person.checkout(), 503);
+			for (let i = 0; i < 201; i++) person.remote.add();
+			await person.wait(17 * MINUTE + 50);
+			let pages = 0;
+			person.remote.beforePage = async () => {
+				if (++pages > 3) return;
+				await person.wait(45);
+				if (pages === 3) assert.equal(await person.checkout(), 200);
+			};
+			assert.equal(await person.checkout(), 503);
+			assert.equal(new Set(person.remote.tries).size, 2, 'the slow scan sends no request');
+			await person.boughtOnce();
+		});
+
+		await t.test('a scan that ends after its window makes no customer', async (t) => {
+			const person = await buyer(t);
+			person.remote.faults.push('failed');
+			assert.equal(await person.checkout(), 503);
+			await person.wait(17 * MINUTE + 50);
+			person.remote.beforePage = () => person.wait(45);
+			assert.equal(await person.checkout(), 503);
+			assert.equal(person.remote.tries.length, 1);
+			person.remote.beforePage = async () => {};
+			await person.wait(2 * MINUTE);
+			await person.bought();
+		});
+
+		await t.test('a scan that outlives its reservation makes no customer', async (t) => {
+			const person = await buyer(t);
+			person.remote.faults.push('failed');
+			assert.equal(await person.checkout(), 503);
+			await person.wait(10 * MINUTE);
+			person.remote.beforePage = () => person.wait(61);
+			assert.equal(await person.checkout(), 503);
+			assert.equal(person.remote.tries.length, 1);
+			person.remote.beforePage = async () => {};
 			await person.bought();
 		});
 	});
