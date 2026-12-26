@@ -64,38 +64,11 @@ function untrackDetachedChild(child) {
 	if (child.pid) activeDetachedPids.delete(child.pid);
 }
 
-function signalPid(pid, signal) {
-	if (!pid || pid <= 0 || pid === process.pid || pid === process.ppid) return;
-	try {
-		process.kill(pid, signal);
-	} catch {
-		void 0;
-	}
-}
-
-function listTempDirScopedPids() {
-	if (process.platform === 'win32' || activeTempDirs.size === 0) return [];
-	const dirs = [...activeTempDirs];
-	try {
-		return listAllProcesses()
-			.filter(
-				({ pid, args }) =>
-					pid !== process.pid && pid !== process.ppid && dirs.some((dir) => args.includes(dir))
-			)
-			.map(({ pid }) => pid);
-	} catch {
-		return [];
-	}
-}
-
 function cleanupSelfSync() {
 	for (const pid of [...activeDetachedPids]) {
 		signalDetachedPid(pid, 'SIGKILL');
 	}
 	activeDetachedPids.clear();
-	for (const pid of listTempDirScopedPids()) {
-		signalPid(pid, 'SIGKILL');
-	}
 	for (const dir of [...activeTempDirs]) {
 		try {
 			rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
@@ -107,34 +80,18 @@ function cleanupSelfSync() {
 }
 
 async function stopActiveChildren() {
-	const signaled = new Set();
-	const signalAll = (signal, force = false) => {
-		let alive = false;
-		for (const pid of [...activeDetachedPids]) {
-			if (!isDetachedTreeAlive(pid)) continue;
-			alive = true;
-			if (force || !signaled.has(`d:${pid}`)) {
-				signaled.add(`d:${pid}`);
-				signalDetachedPid(pid, signal);
-			}
-		}
-		for (const pid of listTempDirScopedPids()) {
-			alive = true;
-			if (force || !signaled.has(`p:${pid}`)) {
-				signaled.add(`p:${pid}`);
-				signalPid(pid, signal);
-			}
-		}
-		return alive;
-	};
-	if (!signalAll('SIGINT')) return;
+	const live = [...activeDetachedPids].filter((pid) => isDetachedTreeAlive(pid));
+	if (live.length === 0) return;
+	for (const pid of live) signalDetachedPid(pid, 'SIGINT');
 	const graceDeadline = Date.now() + 2_500;
-	while (Date.now() < graceDeadline && signalAll('SIGINT')) {
+	while (Date.now() < graceDeadline && live.some((pid) => isDetachedTreeAlive(pid))) {
 		await new Promise((r) => setTimeout(r, 25));
 	}
-	if (signalAll('SIGKILL', true)) {
+	const remaining = live.filter((pid) => isDetachedTreeAlive(pid));
+	if (remaining.length > 0) {
+		for (const pid of remaining) signalDetachedPid(pid, 'SIGKILL');
 		const killDeadline = Date.now() + 500;
-		while (Date.now() < killDeadline && signalAll('SIGKILL', true)) {
+		while (Date.now() < killDeadline && remaining.some((pid) => isDetachedTreeAlive(pid))) {
 			await new Promise((r) => setTimeout(r, 25));
 		}
 	}
@@ -149,17 +106,19 @@ function onSelfSignal(signal) {
 			cleanupSelfSync();
 			process.off('SIGINT', onSelfSignal);
 			process.off('SIGTERM', onSelfSignal);
+			process.off('SIGHUP', onSelfSignal);
 			process.off('exit', cleanupSelfSync);
 			try {
 				process.kill(process.pid, signal);
 			} catch {
-				process.exit(signal === 'SIGINT' ? 130 : 143);
+				process.exit(signal === 'SIGINT' ? 130 : signal === 'SIGHUP' ? 129 : 143);
 			}
 		});
 }
 
 process.on('SIGINT', onSelfSignal);
 process.on('SIGTERM', onSelfSignal);
+process.on('SIGHUP', onSelfSignal);
 process.on('exit', cleanupSelfSync);
 
 class InconclusiveError extends Error {}
@@ -170,70 +129,106 @@ const BREAKS = [
 		file: 'workers/kofra-api/e2e/lifecycle.mjs',
 		from: '\t\t\ttry {\n\t\t\t\tawait entry.undo();\n\t\t\t} catch (error) {\n\t\t\t\terrors.push(error);\n\t\t\t}',
 		to: '\t\t\tawait entry.undo();',
-		check: 'unit'
+		check: 'unit',
+		expect:
+			/✖ withLifecycle runs cleanups in LIFO order on partial setup, body throw, and cleanup errors[\s\S]*ERR_ASSERTION/
 	},
 	{
 		name: 'call-cleanup-when-worker-unready',
 		file: 'workers/kofra-api/e2e/lifecycle.mjs',
 		from: 'const shouldCleanRows = Boolean(external) || (ready && !failedSetup);',
 		to: 'const shouldCleanRows = true;',
-		check: 'unit'
+		check: 'unit',
+		expect:
+			/✖ migration failure cleans temp state dir, keeps checkout untouched, and skips \/__test\/cleanup[\s\S]*ERR_ASSERTION/
 	},
 	{
 		name: 'write-dev-vars-into-checkout',
 		file: 'workers/kofra-api/e2e/lifecycle.mjs',
 		from: "path.join(ownedState, '.dev.vars'),",
 		to: "path.join(root, '.dev.vars'),",
-		check: 'unit'
+		check: 'unit',
+		expect:
+			/✖ migration failure cleans temp state dir, keeps checkout untouched, and skips \/__test\/cleanup[\s\S]*ERR_ASSERTION/
 	},
 	{
 		name: 'defer-journey-teardown-after-setup',
 		file: 'workers/kofra-api/e2e/lifecycle.mjs',
 		from: "\t\tif (onReset) scope.defer('journey.reset', onReset);\n\t\tscope.defer('journey.teardown', teardown);\n\t\tconst fixture = await setup(scope);",
 		to: "\t\tif (onReset) scope.defer('journey.reset', onReset);\n\t\tconst fixture = await setup(scope);\n\t\tscope.defer('journey.teardown', teardown);",
-		check: 'unit'
+		check: 'unit',
+		expect:
+			/✖ withJourneyFixture runs teardown and onReset on partial setup throw, body throw, and teardown error[\s\S]*ERR_ASSERTION/
 	},
 	{
 		name: 'drop-scope-brand-check',
 		file: 'workers/kofra-api/e2e/lifecycle.mjs',
 		from: "if (!value || typeof value !== 'object' || !(SCOPE_BRAND in value)) {",
 		to: "if (!value || typeof value !== 'object') {",
-		check: 'unit'
+		check: 'unit',
+		expect: /✖ assertLifecycleScope rejects unbranded and forged objects[\s\S]*ERR_ASSERTION/
 	},
 	{
 		name: 'detach-local-worker-process',
 		file: 'workers/kofra-api/e2e/lifecycle.mjs',
 		from: '\t\t\t\t\tdetached: false,',
 		to: '\t\t\t\t\tdetached: true,',
-		check: 'unit'
+		check: 'unit',
+		expect:
+			/✖ unresponsive child escalates SIGINT to SIGKILL before removing stateDir, spawns attached, and stop is idempotent[\s\S]*ERR_ASSERTION/
 	},
 	{
 		name: 'drop-signal-handlers-early',
 		file: 'workers/kofra-api/e2e/lifecycle.mjs',
 		from: '\tconst onSignal = (signal) => {\n\t\tif (signalHandled) return;\n\t\tsignalHandled = true;',
 		to: '\tconst onSignal = (signal) => {\n\t\tdetachSignals();\n\t\tif (signalHandled) return;\n\t\tsignalHandled = true;',
-		check: 'unit'
+		check: 'unit',
+		expect:
+			/✖ SIGINT followed by SIGTERM keeps handlers until cleanup finishes and exits once[\s\S]*ERR_ASSERTION/
+	},
+	{
+		name: 'drop-sighup-handler',
+		file: 'workers/kofra-api/e2e/lifecycle.mjs',
+		from: "\t\tsignals.on('SIGHUP', onSignal);",
+		to: "\t\tvoid 'SIGHUP';",
+		check: 'unit',
+		expect:
+			/✖ SIGINT followed by SIGHUP \(session-leader exit\) finishes cleanup before exiting[\s\S]*ERR_ASSERTION/
+	},
+	{
+		name: 'drop-cleanup-abort',
+		file: 'workers/kofra-api/e2e/lifecycle.mjs',
+		from: '\t\tcleanupAbort?.abort();',
+		to: '\t\tvoid cleanupAbort;',
+		check: 'unit',
+		expect: /✖ stalled cleanup fetch times out and aborts immediately on SIGINT[\s\S]*ERR_ASSERTION/
 	},
 	{
 		name: 'skip-exit-fallback-when-stopping',
 		file: 'workers/kofra-api/e2e/lifecycle.mjs',
 		from: '\tconst cleanupSync = () => {\n\t\tif (syncCleaned) return;\n\t\tsyncCleaned = true;',
 		to: '\tconst cleanupSync = () => {\n\t\tif (closed) return;\n\t\tsyncCleaned = true;',
-		check: 'unit'
+		check: 'unit',
+		expect:
+			/✖ exit event firing mid-stop still runs cleanupSync and removes \.dev\.vars and stateDir[\s\S]*ERR_ASSERTION/
 	},
 	{
 		name: 'skip-shutdown-fence-before-spawn',
 		file: 'workers/kofra-api/e2e/lifecycle.mjs',
 		from: '\t\t\tassertOpen();\n\t\t\tawait checkPort(port);\n\t\t\tassertOpen();',
 		to: '\t\t\tawait checkPort(port);',
-		check: 'unit'
+		check: 'unit',
+		expect:
+			/✖ shutdown fences prevent spawning after migration or accepting readiness after stop begins[\s\S]*ERR_ASSERTION/
 	},
 	{
 		name: 'skip-epipe-guard',
 		file: 'workers/kofra-api/e2e/lifecycle.mjs',
-		from: "\t\tif (error?.code === 'EPIPE') {\n\t\t\tonSignal('SIGTERM');\n\t\t\treturn;\n\t\t}",
+		from: "\t\tif (error?.code === 'EPIPE' || error?.code === 'EIO') {\n\t\t\tonSignal('SIGTERM');\n\t\t\treturn;\n\t\t}",
 		to: "\t\tif (error?.code === 'NEVER_MATCH') {\n\t\t\tonSignal('SIGTERM');\n\t\t\treturn;\n\t\t}",
-		check: 'unit'
+		check: 'unit',
+		expect:
+			/✖ EPIPE on closed runner stdout\/stderr triggers shutdown cleanup instead of aborting[\s\S]*ERR_ASSERTION/
 	},
 	{
 		name: 'raw-mkdtemp-in-e2e-test',
@@ -243,7 +238,8 @@ const BREAKS = [
 		check: 'lint',
 		extraFrom: "await withTempDir('kofra-external-mode-', async (dir) => {",
 		extraTo:
-			"const leaked = mkdtempSync('/tmp/x');\n\t\tvoid leaked;\n\t\tawait withTempDir('kofra-external-mode-', async (dir) => {"
+			"const leaked = mkdtempSync('/tmp/x');\n\t\tvoid leaked;\n\t\tawait withTempDir('kofra-external-mode-', async (dir) => {",
+		expect: /withTempDir[\s\S]*kofra\/e2e-fixture-lifecycle/
 	},
 	{
 		name: 'aliased-mkdtemp-in-e2e-test',
@@ -253,21 +249,24 @@ const BREAKS = [
 		check: 'lint',
 		extraFrom: "await withTempDir('kofra-external-mode-', async (dir) => {",
 		extraTo:
-			"const leaked = makeTemp('/tmp/x');\n\t\tvoid leaked;\n\t\tawait withTempDir('kofra-external-mode-', async (dir) => {"
+			"const leaked = makeTemp('/tmp/x');\n\t\tvoid leaked;\n\t\tawait withTempDir('kofra-external-mode-', async (dir) => {",
+		expect: /withTempDir[\s\S]*kofra\/e2e-fixture-lifecycle/
 	},
 	{
 		name: 'raw-create-trigger-in-journey-teardown',
 		file: 'workers/kofra-api/e2e/tests/journey-teardown.mjs',
 		from: "const UNAVAILABLE = [503, { error: 'service_unavailable' }];",
 		to: "const UNAVAILABLE = [503, { error: 'service_unavailable' }];\nvoid 'CREATE TRIGGER leaked BEFORE INSERT ON api_audit BEGIN SELECT 1; END';",
-		check: 'lint'
+		check: 'lint',
+		expect: /withTrigger[\s\S]*kofra\/e2e-fixture-lifecycle/
 	},
 	{
 		name: 'type-mismatch-in-lifecycle',
 		file: 'workers/kofra-api/e2e/lifecycle.mjs',
 		from: 'return { base, stateDir: ownedState, ready: true };',
 		to: 'return { base, stateDir: 12345, ready: true };',
-		check: 'typecheck'
+		check: 'typecheck',
+		expect: /error TS2322:.*Type 'number' is not assignable to type 'string'/s
 	}
 ];
 
@@ -297,7 +296,7 @@ async function runCheck(cwd, kind) {
 	if (shuttingDown) return { status: null, signal: 'SIGINT', error: null, stdout: '', stderr: '' };
 	const [cmd, args] =
 		kind === 'unit'
-			? [process.execPath, ['--test', 'test/e2e-lifecycle.test.mjs']]
+			? [process.execPath, ['--test', '--test-reporter=spec', 'test/e2e-lifecycle.test.mjs']]
 			: kind === 'lint'
 				? [path.join(cwd, 'node_modules/.bin/eslint'), ['workers/kofra-api/e2e/']]
 				: [
@@ -779,12 +778,16 @@ try {
 				if (shuttingDown) break;
 				const res = await runCheck(dir, item.check);
 				if (shuttingDown) break;
+				const output = `${res.stdout}\n${res.stderr}`;
 				if (res.signal || res.error) {
 					const detail = res.signal ? `terminated by ${res.signal}` : `spawn error: ${res.error}`;
 					console.error(`INCONCLUSIVE ${item.name} (${item.check}, ${detail})`);
 					exitCode = 2;
 				} else if (res.status === 0) {
 					console.error(`MISSED ${item.name} (${item.check})`);
+					exitCode = 2;
+				} else if (!item.expect.test(output)) {
+					console.error(`INCONCLUSIVE ${item.name} (${item.check}, unexpected failure output)`);
 					exitCode = 2;
 				} else {
 					console.log(`caught ${item.name} (${item.check})`);
@@ -812,6 +815,7 @@ try {
 		removeTempDir(base);
 		process.off('SIGINT', onSelfSignal);
 		process.off('SIGTERM', onSelfSignal);
+		process.off('SIGHUP', onSelfSignal);
 		process.off('exit', cleanupSelfSync);
 	}
 }
