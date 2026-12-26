@@ -26,6 +26,24 @@ const text = (values) =>
 		Object.entries(values).map(([name, value]) => [name, { type: 'text', value }])
 	);
 
+export const FIXTURE_TIME = 'X-Fixture-Time-Ms';
+const clockModule = `import Entry, { Console as ConsoleEntry } from './entry.mjs';
+export * from './entry.mjs';
+let now = 0;
+Date.now = () => now;
+export default class extends Entry {
+	scheduled(event) {
+		now = Number(event.scheduledTime);
+		return super.scheduled(event);
+	}
+}
+export class Console extends ConsoleEntry {
+	fetch(request) {
+		now = Number(request.headers.get('${FIXTURE_TIME}'));
+		return super.fetch(request);
+	}
+}`;
+
 function modules() {
 	const types = { '.js': 'esm', '.mjs': 'esm', '.json': 'json', '.wasm': 'wasm' };
 	const nested = ['build', 'cost-telemetry'].flatMap((dir) =>
@@ -162,7 +180,10 @@ function stripe(variables) {
 	};
 }
 
-export async function startBillingWorker(t, { outbound, settings } = {}) {
+export async function startBillingWorker(
+	t,
+	{ outbound, settings, plane = storage, fixtureClock = false } = {}
+) {
 	const wrangler = createRequire(import.meta.url).resolve('wrangler');
 	const { Miniflare } = await import(pathToFileURL(createRequire(wrangler).resolve('miniflare')));
 	const variables = {
@@ -205,10 +226,14 @@ export async function startBillingWorker(t, { outbound, settings } = {}) {
 				config: {
 					name: 'api',
 					compatibilityDate,
-					manifest: { mainModule: 'entry.mjs', modulesRoot: '/', modules: modules() },
+					manifest: {
+						mainModule: fixtureClock ? 'clock.mjs' : 'entry.mjs',
+						modulesRoot: '/',
+						modules: { ...modules(), 'clock.mjs': { type: 'esm', contents: clockModule } }
+					},
 					env: {
 						DB: { type: 'd1', id: 'DB' },
-						STORAGE_MGMT: { type: 'fetcher', handler: storage },
+						STORAGE_MGMT: { type: 'fetcher', handler: plane },
 						...text(variables)
 					}
 				},

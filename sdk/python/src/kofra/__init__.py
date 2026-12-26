@@ -21,10 +21,12 @@ from ._generated.types import UNSET
 from ._operations import (
     RESOURCES,
     AccountApi,
+    AuditApi,
     BucketsApi,
     EventsApi,
     KeysApi,
     ObjectsApi,
+    TokensApi,
     UsageApi,
 )
 
@@ -36,10 +38,12 @@ class Kofra:
 
     account: AccountApi
     buckets: BucketsApi
+    objects: ObjectsApi
     keys: KeysApi
     usage: UsageApi
     events: EventsApi
-    objects: ObjectsApi
+    tokens: TokensApi
+    audit: AuditApi
 
     def __init__(
         self,
