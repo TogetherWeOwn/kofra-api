@@ -93,6 +93,42 @@ fn the_examples_cover_every_storage_call_and_the_lookup() {
     ] {
         assert!(calls.contains(&call), "{call}");
     }
+
+    // Nonzero counters do not establish measurement availability.
+    for (flags, expected) in [
+        (
+            json!({"peak_stored_bytes_measured": false, "uploaded_bytes_measured": true}),
+            (Some(false), Some(true)),
+        ),
+        (
+            json!({"peak_stored_bytes_measured": true, "uploaded_bytes_measured": false}),
+            (Some(true), Some(false)),
+        ),
+        (json!({}), (None, None)),
+    ] {
+        let mut response = step("usage_days");
+        let mut body: Value = serde_json::from_str(response.answer.as_deref().unwrap()).unwrap();
+        let row = body["items"][0].as_object_mut().unwrap();
+        row.insert("peak_stored_bytes".into(), json!(37));
+        row.insert("uploaded_bytes".into(), json!(19));
+        row.remove("peak_stored_bytes_measured");
+        row.remove("uploaded_bytes_measured");
+        row.extend(flags.as_object().unwrap().clone());
+        response.answer = Some(body.to_string());
+
+        let page = run(vec![response], async |s| {
+            s.usage_days(TENANT, Some("2026-11-20"), None, 1).await
+        })
+        .unwrap();
+        assert_eq!(page.items.len(), 1);
+        let day = &page.items[0];
+        assert_eq!((day.peak_stored_bytes, day.uploaded_bytes), (37, 19));
+        assert_eq!(
+            (day.peak_stored_bytes_measured, day.uploaded_bytes_measured),
+            expected,
+            "measurement flags must be independent of byte counts: {flags}"
+        );
+    }
 }
 
 #[test]
