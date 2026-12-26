@@ -31,7 +31,7 @@ class T(unittest.TestCase):
         cf = FakeCF(scripts=[{"id": "ts-kofra-api-pr42-api", "created_on": iso(1), "modified_on": iso(1)}],
                     d1=[{"name": "ts-kofra-api-pr42-db", "uuid": "u1", "created_at": iso(1)}],
                     r2=[{"name": "ts-kofra-api-pr42-files", "creation_date": iso(1)}])
-        rc, out = run(cf, "--apply", prs={42: "merged"})
+        rc, _ = run(cf, "--apply", prs={42: "merged"})
         self.assertEqual(rc, 0)
         self.assertEqual(cf.deleted, ["workers/scripts/ts-kofra-api-pr42-api?force=true", "d1/database/u1", "r2/buckets/ts-kofra-api-pr42-files"])
     def test_merged_pr_deletes_every_resource_type_in_order(self):
@@ -43,7 +43,7 @@ class T(unittest.TestCase):
                     kv=[{"title": "ts-kofra-api-pr6-kv", "id": "k6"}],
                     hyperdrive=[{"name": "ts-kofra-api-pr6-pg", "id": "h6", "created_on": iso(1)},
                                 {"name": "kofra-api-pg", "id": "hreal", "created_on": iso(900)}])
-        rc, out = run(cf, "--apply", prs={6: "merged"})
+        rc, _ = run(cf, "--apply", prs={6: "merged"})
         self.assertEqual(rc, 0)
         self.assertEqual(cf.deleted, ["workers/scripts/ts-kofra-api-pr6-api?force=true", "queues/q6", "hyperdrive/configs/h6",
                                       "storage/kv/namespaces/k6", "d1/database/u6", "r2/buckets/ts-kofra-api-pr6-files"])
@@ -54,7 +54,7 @@ class T(unittest.TestCase):
         self.assertEqual(cf.deleted, ["queues/q1", "hyperdrive/configs/h1"])
     def test_open_recent_pr_kept(self):
         cf = FakeCF(scripts=[{"id": "ts-kofra-api-pr7-api", "created_on": iso(2), "modified_on": iso(1)}])
-        rc, out = run(cf, "--apply")
+        _, out = run(cf, "--apply")
         self.assertEqual(cf.deleted, []); self.assertIn("keep", out)
     def test_idle_and_too_old_deleted(self):
         cf = FakeCF(scripts=[{"id": "ts-kofra-api-invite-api", "created_on": iso(30), "modified_on": iso(25)},
@@ -63,7 +63,7 @@ class T(unittest.TestCase):
         self.assertEqual(sorted(cf.deleted), ["workers/scripts/ts-kofra-api-invite-api?force=true", "workers/scripts/ts-kofra-api-pr9-api?force=true"])
     def test_dry_run_deletes_nothing(self):
         cf = FakeCF(scripts=[{"id": "ts-kofra-api-pr1-api", "created_on": iso(1), "modified_on": iso(1)}])
-        rc, out = run(cf, prs={1: "closed"})
+        _, out = run(cf, prs={1: "closed"})
         self.assertEqual(cf.deleted, []); self.assertIn("would delete worker ts-kofra-api-pr1-api", out)
     def test_other_projects_and_real_staging_untouched(self):
         cf = FakeCF(scripts=[{"id": "kofra-api-api-staging", "created_on": iso(500), "modified_on": iso(500)},
@@ -84,7 +84,7 @@ class T(unittest.TestCase):
     def test_custom_domain_on_test_site_is_red(self):
         cf = FakeCF(scripts=[{"id": "ts-kofra-api-pr3-api", "created_on": iso(1), "modified_on": iso(1)}],
                     domains=[{"id": "d1", "service": "ts-kofra-api-pr3-api", "hostname": "x.example.com"}])
-        rc, out = run(cf, "--apply")
+        rc, _ = run(cf, "--apply")
         self.assertEqual(rc, 2); self.assertIn("workers/domains/d1", cf.deleted)
     def test_full_bucket_is_pending_not_failure(self):
         cf = FakeCF(r2=[{"name": "ts-kofra-api-pr5-files", "creation_date": iso(1)}], r2_full={"ts-kofra-api-pr5-files"})
@@ -99,7 +99,7 @@ class T(unittest.TestCase):
 class KV(unittest.TestCase):
     def test_kv_only_site_marked_then_deleted_when_old(self):
         cf = FakeCF(kv=[{"title": "ts-kofra-api-cache-kv", "id": "k1"}])
-        rc, out = run(cf, "--apply")
+        run(cf, "--apply")
         self.assertEqual(cf.deleted, []); self.assertIn("k1", cf.kv_marks)
         cf.kv_marks["k1"] = NOW - dt.timedelta(hours=73)
         run(cf, "--apply")
@@ -115,7 +115,10 @@ class KV(unittest.TestCase):
     def test_real_kv_marker_roundtrip(self):
         store = {}
         def http(m, url, tok, body=None, ctype=None):
-            if m == "PUT": store[url] = json.loads(body); return 200, {}
+            if m == "PUT":
+                assert body is not None
+                store[url] = json.loads(body)
+                return 200, {}
             return (200, store[url]) if url in store else (404, {})
         cf = S.Cloudflare("t", "a", http=http)
         first = cf.kv_seen("n1", NOW)
@@ -146,19 +149,137 @@ class P(unittest.TestCase):
             return 200, {"result": [{"id": "same"}] * 100}
         cf = S.Cloudflare("t", "a", http=http)
         self.assertEqual(len(cf.get_all("d1/database")), 150)
-        self.assertEqual([b["name"] for b in cf.get_all("r2/buckets")], ["b1", "b2"])
+        self.assertEqual([S.require_str(b, "name") for b in cf.get_all("r2/buckets")], ["b1", "b2"])
         self.assertEqual(len(cf.get_all("workers/scripts")), 100)
     def test_keys_never_merge(self):
         p = "ts-kofra-api-"
         self.assertEqual(S.site_key("ts-kofra-api-pr1abc-api", p), "ts-kofra-api-pr1abc")
         self.assertNotEqual(S.site_key("ts-kofra-api-loginflow-api", p), S.site_key("ts-kofra-api-loginv2-api", p))
     def test_naive_timestamp_is_utc(self):
-        self.assertIsNotNone(S.ts("2026-12-04T10:00:00").tzinfo)
+        parsed = S.ts("2026-12-04T10:00:00")
+        assert parsed is not None
+        self.assertIsNotNone(parsed.tzinfo)
     def test_only_ignores_unrelated_domain_breach(self):
         cf = FakeCF(scripts=[{"id": "ts-kofra-api-pr1-api", "created_on": iso(1), "modified_on": iso(1)}],
                     domains=[{"id": "d9", "service": "ts-kofra-api-pr8-api", "hostname": "x.example.com"}])
-        rc, out = run(cf, "--apply", "--only", "ts-kofra-api-pr1", prs={1: "closed"})
+        rc, _ = run(cf, "--apply", "--only", "ts-kofra-api-pr1", prs={1: "closed"})
         self.assertEqual(rc, 0); self.assertNotIn("workers/domains/d9", cf.deleted)
+
+
+class Boundaries(unittest.TestCase):
+    def test_missing_required_fields_raise_value_error(self):
+        with self.assertRaisesRegex(ValueError, r"worker missing required field 'id'"):
+            S.inventory(FakeCF(scripts=[{"created_on": iso(1)}]), "ts-kofra-api-", NOW)
+        with self.assertRaisesRegex(ValueError, r"d1 database .* missing required field 'uuid'"):
+            S.inventory(
+                FakeCF(d1=[{"name": "ts-kofra-api-pr1-db", "created_at": iso(1)}]),
+                "ts-kofra-api-",
+                NOW,
+            )
+        with self.assertRaisesRegex(ValueError, r"worker domain .* missing required field 'id'"):
+            S.custom_domain_breaches(
+                FakeCF(domains=[{"service": "ts-kofra-api-pr1-api", "hostname": "x.example.com"}]),
+                "ts-kofra-api-",
+                False,
+            )
+
+    def test_require_nullable_int_refuses_missing_key_and_bad_types(self):
+        self.assertIsNone(S.require_nullable_int(S.expect_object({"last_value": None}), "last_value"))
+        self.assertEqual(S.require_nullable_int(S.expect_object({"last_value": 42}), "last_value", low=0), 42)
+        with self.assertRaisesRegex(ValueError, r"missing required field 'last_value'"):
+            S.require_nullable_int(S.expect_object({}), "last_value")
+        for bad in (True, "42", 1.5, -1):
+            with self.assertRaises(ValueError):
+                S.require_nullable_int(S.expect_object({"last_value": bad}), "last_value", low=0)
+
+    def test_cloudflare_envelope_rejects_non_object_and_success_false(self):
+        cf_list = S.Cloudflare("t", "a", http=lambda *a, **k: (200, []))
+        with self.assertRaisesRegex(ValueError, r"must be a JSON object"):
+            cf_list.get_all("workers/scripts")
+        cf_fail = S.Cloudflare(
+            "t",
+            "a",
+            http=lambda *a, **k: (200, {"success": False, "errors": [{"message": "bad"}], "result": None}),
+        )
+        with self.assertRaisesRegex(RuntimeError, r"success=false"):
+            cf_fail.get_all("workers/scripts")
+
+    def test_get_all_rejects_missing_result_and_malformed_200_while_allowing_empty_pages(self):
+        from unittest.mock import patch
+
+        class FakeResp:
+            def __init__(self, status: int, body: bytes) -> None:
+                self.status = status
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self) -> "FakeResp":
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+        def make_http(payload: object) -> S.HttpFn:
+            def _http(
+                _method: str,
+                _url: str,
+                _token: str,
+                _body: bytes | object | None = None,
+                _ctype: str = "application/json",
+                /,
+            ) -> tuple[int, object]:
+                return 200, payload
+
+            return _http
+
+        empty_bodies: tuple[object, ...] = (
+            {"result": []},
+            {"result": None},
+            {"result": {"buckets": []}},
+            {"result": {"buckets": None}},
+        )
+        for empty_body in empty_bodies:
+            with self.subTest(empty_body=empty_body):
+                cf_empty = S.Cloudflare("t", "a", http=make_http(empty_body))
+                self.assertEqual(cf_empty.get_all("r2/buckets"), [])
+
+        missing_bodies: tuple[object, ...] = (
+            {"raw": '{"result": [], "result": []}'},
+            {},
+            {"success": True},
+            {"result": {"other": []}},
+        )
+        for missing_body in missing_bodies:
+            with self.subTest(missing_body=missing_body):
+                cf_missing = S.Cloudflare("t", "a", http=make_http(missing_body))
+                with self.assertRaisesRegex(ValueError, r"missing required field"):
+                    cf_missing.get_all("r2/buckets")
+
+        for raw_payload in (b"not-json", b'{"result": [], "result": []}', b""):
+            with self.subTest(raw_payload=raw_payload):
+                with patch("urllib.request.urlopen", return_value=FakeResp(200, raw_payload)):
+                    cf_real = S.Cloudflare("t", "a")
+                    with self.assertRaisesRegex(ValueError, r"missing required field 'result'"):
+                        cf_real.get_all("workers/scripts")
+        with patch("urllib.request.urlopen", return_value=FakeResp(200, b'{"success": true, "result": []}')):
+            self.assertEqual(S.Cloudflare("t", "a").get_all("workers/scripts"), [])
+
+    def test_pr_state_rejects_non_object_json(self):
+        with self.assertRaisesRegex(ValueError, r"must be a JSON object"):
+            S.pr_state("TogetherWeOwn/kofra-api", 1, "tok", http=lambda *a, **k: (200, ["not-an-object"]))
+
+    def test_failed_delete_logs_error_body(self):
+        class FailingCF(FakeCF):
+            def delete(self, path):
+                return False, 500, {"errors": [{"message": "internal boom"}]}
+
+        cf = FailingCF(scripts=[{"id": "ts-kofra-api-pr42-api", "created_on": iso(1), "modified_on": iso(1)}])
+        rc, out = run(cf, "--apply", prs={42: "merged"})
+        self.assertEqual(rc, 1)
+        self.assertIn("FAILED worker ts-kofra-api-pr42-api (500):", out)
+        self.assertIn("internal boom", out)
 
 if __name__ == "__main__":
     unittest.main()
