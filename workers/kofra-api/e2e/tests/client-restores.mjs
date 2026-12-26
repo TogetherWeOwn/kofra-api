@@ -184,7 +184,7 @@ export function clientRestores(options) {
 		const events = [];
 		const sent = new Set();
 		const stripe = async (request) => {
-			const { origin, pathname } = new URL(request.url);
+			const { origin, pathname, searchParams } = new URL(request.url);
 			const call = `${request.method} ${origin}${pathname}`;
 			const [, name] =
 				/^GET https:\/\/api\.stripe\.com\/v1\/subscriptions\/sub_(\w+)$/.exec(call) ?? [];
@@ -206,9 +206,32 @@ export function clientRestores(options) {
 					}
 				});
 			}
-			const meter = Object.keys(METERS).find(
-				(one) => call === `GET https://api.stripe.com/v1/billing/meters/${METERS[one]}`
-			);
+			const [, meterId, summaries] =
+				/^GET https:\/\/api\.stripe\.com\/v1\/billing\/meters\/(\w+)(\/event_summaries)?$/.exec(
+					call
+				) ?? [];
+			const meter = Object.keys(METERS).find((one) => METERS[one] === meterId);
+			if (meter && summaries) {
+				const customer = searchParams.get('customer');
+				const start = Number(searchParams.get('start_time'));
+				const end = Number(searchParams.get('end_time'));
+				const total = events
+					.filter((event) => event.customer === customer && event.meter === meter)
+					.filter(({ at }) => at >= start && at < end)
+					.reduce((sum, { quantity }) => sum + quantity, 0);
+				return Response.json({
+					has_more: false,
+					data: [
+						{
+							meter: METERS[meter],
+							livemode: false,
+							start_time: start,
+							end_time: end,
+							aggregated_value: total
+						}
+					]
+				});
+			}
 			if (meter)
 				return Response.json({
 					id: METERS[meter],
@@ -227,7 +250,7 @@ export function clientRestores(options) {
 						customer: form.get('payload[stripe_customer_id]'),
 						meter: form.get('event_name').replace('_event', ''),
 						quantity: Number(form.get('payload[value]')),
-						month: Number(form.get('timestamp')) < RENEWAL ? 1 : 2
+						at: Number(form.get('timestamp'))
 					});
 				sent.add(key);
 				return Response.json({ identifier: form.get('identifier'), livemode: false });
@@ -502,6 +525,8 @@ export function clientRestores(options) {
 			);
 		});
 
+		const charges = () =>
+			events.map(({ at, ...event }) => ({ ...event, month: at < RENEWAL ? 1 : 2 }));
 		const billed = (accounts, month) =>
 			accounts.flatMap(({ name, bill }) =>
 				Object.entries(bill).map(([meter, quantity]) => ({
@@ -527,15 +552,17 @@ export function clientRestores(options) {
 			for (let at = RESTORE_DAY + DAY; at < CLOSING_DAY; at += DAY) await run(at + HOUR);
 			for (let hour = 0; hour < 13; hour++) await run(CLOSING_DAY + hour * HOUR);
 			await run(RENEWAL + DAY + HOUR);
-			assert.deepEqual(sorted(events), sorted(billed(onTime, 1)));
+			assert.deepEqual(sorted(charges()), sorted(billed(onTime, 1)));
 			assert.deepEqual(await compare(delta), ['report_missing', 'report_missing']);
+			for (const account of onTime)
+				assert.deepEqual(await compare(account), ['summary_match', 'summary_match'], account.name);
 		});
 
 		await t.test('the late day is billed once and nothing else changes', async () => {
 			hidden = false;
 			for (let hour = 2; hour < 6; hour++) await run(RENEWAL + DAY + hour * HOUR);
 			for (let n = 3; n < 6; n++) await run(CLOSING_DAY + n * DAY + HOUR);
-			assert.deepEqual(sorted(events), sorted([...billed(onTime, 1), ...billed([delta], 2)]));
+			assert.deepEqual(sorted(charges()), sorted([...billed(onTime, 1), ...billed([delta], 2)]));
 		});
 		assert.deepEqual(wrong, []);
 	});
