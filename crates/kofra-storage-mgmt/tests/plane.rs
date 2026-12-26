@@ -783,7 +783,23 @@ fn lists_page_with_the_planes_positions() {
     assert_eq!(listed, ids);
     let u = block_on(s.usage_buckets(TENANT, None, 3)).unwrap();
     assert_eq!(u.items.len(), 3);
-    assert!(u.next.is_some());
+    assert_eq!(
+        u.items
+            .iter()
+            .map(|b| b.bucket.as_str())
+            .collect::<Vec<_>>(),
+        ["backups", "c-one", "d-two"]
+    );
+    assert_eq!(u.next.as_deref(), Some("nd-two"));
+    let rest = block_on(s.usage_buckets(TENANT, u.next.as_deref(), 3)).unwrap();
+    assert_eq!(
+        rest.items
+            .iter()
+            .map(|b| b.bucket.as_str())
+            .collect::<Vec<_>>(),
+        ["photos"]
+    );
+    assert_eq!(rest.next, None);
     assert_eq!(
         block_on(s.buckets(TENANT, Some("x-not-a-position"), 1)).unwrap_err(),
         StorageError::InvalidCursor
