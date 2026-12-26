@@ -159,7 +159,23 @@ fn without_a_delimiter_every_key_under_the_prefix_is_listed() {
     let t = reader(&f);
     let (status, body, _) = f.get(&t, "/v1/buckets/backups/objects?prefix=2026/11/19/");
     assert_eq!(status, 200, "{body}");
-    assert_eq!(keys(&body).len(), 4);
+    assert_eq!(
+        keys(&body),
+        [
+            "2026/11/19/db.tar.zst",
+            "2026/11/19/logs/a.log",
+            "2026/11/19/logs/b.log",
+            "2026/11/19/notes.txt",
+        ]
+    );
+    assert!(prefixes(&body).is_empty());
+
+    let (status, body, _) = f.get(&t, "/v1/buckets/backups/objects?prefix=2026/11/19/logs/");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        keys(&body),
+        ["2026/11/19/logs/a.log", "2026/11/19/logs/b.log"]
+    );
     assert!(prefixes(&body).is_empty());
 }
 
