@@ -3,7 +3,9 @@ import { spawnSync } from 'node:child_process';
 import {
 	cpSync,
 	existsSync,
+	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	symlinkSync,
@@ -19,18 +21,95 @@ const ANALYTICS = 'workers/kofra-api/cost-telemetry/analytics.mjs';
 const RUNTIME = 'workers/kofra-api/cost-telemetry/runtime.mjs';
 const PRIVATE_FETCH = 'workers/kofra-api/private-fetch.mjs';
 
+const REQUIRED_FILES = [
+	'eslint.config.js',
+	'package.json',
+	'sdk/typescript/package.json',
+	'tools/tsconfig.cost-telemetry-bridge.json',
+	'tools/release/deploy.mjs',
+	'workers/kofra-api/package.json',
+	'workers/kofra-api/private-fetch.mjs',
+	'workers/kofra-api/src/cost_samples/insert.sql',
+	'workers/kofra-api/src/cost_samples/advance.sql',
+	'migrations/pending/cost-telemetry/0007_cost_telemetry.sql',
+	'test/cost-telemetry.test.mjs',
+	'test/private-fetch.test.mjs',
+	'test/fixtures/cost-telemetry/cloudflare-day.json'
+];
+
+const FAIL_REPORTER =
+	'data:text/javascript,' +
+	encodeURIComponent(
+		'export default async function*(source){' +
+			'for await (const event of source){' +
+			'if (event.type === "test:fail" && event.data.nesting === 0){' +
+			'yield JSON.stringify({ name: event.data.name }) + "\\n";' +
+			'}' +
+			'}' +
+			'}'
+	);
+
+export function parseFailedTests(jsonl) {
+	const failed = new Set();
+	for (const line of jsonl.split('\n')) {
+		if (!line.trim()) continue;
+		const parsed = JSON.parse(line);
+		if (typeof parsed.name === 'string') failed.add(parsed.name);
+	}
+	return failed;
+}
+
+export function isGateCaught(check, res) {
+	if (res.passed) return false;
+	if (check.gate === 'test') return res.failedTests.has(check.test);
+	return res.text.includes(check.says);
+}
+
+export function copyInputs(sourceRoot, destRoot) {
+	const copyOne = (relPath) => {
+		const src = join(sourceRoot, relPath);
+		const dst = join(destRoot, relPath);
+		mkdirSync(dirname(dst), { recursive: true });
+		cpSync(src, dst);
+	};
+	for (const relPath of REQUIRED_FILES) copyOne(relPath);
+	for (const file of readdirSync(join(sourceRoot, 'workers/kofra-api/cost-telemetry'))) {
+		if (file.endsWith('.mjs') || file.endsWith('.json')) {
+			copyOne(`workers/kofra-api/cost-telemetry/${file}`);
+		}
+	}
+	for (const file of readdirSync(join(sourceRoot, 'migrations'))) {
+		if (file.endsWith('.sql')) copyOne(`migrations/${file}`);
+	}
+	for (const modDir of [
+		'node_modules',
+		'workers/kofra-api/node_modules',
+		'sdk/typescript/node_modules'
+	]) {
+		const target = join(sourceRoot, modDir);
+		if (existsSync(target)) {
+			const linkPath = join(destRoot, modDir);
+			mkdirSync(dirname(linkPath), { recursive: true });
+			symlinkSync(target, linkPath);
+		}
+	}
+}
+
 const tscBin = createRequire(join(root, 'sdk/typescript/package.json')).resolve(
 	'typescript/bin/tsc'
 );
 
 function runGate(cwd, gate) {
 	if (gate === 'eslint') {
-		const res = spawnSync(
-			join(cwd, 'node_modules/.bin/eslint'),
-			[ANALYTICS, RUNTIME],
-			{ cwd, encoding: 'utf8' }
-		);
-		return { passed: res.status === 0, text: `${res.stdout}\n${res.stderr}` };
+		const res = spawnSync(join(cwd, 'node_modules/.bin/eslint'), [ANALYTICS, RUNTIME], {
+			cwd,
+			encoding: 'utf8'
+		});
+		return {
+			passed: res.status === 0,
+			text: `${res.stdout}\n${res.stderr}`,
+			failedTests: new Set()
+		};
 	}
 	if (gate === 'tsc') {
 		const res = spawnSync(
@@ -38,14 +117,34 @@ function runGate(cwd, gate) {
 			[tscBin, '-p', 'tools/tsconfig.cost-telemetry-bridge.json'],
 			{ cwd, encoding: 'utf8' }
 		);
-		return { passed: res.status === 0, text: `${res.stdout}\n${res.stderr}` };
+		return {
+			passed: res.status === 0,
+			text: `${res.stdout}\n${res.stderr}`,
+			failedTests: new Set()
+		};
 	}
+	const reportFile = join(cwd, '.self-test-failures.jsonl');
+	rmSync(reportFile, { force: true });
 	const res = spawnSync(
 		process.execPath,
-		['--test', 'test/cost-telemetry.test.mjs', 'test/private-fetch.test.mjs'],
+		[
+			'--test',
+			'--test-reporter=spec',
+			'--test-reporter-destination=stdout',
+			`--test-reporter=${FAIL_REPORTER}`,
+			`--test-reporter-destination=${reportFile}`,
+			'test/cost-telemetry.test.mjs',
+			'test/private-fetch.test.mjs'
+		],
 		{ cwd, encoding: 'utf8', maxBuffer: 1 << 26 }
 	);
-	return { passed: res.status === 0, text: `${res.stdout}\n${res.stderr}` };
+	const raw = existsSync(reportFile) ? readFileSync(reportFile, 'utf8') : '';
+	rmSync(reportFile, { force: true });
+	return {
+		passed: res.status === 0,
+		text: `${res.stdout}\n${res.stderr}`,
+		failedTests: parseFailedTests(raw)
+	};
 }
 
 const BREAKS = [
@@ -57,7 +156,10 @@ const BREAKS = [
 		checks: [
 			{ gate: 'eslint', says: 'Worker Loader bridge' },
 			{ gate: 'tsc', says: 'TS2322' },
-			{ gate: 'test', says: 'the collector reaches both analytics interfaces through the private bridge' }
+			{
+				gate: 'test',
+				test: 'the collector reaches both analytics interfaces through the private bridge'
+			}
 		]
 	},
 	{
@@ -82,7 +184,10 @@ const BREAKS = [
 		checks: [
 			{ gate: 'eslint', says: 'Worker Loader bridge' },
 			{ gate: 'tsc', says: 'TS2322' },
-			{ gate: 'test', says: 'the collector reaches both analytics interfaces through the private bridge' }
+			{
+				gate: 'test',
+				test: 'the collector reaches both analytics interfaces through the private bridge'
+			}
 		]
 	},
 	{
@@ -93,7 +198,7 @@ const BREAKS = [
 		checks: [
 			{
 				gate: 'test',
-				says: 'scheduled collection preserves the 15 second bridge timeout without caller AbortSignals'
+				test: 'scheduled collection preserves the 15 second bridge timeout without caller AbortSignals'
 			}
 		]
 	},
@@ -105,7 +210,7 @@ const BREAKS = [
 		checks: [
 			{
 				gate: 'test',
-				says: 'measured zero is stored and reported separately from failed reads across both interfaces'
+				test: 'measured zero is stored and reported separately from failed reads across both interfaces'
 			}
 		]
 	},
@@ -117,7 +222,7 @@ const BREAKS = [
 		checks: [
 			{
 				gate: 'test',
-				says: 'measured zero is stored and reported separately from failed reads across both interfaces'
+				test: 'measured zero is stored and reported separately from failed reads across both interfaces'
 			}
 		]
 	},
@@ -129,44 +234,18 @@ const BREAKS = [
 		checks: [
 			{
 				gate: 'test',
-				says: '✖ a failed source names its stage without bodies or secrets'
+				test: 'a failed source names its stage without bodies or secrets'
 			}
 		]
 	}
 ];
 
-const tree = mkdtempSync(join(tmpdir(), 'kofra-verify-cost-bridge-'));
-try {
-	for (const entry of [
-		'workers',
-		'test',
-		'migrations',
-		'tools',
-		'eslint.config.js',
-		'package.json',
-		'sdk/typescript/package.json'
-	]) {
-		const src = join(root, entry);
-		if (!existsSync(src)) continue;
-		cpSync(src, join(tree, entry), {
-			recursive: true,
-			filter: (p) => !p.endsWith('node_modules')
-		});
-	}
-	for (const modDir of [
-		'node_modules',
-		'workers/kofra-api/node_modules',
-		'sdk/typescript/node_modules'
-	]) {
-		const target = join(root, modDir);
-		if (existsSync(target)) symlinkSync(target, join(tree, modDir));
-	}
-
+function runChecks(tree) {
 	for (const gate of ['eslint', 'tsc', 'test']) {
 		const baseline = runGate(tree, gate);
 		if (!baseline.passed) {
 			console.log(`BROKEN  ${gate} on current code\n${baseline.text}`);
-			process.exit(1);
+			return 1;
 		}
 	}
 	console.log('ok      eslint, tsc, and tests pass on current code');
@@ -185,11 +264,15 @@ try {
 		try {
 			for (const check of item.checks) {
 				const res = runGate(tree, check.gate);
-				const caught = !res.passed && res.text.includes(check.says);
+				const caught = isGateCaught(check, res);
 				console.log(`${caught ? 'caught ' : 'MISSED '} [${check.gate}] ${item.name}`);
 				if (caught) {
-					const match = res.text.split('\n').find((line) => line.includes(check.says));
-					if (match) console.log(`        ${match.trim()}`);
+					if (check.gate === 'test') {
+						console.log(`        failed test: ${check.test}`);
+					} else {
+						const match = res.text.split('\n').find((line) => line.includes(check.says));
+						if (match) console.log(`        ${match.trim()}`);
+					}
 				} else {
 					console.log(res.text);
 					failed = true;
@@ -199,7 +282,26 @@ try {
 			writeFileSync(target, original);
 		}
 	}
-	process.exit(failed ? 2 : 0);
-} finally {
-	rmSync(tree, { recursive: true, force: true });
+	return failed ? 2 : 0;
 }
+
+function main() {
+	const tree = mkdtempSync(join(tmpdir(), 'kofra-verify-cost-bridge-'));
+	const cleanup = () => rmSync(tree, { recursive: true, force: true });
+	const onSignal = (sig) => {
+		cleanup();
+		process.exit(sig === 'SIGINT' ? 130 : 143);
+	};
+	process.on('SIGINT', onSignal);
+	process.on('SIGTERM', onSignal);
+	try {
+		copyInputs(root, tree);
+		process.exitCode = runChecks(tree);
+	} finally {
+		process.off('SIGINT', onSignal);
+		process.off('SIGTERM', onSignal);
+		cleanup();
+	}
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) main();

@@ -5,7 +5,7 @@ description: Verify that both scheduled cost analytics interfaces cannot send an
 
 # Verify cost analytics bridge
 
-**Promise.** Every scheduled GraphQL and Analytics Engine SQL request crosses the private Worker Loader bridge without a caller `AbortSignal`, runs under the 15 second timeout in `private-fetch.mjs`, stores measured zeros, and leaves failed reads absent so reports return `null`.
+**Promise.** Every scheduled GraphQL and Analytics Engine SQL request crosses the private Worker Loader bridge without a caller `AbortSignal`, runs under the 15 second timeout in `private-fetch.mjs`, stores measured zeros (retrying zero-point `streamedDownloads` days without logging an error), and leaves failed reads absent so reports return `null`.
 
 **Harm if broken.** A caller `AbortSignal` throws `DataCloneError` before leaving the Worker and stops all 13 cost sources from writing rows, a missing timeout hangs cron slots, and mixing failed reads with measured zeros corrupts daily cost reports.
 
@@ -19,7 +19,7 @@ node --test test/cost-telemetry.test.mjs test/private-fetch.test.mjs
 node .agents/skills/verify-cost-analytics-bridge/self-test.mjs
 ```
 
-Run `self-test.mjs` after changing a guard, lint rule, type contract, or test. It copies the working tree into a temporary directory, injects eight regressions one at a time, and removes the temporary directory afterward.
+Run `self-test.mjs` after changing a guard, lint rule, type contract, or test. It copies only the required files into a temporary directory (skipping `.dev.vars` and other untracked worker files), injects eight regressions one at a time, requires structured `test:fail` events for named tests, and removes the temporary directory before setting the exit code.
 
 | Line | Action |
 | --- | --- |
@@ -33,7 +33,7 @@ Check `CostAnalyticsBridge.tla` with `protected.cfg` and `view.mjs` using `/stat
 
 ## Coverage
 
-Sync commit: `22ec7639339b669e08971778aab4599829cd5ae8`.
+Sync commit: `524c45b2b6ff9f4f9bf04f9ab5ed928f419dcec1`.
 
 | Check | Code covered | What it proves |
 | --- | --- | --- |
@@ -46,7 +46,7 @@ Sync commit: `22ec7639339b669e08971778aab4599829cd5ae8`.
 Inspect changes since the sync commit with this command:
 
 ```sh
-git diff 22ec7639339b669e08971778aab4599829cd5ae8 -- \
+git diff 524c45b2b6ff9f4f9bf04f9ab5ed928f419dcec1 -- \
   workers/kofra-api/cost-telemetry/analytics.mjs \
   workers/kofra-api/cost-telemetry/runtime.mjs \
   workers/kofra-api/private-fetch.mjs \
