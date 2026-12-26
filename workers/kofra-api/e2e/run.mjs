@@ -12,6 +12,7 @@ import { workerRefusal } from '../../../tools/release/worker-settings.mjs';
 import { checkoutGuard } from './tests/checkout-guard.mjs';
 import { storageBindingVariables } from './tests/storage-tokens.mjs';
 import { returningCustomer } from './tests/returning-customer.mjs';
+import { customerRetries } from './tests/customer-retries.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
@@ -614,6 +615,7 @@ test('billing flag off leaves both entry points dark with the base schema', asyn
 	}
 });
 
+customerRetries({ skip: !!EXTERNAL });
 returningCustomer({ skip: !!EXTERNAL });
 checkoutGuard({ skip: !!EXTERNAL });
 

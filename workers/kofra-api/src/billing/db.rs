@@ -151,7 +151,7 @@ impl<'a, D: Db> Lease<'a, D> {
         Ok(done.first().is_some_and(|d| d.changes == 1))
     }
 
-    async fn ensure_held(&self) -> BillingResult<()> {
+    pub async fn ensure_held(&self) -> BillingResult<()> {
         self.update("lease_until = lease_until", vec![]).await
     }
 
