@@ -272,7 +272,12 @@ export function normalize(response, dataset, scope) {
 	if (!Array.isArray(rows) || rows.length >= ROW_LIMIT) throw new Error('analytics coverage');
 
 	const dimensionFields = dataset.dimension.split(' ');
-	const result = { account: {}, resources: {}, maxSampleInterval: null, rowCount: rows.length };
+	const result = {
+		account: {},
+		resources: {},
+		maxSampleInterval: /** @type {number | null} */ (null),
+		rowCount: rows.length
+	};
 	if (dataset === datasets.r2Operations) result.getObjectVolumesIncluded = true;
 	for (const row of rows) {
 		const dimensions = row.dimensions;
@@ -302,6 +307,44 @@ export function normalize(response, dataset, scope) {
 	return result;
 }
 
+/**
+ * @typedef {{
+ * 	method: 'POST',
+ * 	headers: { Authorization: string, 'Content-Type': 'application/json' | 'text/plain' },
+ * 	body: string,
+ * 	redirect: 'manual',
+ * 	signal?: never
+ * }} BridgeRequestInit
+ */
+/** @typedef {(url: string, init: BridgeRequestInit) => Promise<Response>} AnalyticsFetcher */
+
+/**
+ * @param {string} url
+ * @param {string} token
+ * @param {'application/json' | 'text/plain'} contentType
+ * @param {string} body
+ * @param {AnalyticsFetcher} fetcher
+ */
+async function sendAnalytics(url, token, contentType, body, fetcher) {
+	/** @type {BridgeRequestInit} */
+	const init = {
+		method: 'POST',
+		headers: { Authorization: 'Bearer ' + token, 'Content-Type': contentType },
+		body,
+		redirect: 'manual'
+	};
+	const response = await fetcher(url, init);
+	if (!response.ok) throw new Error('analytics HTTP');
+	return response.json();
+}
+
+/**
+ * @param {typeof datasets[keyof typeof datasets]} dataset
+ * @param {ReturnType<typeof parseScope>} scope
+ * @param {string} token
+ * @param {string} day
+ * @param {AnalyticsFetcher} [fetcher]
+ */
 export async function measure(dataset, scope, token, day, fetcher = fetch) {
 	const preview = dataset === datasets.workers ? ', isPreview: 0' : '';
 	const query = `query CostTelemetry($account: String!, $day: Date!) {
@@ -312,16 +355,23 @@ export async function measure(dataset, scope, token, day, fetcher = fetch) {
 			}
 		} }
 	}`;
-	const response = await fetcher(GRAPHQL, {
-		method: 'POST',
-		headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-		body: JSON.stringify({ query, variables: { account: scope.accountId, day } }),
-		redirect: 'manual'
-	});
-	if (!response.ok) throw new Error('analytics HTTP');
-	return normalize(await response.json(), dataset, scope);
+	const payload = await sendAnalytics(
+		GRAPHQL,
+		token,
+		'application/json',
+		JSON.stringify({ query, variables: { account: scope.accountId, day } }),
+		fetcher
+	);
+	return normalize(payload, dataset, scope);
 }
 
+/**
+ * @param {ReturnType<typeof parseScope>} scope
+ * @param {string} token
+ * @param {string} day
+ * @param {'downloads' | 'streamedDownloads'} dataset
+ * @param {AnalyticsFetcher} [fetcher]
+ */
 export async function measureDownloads(scope, token, day, dataset, fetcher = fetch) {
 	const streamed = dataset === 'streamedDownloads';
 	if (!streamed && dataset !== 'downloads') throw new Error('download dataset');
@@ -343,17 +393,13 @@ export async function measureDownloads(scope, token, day, dataset, fetcher = fet
 	WHERE timestamp >= toDateTime('${day} 00:00:00') AND timestamp < toDateTime('${end} 00:00:00')
 	  AND ${filter}
 	FORMAT JSON`;
-	const response = await fetcher(
+	const { data, rows } = await sendAnalytics(
 		`https://api.cloudflare.com/client/v4/accounts/${scope.accountId}/analytics_engine/sql`,
-		{
-			method: 'POST',
-			headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'text/plain' },
-			body: query,
-			redirect: 'manual'
-		}
+		token,
+		'text/plain',
+		query,
+		fetcher
 	);
-	if (!response.ok) throw new Error('analytics HTTP');
-	const { data, rows } = await response.json();
 	if (rows !== 1 || !Array.isArray(data) || data.length !== 1)
 		throw new Error('download analytics coverage');
 	const { points, bytes } = data[0];
