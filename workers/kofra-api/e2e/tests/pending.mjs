@@ -159,6 +159,37 @@ async function subscriber(t, { age = 60 } = {}) {
 }
 
 export function pendingActions(options) {
+	for (const [write, operation] of [
+		['end-date update', 'UPDATE OF cancellation_scheduled_at ON billing_accounts'],
+		['action insert', 'INSERT ON billing_customer_actions']
+	]) {
+		test(
+			`a signed update recovers Stripe cancellation after a failed ${write}`,
+			options,
+			async (t) => {
+				const { cancel, db, deliver, end, shown, subscription } = await subscriber(t);
+				await db
+					.prepare(
+						`CREATE TRIGGER fail_write BEFORE ${operation}
+						 BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END`
+					)
+					.run();
+				assert.equal(await cancel(), 503);
+				assert.equal(subscription.cancel_at, end);
+				await db.prepare('DROP TRIGGER fail_write').run();
+				assert.equal(
+					await db.prepare('SELECT count(*) AS n FROM billing_customer_actions').first('n'),
+					0
+				);
+				await deliver('evt_accepted');
+				assert.deepEqual(await shown(), { pending: true, ends_at: end });
+				subscription.cancel_at = null;
+				await deliver('evt_resumed');
+				assert.deepEqual(await shown(), { pending: false, ends_at: null });
+			}
+		);
+	}
+
 	test(
 		'a signed resume clears the request and a late resume cannot undo another cancellation',
 		options,

@@ -333,26 +333,18 @@ async fn reconcile(
         .iter()
         .find(|item| item.price.id == base_price)
         .ok_or(Fault::Unavailable)?;
-    if sub.cancel_at.is_none() && !sub.cancel_at_period_end {
-        if row.opt_u64("cancellation_scheduled_at")?.is_some() {
-            lease
-                .update("cancellation_scheduled_at = NULL", vec![])
-                .await?;
-        }
-        // A legacy cancel can be manual even after its refund window has closed.
-        // On renewed annual plans the old row alone cannot prove which path ran.
-        if let Some(start) = row
+    // A legacy cancel can be manual even after its refund window has closed.
+    // On renewed annual plans the old row alone cannot prove which path ran.
+    if sub.cancel_at.is_none()
+        && !sub.cancel_at_period_end
+        && let Some(start) = row
             .opt_u64("contract_started_at")?
             .and_then(|at| i64::try_from(at).ok())
-            && (plan.interval() != "year" || base.current_period_start == start)
-        {
-            lease
-                .classify_legacy_cancel(
-                    &subscription_id,
-                    start + policy.refund_window_days * 86_400,
-                )
-                .await?;
-        }
+        && (plan.interval() != "year" || base.current_period_start == start)
+    {
+        lease
+            .classify_legacy_cancel(&subscription_id, start + policy.refund_window_days * 86_400)
+            .await?;
     }
     let renewal = time::OffsetDateTime::from_unix_timestamp(base.current_period_end)
         .map_err(|_| Fault::Unavailable)?
@@ -452,6 +444,22 @@ async fn record_period(
         .await
 }
 
+fn scheduled_cancellation(sub: &Subscription) -> Option<i64> {
+    sub.cancel_at
+        .or_else(|| {
+            sub.cancel_at_period_end
+                .then(|| {
+                    sub.items
+                        .data
+                        .iter()
+                        .map(|item| item.current_period_end)
+                        .max()
+                })
+                .flatten()
+        })
+        .filter(|&at| at > 0)
+}
+
 async fn apply_status(
     lease: &db::Lease<'_, impl Db>,
     sub: &Subscription,
@@ -488,12 +496,15 @@ async fn apply_status(
     } else {
         kofra_store::Value::Null
     };
+    let cancel_scheduled =
+        scheduled_cancellation(sub).map_or(kofra_store::Value::Null, kofra_store::Value::from);
     let next = lifecycle_due(billed, &failed, &ended, clock);
     lease.update(
         "status = ?4, ever_billed = ?5, payment_failed_at = ?6, billing_ended_at = ?7, next_lifecycle_at = ?8,
          contract_started_at = coalesce(contract_started_at, ?9),
+         cancellation_scheduled_at = ?10,
          founding_state = CASE WHEN founding_state = 1 AND ?4 = 'active' AND ?5 = 1 THEN 2 ELSE founding_state END",
-        vec![status.into(), i64::from(billed).into(), failed, ended, next, start],
+        vec![status.into(), i64::from(billed).into(), failed, ended, next, start, cancel_scheduled],
     ).await
 }
 

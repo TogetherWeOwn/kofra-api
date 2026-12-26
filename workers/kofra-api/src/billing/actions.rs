@@ -20,17 +20,16 @@ pub(super) async fn status(
             row.text("status")?.as_str(),
             "none" | "canceled" | "checkout_pending"
         );
-    let pending = if let Some(subscription) = row.opt_text("subscription_id")? {
+    let ends_at = row.opt_u64("cancellation_scheduled_at")?;
+    let pending = if ends_at.is_some() {
+        true
+    } else if let Some(subscription) = row.opt_text("subscription_id")? {
         db::one(
             db,
             "SELECT kind FROM billing_customer_actions
             WHERE workspace_id = ?1 AND subscription_id = ?2
-              AND (manual_review IS NOT 0 OR ?3 IS NOT NULL) LIMIT 1",
-            vec![
-                workspace.into(),
-                subscription.into(),
-                row.get("cancellation_scheduled_at")?.clone(),
-            ],
+              AND manual_review IS NOT 0 LIMIT 1",
+            vec![workspace.into(), subscription.into()],
         )
         .await?
         .is_some()
@@ -41,7 +40,7 @@ pub(super) async fn status(
         "cancel": can_cancel,
         "withdraw": can_cancel && can_withdraw(row, policy)?,
         "pending": pending,
-        "ends_at": row.opt_u64("cancellation_scheduled_at")?,
+        "ends_at": ends_at,
     }))
 }
 
