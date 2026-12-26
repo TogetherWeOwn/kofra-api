@@ -615,17 +615,20 @@ export function createLocalWorkerLifecycle({
 		deps.stdout !== undefined ? deps.stdout : signals === process ? process.stdout : null;
 	const stderrStream =
 		deps.stderr !== undefined ? deps.stderr : signals === process ? process.stderr : null;
+	/** @param {NodeJS.Signals} signal */
+	const exitCodeForSignal = (signal) =>
+		signal === 'SIGINT' ? 130 : signal === 'SIGHUP' ? 129 : 143;
 	const exitOnSignal =
 		deps.exit ??
 		((signal) => {
 			if (signals === process) {
 				if (process.listenerCount(signal) > 0) {
-					process.exit(signal === 'SIGINT' ? 130 : 143);
+					process.exit(exitCodeForSignal(signal));
 				}
 				try {
 					process.kill(process.pid, signal);
 				} catch {
-					process.exit(signal === 'SIGINT' ? 130 : 143);
+					process.exit(exitCodeForSignal(signal));
 				}
 			}
 		});
@@ -650,6 +653,7 @@ export function createLocalWorkerLifecycle({
 	const detachSignals = () => {
 		signals.off('SIGINT', onSignal);
 		signals.off('SIGTERM', onSignal);
+		signals.off('SIGHUP', onSignal);
 		signals.off('exit', cleanupSync);
 		stdoutStream?.off('error', onPipeError);
 		stderrStream?.off('error', onPipeError);
@@ -657,7 +661,7 @@ export function createLocalWorkerLifecycle({
 
 	/** @param {NodeJS.ErrnoException} error */
 	const onPipeError = (error) => {
-		if (error?.code === 'EPIPE') {
+		if (error?.code === 'EPIPE' || error?.code === 'EIO') {
 			onSignal('SIGTERM');
 			return;
 		}
@@ -762,6 +766,7 @@ export function createLocalWorkerLifecycle({
 		}
 		signals.on('SIGINT', onSignal);
 		signals.on('SIGTERM', onSignal);
+		signals.on('SIGHUP', onSignal);
 		signals.on('exit', cleanupSync);
 		stdoutStream?.on('error', onPipeError);
 		stderrStream?.on('error', onPipeError);

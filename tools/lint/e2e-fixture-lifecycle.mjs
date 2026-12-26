@@ -2,8 +2,20 @@ import path from 'node:path';
 
 const LIFECYCLE_OWNER = path.normalize('workers/kofra-api/e2e/lifecycle.mjs');
 const BILLING_WORKER_OWNER = path.normalize('workers/kofra-api/e2e/tests/checkout-guard.mjs');
-const CREATE_TRIGGER = /\bCREATE\s+TRIGGER\b/i;
-const DEV_VARS_PATH = /(?:^|[/\\])\.dev\.vars$/;
+const CREATE_TRIGGER = /\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?TRIGGER\b/i;
+const DEV_VARS_PATH = /(?:^|[/\\\n])\.dev\.vars$/;
+const READ_ONLY_FS_CALLS = new Set([
+	'existsSync',
+	'statSync',
+	'lstatSync',
+	'accessSync',
+	'readFileSync',
+	'stat',
+	'lstat',
+	'access',
+	'readFile'
+]);
+const PATH_BUILDERS = new Set(['join', 'resolve']);
 
 function normalizedFilename(context) {
 	return path.normalize(context.filename ?? '');
@@ -36,6 +48,16 @@ function importedName(node) {
 	return null;
 }
 
+function propertyKeyName(prop) {
+	if (!prop || prop.type !== 'Property') return null;
+	if (prop.computed) {
+		return prop.key.type === 'Literal' && typeof prop.key.value === 'string'
+			? prop.key.value
+			: null;
+	}
+	return importedName(prop.key);
+}
+
 function findVariable(scope, name) {
 	for (let current = scope; current; current = current.upper) {
 		const variable = current.set.get(name);
@@ -44,55 +66,209 @@ function findVariable(scope, name) {
 	return null;
 }
 
-function destructuredPropertyKey(pattern, targetIdent) {
-	if (!pattern || pattern.type !== 'ObjectPattern') return null;
-	for (const prop of pattern.properties) {
-		if (prop.type !== 'Property') continue;
-		const key = prop.computed
-			? prop.key.type === 'Literal' && typeof prop.key.value === 'string'
-				? prop.key.value
-				: null
-			: importedName(prop.key);
-		if (!key) continue;
-		if (prop.value === targetIdent) return key;
-		if (prop.value.type === 'AssignmentPattern' && prop.value.left === targetIdent) return key;
-		if (prop.value.type === 'ObjectPattern') {
-			const nested = destructuredPropertyKey(prop.value, targetIdent);
-			if (nested) return nested;
+function destructuredPropertyKeyForIdent(ident) {
+	let target = ident;
+	while (target?.parent) {
+		const parent = target.parent;
+		if (parent.type === 'AssignmentPattern' && parent.left === target) {
+			target = parent;
+			continue;
 		}
+		if (parent.type === 'Property' && parent.value === target) {
+			return propertyKeyName(parent);
+		}
+		break;
 	}
 	return null;
 }
 
-function resolveCalleeName(node, sourceCode, seen = new Set()) {
-	if (!node) return null;
-	if (node.type === 'MemberExpression') return memberPropertyName(node);
-	if (node.type !== 'Identifier') return null;
+function arrayPatternValueForIdent(ident) {
+	let target = ident;
+	while (target?.parent?.type === 'AssignmentPattern' && target.parent.left === target) {
+		target = target.parent;
+	}
+	const parent = target?.parent;
+	if (!parent || parent.type !== 'ArrayPattern') return null;
+	const index = parent.elements.indexOf(target);
+	if (index < 0) return null;
+	const container = parent.parent;
+	if (
+		container?.type === 'VariableDeclarator' &&
+		container.id === parent &&
+		container.init?.type === 'ArrayExpression'
+	) {
+		return container.init.elements[index] ?? null;
+	}
+	if (
+		container?.type === 'AssignmentExpression' &&
+		container.left === parent &&
+		container.right?.type === 'ArrayExpression'
+	) {
+		return container.right.elements[index] ?? null;
+	}
+	return null;
+}
+
+function resolveCalleeNames(node, sourceCode, seen = new Set()) {
+	const names = new Set();
+	if (!node) return names;
+	if (node.type === 'MemberExpression') {
+		const prop = memberPropertyName(node);
+		if (prop) names.add(prop);
+		return names;
+	}
+	if (node.type === 'ChainExpression') {
+		return resolveCalleeNames(node.expression, sourceCode, seen);
+	}
+	if (node.type === 'LogicalExpression') {
+		for (const n of resolveCalleeNames(node.left, sourceCode, seen)) names.add(n);
+		for (const n of resolveCalleeNames(node.right, sourceCode, seen)) names.add(n);
+		return names;
+	}
+	if (node.type === 'ConditionalExpression') {
+		for (const n of resolveCalleeNames(node.consequent, sourceCode, seen)) names.add(n);
+		for (const n of resolveCalleeNames(node.alternate, sourceCode, seen)) names.add(n);
+		return names;
+	}
+	if (node.type === 'SequenceExpression') {
+		return resolveCalleeNames(node.expressions.at(-1), sourceCode, seen);
+	}
+	if (node.type === 'AssignmentExpression') {
+		return resolveCalleeNames(node.right, sourceCode, seen);
+	}
+	if (node.type !== 'Identifier') return names;
+
 	const variable = findVariable(sourceCode.getScope(node), node.name);
-	if (!variable || variable.defs.length === 0) return node.name;
-	if (seen.has(variable)) return null;
+	if (!variable || variable.defs.length === 0) {
+		names.add(node.name);
+		return names;
+	}
+	if (seen.has(variable)) return names;
 	seen.add(variable);
-	const def = variable.defs[variable.defs.length - 1];
-	if (def.type === 'ImportBinding') {
-		if (def.node.type === 'ImportSpecifier') return importedName(def.node.imported);
-		return node.name;
-	}
-	if (def.type === 'Variable' && def.node.type === 'VariableDeclarator') {
-		if (def.node.id.type === 'Identifier' && def.node.init) {
-			return resolveCalleeName(def.node.init, sourceCode, seen);
+	try {
+		for (const def of variable.defs) {
+			if (def.type === 'ImportBinding') {
+				if (def.node.type === 'ImportSpecifier') {
+					const orig = importedName(def.node.imported);
+					if (orig) names.add(orig);
+				} else {
+					names.add(node.name);
+				}
+			} else if (def.type === 'Variable' && def.node.type === 'VariableDeclarator') {
+				if (def.node.id.type === 'Identifier' && def.node.init) {
+					for (const n of resolveCalleeNames(def.node.init, sourceCode, seen)) names.add(n);
+				} else {
+					const key = destructuredPropertyKeyForIdent(def.name);
+					if (key) {
+						names.add(key);
+					} else {
+						const arrVal = arrayPatternValueForIdent(def.name);
+						if (arrVal) {
+							for (const n of resolveCalleeNames(arrVal, sourceCode, seen)) names.add(n);
+						}
+					}
+				}
+			} else {
+				names.add(node.name);
+			}
 		}
-		if (def.node.id.type === 'ObjectPattern') {
-			return destructuredPropertyKey(def.node.id, def.name) ?? node.name;
+
+		for (const ref of variable.references) {
+			if (!ref.isWrite()) continue;
+			const key = destructuredPropertyKeyForIdent(ref.identifier);
+			if (key) {
+				names.add(key);
+				continue;
+			}
+			const arrVal = arrayPatternValueForIdent(ref.identifier);
+			if (arrVal) {
+				for (const n of resolveCalleeNames(arrVal, sourceCode, seen)) names.add(n);
+				continue;
+			}
+			if (ref.writeExpr) {
+				for (const n of resolveCalleeNames(ref.writeExpr, sourceCode, seen)) names.add(n);
+			}
 		}
-		return null;
+	} finally {
+		seen.delete(variable);
 	}
-	return node.name;
+	return names;
+}
+
+function isReadOnlyDevVarsCheck(node, sourceCode) {
+	let cur = node;
+	while (cur?.parent) {
+		const parent = cur.parent;
+		if (parent.type === 'ChainExpression') {
+			cur = parent;
+			continue;
+		}
+		if (parent.type === 'CallExpression' && parent.arguments.includes(cur)) {
+			const callees = resolveCalleeNames(parent.callee, sourceCode);
+			if (callees.size > 0 && [...callees].every((name) => PATH_BUILDERS.has(name))) {
+				cur = parent;
+				continue;
+			}
+			return (
+				parent.arguments[0] === cur &&
+				callees.size > 0 &&
+				[...callees].every((name) => READ_ONLY_FS_CALLS.has(name))
+			);
+		}
+		return false;
+	}
+	return false;
+}
+
+function stripSqlComments(sql) {
+	let out = '';
+	let i = 0;
+	let quote = null;
+	while (i < sql.length) {
+		const ch = sql[i];
+		const next = sql[i + 1];
+		if (quote) {
+			out += ch;
+			if (ch === quote) {
+				if (next === quote) {
+					out += next;
+					i += 2;
+					continue;
+				}
+				quote = null;
+			}
+			i++;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			out += ch;
+			i++;
+			continue;
+		}
+		if (ch === '-' && next === '-') {
+			out += ' ';
+			i += 2;
+			while (i < sql.length && sql[i] !== '\n') i++;
+			continue;
+		}
+		if (ch === '/' && next === '*') {
+			out += ' ';
+			i += 2;
+			while (i < sql.length && !(sql[i] === '*' && sql[i + 1] === '/')) i++;
+			if (i < sql.length) i += 2;
+			continue;
+		}
+		out += ch;
+		i++;
+	}
+	return out;
 }
 
 function stringLiteralValue(node) {
 	if (node.type === 'Literal' && typeof node.value === 'string') return node.value;
 	if (node.type === 'TemplateLiteral') {
-		return node.quasis.map((q) => q.value.cooked ?? q.value.raw).join(' ');
+		return node.quasis.map((q) => q.value.cooked ?? q.value.raw).join('\n');
 	}
 	return null;
 }
@@ -128,23 +304,35 @@ export const e2eFixtureLifecyclePlugin = {
 				const isBillingOwner = filename.endsWith(BILLING_WORKER_OWNER);
 				const sourceCode = context.sourceCode;
 
+				const checkStringNode = (node, text) => {
+					if (CREATE_TRIGGER.test(stripSqlComments(text))) {
+						context.report({ node, messageId: 'trigger' });
+					} else if (DEV_VARS_PATH.test(text) && !isReadOnlyDevVarsCheck(node, sourceCode)) {
+						context.report({ node, messageId: 'devVars' });
+					}
+				};
+
 				return {
 					CallExpression(node) {
-						const name = resolveCalleeName(node.callee, sourceCode);
-						if (name === 'mkdtempSync' || name === 'mkdtemp') {
-							context.report({ node, messageId: 'tempDir', data: { name } });
+						const names = resolveCalleeNames(node.callee, sourceCode);
+						if (names.has('mkdtempSync')) {
+							context.report({ node, messageId: 'tempDir', data: { name: 'mkdtempSync' } });
 							return;
 						}
-						if (name === 'spawn') {
+						if (names.has('mkdtemp')) {
+							context.report({ node, messageId: 'tempDir', data: { name: 'mkdtemp' } });
+							return;
+						}
+						if (names.has('spawn')) {
 							context.report({ node, messageId: 'spawn' });
 							return;
 						}
-						if (name === 'startBillingWorker') {
+						if (names.has('startBillingWorker')) {
 							context.report({ node, messageId: 'legacyBillingWorker' });
 						}
 					},
 					NewExpression(node) {
-						if (resolveCalleeName(node.callee, sourceCode) !== 'Miniflare') return;
+						if (!resolveCalleeNames(node.callee, sourceCode).has('Miniflare')) return;
 						if (
 							isBillingOwner &&
 							insideFunctionNamed(sourceCode.getAncestors(node), 'withBillingWorker')
@@ -155,20 +343,12 @@ export const e2eFixtureLifecyclePlugin = {
 					},
 					Literal(node) {
 						if (typeof node.value !== 'string') return;
-						if (CREATE_TRIGGER.test(node.value)) {
-							context.report({ node, messageId: 'trigger' });
-						} else if (DEV_VARS_PATH.test(node.value)) {
-							context.report({ node, messageId: 'devVars' });
-						}
+						checkStringNode(node, node.value);
 					},
 					TemplateLiteral(node) {
 						const text = stringLiteralValue(node);
 						if (text === null) return;
-						if (CREATE_TRIGGER.test(text)) {
-							context.report({ node, messageId: 'trigger' });
-						} else if (DEV_VARS_PATH.test(text)) {
-							context.report({ node, messageId: 'devVars' });
-						}
+						checkStringNode(node, text);
 					}
 				};
 			}

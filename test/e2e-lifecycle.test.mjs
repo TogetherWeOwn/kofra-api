@@ -567,6 +567,7 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 			const child2 = makeFakeChild({ exitOn: 'SIGINT' });
 			const signals2 = new EventEmitter();
 			const exitedWith = [];
+			let cleanupSignal = null;
 			const lifecycle2 = createLocalWorkerLifecycle({
 				base: 'http://127.0.0.1:20000',
 				port: 20000,
@@ -582,6 +583,7 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 					fetch: (url, init) => {
 						if (url.endsWith('/public/'))
 							return Promise.resolve(new Response(null, { status: 404 }));
+						cleanupSignal = init?.signal ?? null;
 						return new Promise((_resolve, reject) => {
 							init?.signal?.addEventListener('abort', () => reject(new Error('signal abort')));
 						});
@@ -594,12 +596,50 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 			await lifecycle2.start();
 			const stopPromise = lifecycle2.stop();
 			await new Promise((resolve) => setTimeout(resolve, 10));
+			assert.equal(cleanupSignal?.aborted, false);
+			const sigAt = Date.now();
 			signals2.emit('SIGINT', 'SIGINT');
+			assert.equal(cleanupSignal?.aborted, true);
 			await assert.rejects(() => stopPromise, /the run removes the rows it made/);
+			assert.ok(Date.now() - sigAt < 1_000, 'SIGINT aborts cleanup well before cleanupTimeoutMs');
 			await new Promise((resolve) => setTimeout(resolve, 20));
 			assert.deepEqual(child2.signals, ['SIGINT']);
 			assert.deepEqual(exitedWith, ['SIGINT']);
 			assert.deepEqual(readdirSync(tempBase), []);
+		});
+
+		await test('SIGINT followed by SIGHUP (session-leader exit) finishes cleanup before exiting', async () => {
+			const child = makeFakeChild({ exitOn: 'SIGKILL' });
+			const signals = new EventEmitter();
+			const exitedWith = [];
+			const lifecycle = createLocalWorkerLifecycle({
+				base: 'http://127.0.0.1:20001',
+				port: 20001,
+				runId: 'cafe1234',
+				root,
+				wrangler: '/bin/wrangler',
+				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
+				baseDir: tempBase,
+				killGraceMs: 15,
+				deps: {
+					execFileSync() {},
+					spawn: () => child,
+					fetch: async () => new Response(null, { status: 404 }),
+					sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 15))),
+					signals,
+					exit: (sig) => exitedWith.push(sig)
+				}
+			});
+			await lifecycle.start();
+			assert.equal(signals.listenerCount('SIGHUP'), 1);
+			signals.emit('SIGINT', 'SIGINT');
+			assert.equal(signals.listenerCount('SIGHUP'), 1);
+			signals.emit('SIGHUP', 'SIGHUP');
+			await new Promise((resolve) => setTimeout(resolve, 60));
+			assert.deepEqual(child.signals, ['SIGINT', 'SIGKILL']);
+			assert.deepEqual(exitedWith, ['SIGINT']);
+			assert.deepEqual(readdirSync(tempBase), []);
+			assert.equal(signals.listenerCount('SIGHUP'), 0);
 		});
 
 		await test('rejects occupied port before spawning and never accepts an existing server as ready', async () => {
@@ -733,6 +773,17 @@ test('real node --test Ctrl-C SIGINT cleans subprocesses, temp dirs, and allows 
 					FAKE_SERVER_PID_FILE: migrationMs <= 1000 ? pidFile : ''
 				})
 			});
+			const killRunnerOnAbort = () => {
+				try {
+					if (runner.pid) process.kill(-runner.pid, 'SIGKILL');
+				} catch {
+					void 0;
+				}
+			};
+			process.on('SIGINT', killRunnerOnAbort);
+			process.on('SIGTERM', killRunnerOnAbort);
+			process.on('SIGHUP', killRunnerOnAbort);
+			process.on('exit', killRunnerOnAbort);
 			let runnerErr = '';
 			runner.stderr.on('data', (chunk) => {
 				runnerErr += chunk.toString();
@@ -760,8 +811,17 @@ test('real node --test Ctrl-C SIGINT cleans subprocesses, temp dirs, and allows 
 					}
 					await new Promise((r) => setTimeout(r, 250));
 				}
+				const runnerClosed = new Promise((resolve) => runner.once('close', resolve));
 				process.kill(-runner.pid, 'SIGINT');
-				await new Promise((resolve) => runner.once('close', resolve));
+				if (scenarioName === 'session-leader-sighup') {
+					await new Promise((r) => setTimeout(r, 5));
+					try {
+						process.kill(-runner.pid, 'SIGHUP');
+					} catch {
+						void 0;
+					}
+				}
+				await runnerClosed;
 				let cleaned = false;
 				for (let i = 0; i < 40; i++) {
 					const left = readdirSync(isoTmp);
@@ -822,6 +882,10 @@ test('real node --test Ctrl-C SIGINT cleans subprocesses, temp dirs, and allows 
 				assert.equal(rerunCode, 0, `${scenarioName}: same-port rerun succeeded`);
 				assert.deepEqual(readdirSync(isoTmp), [], `${scenarioName}: rerun left no temp files`);
 			} finally {
+				process.off('SIGINT', killRunnerOnAbort);
+				process.off('SIGTERM', killRunnerOnAbort);
+				process.off('SIGHUP', killRunnerOnAbort);
+				process.off('exit', killRunnerOnAbort);
 				try {
 					process.kill(-runner.pid, 'SIGKILL');
 				} catch {
@@ -832,6 +896,10 @@ test('real node --test Ctrl-C SIGINT cleans subprocesses, temp dirs, and allows 
 
 		await runInterruptScenario('migration', { migrationMs: 5_000, simulateMiniflareExit: false });
 		await runInterruptScenario('after-ready-epipe', {
+			migrationMs: 10,
+			simulateMiniflareExit: false
+		});
+		await runInterruptScenario('session-leader-sighup', {
 			migrationMs: 10,
 			simulateMiniflareExit: false
 		});
@@ -974,6 +1042,36 @@ test('kofra/e2e-fixture-lifecycle ESLint rule rejects unscoped and aliased resou
 			/createLocalWorkerLifecycle/
 		],
 		[
+			'delayed assignment to spawn',
+			"import * as cp from 'node:child_process';\nlet spawn;\nspawn = cp.spawn;\nexport const p = spawn('wrangler', []);\n",
+			/createLocalWorkerLifecycle/
+		],
+		[
+			'delayed assignment to mkdtempSync',
+			"import * as fs from 'node:fs';\nlet mk;\nmk = fs.mkdtempSync;\nexport const d = mk('/tmp/x');\n",
+			/withTempDir/
+		],
+		[
+			'delayed destructured assignment to Miniflare',
+			"import * as mfMod from 'miniflare';\nlet MF;\n({ Miniflare: MF } = mfMod);\nexport const mf = new MF({});\n",
+			/withBillingWorker/
+		],
+		[
+			'shadowed existsSync writing .dev.vars',
+			"import { writeFileSync } from 'node:fs';\nconst existsSync = writeFileSync;\nexport const w = existsSync('.dev.vars', 'A=1');\n",
+			/\.dev\.vars/
+		],
+		[
+			'CREATE TRIGGER after quoted SQL comment token and apostrophe',
+			"export const sql = \"SELECT 'it''s -- ok'; CREATE TRIGGER bad BEFORE INSERT ON x BEGIN SELECT 1; END\";\n",
+			/withTrigger/
+		],
+		[
+			'CREATE TEMP TRIGGER with inline block comment',
+			"export const sql = 'CREATE/*x*/TEMP TRIGGER bad BEFORE INSERT ON x BEGIN SELECT 1; END';\n",
+			/withTrigger/
+		],
+		[
 			'raw CREATE TRIGGER',
 			"export const sql = 'CREATE TRIGGER injected BEFORE INSERT ON x BEGIN SELECT 1; END';\n",
 			/withTrigger/
@@ -1025,11 +1123,22 @@ test('kofra/e2e-fixture-lifecycle ESLint rule rejects unscoped and aliased resou
 
 	const reverseScope = [
 		"import { spawn, execFile } from 'node:child_process';",
+		"import { existsSync, readFileSync } from 'node:fs';",
+		"import path from 'node:path';",
 		'export function unused() {',
 		'\tconst execFile = spawn;',
 		'\treturn execFile;',
 		'}',
-		"export function permitted(cb) { return execFile(process.execPath, ['probe.mjs'], cb); }"
+		'export function delayedSafe(cb) {',
+		'\tlet spawn;',
+		'\tspawn = execFile;',
+		"\treturn spawn(process.execPath, ['probe.mjs'], cb);",
+		'}',
+		"export function permitted(cb) { return execFile(process.execPath, ['probe.mjs'], cb); }",
+		"export const hasVars = existsSync('.dev.vars') || existsSync(path.join('/tmp', '.dev.vars'));",
+		"export const readVars = readFileSync(path.resolve('/tmp', '.dev.vars'), 'utf8');",
+		"export const sqlLineComment = '-- note: CREATE TRIGGER is forbidden here\\nSELECT 1;';",
+		"export const sqlBlockComment = '/* CREATE TRIGGER example */ SELECT 1;';"
 	].join('\n');
 	const [reverseClean] = await eslint.lintText(reverseScope, {
 		filePath: path.resolve('workers/kofra-api/e2e/tests/sample-probe.mjs')
