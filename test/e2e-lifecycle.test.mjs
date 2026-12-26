@@ -1,0 +1,1150 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { ESLint } from 'eslint';
+import {
+	assertLifecycleScope,
+	createLocalWorkerLifecycle,
+	withJourneyFixture,
+	withLifecycle,
+	withLocalWorker,
+	withTempDir,
+	withTempDirSync,
+	withTrigger
+} from '../workers/kofra-api/e2e/lifecycle.mjs';
+
+function makeSqliteAdapter(db) {
+	return {
+		prepare(sql) {
+			return {
+				async run() {
+					return db.prepare(sql).run();
+				}
+			};
+		},
+		async batch(statements) {
+			const results = [];
+			for (const statement of statements) results.push(await statement.run());
+			return results;
+		}
+	};
+}
+
+function makeFakeChild({ exitOn = 'SIGINT', exitImmediately = null } = {}) {
+	const child = new EventEmitter();
+	child.exitCode = null;
+	child.signalCode = null;
+	child.signals = [];
+	child.kill = (signal) => {
+		child.signals.push(signal);
+		if (signal === exitOn || signal === 'SIGKILL') {
+			child.signalCode = signal;
+			queueMicrotask(() => child.emit('exit', null, signal));
+		}
+		return true;
+	};
+	if (exitImmediately !== null) {
+		queueMicrotask(() => {
+			child.exitCode = exitImmediately;
+			child.emit('exit', exitImmediately, null);
+		});
+	}
+	return child;
+}
+
+function makeFakeRoot(dir) {
+	const root = path.join(dir, 'workers/kofra-api');
+	mkdirSync(path.join(root, 'e2e'), { recursive: true });
+	writeFileSync(
+		path.join(root, 'wrangler.toml'),
+		[
+			'name = "kofra-api"',
+			'main = "entry.mjs"',
+			'migrations_dir = "../../migrations"',
+			'[observability]',
+			'enabled = false'
+		].join('\n') + '\n'
+	);
+	writeFileSync(
+		path.join(root, 'e2e/caller.wrangler.toml'),
+		'name = "kofra-api-e2e-caller"\nmain = "caller.mjs"\n'
+	);
+	writeFileSync(
+		path.join(root, 'e2e/storage.wrangler.toml'),
+		'name = "kofra-api-e2e-storage"\nmain = "storage.mjs"\n'
+	);
+	return root;
+}
+
+function allocatePort() {
+	return new Promise((resolve, reject) => {
+		const srv = net.createServer();
+		srv.once('error', reject);
+		srv.listen(0, '127.0.0.1', () => {
+			const address = srv.address();
+			const port = typeof address === 'object' && address ? address.port : 0;
+			srv.close((err) => (err ? reject(err) : resolve(port)));
+		});
+	});
+}
+
+function isPidAlive(pid) {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+test('withLifecycle runs cleanups in LIFO order on partial setup, body throw, and cleanup errors', async () => {
+	const events = [];
+	await assert.rejects(
+		() =>
+			withLifecycle(async (scope) => {
+				assertLifecycleScope(scope);
+				scope.defer('step-1', () => events.push('undo-1'));
+				scope.defer('step-2', () => {
+					events.push('undo-2-throws');
+					throw new Error('undo 2 failed');
+				});
+				scope.defer('step-3', () => events.push('undo-3'));
+				throw new Error('partial setup boom');
+			}),
+		(error) => {
+			assert.ok(error instanceof AggregateError);
+			assert.equal(error.errors.length, 2);
+			assert.match(error.errors[0].message, /partial setup boom/);
+			assert.match(error.errors[1].message, /undo 2 failed/);
+			return true;
+		}
+	);
+	assert.deepEqual(events, ['undo-3', 'undo-2-throws', 'undo-1']);
+});
+
+test('assertLifecycleScope rejects unbranded and forged objects', () => {
+	for (const bad of [null, undefined, 42, {}, { defer() {}, tempDir() {}, trigger() {} }]) {
+		assert.throws(() => assertLifecycleScope(bad), TypeError);
+	}
+});
+
+test('withTempDir and withTempDirSync remove directories even when the body throws', async () => {
+	let asyncDir;
+	await assert.rejects(
+		() =>
+			withTempDir('kofra-async-tmp-', async (dir) => {
+				asyncDir = dir;
+				writeFileSync(path.join(dir, 'probe.txt'), 'ok');
+				assert.equal(existsSync(dir), true);
+				throw new Error('async body failed');
+			}),
+		/async body failed/
+	);
+	assert.equal(existsSync(asyncDir), false);
+
+	let syncDir;
+	assert.throws(
+		() =>
+			withTempDirSync('kofra-sync-tmp-', (dir) => {
+				syncDir = dir;
+				writeFileSync(path.join(dir, 'probe.txt'), 'ok');
+				assert.equal(existsSync(dir), true);
+				throw new Error('sync body failed');
+			}),
+		/sync body failed/
+	);
+	assert.equal(existsSync(syncDir), false);
+});
+
+test('withTrigger drops injected SQLite triggers on failure and rejects unsafe names', async () => {
+	const sqlite = new DatabaseSync(':memory:');
+	sqlite.exec('CREATE TABLE items (id INTEGER PRIMARY KEY)');
+	const db = makeSqliteAdapter(sqlite);
+
+	await assert.rejects(
+		() =>
+			withTrigger(db, 'injected', 'BEFORE INSERT ON items', async () => {
+				assert.throws(() => sqlite.exec('INSERT INTO items VALUES (1)'), /injected/);
+				throw new Error('assertion blew up');
+			}),
+		/assertion blew up/
+	);
+	sqlite.exec('INSERT INTO items VALUES (1)');
+	assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM items').get().n, 1);
+
+	await assert.rejects(
+		() => withTrigger(db, 'bad; DROP TABLE items', 'BEFORE INSERT ON items', () => {}),
+		TypeError
+	);
+	sqlite.close();
+});
+
+test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir and cleans up on every partial setup failure', async () => {
+	const sandbox = mkdtempSync(path.join(tmpdir(), 'kofra-lc-test-'));
+	try {
+		const root = makeFakeRoot(sandbox);
+		const preExistingVars = path.join(root, '.dev.vars');
+		writeFileSync(preExistingVars, 'KEEP_ME=1\n');
+		const tempBase = path.join(sandbox, 'tmp');
+		mkdirSync(tempBase, { recursive: true });
+
+		await test('migration failure cleans temp state dir, keeps checkout untouched, and skips /__test/cleanup', async () => {
+			const fetched = [];
+			const signals = new EventEmitter();
+			const lifecycle = createLocalWorkerLifecycle({
+				base: 'http://127.0.0.1:19991',
+				port: 19991,
+				runId: 'deadbeef',
+				root,
+				wrangler: '/bin/wrangler',
+				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
+				baseDir: tempBase,
+				deps: {
+					execFileSync() {
+						throw new Error('migration boom');
+					},
+					spawn() {
+						assert.fail('spawn must not run after migration failure');
+					},
+					fetch: async (url) => {
+						fetched.push(url);
+						return new Response(null, { status: 204 });
+					},
+					sleep: async () => {},
+					signals
+				}
+			});
+			await assert.rejects(() => lifecycle.start(), /migration boom/);
+			await lifecycle.stop();
+			assert.deepEqual(fetched, [], 'must not call /__test/cleanup when server never became ready');
+			assert.deepEqual(readdirSync(tempBase), [], 'temp state dir removed after partial setup');
+			assert.equal(existsSync(preExistingVars), true, 'pre-existing checkout .dev.vars untouched');
+			assert.deepEqual(
+				readdirSync(root).filter((f) => f.startsWith('.e2e-')),
+				[],
+				'no config files written into checkout'
+			);
+			assert.equal(signals.listenerCount('SIGINT'), 0);
+			assert.equal(signals.listenerCount('SIGTERM'), 0);
+		});
+
+		await test('early child exit fails immediately instead of polling all attempts', async () => {
+			let polls = 0;
+			const signals = new EventEmitter();
+			const lifecycle = createLocalWorkerLifecycle({
+				base: 'http://127.0.0.1:19992',
+				port: 19992,
+				runId: 'deadbeef',
+				root,
+				wrangler: '/bin/wrangler',
+				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
+				baseDir: tempBase,
+				readyAttempts: 240,
+				deps: {
+					execFileSync() {},
+					spawn: () => makeFakeChild({ exitImmediately: 1 }),
+					fetch: async () => {
+						polls += 1;
+						throw new Error('ECONNREFUSED');
+					},
+					sleep: async () => {},
+					signals
+				}
+			});
+			await assert.rejects(() => lifecycle.start(), /exited before becoming ready \(code=1/);
+			await lifecycle.stop();
+			assert.ok(polls <= 1, `stopped polling immediately (polls=${polls})`);
+			assert.deepEqual(readdirSync(tempBase), []);
+		});
+
+		await test('unresponsive child escalates SIGINT to SIGKILL before removing stateDir, spawns attached, and stop is idempotent', async () => {
+			const order = [];
+			const spawnOptions = [];
+			const child = makeFakeChild({ exitOn: 'SIGKILL' });
+			const signals = new EventEmitter();
+			const fetched = [];
+			const realFs = await import('node:fs');
+			const wrappedFs = {
+				mkdtempSync: realFs.mkdtempSync,
+				readFileSync: realFs.readFileSync,
+				writeFileSync: realFs.writeFileSync,
+				rmSync(target, options) {
+					order.push(`${path.basename(String(target))}:${child.signalCode}`);
+					return realFs.rmSync(target, options);
+				}
+			};
+			await withLocalWorker(
+				{
+					base: 'http://127.0.0.1:19993',
+					port: 19993,
+					runId: 'cafebabe',
+					root,
+					wrangler: '/bin/wrangler',
+					envVars: { ACCOUNT_SECRET_KEY: 'abc' },
+					baseDir: tempBase,
+					killGraceMs: 5,
+					deps: {
+						fs: wrappedFs,
+						execFileSync() {},
+						spawn: (_cmd, _args, options) => {
+							spawnOptions.push(options);
+							return child;
+						},
+						fetch: async (url) => {
+							fetched.push(url);
+							if (url.endsWith('/public/')) return new Response(null, { status: 404 });
+							return new Response(null, { status: 204 });
+						},
+						sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 5))),
+						signals
+					}
+				},
+				async (handle) => {
+					assert.equal(handle.ready, true);
+					assert.equal(existsSync(path.join(handle.stateDir, '.dev.vars')), true);
+					assert.equal(existsSync(path.join(handle.stateDir, 'wrangler.toml')), true);
+				}
+			);
+			assert.equal(spawnOptions.length, 1);
+			assert.equal(
+				spawnOptions[0].detached,
+				false,
+				'server shares process fate with terminal Ctrl-C'
+			);
+			assert.deepEqual(child.signals, ['SIGINT', 'SIGKILL']);
+			assert.equal(order.length, 3);
+			assert.equal(order[0], '.dev.vars:SIGKILL', 'unlinks .dev.vars first after child exits');
+			assert.equal(order[1], 'wrangler.toml:SIGKILL', 'unlinks wrangler.toml second');
+			assert.match(order[2], /^kofra-api-e2e-.*:SIGKILL$/, 'removes stateDir after child exits');
+			assert.deepEqual(fetched, [
+				'http://127.0.0.1:19993/public/',
+				'http://127.0.0.1:19993/__test/cleanup'
+			]);
+			assert.deepEqual(readdirSync(tempBase), []);
+		});
+
+		await test('SIGINT followed by SIGTERM keeps handlers until cleanup finishes and exits once', async () => {
+			const order = [];
+			const child = makeFakeChild({ exitOn: 'SIGKILL' });
+			const signals = new EventEmitter();
+			const exitedWith = [];
+			const realFs = await import('node:fs');
+			const wrappedFs = {
+				mkdtempSync: realFs.mkdtempSync,
+				readFileSync: realFs.readFileSync,
+				writeFileSync: realFs.writeFileSync,
+				rmSync(target, options) {
+					order.push(`${path.basename(String(target))}:${child.signalCode}`);
+					return realFs.rmSync(target, options);
+				}
+			};
+			const lifecycle = createLocalWorkerLifecycle({
+				base: 'http://127.0.0.1:19994',
+				port: 19994,
+				runId: '12345678',
+				root,
+				wrangler: '/bin/wrangler',
+				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
+				baseDir: tempBase,
+				killGraceMs: 15,
+				deps: {
+					fs: wrappedFs,
+					execFileSync() {},
+					spawn: () => child,
+					fetch: async (url) =>
+						new Response(null, { status: url.endsWith('/public/') ? 404 : 204 }),
+					sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 15))),
+					signals,
+					exit: (signal) => exitedWith.push(signal)
+				}
+			});
+			await lifecycle.start();
+			signals.emit('SIGINT', 'SIGINT');
+			assert.equal(
+				signals.listenerCount('SIGTERM'),
+				1,
+				'keeps SIGTERM handler attached while async stop runs'
+			);
+			signals.emit('SIGTERM', 'SIGTERM');
+			await new Promise((resolve) => setTimeout(resolve, 60));
+			assert.equal(lifecycle.closed, true);
+			assert.deepEqual(child.signals, ['SIGINT', 'SIGKILL']);
+			assert.equal(order[0], '.dev.vars:SIGKILL');
+			assert.equal(order[1], 'wrangler.toml:SIGKILL');
+			assert.match(order[2], /^kofra-api-e2e-.*:SIGKILL$/);
+			assert.deepEqual(exitedWith, ['SIGINT']);
+			assert.deepEqual(readdirSync(tempBase), []);
+			assert.equal(signals.listenerCount('SIGINT'), 0);
+			assert.equal(signals.listenerCount('SIGTERM'), 0);
+			assert.equal(signals.listenerCount('exit'), 0);
+		});
+
+		await test('exit event firing mid-stop still runs cleanupSync and removes .dev.vars and stateDir', async () => {
+			const child = makeFakeChild({ exitOn: 'NEVER' });
+			const signals = new EventEmitter();
+			const lifecycle = createLocalWorkerLifecycle({
+				base: 'http://127.0.0.1:19995',
+				port: 19995,
+				runId: 'aabbccdd',
+				root,
+				wrangler: '/bin/wrangler',
+				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
+				baseDir: tempBase,
+				killGraceMs: 5_000,
+				deps: {
+					execFileSync() {},
+					spawn: () => child,
+					fetch: async (url) =>
+						new Response(null, { status: url.endsWith('/public/') ? 404 : 204 }),
+					signals,
+					exit: () => {}
+				}
+			});
+			const handle = await lifecycle.start();
+			assert.equal(existsSync(path.join(handle.stateDir, '.dev.vars')), true);
+			signals.emit('SIGINT', 'SIGINT');
+			signals.emit('exit', 130);
+			assert.equal(existsSync(path.join(handle.stateDir, '.dev.vars')), false);
+			assert.deepEqual(readdirSync(tempBase), []);
+			assert.ok(child.signals.includes('SIGINT'));
+			assert.equal(
+				signals.listenerCount('SIGTERM'),
+				1,
+				'keeps SIGTERM handler attached during exit so follow-up SIGTERM cannot abort other exit cleanups'
+			);
+			child.signalCode = 'SIGINT';
+			child.emit('exit', null, 'SIGINT');
+			await lifecycle.stop();
+			assert.equal(signals.listenerCount('SIGINT'), 0);
+			assert.equal(signals.listenerCount('SIGTERM'), 0);
+			assert.equal(signals.listenerCount('exit'), 0);
+		});
+
+		await test('shutdown fences prevent spawning after migration or accepting readiness after stop begins', async () => {
+			const signals1 = new EventEmitter();
+			let resolveMigration;
+			let spawned = false;
+			const lifecycle1 = createLocalWorkerLifecycle({
+				base: 'http://127.0.0.1:19996',
+				port: 19996,
+				runId: '11223344',
+				root,
+				wrangler: '/bin/wrangler',
+				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
+				baseDir: tempBase,
+				deps: {
+					execFile: () =>
+						new Promise((resolve) => {
+							resolveMigration = resolve;
+						}),
+					spawn: () => {
+						spawned = true;
+						return makeFakeChild();
+					},
+					fetch: async () => new Response(null, { status: 404 }),
+					sleep: async () => {},
+					signals: signals1,
+					exit: () => {}
+				}
+			});
+			const startPromise = lifecycle1.start();
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			signals1.emit('SIGINT', 'SIGINT');
+			resolveMigration();
+			await assert.rejects(() => startPromise, /cancelled by shutdown/);
+			assert.equal(spawned, false, 'must not spawn Wrangler after shutdown began');
+			assert.deepEqual(readdirSync(tempBase), []);
+
+			const signals2 = new EventEmitter();
+			let resolveFetch;
+			const child2 = makeFakeChild({ exitOn: 'SIGINT' });
+			const lifecycle2 = createLocalWorkerLifecycle({
+				base: 'http://127.0.0.1:19997',
+				port: 19997,
+				runId: '55667788',
+				root,
+				wrangler: '/bin/wrangler',
+				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
+				baseDir: tempBase,
+				deps: {
+					execFileSync() {},
+					spawn: () => child2,
+					fetch: () =>
+						new Promise((resolve) => {
+							resolveFetch = resolve;
+						}),
+					sleep: async () => {},
+					signals: signals2,
+					exit: () => {}
+				}
+			});
+			const startPromise2 = lifecycle2.start();
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			signals2.emit('SIGINT', 'SIGINT');
+			resolveFetch(new Response(null, { status: 404 }));
+			await assert.rejects(() => startPromise2, /cancelled by shutdown/);
+			assert.equal(lifecycle2.ready, false, 'must not mark ready after shutdown began');
+			assert.deepEqual(readdirSync(tempBase), []);
+		});
+
+		await test('EPIPE on closed runner stdout/stderr triggers shutdown cleanup instead of aborting', async () => {
+			const child = makeFakeChild({ exitOn: 'SIGINT' });
+			const signals = new EventEmitter();
+			const stdout = new EventEmitter();
+			const stderr = new EventEmitter();
+			const exitedWith = [];
+			const lifecycle = createLocalWorkerLifecycle({
+				base: 'http://127.0.0.1:19998',
+				port: 19998,
+				runId: '10203040',
+				root,
+				wrangler: '/bin/wrangler',
+				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
+				baseDir: tempBase,
+				killGraceMs: 10,
+				deps: {
+					execFileSync() {},
+					spawn: () => child,
+					fetch: async (url) =>
+						new Response(null, { status: url.endsWith('/public/') ? 404 : 204 }),
+					sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 10))),
+					signals,
+					stdout,
+					stderr,
+					exit: (signal) => exitedWith.push(signal)
+				}
+			});
+			await lifecycle.start();
+			const epipe = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+			stdout.emit('error', epipe);
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			assert.equal(lifecycle.closed, true);
+			assert.deepEqual(child.signals, ['SIGINT']);
+			assert.deepEqual(exitedWith, ['SIGTERM']);
+			assert.deepEqual(readdirSync(tempBase), []);
+			assert.equal(stdout.listenerCount('error'), 0);
+			assert.equal(stderr.listenerCount('error'), 0);
+		});
+
+		await test('stalled cleanup fetch times out and aborts immediately on SIGINT', async () => {
+			const child1 = makeFakeChild({ exitOn: 'SIGINT' });
+			const signals1 = new EventEmitter();
+			const lifecycle1 = createLocalWorkerLifecycle({
+				base: 'http://127.0.0.1:19999',
+				port: 19999,
+				runId: 'deadbeef',
+				root,
+				wrangler: '/bin/wrangler',
+				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
+				baseDir: tempBase,
+				cleanupTimeoutMs: 30,
+				deps: {
+					execFileSync() {},
+					spawn: () => child1,
+					fetch: (url, init) => {
+						if (url.endsWith('/public/'))
+							return Promise.resolve(new Response(null, { status: 404 }));
+						return new Promise((_resolve, reject) => {
+							init?.signal?.addEventListener('abort', () => reject(new Error('timeout abort')));
+						});
+					},
+					sleep: async () => {},
+					signals: signals1
+				}
+			});
+			await lifecycle1.start();
+			await assert.rejects(() => lifecycle1.stop(), /the run removes the rows it made/);
+			assert.deepEqual(child1.signals, ['SIGINT']);
+			assert.deepEqual(readdirSync(tempBase), []);
+
+			const child2 = makeFakeChild({ exitOn: 'SIGINT' });
+			const signals2 = new EventEmitter();
+			const exitedWith = [];
+			let cleanupSignal = null;
+			const lifecycle2 = createLocalWorkerLifecycle({
+				base: 'http://127.0.0.1:20000',
+				port: 20000,
+				runId: 'feedface',
+				root,
+				wrangler: '/bin/wrangler',
+				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
+				baseDir: tempBase,
+				cleanupTimeoutMs: 10_000,
+				deps: {
+					execFileSync() {},
+					spawn: () => child2,
+					fetch: (url, init) => {
+						if (url.endsWith('/public/'))
+							return Promise.resolve(new Response(null, { status: 404 }));
+						cleanupSignal = init?.signal ?? null;
+						return new Promise((_resolve, reject) => {
+							init?.signal?.addEventListener('abort', () => reject(new Error('signal abort')));
+						});
+					},
+					sleep: async () => {},
+					signals: signals2,
+					exit: (sig) => exitedWith.push(sig)
+				}
+			});
+			await lifecycle2.start();
+			const stopPromise = lifecycle2.stop();
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			assert.equal(cleanupSignal?.aborted, false);
+			const sigAt = Date.now();
+			signals2.emit('SIGINT', 'SIGINT');
+			assert.equal(cleanupSignal?.aborted, true);
+			await assert.rejects(() => stopPromise, /the run removes the rows it made/);
+			assert.ok(Date.now() - sigAt < 1_000, 'SIGINT aborts cleanup well before cleanupTimeoutMs');
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			assert.deepEqual(child2.signals, ['SIGINT']);
+			assert.deepEqual(exitedWith, ['SIGINT']);
+			assert.deepEqual(readdirSync(tempBase), []);
+		});
+
+		await test('SIGINT followed by SIGHUP (session-leader exit) finishes cleanup before exiting', async () => {
+			const child = makeFakeChild({ exitOn: 'SIGKILL' });
+			const signals = new EventEmitter();
+			const exitedWith = [];
+			const lifecycle = createLocalWorkerLifecycle({
+				base: 'http://127.0.0.1:20001',
+				port: 20001,
+				runId: 'cafe1234',
+				root,
+				wrangler: '/bin/wrangler',
+				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
+				baseDir: tempBase,
+				killGraceMs: 15,
+				deps: {
+					execFileSync() {},
+					spawn: () => child,
+					fetch: async () => new Response(null, { status: 404 }),
+					sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 15))),
+					signals,
+					exit: (sig) => exitedWith.push(sig)
+				}
+			});
+			await lifecycle.start();
+			assert.equal(signals.listenerCount('SIGHUP'), 1);
+			signals.emit('SIGINT', 'SIGINT');
+			assert.equal(signals.listenerCount('SIGHUP'), 1);
+			signals.emit('SIGHUP', 'SIGHUP');
+			await new Promise((resolve) => setTimeout(resolve, 60));
+			assert.deepEqual(child.signals, ['SIGINT', 'SIGKILL']);
+			assert.deepEqual(exitedWith, ['SIGINT']);
+			assert.deepEqual(readdirSync(tempBase), []);
+			assert.equal(signals.listenerCount('SIGHUP'), 0);
+		});
+
+		await test('rejects occupied port before spawning and never accepts an existing server as ready', async () => {
+			const blocker = net.createServer();
+			await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
+			const address = blocker.address();
+			const busyPort = typeof address === 'object' && address ? address.port : 0;
+			try {
+				const lifecycle = createLocalWorkerLifecycle({
+					base: `http://127.0.0.1:${busyPort}`,
+					port: busyPort,
+					runId: '99aabbcc',
+					root,
+					wrangler: '/nonexistent/wrangler',
+					envVars: { ACCOUNT_SECRET_KEY: 'abc' },
+					baseDir: tempBase,
+					deps: {
+						execFileSync() {},
+						fetch: async () => new Response(null, { status: 404 }),
+						sleep: async () => {},
+						signals: new EventEmitter()
+					}
+				});
+				await assert.rejects(() => lifecycle.start(), /already in use/);
+				assert.equal(lifecycle.ready, false);
+				assert.deepEqual(readdirSync(tempBase), []);
+			} finally {
+				await new Promise((resolve) => blocker.close(resolve));
+			}
+		});
+	} finally {
+		rmSync(sandbox, { recursive: true, force: true });
+	}
+});
+
+test('real node --test Ctrl-C SIGINT cleans subprocesses, temp dirs, and allows immediate same-port rerun', async () => {
+	if (process.platform === 'win32') return;
+	const sandbox = mkdtempSync(path.join(tmpdir(), 'kofra-real-sigint-'));
+	const lifecycleUrl = pathToFileURL(path.resolve('workers/kofra-api/e2e/lifecycle.mjs')).href;
+	try {
+		const root = makeFakeRoot(sandbox);
+		const fakeWrangler = path.join(sandbox, 'fake-wrangler.mjs');
+		writeFileSync(
+			fakeWrangler,
+			[
+				"import http from 'node:http';",
+				"import { writeFileSync } from 'node:fs';",
+				'const mode = process.argv[2];',
+				"if (mode === 'd1') {",
+				'  const pidFile = process.env.FAKE_MIGRATOR_PID_FILE;',
+				'  if (pidFile) writeFileSync(pidFile, String(process.pid));',
+				'  const delayMs = Number(process.env.FAKE_MIGRATION_MS ?? 50);',
+				'  setTimeout(() => process.exit(0), delayMs);',
+				"} else if (mode === 'dev') {",
+				"  const portIdx = process.argv.indexOf('--port');",
+				'  const port = Number(process.argv[portIdx + 1]);',
+				'  const pidFile = process.env.FAKE_SERVER_PID_FILE;',
+				'  if (pidFile) writeFileSync(pidFile, String(process.pid));',
+				'  const srv = http.createServer((_req, res) => { res.statusCode = 404; res.end(); });',
+				'  srv.keepAliveTimeout = 1;',
+				"  srv.listen(port, '127.0.0.1');",
+				'  const stop = () => { srv.closeAllConnections?.(); srv.close(() => process.exit(0)); setTimeout(() => process.exit(0), 50); };',
+				"  process.on('SIGINT', stop);",
+				"  process.on('SIGTERM', stop);",
+				'}'
+			].join('\n'),
+			{ mode: 0o755 }
+		);
+		const fakeWranglerBin = path.join(sandbox, 'fake-wrangler');
+		writeFileSync(
+			fakeWranglerBin,
+			`#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeWrangler)} "$@"\n`,
+			{ mode: 0o755 }
+		);
+
+		const cleanEnv = (extra) => {
+			const env = { ...process.env, ...extra };
+			delete env.NODE_TEST_CONTEXT;
+			return env;
+		};
+
+		const runInterruptScenario = async (scenarioName, { migrationMs, simulateMiniflareExit }) => {
+			const port = await allocatePort();
+			const isoTmp = path.join(sandbox, `tmp-${scenarioName}`);
+			mkdirSync(isoTmp, { recursive: true });
+			const pidFile = path.join(sandbox, `pid-${scenarioName}`);
+			const testFile = path.join(sandbox, `suite-${scenarioName}.test.mjs`);
+			writeFileSync(
+				testFile,
+				[
+					"import { after, before, test } from 'node:test';",
+					"import { writeFileSync } from 'node:fs';",
+					"import path from 'node:path';",
+					`import { createLocalWorkerLifecycle, withTempDir } from ${JSON.stringify(lifecycleUrl)};`,
+					`const port = ${port};`,
+					`const lifecycle = createLocalWorkerLifecycle({`,
+					`  base: 'http://127.0.0.1:' + port,`,
+					`  port,`,
+					`  runId: 'deadbeef',`,
+					`  root: ${JSON.stringify(root)},`,
+					`  wrangler: ${JSON.stringify(fakeWranglerBin)},`,
+					`  envVars: { ACCOUNT_SECRET_KEY: 'synthetic' },`,
+					`  baseDir: ${JSON.stringify(isoTmp)},`,
+					`  readyPollMs: 50,`,
+					`  readyAttempts: 100`,
+					`});`,
+					`before(() => lifecycle.start());`,
+					`after(() => lifecycle.stop());`,
+					`test('active workload', async (t) => {`,
+					`  await withTempDir('kofra-api-bundle-', async (bundleDir) => {`,
+					`    writeFileSync(path.join(bundleDir, 'marker.txt'), 'ok');`,
+					simulateMiniflareExit
+						? `    process.on('SIGINT', () => process.exit(130));`
+						: `    void 0;`,
+					`    for (let i = 0; i < 40; i++) {`,
+					`      await t.test('step ' + i, async () => {`,
+					`        await new Promise((r) => setTimeout(r, 25));`,
+					`      });`,
+					`    }`,
+					`  }, { baseDir: ${JSON.stringify(isoTmp)} });`,
+					`});`
+				].join('\n')
+			);
+
+			const runner = spawn(process.execPath, ['--test', testFile], {
+				detached: true,
+				stdio: ['ignore', 'pipe', 'pipe'],
+				env: cleanEnv({
+					FAKE_MIGRATION_MS: String(migrationMs),
+					FAKE_MIGRATOR_PID_FILE: migrationMs > 1000 ? pidFile : '',
+					FAKE_SERVER_PID_FILE: migrationMs <= 1000 ? pidFile : ''
+				})
+			});
+			const killRunnerOnAbort = () => {
+				try {
+					if (runner.pid) process.kill(-runner.pid, 'SIGKILL');
+				} catch {
+					void 0;
+				}
+			};
+			process.on('SIGINT', killRunnerOnAbort);
+			process.on('SIGTERM', killRunnerOnAbort);
+			process.on('SIGHUP', killRunnerOnAbort);
+			process.on('exit', killRunnerOnAbort);
+			let runnerErr = '';
+			runner.stderr.on('data', (chunk) => {
+				runnerErr += chunk.toString();
+			});
+			try {
+				if (migrationMs > 1000) {
+					for (let i = 0; i < 100; i++) {
+						if (existsSync(pidFile)) break;
+						await new Promise((r) => setTimeout(r, 50));
+					}
+					assert.equal(
+						existsSync(pidFile),
+						true,
+						`${scenarioName}: migrator started (${runnerErr})`
+					);
+				} else {
+					for (let i = 0; i < 100; i++) {
+						try {
+							const res = await fetch(`http://127.0.0.1:${port}/public/`);
+							if (res.status === 404) break;
+						} catch {
+							void 0;
+						}
+						await new Promise((r) => setTimeout(r, 50));
+					}
+					await new Promise((r) => setTimeout(r, 250));
+				}
+				const runnerClosed = new Promise((resolve) => runner.once('close', resolve));
+				process.kill(-runner.pid, 'SIGINT');
+				if (scenarioName === 'session-leader-sighup') {
+					await new Promise((r) => setTimeout(r, 5));
+					try {
+						process.kill(-runner.pid, 'SIGHUP');
+					} catch {
+						void 0;
+					}
+				}
+				await runnerClosed;
+				let cleaned = false;
+				for (let i = 0; i < 40; i++) {
+					const left = readdirSync(isoTmp);
+					let portOpen = false;
+					try {
+						portOpen = (await fetch(`http://127.0.0.1:${port}/public/`)).status > 0;
+					} catch {
+						portOpen = false;
+					}
+					if (left.length === 0 && !portOpen) {
+						cleaned = true;
+						break;
+					}
+					await new Promise((r) => setTimeout(r, 50));
+				}
+				assert.equal(
+					cleaned,
+					true,
+					`${scenarioName}: left files ${JSON.stringify(readdirSync(isoTmp))}`
+				);
+				if (existsSync(pidFile)) {
+					const childPid = Number((await import('node:fs')).readFileSync(pidFile, 'utf8').trim());
+					assert.equal(isPidAlive(childPid), false, `${scenarioName}: child ${childPid} exited`);
+				}
+
+				const rerunFile = path.join(sandbox, `rerun-${scenarioName}.test.mjs`);
+				writeFileSync(
+					rerunFile,
+					[
+						"import assert from 'node:assert/strict';",
+						"import { after, before, test } from 'node:test';",
+						`import { createLocalWorkerLifecycle } from ${JSON.stringify(lifecycleUrl)};`,
+						`const port = ${port};`,
+						`const lifecycle = createLocalWorkerLifecycle({`,
+						`  base: 'http://127.0.0.1:' + port,`,
+						`  port,`,
+						`  runId: 'feedface',`,
+						`  root: ${JSON.stringify(root)},`,
+						`  wrangler: ${JSON.stringify(fakeWranglerBin)},`,
+						`  envVars: { ACCOUNT_SECRET_KEY: 'synthetic' },`,
+						`  baseDir: ${JSON.stringify(isoTmp)},`,
+						`  readyPollMs: 50,`,
+						`  readyAttempts: 100`,
+						`});`,
+						`before(() => lifecycle.start());`,
+						`after(() => lifecycle.stop({ failedSetup: true }));`,
+						`test('same-port rerun', async () => {`,
+						`  const res = await fetch('http://127.0.0.1:' + port + '/public/');`,
+						`  assert.equal(res.status, 404);`,
+						`});`
+					].join('\n')
+				);
+				const rerun = spawn(process.execPath, ['--test', rerunFile], {
+					stdio: ['ignore', 'pipe', 'pipe'],
+					env: cleanEnv({ FAKE_MIGRATION_MS: '10' })
+				});
+				const rerunCode = await new Promise((resolve) => rerun.once('close', resolve));
+				assert.equal(rerunCode, 0, `${scenarioName}: same-port rerun succeeded`);
+				assert.deepEqual(readdirSync(isoTmp), [], `${scenarioName}: rerun left no temp files`);
+			} finally {
+				process.off('SIGINT', killRunnerOnAbort);
+				process.off('SIGTERM', killRunnerOnAbort);
+				process.off('SIGHUP', killRunnerOnAbort);
+				process.off('exit', killRunnerOnAbort);
+				try {
+					process.kill(-runner.pid, 'SIGKILL');
+				} catch {
+					void 0;
+				}
+			}
+		};
+
+		await runInterruptScenario('migration', { migrationMs: 5_000, simulateMiniflareExit: false });
+		await runInterruptScenario('after-ready-epipe', {
+			migrationMs: 10,
+			simulateMiniflareExit: false
+		});
+		await runInterruptScenario('session-leader-sighup', {
+			migrationMs: 10,
+			simulateMiniflareExit: false
+		});
+		await runInterruptScenario('during-miniflare-exit', {
+			migrationMs: 10,
+			simulateMiniflareExit: true
+		});
+	} finally {
+		rmSync(sandbox, { recursive: true, force: true });
+	}
+});
+
+test('withJourneyFixture runs teardown and onReset on partial setup throw, body throw, and teardown error', async () => {
+	const log = [];
+	await assert.rejects(
+		() =>
+			withJourneyFixture(
+				{
+					setup: async () => {
+						log.push('setup:partial');
+						throw new Error('partial setup failed');
+					},
+					teardown: async () => {
+						log.push('teardown');
+					},
+					onReset: () => {
+						log.push('reset');
+					}
+				},
+				() => {
+					log.push('body');
+				}
+			),
+		/partial setup failed/
+	);
+	assert.deepEqual(log, ['setup:partial', 'teardown', 'reset']);
+
+	const log2 = [];
+	await assert.rejects(
+		() =>
+			withJourneyFixture(
+				{
+					setup: async () => ({ id: 'fx' }),
+					teardown: async () => {
+						log2.push('teardown-fail');
+						throw new Error('stripe 503');
+					},
+					onReset: () => {
+						log2.push('reset-still-runs');
+					}
+				},
+				async () => {
+					log2.push('body-fail');
+					throw new Error('body assertion failed');
+				}
+			),
+		(error) => {
+			assert.ok(error instanceof AggregateError);
+			assert.match(error.errors[0].message, /body assertion failed/);
+			assert.match(error.errors[1].message, /stripe 503/);
+			return true;
+		}
+	);
+	assert.deepEqual(log2, ['body-fail', 'teardown-fail', 'reset-still-runs']);
+});
+
+test('kofra/e2e-fixture-lifecycle ESLint rule rejects unscoped and aliased resources and names replacements', async () => {
+	const eslint = new ESLint({ cwd: process.cwd() });
+	const bad = [
+		[
+			'raw mkdtempSync',
+			"import { mkdtempSync } from 'node:fs';\nexport const d = mkdtempSync('/tmp/x');\n",
+			/withTempDir/
+		],
+		[
+			'aliased mkdtempSync',
+			"import { mkdtempSync as make } from 'node:fs';\nexport const d = make('/tmp/x');\n",
+			/withTempDir/
+		],
+		[
+			'member-assigned mkdtempSync alias',
+			"import * as fs from 'node:fs';\nconst make = fs.mkdtempSync;\nexport const d = make('/tmp/x');\n",
+			/withTempDir/
+		],
+		[
+			'computed member mkdtempSync',
+			"import * as fs from 'node:fs';\nexport const d = fs['mkdtempSync']('/tmp/x');\n",
+			/withTempDir/
+		],
+		[
+			'aliased mkdtemp',
+			"import { mkdtemp as makeAsync } from 'node:fs/promises';\nexport const d = makeAsync('/tmp/x');\n",
+			/withTempDir/
+		],
+		[
+			'raw spawn',
+			"import { spawn } from 'node:child_process';\nexport const p = spawn('wrangler', []);\n",
+			/createLocalWorkerLifecycle/
+		],
+		[
+			'aliased spawn',
+			"import { spawn as launch } from 'node:child_process';\nexport const p = launch('wrangler', []);\n",
+			/createLocalWorkerLifecycle/
+		],
+		[
+			'raw Miniflare',
+			'export function f(Miniflare) { return new Miniflare({}); }\n',
+			/withBillingWorker/
+		],
+		[
+			'aliased Miniflare import',
+			"import { Miniflare as MF } from 'miniflare';\nexport function f() { return new MF({}); }\n",
+			/withBillingWorker/
+		],
+		[
+			'destructured dynamic Miniflare alias',
+			"export async function f() { const { Miniflare: MF } = await import('miniflare'); return new MF({}); }\n",
+			/withBillingWorker/
+		],
+		[
+			'legacy startBillingWorker',
+			'export async function f(startBillingWorker, t) { return await startBillingWorker(t); }\n',
+			/withBillingWorker/
+		],
+		[
+			'aliased startBillingWorker',
+			"import { startBillingWorker as legacy } from './checkout-guard.mjs';\nexport async function f(t) { return await legacy(t); }\n",
+			/withBillingWorker/
+		],
+		[
+			'nested spawn shadow still rejects outer raw spawn',
+			[
+				"import { spawn, execFile } from 'node:child_process';",
+				'export function probe(cb) {',
+				'\tconst spawn = execFile;',
+				"\treturn spawn(process.execPath, ['probe.mjs'], { timeout: 1000 }, cb);",
+				'}',
+				"export const leaked = spawn('wrangler', []);"
+			].join('\n'),
+			/createLocalWorkerLifecycle/
+		],
+		[
+			'delayed assignment to spawn',
+			"import * as cp from 'node:child_process';\nlet spawn;\nspawn = cp.spawn;\nexport const p = spawn('wrangler', []);\n",
+			/createLocalWorkerLifecycle/
+		],
+		[
+			'delayed assignment to mkdtempSync',
+			"import * as fs from 'node:fs';\nlet mk;\nmk = fs.mkdtempSync;\nexport const d = mk('/tmp/x');\n",
+			/withTempDir/
+		],
+		[
+			'delayed destructured assignment to Miniflare',
+			"import * as mfMod from 'miniflare';\nlet MF;\n({ Miniflare: MF } = mfMod);\nexport const mf = new MF({});\n",
+			/withBillingWorker/
+		],
+		[
+			'shadowed existsSync writing .dev.vars',
+			"import { writeFileSync } from 'node:fs';\nconst existsSync = writeFileSync;\nexport const w = existsSync('.dev.vars', 'A=1');\n",
+			/\.dev\.vars/
+		],
+		[
+			'CREATE TRIGGER after quoted SQL comment token and apostrophe',
+			"export const sql = \"SELECT 'it''s -- ok'; CREATE TRIGGER bad BEFORE INSERT ON x BEGIN SELECT 1; END\";\n",
+			/withTrigger/
+		],
+		[
+			'CREATE TEMP TRIGGER with inline block comment',
+			"export const sql = 'CREATE/*x*/TEMP TRIGGER bad BEFORE INSERT ON x BEGIN SELECT 1; END';\n",
+			/withTrigger/
+		],
+		[
+			'raw CREATE TRIGGER',
+			"export const sql = 'CREATE TRIGGER injected BEFORE INSERT ON x BEGIN SELECT 1; END';\n",
+			/withTrigger/
+		],
+		[
+			'direct .dev.vars write',
+			"import { writeFileSync } from 'node:fs';\nexport function f() { writeFileSync('.dev.vars', 'A=1'); }\n",
+			/createLocalWorkerLifecycle/
+		],
+		[
+			'variable-indirected .dev.vars path',
+			"import { writeFileSync } from 'node:fs';\nexport function f() { const target = '.dev.vars'; writeFileSync(target, 'A=1'); }\n",
+			/createLocalWorkerLifecycle/
+		]
+	];
+	for (const [label, code, pattern] of bad) {
+		const [result] = await eslint.lintText(code, {
+			filePath: path.resolve('workers/kofra-api/e2e/tests/sample-probe.mjs')
+		});
+		const errors = result.messages.filter((m) => m.ruleId === 'kofra/e2e-fixture-lifecycle');
+		assert.equal(
+			errors.length,
+			1,
+			`${label}: expected 1 lint error, got ${JSON.stringify(errors)}`
+		);
+		assert.match(errors[0].message, pattern, label);
+	}
+
+	const good = [
+		"import { execFile } from 'node:child_process';",
+		"import { withTempDir, withTrigger } from '../lifecycle.mjs';",
+		"import { withBillingWorker } from './checkout-guard.mjs';",
+		'export async function ok() {',
+		'\tvoid execFile;',
+		"\treturn await withTempDir('p-', async () => {",
+		'\t\treturn await withBillingWorker({}, async ({ db }) => {',
+		"\t\t\treturn await withTrigger(db, 'injected', 'BEFORE INSERT ON x', () => true);",
+		'\t\t});',
+		'\t});',
+		'}'
+	].join('\n');
+	const [clean] = await eslint.lintText(good, {
+		filePath: path.resolve('workers/kofra-api/e2e/tests/sample-probe.mjs')
+	});
+	assert.deepEqual(
+		clean.messages.filter((m) => m.ruleId === 'kofra/e2e-fixture-lifecycle'),
+		[]
+	);
+
+	const reverseScope = [
+		"import { spawn, execFile } from 'node:child_process';",
+		"import { existsSync, readFileSync } from 'node:fs';",
+		"import path from 'node:path';",
+		'export function unused() {',
+		'\tconst execFile = spawn;',
+		'\treturn execFile;',
+		'}',
+		'export function delayedSafe(cb) {',
+		'\tlet spawn;',
+		'\tspawn = execFile;',
+		"\treturn spawn(process.execPath, ['probe.mjs'], cb);",
+		'}',
+		"export function permitted(cb) { return execFile(process.execPath, ['probe.mjs'], cb); }",
+		"export const hasVars = existsSync('.dev.vars') || existsSync(path.join('/tmp', '.dev.vars'));",
+		"export const readVars = readFileSync(path.resolve('/tmp', '.dev.vars'), 'utf8');",
+		"export const sqlLineComment = '-- note: CREATE TRIGGER is forbidden here\\nSELECT 1;';",
+		"export const sqlBlockComment = '/* CREATE TRIGGER example */ SELECT 1;';"
+	].join('\n');
+	const [reverseClean] = await eslint.lintText(reverseScope, {
+		filePath: path.resolve('workers/kofra-api/e2e/tests/sample-probe.mjs')
+	});
+	assert.deepEqual(
+		reverseClean.messages.filter((m) => m.ruleId === 'kofra/e2e-fixture-lifecycle'),
+		[]
+	);
+});
