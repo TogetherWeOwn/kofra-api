@@ -1,0 +1,12 @@
+{
+ "request": "8c9f47ede40f41f8",
+ "start_by": 1798252976,
+ "sha": "65f1937dd78b44c0ebbb7cfb758e0e75c9f3409b",
+ "limit": 3600,
+ "cwd": ".",
+ "argv": [
+  "bash",
+  "-c",
+  "[ \"$HOME\" = /home/user ] || exit 127\nset -uo pipefail\n{ rustup show >/dev/null 2>&1; rustup target add wasm32-unknown-unknown\npnpm install --frozen-lockfile & a=$!\ncargo install --locked worker-build@0.9.0 wasm-bindgen-cli@0.2.130 & b=$!\nwait $a && wait $b; } >/tmp/setup.log 2>&1 || { tail -20 /tmp/setup.log; exit 127; }\nexport PATH=\"$(dirname \"$(find / -name worker-build -type f -perm -u+x 2>/dev/null | head -1)\"):$PATH\"\nbuild(){ ./workers/kofra-api/build.sh >/tmp/build.log 2>&1 || { tail -30 /tmp/build.log; exit 127; }; }\nsuite(){ echo \"== $1\"; node --input-type=module -e \"const m = await import(process.cwd() + '/workers/kofra-api/e2e/tests/$1.mjs'); m['$2']({});\" >/tmp/out.log 2>&1; code=$?; grep -E \"✔|✖|^ℹ (pass|fail)|AssertionError\" /tmp/out.log | awk '/failing tests/{exit} 1'; [ $code = 0 ] || { grep -A12 \"failing tests\" /tmp/out.log; return 1; }; }\nbuild; bad=0\nsuite customer-retries customerRetries || bad=1\nsuite returning-customer returningCustomer | grep -E \"✖|ℹ\" || bad=1\nsuite checkout-guard checkoutGuard || bad=1\ncargo test --locked -p kofra-api-worker 2>&1 | grep -E \"customer_key|test result|FAILED|^error\" ; [ ${PIPESTATUS[0]} = 0 ] || bad=1\ncargo clippy --locked -p kofra-api-worker --all-targets -- -D warnings 2>&1 | tail -2; [ ${PIPESTATUS[0]} = 0 ] || bad=1\ncargo clippy --locked -p kofra-api-worker --lib --target wasm32-unknown-unknown -- -D warnings 2>&1 | tail -2; [ ${PIPESTATUS[0]} = 0 ] || bad=1\ncargo fmt --check || bad=1\nnpx prettier --check workers/kofra-api/e2e docs/operations || bad=1\nnpx eslint workers/kofra-api/e2e || bad=1\necho \"bad=$bad\"; exit $bad"
+ ]
+}
