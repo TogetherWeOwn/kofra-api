@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-probe-kofra-api-64e81d3596d9-a1-b9f9174b4bb4",
+  "mode": "diagnose",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-probe-kofra-api-64e81d3596d9ea-r1",
+  "repo": "TogetherWeOwn/kofra-api",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "ad0f5ec4c2693e3979a827e3fde0a4d47dbfdbb9",
+  "setup": "full",
+  "start_by": 1798295439,
+  "task": "job-probe-kofra-api-64e81d3596d9ea-r1",
+  "timeout_seconds": 3600
+}
