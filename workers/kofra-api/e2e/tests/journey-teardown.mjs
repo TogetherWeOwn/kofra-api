@@ -48,7 +48,7 @@ function seedWorkspace(ws, user, billed) {
 			 VALUES ('${ws}', 0, 86400, 'cus_${ws}', 'sub_${ws}', 'plan', '{}', 'mtr')`,
 			`INSERT INTO billing_meter_reports VALUES ('mr_${ws}', '${ws}', 0, 'download', 'e', 1, 1, 'cus_${ws}')`,
 			`INSERT INTO billing_meter_delivery VALUES ('mr_${ws}', 1, 1, NULL)`,
-			`INSERT INTO billing_customer_actions VALUES ('${ws}', 'sub_${ws}', '${user}', 'cancel', 1)`
+			`INSERT INTO billing_customer_actions (workspace_id, subscription_id, owner_id, kind, requested_at) VALUES ('${ws}', 'sub_${ws}', '${user}', 'cancel', 1)`
 		);
 	return sql;
 }

@@ -423,7 +423,7 @@ test('every billing write is fenced to the lease, and only for the linked subscr
 			'mtr_b',
 			'{}'
 		]),
-		action: statement('INSERT INTO billing_customer_actions', ['sub_one', 'usr_x', 'cancel']),
+		action: statement('INSERT INTO billing_customer_actions', ['sub_one', 'usr_x', 'cancel', 0]),
 		job: statement(
 			'INSERT OR IGNORE INTO billing_lifecycle_jobs (workspace_id, subscription_id, kind, due_at)',
 			['sub_one', 'end_subscription', 10]
@@ -436,7 +436,7 @@ test('every billing write is fenced to the lease, and only for the linked subscr
 	}
 	for (const name of ['action', 'job', 'notice']) {
 		const args = {
-			action: ['sub_other', 'usr_x', 'cancel'],
+			action: ['sub_other', 'usr_x', 'cancel', 0],
 			job: ['sub_other', 'end_subscription', 10],
 			notice: ['sub_other', 'notice', 10, 'Fixture notice']
 		}[name];
@@ -500,7 +500,7 @@ test('journey teardown closes and clears workspaces only if every fixture and le
 			VALUES ('${ws}', 0, 86400, 'cus', 'sub_x', 'storage', '{}', 'mtr');
 			INSERT INTO billing_meter_reports VALUES ('mr_${ws}', '${ws}', 0, 'download', 'e', 1, 1, 'cus');
 			INSERT INTO billing_meter_delivery VALUES ('mr_${ws}', 1, 1, NULL);
-			INSERT INTO billing_customer_actions VALUES ('${ws}', 'sub_x', 'usr_j', 'cancel', 1);
+			INSERT INTO billing_customer_actions (workspace_id, subscription_id, owner_id, kind, requested_at) VALUES ('${ws}', 'sub_x', 'usr_j', 'cancel', 1);
 		`);
 	db.exec(`
 		INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES ('ws_three', 'tenant_three', 'active', 1);

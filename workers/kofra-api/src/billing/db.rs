@@ -181,18 +181,37 @@ impl<'a, D: Db> Lease<'a, D> {
         subscription: &str,
         owner: &str,
         kind: &str,
+        manual_review: bool,
     ) -> BillingResult<()> {
         let result = run(self.db,
-            "INSERT INTO billing_customer_actions (workspace_id, subscription_id, owner_id, kind, requested_at)
-             SELECT workspace_id, ?4, ?5, ?6, ?3 FROM billing_accounts
+            "INSERT INTO billing_customer_actions (workspace_id, subscription_id, owner_id, kind, requested_at, manual_review)
+             SELECT workspace_id, ?4, ?5, ?6, ?3, ?7 FROM billing_accounts
              WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3 AND subscription_id = ?4
-             ON CONFLICT(workspace_id, subscription_id, kind) DO UPDATE SET kind = excluded.kind",
+             ON CONFLICT(workspace_id, subscription_id, kind) DO UPDATE SET
+               manual_review = CASE WHEN excluded.manual_review = 1 THEN 1 ELSE manual_review END",
             vec![self.workspace.into(), (&self.token).into(), super::now().into(),
-                 subscription.into(), owner.into(), kind.into()],
+                 subscription.into(), owner.into(), kind.into(), i64::from(manual_review).into()],
         ).await?;
         if result.changes != 1 {
             return Err(Fault::Unavailable);
         }
+        Ok(())
+    }
+
+    pub async fn classify_legacy_cancel(
+        &self,
+        subscription: &str,
+        refund_end: i64,
+    ) -> BillingResult<()> {
+        self.fenced(
+            "UPDATE billing_customer_actions SET manual_review = 0
+             WHERE workspace_id = ?1 AND subscription_id = ?4 AND kind = 'cancel'
+               AND manual_review IS NULL AND requested_at > ?5
+               AND EXISTS (SELECT 1 FROM billing_accounts WHERE workspace_id = ?1
+                 AND lease_token = ?2 AND lease_until > ?3 AND subscription_id = ?4)",
+            vec![subscription.into(), refund_end.into()],
+        )
+        .await?;
         Ok(())
     }
 
