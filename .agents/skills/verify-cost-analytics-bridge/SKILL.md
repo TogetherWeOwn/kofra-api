@@ -5,7 +5,7 @@ description: Verify that both scheduled cost analytics interfaces cannot send an
 
 # Verify cost analytics bridge
 
-**Promise.** Every scheduled GraphQL and Analytics Engine SQL request crosses the private Worker Loader bridge without a caller `AbortSignal`, runs under the 15 second timeout in `private-fetch.mjs`, stores measured zeros (retrying zero-point `streamedDownloads` days without logging an error), and leaves failed reads absent so reports return `null`.
+**Promise.** Every scheduled GraphQL and Analytics Engine SQL request crosses the private Worker Loader bridge without a caller `AbortSignal`, runs under the 15 second timeout in `private-fetch.mjs`, stores measured zeros (leaving missing zero-point `streamedDownloads` days absent to retry without logging an error, while preserving any existing snapshot), and leaves failed reads absent so reports return `null`.
 
 **Harm if broken.** A caller `AbortSignal` throws `DataCloneError` before leaving the Worker and stops all 13 cost sources from writing rows, a missing timeout hangs cron slots, and mixing failed reads with measured zeros corrupts daily cost reports.
 

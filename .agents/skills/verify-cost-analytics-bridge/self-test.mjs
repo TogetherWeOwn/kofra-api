@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import {
 	cpSync,
 	existsSync,
@@ -99,33 +99,119 @@ const tscBin = createRequire(join(root, 'sdk/typescript/package.json')).resolve(
 	'typescript/bin/tsc'
 );
 
-function runGate(cwd, gate) {
-	if (gate === 'eslint') {
-		const res = spawnSync(join(cwd, 'node_modules/.bin/eslint'), [ANALYTICS, RUNTIME], {
+function signalChild(child, sig) {
+	if (!child || child.exitCode !== null || child.signalCode !== null) return;
+	try {
+		if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, sig);
+		else child.kill(sig);
+	} catch {
+		try {
+			child.kill(sig);
+		} catch {
+			return;
+		}
+	}
+}
+
+function createCanceller() {
+	let killTimer = null;
+	const cancel = {
+		signal: null,
+		activeChild: null,
+		clearKillTimer() {
+			if (killTimer) {
+				clearTimeout(killTimer);
+				killTimer = null;
+			}
+		},
+		stopActive(sig = cancel.signal ?? 'SIGTERM') {
+			const child = cancel.activeChild;
+			if (!child) return;
+			signalChild(child, sig);
+			if (sig !== 'SIGKILL' && !killTimer) {
+				killTimer = setTimeout(() => {
+					killTimer = null;
+					signalChild(child, 'SIGKILL');
+				}, 2000);
+				killTimer.unref();
+			}
+		},
+		onSignal(sig) {
+			if (cancel.signal) {
+				cancel.stopActive('SIGKILL');
+				return;
+			}
+			cancel.signal = sig;
+			cancel.stopActive(sig);
+		}
+	};
+	return cancel;
+}
+
+function spawnCommand(cmd, args, cwd, cancel) {
+	if (cancel.signal) {
+		return Promise.resolve({ status: null, signal: cancel.signal, stdout: '', stderr: '' });
+	}
+	return new Promise((resolve, reject) => {
+		const child = spawn(cmd, args, {
 			cwd,
-			encoding: 'utf8'
+			stdio: ['ignore', 'pipe', 'pipe'],
+			detached: process.platform !== 'win32'
 		});
+		cancel.activeChild = child;
+		const outChunks = [];
+		const errChunks = [];
+		child.stdout.on('data', (chunk) => outChunks.push(chunk));
+		child.stderr.on('data', (chunk) => errChunks.push(chunk));
+		child.on('error', (error) => {
+			if (cancel.activeChild === child) cancel.activeChild = null;
+			cancel.clearKillTimer();
+			reject(error);
+		});
+		child.on('close', (status, signal) => {
+			if (cancel.activeChild === child) cancel.activeChild = null;
+			cancel.clearKillTimer();
+			resolve({
+				status,
+				signal,
+				stdout: Buffer.concat(outChunks).toString('utf8'),
+				stderr: Buffer.concat(errChunks).toString('utf8')
+			});
+		});
+		if (cancel.signal) cancel.stopActive();
+	});
+}
+
+async function runGate(cwd, gate, cancel) {
+	if (gate === 'eslint') {
+		const res = await spawnCommand(
+			join(cwd, 'node_modules/.bin/eslint'),
+			[ANALYTICS, RUNTIME],
+			cwd,
+			cancel
+		);
 		return {
-			passed: res.status === 0,
+			passed: res.status === 0 && res.signal === null,
 			text: `${res.stdout}\n${res.stderr}`,
 			failedTests: new Set()
 		};
 	}
 	if (gate === 'tsc') {
-		const res = spawnSync(
+		const res = await spawnCommand(
 			process.execPath,
 			[tscBin, '-p', 'tools/tsconfig.cost-telemetry-bridge.json'],
-			{ cwd, encoding: 'utf8' }
+			cwd,
+			cancel
 		);
 		return {
-			passed: res.status === 0,
+			passed: res.status === 0 && res.signal === null,
 			text: `${res.stdout}\n${res.stderr}`,
 			failedTests: new Set()
 		};
 	}
 	const reportFile = join(cwd, '.self-test-failures.jsonl');
 	rmSync(reportFile, { force: true });
-	const res = spawnSync(
+	const res = await spawnCommand(
 		process.execPath,
 		[
 			'--test',
@@ -136,12 +222,13 @@ function runGate(cwd, gate) {
 			'test/cost-telemetry.test.mjs',
 			'test/private-fetch.test.mjs'
 		],
-		{ cwd, encoding: 'utf8', maxBuffer: 1 << 26 }
+		cwd,
+		cancel
 	);
 	const raw = existsSync(reportFile) ? readFileSync(reportFile, 'utf8') : '';
 	rmSync(reportFile, { force: true });
 	return {
-		passed: res.status === 0,
+		passed: res.status === 0 && res.signal === null,
 		text: `${res.stdout}\n${res.stderr}`,
 		failedTests: parseFailedTests(raw)
 	};
@@ -240,9 +327,11 @@ const BREAKS = [
 	}
 ];
 
-function runChecks(tree) {
+async function runChecks(tree, cancel) {
 	for (const gate of ['eslint', 'tsc', 'test']) {
-		const baseline = runGate(tree, gate);
+		if (cancel.signal) return 1;
+		const baseline = await runGate(tree, gate, cancel);
+		if (cancel.signal) return 1;
 		if (!baseline.passed) {
 			console.log(`BROKEN  ${gate} on current code\n${baseline.text}`);
 			return 1;
@@ -252,6 +341,7 @@ function runChecks(tree) {
 
 	let failed = false;
 	for (const item of BREAKS) {
+		if (cancel.signal) return 1;
 		const target = join(tree, item.file);
 		const original = readFileSync(target, 'utf8');
 		const found = original.split(item.from).length === 2;
@@ -263,7 +353,9 @@ function runChecks(tree) {
 		writeFileSync(target, original.replace(item.from, item.to));
 		try {
 			for (const check of item.checks) {
-				const res = runGate(tree, check.gate);
+				if (cancel.signal) return 1;
+				const res = await runGate(tree, check.gate, cancel);
+				if (cancel.signal) return 1;
 				const caught = isGateCaught(check, res);
 				console.log(`${caught ? 'caught ' : 'MISSED '} [${check.gate}] ${item.name}`);
 				if (caught) {
@@ -285,23 +377,26 @@ function runChecks(tree) {
 	return failed ? 2 : 0;
 }
 
-function main() {
+async function main() {
 	const tree = mkdtempSync(join(tmpdir(), 'kofra-verify-cost-bridge-'));
-	const cleanup = () => rmSync(tree, { recursive: true, force: true });
-	const onSignal = (sig) => {
-		cleanup();
-		process.exit(sig === 'SIGINT' ? 130 : 143);
-	};
+	const cancel = createCanceller();
+	const onSignal = (sig) => cancel.onSignal(sig);
 	process.on('SIGINT', onSignal);
 	process.on('SIGTERM', onSignal);
 	try {
 		copyInputs(root, tree);
-		process.exitCode = runChecks(tree);
+		const status = await runChecks(tree, cancel);
+		if (!cancel.signal) process.exitCode = status;
 	} finally {
+		cancel.clearKillTimer();
 		process.off('SIGINT', onSignal);
 		process.off('SIGTERM', onSignal);
-		cleanup();
+		rmSync(tree, { recursive: true, force: true });
+	}
+	if (cancel.signal) {
+		if (process.platform !== 'win32') process.kill(process.pid, cancel.signal);
+		else process.exitCode = cancel.signal === 'SIGINT' ? 130 : 143;
 	}
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) main();
+if (process.argv[1] === fileURLToPath(import.meta.url)) await main();
