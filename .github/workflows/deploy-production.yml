@@ -4,11 +4,15 @@ on:
   push:
     branches:
       - main
-    # A push that changes only these files deploys nothing: no build reads them. The last entry means that an edit to only
-    # this workflow waits for the next deploy or a manual run.
+    # A push that changes only these files deploys nothing: no build reads them.
+    # The files listed by name only test, describe or steer deploys and releases. An edit to only those waits for the next
+    # deploy or a manual run.
     paths-ignore:
       - crates/*/tests/**
       - .github/workflows/deploy-production.yml
+      - docs/operations/03_release.md
+      - docs/operations/04_console_api_deploy.md
+      - test/deploy-workflows.test.mjs
   workflow_dispatch:
     inputs:
       smoke_recover:

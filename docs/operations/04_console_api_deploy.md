@@ -1,7 +1,7 @@
 # Paired console and API deploy
 
 Every merge to `main` deploys production. `deploy-production.yml` (`Deploy production`) runs on each
-push to `main` that changes more than `crates/*/tests/` or that workflow file: `build-bundle.yml` builds the API Worker and the
+push to `main` that changes more than the `paths-ignore` files in that workflow: `build-bundle.yml` builds the API Worker and the
 [kofra-web](https://github.com/TogetherWeOwn/kofra-web) console (its `main`) into one archive, then a
 15-minute job in the `production` environment applies the pending D1 migrations, deploys both Workers
 and runs the checks of the deployed result. A passing run sets the `deploy / production` commit status on the

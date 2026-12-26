@@ -1,6 +1,6 @@
 # Release runbook
 
-How Kofra API is versioned. Production is deployed by every merge to `main` (see [04_console_api_deploy.md](04_console_api_deploy.md)); `.github/workflows/release.yml` only tags and publishes a version of what is live, or of a later commit that changed only tests. Nothing in it deploys. This page explains the parts a person has to know or set up once.
+How Kofra API is versioned. Production is deployed by every merge to `main` (see [04_console_api_deploy.md](04_console_api_deploy.md)); `.github/workflows/release.yml` only tags and publishes a version of what is live, or of a later commit that did not need a deploy. Nothing in it deploys. This page explains the parts a person has to know or set up once.
 
 ## Channels
 
