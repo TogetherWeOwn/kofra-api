@@ -6,7 +6,10 @@ mod sqlite;
 
 use std::{cell::Cell, rc::Rc};
 
-use kofra_api_core::{idempotency::Begin, ports::IdempotencyStore};
+use kofra_api_core::{
+    idempotency::Begin,
+    ports::{IdempotencyStore, PortError},
+};
 use kofra_store::{Db, DbError, Done, Stmt, api::SqlIdempotency};
 use pollster::block_on;
 use sqlite::SqliteDb;
@@ -68,4 +71,31 @@ fn a_new_claim_is_one_statement_and_a_refusal_two_more() {
         }
     );
     assert_eq!(db.take(), 1, "a claim taken over");
+}
+
+#[test]
+fn retry_after_a_lost_acknowledgement_preserves_the_original_claim() {
+    let begin = |db: &Rc<SqliteDb>, now| {
+        let store = SqlIdempotency::new(Rc::clone(db));
+        block_on(store.begin("ws_a", "k", &[1; 32], now, LEASE, TTL))
+    };
+    let claims = |db: &SqliteDb| db.rows("SELECT * FROM api_idempotency", &[]);
+
+    let acknowledged = Rc::new(SqliteDb::new());
+    assert_eq!(
+        begin(&acknowledged, T0),
+        Ok(Begin::Started { claimed_at_ms: T0 })
+    );
+    let expected = claims(&acknowledged);
+    assert_eq!(expected.len(), 1);
+
+    let db = Rc::new(SqliteDb::new());
+    db.outage_once.set(true);
+    db.outage_after.set(Some(1));
+    assert!(matches!(begin(&db, T0), Err(PortError::Unavailable { .. })));
+    assert!(db.outage_hit.get());
+
+    assert_eq!(begin(&db, T0 + 1), Ok(Begin::InFlight));
+    assert_eq!(claims(&db), expected);
+    assert_eq!(db.commits.borrow().len(), 1);
 }
