@@ -100,7 +100,7 @@ test('requires a clean destination and refused reads in both directions', () => 
 	assert.ok(single.findings.some((finding) => finding.problem === 'needs_two_workspaces'));
 });
 
-const LATER = '2099-01-01T00:00:00Z';
+const LATER = '2026-03-01T12:03:00Z';
 const laterVersion = { ...sample.restored.versions[0], key: 'later.txt', created_at: LATER };
 laterVersion.is_latest = true;
 const laterGrant = {
@@ -183,6 +183,15 @@ test('accepts later rows that both lists hold and later rows that only the sourc
 		assert.deepEqual(result.findings, []);
 		assert.equal(result.status, 'verified');
 	}
+});
+
+test('does not verify a report that lacks a version dated after the source list', () => {
+	const created_at = '2099-01-01T00:00:00Z';
+	const result = check((report) =>
+		add(report, 'versions', { ...laterVersion, created_at }, ['source'])
+	);
+	assert.equal(result.status, 'unknown');
+	assert.deepEqual(result.sections, { ...verified, inventory: 'unknown' });
 });
 
 test('checks the download of a later version that both lists hold', () => {

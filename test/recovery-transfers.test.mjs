@@ -145,6 +145,10 @@ test('does not count an unreadable attempt as zero', () => {
 		assert.equal(result.usage, null);
 		assert.equal(result.figures.retry_downloaded_bytes, null);
 	}
+	const reversed = check((run) => (run.attempts[4].ended_ms = 1899));
+	assert.equal(sample.transfers.attempts[4].first_byte_ms, null);
+	assert.ok(found(reversed).includes('results unknown attempt_unreadable'));
+	assert.equal(reversed.usage, null);
 	const absent = checkTransfers(expected, undefined);
 	assert.equal(absent.usage, null);
 	assert.ok(found(absent).includes('results unknown attempts_missing'));
