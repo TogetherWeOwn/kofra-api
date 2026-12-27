@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { scanLine } from '../../../tools/f7/check.mjs';
 import { workerRefusal } from '../../../tools/release/worker-settings.mjs';
 import { checkoutGuard } from './tests/checkout-guard.mjs';
+import { checkoutRetries } from './tests/checkout-retries.mjs';
+import { dailyBill } from './tests/daily-bill.mjs';
 import { externalMode } from './tests/external-mode.mjs';
 import { journeyTeardown } from './tests/journey-teardown.mjs';
 import { lateUsage } from './tests/late-usage.mjs';
@@ -617,6 +619,8 @@ test('billing flag off leaves both entry points dark with the base schema', asyn
 });
 
 checkoutGuard({ skip: !!EXTERNAL });
+checkoutRetries({ skip: !!EXTERNAL });
+dailyBill({ skip: !!EXTERNAL });
 journeyTeardown({ skip: !!EXTERNAL });
 lateUsage({ skip: !!EXTERNAL });
 

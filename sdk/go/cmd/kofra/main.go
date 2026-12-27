@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -133,7 +134,36 @@ func run(ctx context.Context, argv []string, stdin io.Reader, stdout, stderr io.
 		fmt.Fprintf(stderr, "kofra: %s\n", err)
 		return exitAPI
 	}
+	if msg := lostSecret(inv.cmd.operation, out); msg != "" {
+		fmt.Fprintf(stderr, "kofra: %s\n", msg)
+		return exitAPI
+	}
 	return exitOK
+}
+
+// lostSecret says what to do when a new credential came without its secret.
+// The client retries a write whose answer was lost, and the API then repeats
+// that answer with a null secret.
+func lostSecret(operation string, body []byte) string {
+	var made struct {
+		ID     string  `json:"id"`
+		Secret *string `json:"secret_access_key"`
+		Token  *string `json:"token"`
+	}
+	if json.Unmarshal(body, &made) != nil || made.Secret != nil || made.Token != nil {
+		return ""
+	}
+	const lost = "the answer with the secret was lost, and it cannot be shown again. "
+	id := printable(made.ID)
+	switch operation {
+	case "keys.create", "keys.rotate":
+		return fmt.Sprintf("%sRevoke this key with `kofra keys revoke %s --yes`, then run this command again.", lost, id)
+	case "tokens.create":
+		return fmt.Sprintf("%sRevoke this token with `kofra tokens revoke %s --yes`, then run this command again.", lost, id)
+	case "tokens.roll":
+		return fmt.Sprintf("%sThe old token no longer works. Run `kofra tokens roll %s --yes` to get a token you can use.", lost, id)
+	}
+	return ""
 }
 
 func parse(argv []string) (*invocation, error) {
@@ -397,8 +427,7 @@ func table(w io.Writer, items []any) error {
 		_, err := fmt.Fprintln(w, "(none)")
 		return err
 	}
-	first, ok := items[0].(*object)
-	if !ok {
+	if _, ok := items[0].(*object); !ok {
 		for _, it := range items {
 			if _, err := fmt.Fprintln(w, scalar(it)); err != nil {
 				return err
@@ -406,12 +435,7 @@ func table(w io.Writer, items []any) error {
 		}
 		return nil
 	}
-	var cols []string
-	for i, k := range first.keys {
-		if isScalar(first.values[i]) {
-			cols = append(cols, k)
-		}
-	}
+	cols := columns(items)
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, strings.ToUpper(strings.Join(cols, "\t")))
 	for _, it := range items {
@@ -425,6 +449,33 @@ func table(w io.Writer, items []any) error {
 		fmt.Fprintln(tw, strings.Join(row, "\t"))
 	}
 	return tw.Flush()
+}
+
+// columns names the fields of all rows. The first row that has a field decides
+// whether it is scalar and gets a column. A field that the rows above lack goes
+// after the field before it, so a flag stays next to the number it describes.
+func columns(items []any) []string {
+	var cols []string
+	seen := map[string]bool{}
+	for _, it := range items {
+		o, ok := it.(*object)
+		if !ok {
+			continue
+		}
+		next := 0
+		for i, k := range o.keys {
+			if !seen[k] {
+				seen[k] = true
+				if isScalar(o.values[i]) {
+					cols = slices.Insert(cols, next, k)
+				}
+			}
+			if at := slices.Index(cols, k); at >= 0 {
+				next = at + 1
+			}
+		}
+	}
+	return cols
 }
 
 func flatten(w io.Writer, prefix string, v any) {
