@@ -170,8 +170,17 @@ fn a_media_type_with_examples_needs_a_named_schema() {
 fn invalid_values_are_refused_by_the_types() {
     assert!(serde_json::from_value::<BucketName>(Value::from("Bad_Name")).is_err());
     assert!(serde_json::from_value::<BucketName>(Value::from("ok-name")).is_ok());
+    let allowed = serde_json::json!({ "name": "backups" });
+    let bucket = serde_json::from_value::<BucketCreate>(allowed)
+        .expect("a bucket name without an unknown field is allowed");
+    assert_eq!(bucket.name.as_str(), "backups");
     let unknown = serde_json::json!({ "name": "backups", "nmae": "x" });
-    assert!(serde_json::from_value::<BucketCreate>(unknown).is_err());
+    let error =
+        serde_json::from_value::<BucketCreate>(unknown).expect_err("an unknown field is refused");
+    assert!(
+        error.to_string().starts_with("unknown field `nmae`"),
+        "expected rejection of the unknown field, got: {error}"
+    );
 }
 
 #[test]

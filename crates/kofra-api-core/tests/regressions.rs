@@ -459,7 +459,7 @@ fn a_retry_after_a_lost_record_never_deletes_data() {
 }
 
 #[test]
-fn bucket_delete_conflict_explains_how_to_recover_when_no_objects_are_visible() {
+fn bucket_delete_conflict_says_that_a_used_bucket_is_kept() {
     let h = setup();
     let owner = h.owner();
     let bucket = h.call("GET", "/v1/buckets/photos", &owner, None);
@@ -486,7 +486,7 @@ fn bucket_delete_conflict_explains_how_to_recover_when_no_objects_are_visible() 
     for action in [
         "versions and delete markers",
         "abort unfinished multipart uploads",
-        "new idempotency key",
+        "does not make it deletable",
     ] {
         assert!(hint.contains(action), "missing {action:?} in {hint:?}");
     }
@@ -737,6 +737,56 @@ fn one_credential_cannot_use_up_the_workspace_refusal_rows() {
         Some(json!({ "name": "nope" })),
     );
     assert_eq!(h.api.ports.audit.rows().len(), before + 1);
+}
+
+#[test]
+fn same_time_events_are_not_repeated_or_skipped_across_pages() {
+    let h = setup();
+    let owner = h.owner();
+    for name in ["same-time-first", "same-time-second"] {
+        let created = h.call("POST", "/v1/buckets", &owner, Some(json!({ "name": name })));
+        assert_eq!(created.status, 201);
+    }
+    let events = h.api.ports.storage.events_of("t_a");
+    assert_eq!(events.len(), 2);
+    assert_ne!(events[0].id, events[1].id);
+
+    let first = h.call("GET", "/v1/events?limit=1", &owner, None);
+    assert_eq!(first.status, 200);
+    let first = first.json_body();
+    let cursor = first["next_cursor"].as_str().expect("first cursor");
+    let second = h.call(
+        "GET",
+        &format!("/v1/events?limit=1&cursor={cursor}"),
+        &owner,
+        None,
+    );
+    assert_eq!(second.status, 200);
+    let second = second.json_body();
+    assert_eq!(first["data"].as_array().expect("first page").len(), 1);
+    assert_eq!(second["data"].as_array().expect("second page").len(), 1);
+    assert_eq!(
+        first["data"][0]["created_at"].as_str().expect("first time"),
+        second["data"][0]["created_at"]
+            .as_str()
+            .expect("second time")
+    );
+    assert_eq!(
+        json!([first["data"][0]["id"], second["data"][0]["id"]]),
+        json!([events[0].id, events[1].id])
+    );
+
+    let cursor = second["next_cursor"].as_str().expect("second cursor");
+    let end = h.call(
+        "GET",
+        &format!("/v1/events?limit=1&cursor={cursor}"),
+        &owner,
+        None,
+    );
+    assert_eq!(end.status, 200);
+    let end = end.json_body();
+    assert!(end["data"].as_array().expect("empty page").is_empty());
+    assert_eq!(end["next_cursor"].as_str(), Some(cursor));
 }
 
 #[test]
