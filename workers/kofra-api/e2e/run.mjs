@@ -17,6 +17,7 @@ import { externalMode } from './tests/external-mode.mjs';
 import { cancelAgain } from './tests/cancel-again.mjs';
 import { journeyTeardown } from './tests/journey-teardown.mjs';
 import { lateUsage } from './tests/late-usage.mjs';
+import { usageReplay } from './tests/usage-replay.mjs';
 import { storageBindingVariables } from './tests/storage-tokens.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -626,6 +627,9 @@ clientRestores({ skip: !!EXTERNAL });
 dailyBill({ skip: !!EXTERNAL });
 journeyTeardown({ skip: !!EXTERNAL });
 lateUsage({ skip: !!EXTERNAL });
+usageReplay({ skip: !!EXTERNAL });
+
+cancelAgain({ skip: !!EXTERNAL });
 
 cancelAgain({ skip: !!EXTERNAL });
 
