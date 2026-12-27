@@ -730,13 +730,18 @@ impl<P: Ports> Accounts<P> {
                 }
                 let h = crypto::token_hash(t);
                 let Some(found) = store.invite(&h).await?.filter(|i| {
-                    i.used_at.is_none()
-                        && i.expires_at > now
+                    i.expires_at > now
                         && i.email_key == email.key
-                        && (!fixture || i.id.starts_with(email::SMOKE_INVITE_PREFIX))
+                        && (!fixture
+                            || i.used_at.is_none() && i.id.starts_with(email::SMOKE_INVITE_PREFIX))
                 }) else {
                     return Err(Code::InviteInvalid.into());
                 };
+                // The answer to a saved sign-up can get lost, so its repeat is
+                // answered below like any sign-up for a taken address.
+                if found.used_at.is_some() && store.user_by_email(&email.key).await?.is_none() {
+                    return Err(Code::InviteInvalid.into());
+                }
                 invite_confirms = fixture || found.id.starts_with(email::CONFIRMING_INVITE_PREFIX);
                 Some(h)
             }

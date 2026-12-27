@@ -381,13 +381,61 @@ fn invite_sign_up_needs_a_matching_unused_invite() {
     let me = h.call("POST", "session/resolve", Some(&session), None);
     assert_eq!(me.status, 200, "{}", me.body);
     assert_eq!(me.body["needs"], json!("workspace"), "{}", me.body);
-    let again = h.call(
-        "POST",
-        "signup",
-        None,
-        Some(json!({"invite": inv, "email": email, "name": "Ada", "password": PW})),
+}
+
+/// The store fails right after it saved the account, so the person is told to
+/// try again. The same form then has to lead to the account, and never to a
+/// second one or another password.
+#[test]
+fn a_repeated_invite_sign_up_leads_to_the_account_it_made() {
+    let (email, moved) = (addr("ada"), addr("ada.new"));
+    let user = |h: &Harness| pollster::block_on(h.ports().store.user_by_email(&email)).unwrap();
+    let (h, invite) = (0..)
+        .find_map(|step| {
+            let h = Harness::new(SignupMode::Invite);
+            let invite = h.invite(&email);
+            let form = json!({"invite": invite, "email": email, "name": "Ada", "password": PW});
+            h.ports().store.set_outage_after(Some(step));
+            let first = h.call("POST", "signup", None, Some(form));
+            h.ports().store.set_outage_after(None);
+            assert_eq!(first.code(), "service_unavailable", "step {step}");
+            user(&h).is_some().then_some((h, invite))
+        })
+        .unwrap();
+    let repeat = |password: &str| {
+        let form = json!({"invite": invite, "email": email, "name": "Eve", "password": password});
+        h.call("POST", "signup", None, Some(form))
+    };
+    let saved = user(&h);
+
+    let again = repeat(PW);
+    assert_eq!(
+        (again.status, again.body),
+        (202, json!({"state": "verify_email"}))
     );
-    assert_eq!(again.code(), "invite_invalid", "an invite works once");
+    let mail = h.ports().mailer.last_to(&email).unwrap();
+    assert_eq!(mail.subject, "You already have a Kofra account");
+    assert_eq!(repeat("another long pass phrase").status, 202);
+    assert_eq!(user(&h), saved, "a repeat changes nothing");
+
+    let session = h.login(&email);
+    let body = Some(json!({"email": moved}));
+    h.call("POST", "email/change", Some(&session), body);
+    let link = Some(json!({"token": h.mailed_token(&moved)}));
+    assert_eq!(h.call("POST", "email/verify", None, link).status, 200);
+    assert_eq!(repeat(PW).code(), "invite_invalid", "no second account");
+}
+
+#[test]
+fn a_used_invite_still_expires() {
+    let h = Harness::new(SignupMode::Invite);
+    let email = addr("ada");
+    let form = json!({"invite": h.invite(&email), "email": email, "name": "Ada", "password": PW});
+    let first = h.call("POST", "signup", None, Some(form.clone()));
+    assert_eq!(first.status, 202);
+    h.advance(7 * 24 * 60 * MINUTE);
+    let late = h.call("POST", "signup", None, Some(form));
+    assert_eq!(late.code(), "invite_invalid");
 }
 
 #[test]
