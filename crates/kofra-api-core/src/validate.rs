@@ -331,7 +331,7 @@ fn invalid_value_hint(pointer: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kofra_api_types::{ApiTokenCreate, BucketCreate};
+    use kofra_api_types::{AccessKeyCreate, ApiTokenCreate, BucketCreate};
 
     fn body(json: &str) -> Request {
         let mut r = Request::new("POST", "/v1/buckets");
@@ -419,6 +419,22 @@ mod tests {
         );
         let e = json_body::<BucketCreate>(&body("{")).expect_err("x");
         assert_eq!(e.errors[0].code, "invalid_json");
+        let e = json_body::<BucketCreate>(&body(r#"{"name":"A_B""#)).expect_err("x");
+        assert_eq!(e.errors[0].code, "invalid_json", "syntax comes first");
+        for (json, at) in [
+            (r#"{"name":"a","name":"b","grants":[]}"#, "/name"),
+            (
+                r#"{"grants":[{"bucket":"photos","access":"read","access":"read_write"}]}"#,
+                "/grants/0/access",
+            ),
+        ] {
+            let e = json_body::<AccessKeyCreate>(&body(json)).expect_err("repeated field");
+            assert_eq!(e.code, "validation_failed");
+            assert_eq!(
+                (e.errors[0].code, e.errors[0].pointer.as_str()),
+                ("repeated", at)
+            );
+        }
         let mut r = body(r#"{"name":"backups"}"#);
         r.headers.clear();
         assert_eq!(
