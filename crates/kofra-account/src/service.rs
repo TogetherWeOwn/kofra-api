@@ -825,7 +825,7 @@ impl<P: Ports> Accounts<P> {
             let _ = self.hash_password(pw)?;
             if legacy_retry && existing.email_verified_at.is_none() && mail_allowed {
                 return self
-                    .send_link(&existing, Purpose::Verify, &existing.email)
+                    .send_link(&existing, Purpose::Verify, &existing.email, None)
                     .await;
             }
             store.equalise().await?;

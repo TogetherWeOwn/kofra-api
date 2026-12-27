@@ -187,6 +187,13 @@ const SUITES = [
 				from: 'if row.opt_u64("contract_started_at")?.is_none()\n        && let Some(attempt) = row.opt_text("attempt_id")?\n    {',
 				to: 'if row.opt_u64("contract_started_at")?.is_some() && false\n        && let Some(attempt) = row.opt_text("attempt_id")?\n    {',
 				says: 'purchase_confirmation_queues_once_on_first_activation_even_after_out_of_order_status'
+			},
+			{
+				name: 'reconcile_row treats accepted_at at period close as accepted before close',
+				file: 'workers/kofra-api/src/billing/reconcile.rs',
+				from: '.is_some_and(|at| at < window.end);',
+				to: '.is_some_and(|at| at <= window.end);',
+				says: 'reconcile_row_reports_event_in_period_and_accepted_before_close_flags'
 			}
 		]
 	},
@@ -298,6 +305,20 @@ const SUITES = [
 				from: 'self.audit_refusal(&principal, audit_ctx, p).await;',
 				to: 'let _ = (&principal, audit_ctx, p);',
 				says: 'refused_credential_creations_write_refused_audit_rows_except_rate_limited'
+			},
+			{
+				name: 'erase_smoke_tenant leaves erased tenant objects behind',
+				file: 'crates/kofra-api-core/src/memory.rs',
+				from: '            self.objects\n                .borrow_mut()\n                .retain(|(owner, _), _| owner != id);',
+				to: '',
+				says: 'an_erased_smoke_tenant_set_up_again_counts_only_its_new_bytes'
+			},
+			{
+				name: 'erase_smoke_tenant clears other tenants objects globally',
+				file: 'crates/kofra-api-core/src/memory.rs',
+				from: '            self.objects\n                .borrow_mut()\n                .retain(|(owner, _), _| owner != id);',
+				to: '            self.objects.borrow_mut().clear();',
+				says: 'an_erased_smoke_tenant_set_up_again_counts_only_its_new_bytes'
 			}
 		]
 	},

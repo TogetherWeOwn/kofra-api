@@ -866,3 +866,40 @@ fn cancel_deletion_refuses_when_storage_deletion_is_scheduled_despite_pending_ro
         (409, "deletion_not_cancellable")
     );
 }
+
+#[test]
+fn an_erased_smoke_tenant_set_up_again_counts_only_its_new_bytes() {
+    let h = setup();
+    let storage = &h.api.ports.storage;
+    let owner = h.owner();
+    storage.smoke_erased.set(Some(1));
+    block_on(storage.erase_smoke_tenant("ws_a", Some("t_a"))).expect("erased");
+    storage.add_tenant("t_a");
+    storage.add_bucket("t_a", "photos", 0, 0);
+    storage.add_object("t_a", "photos", "k", 11);
+    storage.add_tenant("t_other");
+    storage.add_bucket("t_other", "photos", 0, 0);
+    storage.add_object("t_other", "photos", "k", 7);
+    let used = || {
+        let body = h.call("GET", "/v1/usage", &owner, None).json_body();
+        (body["stored_bytes"].clone(), body["object_count"].clone())
+    };
+    let other_used = || {
+        let u = block_on(storage.usage("t_other")).expect("other tenant usage");
+        (u.stored_bytes, u.object_count)
+    };
+    assert_eq!(used(), (json!(11), json!(1)), "before the erase");
+    assert_eq!(other_used(), (7, 1), "second tenant before the erase");
+    block_on(storage.erase_smoke_tenant("ws_a", Some("t_a"))).expect("erased");
+    storage.add_tenant("t_a");
+    storage.add_bucket("t_a", "photos", 0, 0);
+    storage.add_object("t_a", "photos", "k", 4);
+    assert_eq!(used(), (json!(4), json!(1)), "after the erase");
+    assert_eq!(other_used(), (7, 1), "second tenant survives the erase");
+    storage.add_object("t_other", "photos", "k", 9);
+    assert_eq!(
+        other_used(),
+        (9, 1),
+        "second tenant keeps its object entry under the same bucket and key"
+    );
+}
