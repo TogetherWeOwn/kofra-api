@@ -164,10 +164,11 @@ export function lateUsage(options) {
 					if (pathname === `/v1/billing/meters/${billingSettings.STRIPE_METER_DOWNLOAD}`)
 						return Response.json({
 							id: billingSettings.STRIPE_METER_DOWNLOAD,
+							livemode: false,
 							status: 'active',
 							event_name: 'download_event',
 							default_aggregation: { formula: 'sum' },
-							customer_mapping: { event_payload_key: 'stripe_customer_id' },
+							customer_mapping: { type: 'by_id', event_payload_key: 'stripe_customer_id' },
 							value_settings: { event_payload_key: 'value' }
 						});
 					if (pathname === '/v1/billing/meter_events') {
