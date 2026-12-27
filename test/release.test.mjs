@@ -2,9 +2,17 @@ import { consoleHasOpenSignup, signupConfig } from '../tools/release/signup.mjs'
 import { billingDefaults, billingSettings, billingTerms } from './fixtures/billing.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	readdirSync,
+	realpathSync,
+	rmSync,
+	writeFileSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -122,6 +130,7 @@ function release(
 		canaryRows = [{ state: 'done', status: 204, body_size: 0 }],
 		consoleObservability,
 		consoleScript = 'export const inviteOnly = true;',
+		consoleChunks = [],
 		auditRetentionApplied = false,
 		billingApplied = true,
 		unrelatedMigration = false,
@@ -166,11 +175,13 @@ function release(
 			SUPPORT_EMAIL: seller.SUPPORT_EMAIL
 		})
 	);
-	mkdirSync(join(dir, 'release-bundle/console/worker'), { recursive: true });
+	mkdirSync(join(dir, 'release-bundle/console/worker/chunks'), { recursive: true });
 	mkdirSync(join(dir, 'workers/kofra-api/node_modules/.bin'), { recursive: true });
 	writeFileSync(join(dir, 'commands'), '');
 	writeFileSync(join(dir, 'release-bundle/api/entry.mjs'), workerFixture);
 	writeFileSync(join(dir, 'release-bundle/console/worker/index.js'), consoleScript);
+	for (const [index, chunk] of consoleChunks.entries())
+		writeFileSync(join(dir, `release-bundle/console/worker/chunks/${index}.js`), chunk);
 	writeFileSync(join(dir, 'migrations/0001_fixture.sql'), '-- fixture\n');
 	for (const file of ['0006_billing.sql', '0010_funnel_first_put.sql'])
 		writeFileSync(join(dir, 'migrations', file), '-- billing fixture\n');
@@ -254,7 +265,12 @@ if [ "$1" = deploy ] && [ "$5" = --secrets-file ]; then
   tr -d '\\n' < uploaded-secrets >> uploaded-secrets-each
   echo >> uploaded-secrets-each
 fi
-if [ "$1" = secret ]; then cat; fi
+if [ "$1" = secret ]; then
+  put=$(mktemp -d put-secret-XXXXXX) || exit 1
+  printf %s "$5" > "$put/config"
+  printf %s "$3" > "$put/name"
+  tee "$put/value"
+fi
 if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '${snapshot}'; fi
 `,
 		{ mode: 0o700 }
@@ -287,9 +303,15 @@ if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '${snapshot}'; fi
 		}
 	});
 	const config = (path) => JSON.parse(readFileSync(join(dir, 'release-bundle', path), 'utf8'));
+	const commands = () => readFileSync(join(dir, 'commands'), 'utf8');
+	const readEachUpload = () =>
+		readFileSync(join(dir, 'uploaded-secrets-each'), 'utf8')
+			.trim()
+			.split('\n')
+			.map((line) => JSON.parse(line));
 	return {
 		result,
-		commands: () => readFileSync(join(dir, 'commands'), 'utf8'),
+		commands,
 		get api() {
 			return config('api/wrangler.release.json');
 		},
@@ -302,11 +324,26 @@ if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '${snapshot}'; fi
 		billingSchemaFiles: () =>
 			readdirSync(config('api/wrangler.billing-schema.json').d1_databases[0].migrations_dir).sort(),
 		readUploadedSecrets: () => JSON.parse(readFileSync(join(dir, 'uploaded-secrets'), 'utf8')),
-		readEachUpload: () =>
-			readFileSync(join(dir, 'uploaded-secrets-each'), 'utf8')
-				.trim()
+		readEachUpload,
+		readDeploys: () => {
+			const uploads = readEachUpload();
+			return commands()
 				.split('\n')
-				.map((line) => JSON.parse(line))
+				.filter((line) => line.startsWith('deploy '))
+				.map((line) => [
+					relative(realpathSync(dir), line.split(' --config ')[1]),
+					line.includes('--secrets-file') ? uploads.shift() : null
+				])
+				.sort();
+		},
+		readPutSecrets: () =>
+			readdirSync(dir)
+				.filter((entry) => entry.startsWith('put-secret-'))
+				.map((entry) => {
+					const read = (file) => readFileSync(join(dir, entry, file), 'utf8');
+					return [relative(realpathSync(dir), read('config')), read('name'), read('value')];
+				})
+				.sort()
 	};
 }
 
@@ -1087,11 +1124,42 @@ const openSignupStaging = {
 	SIGNUP_DAILY_CAP: '200',
 	TURNSTILE_SITE_KEY: `0x${'A'.repeat(22)}`
 };
+const openSignupConsole =
+	'export const widget = `<div class="cf-turnstile" data-action="signup"></div>`;';
+
+const apiConfig = 'release-bundle/api/wrangler.release.json';
+const consoleConfig = 'release-bundle/console/worker/wrangler.release.json';
+
+function assertStagingTargets(stage) {
+	assert.equal(stage.api.name, 'test-api');
+	assert.equal(stage.console.name, 'test-console');
+	assert.doesNotMatch(stage.commands(), / (?:--name|--env|-e)[ =]/);
+	assert.deepEqual(
+		stage.console.services.toSorted((a, b) => a.binding.localeCompare(b.binding)),
+		[
+			{ binding: 'ACCOUNT', service: 'test-api', entrypoint: 'Console' },
+			{ binding: 'API', service: 'test-api', entrypoint: 'Console' },
+			{ binding: 'LEGAL_SITE', service: 'kofra-site-staging' }
+		]
+	);
+	assert.deepEqual(
+		stage.readPutSecrets(),
+		[
+			[apiConfig, 'ACCOUNT_SECRET_KEY', 'a'.repeat(64)],
+			[apiConfig, 'ASSERTION_KEY', 'b'.repeat(64)],
+			[apiConfig, 'CURSOR_KEY', 'c'.repeat(64)],
+			[apiConfig, 'MAIL_ALLOW', 'operator@example.com'],
+			[apiConfig, 'STORAGE_MGMT_TOKEN', storageFixture.STORAGE_MGMT_TOKEN],
+			[apiConfig, 'STORAGE_MGMT_TOKEN_CONFIRMED', storageFixture.STORAGE_MGMT_TOKEN_CONFIRMED],
+			[consoleConfig, 'ASSERTION_KEY', 'b'.repeat(64)]
+		].sort()
+	);
+}
 
 test('staging deploys billing, self-serve and open sign-up with API-only secrets', (t) => {
 	const stage = release(t, 'staging', [], openSignupStaging, false, {
 		billingApplied: false,
-		consoleScript: 'export const widget = `<div class="cf-turnstile" data-action="signup"></div>`;'
+		consoleScript: openSignupConsole
 	});
 	assert.equal(stage.result.status, 0);
 	const { api, console } = stage;
@@ -1100,6 +1168,16 @@ test('staging deploys billing, self-serve and open sign-up with API-only secrets
 	assert.equal(api.vars.SIGNUP_MODE, 'open');
 	assert.equal(api.vars.SIGNUP_DAILY_CAP, '200');
 	assert.equal(api.vars.MAIL_OTHERS, 'outbox');
+	assert.equal(api.vars.STORAGE_PLANE, 'mgmt');
+	assert.deepEqual(api.services, [
+		{
+			binding: 'STORAGE_MGMT',
+			service: storageFixture.STORAGE_SERVICE,
+			entrypoint: storageFixture.STORAGE_ENTRYPOINT
+		}
+	]);
+	for (const [name, value] of Object.entries(JSON.parse(billingSettings.STRIPE_PRICE_IDS)))
+		assert.equal(api.vars[name], value, name);
 	assert.equal(console.vars.BILLING_ENABLED, 'true');
 	assert.equal(console.vars.SELF_SERVE, 'on');
 	assert.equal(console.vars.TURNSTILE_SITE_KEY, openSignupStaging.TURNSTILE_SITE_KEY);
@@ -1128,20 +1206,85 @@ test('staging deploys billing, self-serve and open sign-up with API-only secrets
 			`${name} must stay private`
 		);
 	}
+	assertStagingTargets(stage);
 });
 
-test('staging refuses open sign-up with an invite-only console before deployment', (t) => {
-	const stage = release(t, 'staging', [], openSignupStaging);
-	assert.equal(stage.result.status, 1);
-	assert.equal(stage.commands(), '');
-	for (const [name, value] of Object.entries(openSignupSecrets)) {
-		assert.ok(!stage.result.stdout.includes(value), `${name} must stay out of stdout`);
-		assert.ok(!stage.result.stderr.includes(value), `${name} must stay out of stderr`);
+test('staging with billing deploys self-serve only when its flag is on, without opening sign-up', (t) => {
+	for (const [flag, consoleFlag] of [
+		['true', 'on'],
+		['false', 'off']
+	]) {
+		const stage = release(t, 'staging', [], {
+			...openSignupStaging,
+			SELF_SERVE_ENABLED: flag,
+			SIGNUP_MODE: 'invite'
+		});
+		assert.equal(stage.result.status, 0, stage.result.stderr);
+		const { api, console } = stage;
+		assert.equal(api.vars.BILLING_ENABLED, 'true');
+		assert.equal(console.vars.BILLING_ENABLED, 'true');
+		assert.equal(api.vars.SELF_SERVE_ENABLED, flag);
+		assert.equal(console.vars.SELF_SERVE, consoleFlag);
+		assert.equal(api.vars.SIGNUP_MODE, 'invite');
+		assert.equal(api.vars.SIGNUP_DAILY_CAP, undefined);
+		assert.equal(console.vars.TURNSTILE_SITE_KEY, '');
+		assertStagingTargets(stage);
+		assert.deepEqual(stage.readDeploys(), [
+			[
+				apiConfig,
+				{
+					...sellerFixture,
+					...spendAlertOff,
+					OPERATOR_TOKEN_SHA256: 'off',
+					BACKUP_PURGE_DAYS: openSignupStaging.BACKUP_PURGE_DAYS,
+					STRIPE_SECRET_KEY: openSignupSecrets.STRIPE_SECRET_KEY,
+					STRIPE_WEBHOOK_SECRET: openSignupSecrets.STRIPE_WEBHOOK_SECRET
+				}
+			],
+			[consoleConfig, null]
+		]);
 	}
-	assert.match(
-		stage.result.stderr,
-		/SIGNUP_MODE=open requires a console bundle with the open sign-up form/
-	);
+});
+
+test('staging refuses open sign-up until the console bundle has the whole sign-up widget', (t) => {
+	const inviteOnly = 'export const inviteOnly = true;';
+	const loginWidget =
+		'export const widget = `<div class="cf-turnstile" data-action="login"></div>`;';
+	const signupForm = 'export const form = `<form data-action="signup"></form>`;';
+	for (const [consoleScript, ...consoleChunks] of [
+		[inviteOnly],
+		[loginWidget],
+		[signupForm],
+		[loginWidget, signupForm, loginWidget]
+	]) {
+		const stage = release(t, 'staging', [], openSignupStaging, false, {
+			consoleScript,
+			consoleChunks
+		});
+		assert.equal(stage.result.status, 1, [consoleScript, ...consoleChunks].join('\n'));
+		assert.equal(stage.commands(), '');
+		for (const [name, value] of Object.entries(openSignupSecrets)) {
+			assert.ok(!stage.result.stdout.includes(value), `${name} must stay out of stdout`);
+			assert.ok(!stage.result.stderr.includes(value), `${name} must stay out of stderr`);
+		}
+		assert.match(
+			stage.result.stderr,
+			/SIGNUP_MODE=open requires a console bundle with the open sign-up form/
+		);
+	}
+	const reordered =
+		'export const widget = `<div data-action="signup" class="cf-turnstile"></div>`;';
+	for (const [consoleScript, ...consoleChunks] of [
+		[openSignupConsole],
+		[loginWidget, reordered, signupForm]
+	]) {
+		const accepted = release(t, 'staging', [], openSignupStaging, false, {
+			consoleScript,
+			consoleChunks
+		});
+		assert.equal(accepted.result.status, 0, accepted.result.stderr);
+		assert.match(accepted.commands(), /^deploy .*\/console\/worker\/wrangler\.release\.json$/m);
+	}
 });
 
 test('sign-up release binds the site and applies the acceptance schema', (t) => {
