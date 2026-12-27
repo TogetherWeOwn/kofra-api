@@ -14,6 +14,7 @@ import { checkoutRetries } from './tests/checkout-retries.mjs';
 import { clientRestores } from './tests/client-restores.mjs';
 import { dailyBill } from './tests/daily-bill.mjs';
 import { externalMode } from './tests/external-mode.mjs';
+import { cancelAgain } from './tests/cancel-again.mjs';
 import { journeyTeardown } from './tests/journey-teardown.mjs';
 import { lateUsage } from './tests/late-usage.mjs';
 import { storageBindingVariables } from './tests/storage-tokens.mjs';
@@ -625,6 +626,8 @@ clientRestores({ skip: !!EXTERNAL });
 dailyBill({ skip: !!EXTERNAL });
 journeyTeardown({ skip: !!EXTERNAL });
 lateUsage({ skip: !!EXTERNAL });
+
+cancelAgain({ skip: !!EXTERNAL });
 
 test('the account interface does not exist on the public entry point', async () => {
 	for (const m of ['GET', 'POST']) {
