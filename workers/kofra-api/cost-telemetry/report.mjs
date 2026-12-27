@@ -1,10 +1,14 @@
 import { addUsage, datasets } from './analytics.mjs';
+import {
+	logicalStorageFromPortfolioSnapshot,
+	managedStorageFromDailySamples,
+	readContractedTbMonths,
+	sumDailyStorageGbMonths
+} from './storage-units.mjs';
 import { r2ReadRates, readWorkerRate, storageUnitRates } from './unit-costs.mjs';
 import prices from './prices.json' with { type: 'json' };
 
 const DAY_MS = 86_400_000;
-const STORAGE_MONTH_DAYS = 30;
-const GB_MONTH = STORAGE_MONTH_DAYS * 1e9;
 
 const sourceMetrics = {
 	workers: ['workerRequests', 'workerCpuMs'],
@@ -138,10 +142,23 @@ function roleListCost(lines, metrics, role) {
 	);
 }
 
+/**
+ * @param {{
+ *   month: string;
+ *   bounds: [string, string];
+ *   fixedPlanUsd: import('./unit-costs.mjs').ProratedFixedPlanUsd;
+ *   monthly: boolean;
+ *   scope: Record<string, any>;
+ *   rows: Array<{ day: string; dataset: string; usage: string }>;
+ *   coverage: Array<{ day: string; complete: number; stored_bytes: number }>;
+ *   workspace: string | null;
+ *   samples: Array<{ day: string; stored_bytes: number }>;
+ * }} input
+ */
 export function buildReport({
 	month,
 	bounds,
-	monthDays,
+	fixedPlanUsd,
 	monthly,
 	scope,
 	rows,
@@ -215,25 +232,26 @@ export function buildReport({
 	const missingWorkspaceDays = days.filter(
 		(day) => !coverage.some((row) => row.day === day && row.complete === 1)
 	);
-	const managedGbMonths = coverage.reduce((sum, row) => sum + row.stored_bytes / GB_MONTH, 0);
+	const managedStorage = managedStorageFromDailySamples(coverage);
+	const managedGbMonths = managedStorage.gbMonths;
 	const logicalCoverage = days.length > 0 && missingWorkspaceDays.length === 0;
 	const canAllocate =
 		logicalCoverage && scope.managedStorageCoversScope === true && managedGbMonths > 0;
-	const workspaceGbMonths = samples.reduce((sum, row) => sum + row.stored_bytes / GB_MONTH, 0);
-	const workersBaseUsd = (prices.workersBaseUsdPerMonth * days.length) / monthDays;
-	const planetScaleUsd = (scope.planetScaleUsdPerMonth * days.length) / monthDays;
-	const storageBackendUsd =
-		scope.storageBackendUsdPerMonth === undefined
-			? null
-			: (scope.storageBackendUsdPerMonth * days.length) / monthDays;
+	const workspaceGbMonths = sumDailyStorageGbMonths(samples);
+	const {
+		workersBase: workersBaseUsd,
+		planetScale: planetScaleUsd,
+		storageBackend: storageBackendUsd
+	} = fixedPlanUsd;
 	const portfolio = scope.portfolioStorage;
 	const inPeriod =
 		portfolio && portfolio.observedOn >= bounds[0] && portfolio.observedOn < bounds[1];
-	const logicalTbMonths = canAllocate
-		? managedGbMonths / 1000
+	const logicalStorage = canAllocate
+		? managedStorage
 		: inPeriod
-			? (portfolio.storedTb * days.length) / STORAGE_MONTH_DAYS
+			? logicalStorageFromPortfolioSnapshot(portfolio.storedTb, days.length)
 			: null;
+	const logicalTbMonths = readContractedTbMonths(logicalStorage);
 	const downloadSamplePoints = downloadRows.reduce((sum, row) => sum + row.usage.rowCount, 0);
 	const downloadedGb = ready('downloads')
 		? downloadRows.reduce((sum, row) => sum + row.usage.downloadResponseBytes, 0) / 1e9
@@ -341,7 +359,7 @@ export function buildReport({
 				portfolioObservedOn: !canAllocate && inPeriod ? portfolio.observedOn : null
 			},
 			...storageUnitRates(
-				logicalTbMonths,
+				logicalStorage,
 				variableStorageUsd,
 				scope.storageBackendUsdPerMonth,
 				scope.planetScaleUsdPerMonth

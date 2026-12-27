@@ -459,8 +459,10 @@ pub struct ApiTokenCreate {
     #[serde(default)]
     pub agent: bool,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    #[serde(default, deserialize_with = "crate::bounded::deserialize_present")]
     pub allowed_ips: ::std::option::Option<crate::bounded::AllowedIps>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    #[serde(default, deserialize_with = "crate::bounded::deserialize_present")]
     pub buckets: ::std::option::Option<crate::bounded::TokenBuckets>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub expires_in_days: ::std::option::Option<crate::bounded::TokenLifetimeDays>,

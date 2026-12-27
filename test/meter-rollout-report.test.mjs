@@ -58,7 +58,7 @@ test('queries only fixed billing cron messages and returns weighted log counts',
 		});
 		assert.equal(messages.kind, 'group');
 		assert.equal(messages.filterCombination, 'or');
-		assert.equal(messages.filters.length, 5);
+		assert.equal(messages.filters.length, 6);
 		const sources = await Promise.all(
 			['billing/usage.rs', 'lib.rs'].map((file) =>
 				readFile(new URL(`../workers/kofra-api/src/${file}`, import.meta.url), 'utf8')
@@ -84,6 +84,7 @@ test('queries only fixed billing cron messages and returns weighted log counts',
 		counts: {
 			preparationFailures: 0,
 			missingDailyUsage: 0,
+			missingPeriods: 0,
 			deliveryFailures: 8,
 			leftForReconciliation: 1,
 			billingJobFailures: 0
@@ -95,7 +96,7 @@ test('queries only fixed billing cron messages and returns weighted log counts',
 test('marks empty results separately and reports query-time sampling independently', async () => {
 	const empty = await meterRolloutReport(options, async () => result([]));
 	assert.equal(empty.estimated, null);
-	assert.deepEqual(Object.values(empty.counts), [0, 0, 0, 0, 0]);
+	assert.deepEqual(Object.values(empty.counts), [0, 0, 0, 0, 0, 0]);
 	const emptySampled = await meterRolloutReport(options, async () => result([], 4));
 	assert.equal(emptySampled.estimated, true);
 	assert.deepEqual(emptySampled.counts, empty.counts);

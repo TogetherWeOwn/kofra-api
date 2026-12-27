@@ -87,15 +87,17 @@ pub(super) async fn request(
         {
             return Err(Fault::Conflict);
         }
-        lease
-            .record_customer_action(&subscription, owner, kind)
-            .await?;
         if kind == "cancel"
             && !can_withdraw(&row, policy)?
             && row.opt_u64("contract_started_at")?.is_some()
         {
             schedule_end(&lease, env, &row, &subscription).await?;
         }
+        // Recorded last: `status` reports a recorded request as received, so one that failed at
+        // Stripe must leave no record.
+        lease
+            .record_customer_action(&subscription, owner, kind)
+            .await?;
         Ok(serde_json::json!({"received": true}))
     }
     .await;
@@ -166,12 +168,10 @@ async fn schedule_end(
     };
     if current.cancel_at != Some(end) {
         let end_value = end.to_string();
+        // No idempotency key: Stripe repeats its first answer to a known key for at least a day.
+        // If the plan was resumed since then, that answer names an end date that is gone.
         let changed: RemoteSubscription = stripe
-            .post(
-                &path,
-                &[("cancel_at", &end_value)],
-                Some(&format!("cancel-{subscription}-{end}")),
-            )
+            .post(&path, &[("cancel_at", &end_value)], None)
             .await?;
         if changed.id != subscription
             || changed.customer != customer
