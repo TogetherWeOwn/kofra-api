@@ -210,17 +210,44 @@ export function pendingActions(options) {
 			}
 		}
 	);
-	test('a signed update clears a legacy cancellation that failed at Stripe', options, async (t) => {
-		const { db, deliver, shown } = await subscriber(t);
-		await db
-			.prepare(
-				`INSERT INTO billing_customer_actions (workspace_id,subscription_id,owner_id,kind,requested_at) VALUES ('ws_owner','sub_fixture','usr_owner','cancel',?)`
-			)
-			.bind(now() - DAY)
-			.run();
-		await deliver('evt_active');
-		assert.deepEqual(await shown(), { pending: false, ends_at: null });
-	});
+	test(
+		'a signed update keeps a legacy cancellation pending after a policy window shrinks',
+		options,
+		async (t) => {
+			const { db, deliver, shown } = await subscriber(t, { age: 60 });
+			await db
+				.prepare(
+					`INSERT INTO billing_customer_actions (workspace_id,subscription_id,owner_id,kind,requested_at)
+					 VALUES ('ws_owner','sub_fixture','usr_owner','cancel',?)`
+				)
+				.bind(now() - 40 * DAY)
+				.run();
+			await deliver('evt_active');
+			assert.deepEqual(await shown(), { pending: true, ends_at: null });
+		}
+	);
+	test(
+		'a signed update keeps a legacy cancellation pending after contract_started_at arrives',
+		options,
+		async (t) => {
+			const { db, deliver, shown } = await subscriber(t, { age: 60 });
+			await db
+				.prepare(
+					"UPDATE billing_accounts SET contract_started_at = NULL WHERE workspace_id = 'ws_owner'"
+				)
+				.run();
+			await db
+				.prepare(
+					`INSERT INTO billing_customer_actions (workspace_id,subscription_id,owner_id,kind,requested_at)
+					 VALUES ('ws_owner','sub_fixture','usr_owner','cancel',?)`
+				)
+				.bind(now() - DAY)
+				.run();
+			await deliver('evt_populate_start');
+			await deliver('evt_reconcile_after_start');
+			assert.deepEqual(await shown(), { pending: true, ends_at: null });
+		}
+	);
 	test(
 		'an annual cancellation during rollback stays pending after redeploy',
 		options,

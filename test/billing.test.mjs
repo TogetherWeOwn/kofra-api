@@ -455,6 +455,37 @@ test('every billing write is fenced to the lease, and only for the linked subscr
 	assert.equal(db.prepare('SELECT count(*) AS n FROM billing_customer_actions').get().n, 1);
 });
 
+test('legacy cancellations stay pending and automatic writes never downgrade them', () => {
+	const db = database();
+	db.exec(`UPDATE billing_accounts SET lease_token = 'lease', lease_until = 2000000,
+		subscription_id = 'sub_one', status = 'active', contract_started_at = 1
+		WHERE workspace_id = 'ws_one'`);
+	const pending = db.prepare(rustSql('actions.rs', 'SELECT kind FROM billing_customer_actions'));
+	const record = db.prepare(rustSql('db.rs', 'INSERT INTO billing_customer_actions'));
+	db.prepare(
+		`INSERT INTO billing_customer_actions (workspace_id, subscription_id, owner_id, kind, requested_at)
+		 VALUES ('ws_one', 'sub_one', 'usr_x', 'cancel', 864001)`
+	).run();
+	assert.equal(pending.get('ws_one', 'sub_one')?.kind, 'cancel', 'legacy row stays pending');
+	assert.equal(record.run('ws_one', 'lease', 864002, 'sub_one', 'usr_x', 'cancel', 0).changes, 1);
+	assert.equal(pending.get('ws_one', 'sub_one')?.kind, 'cancel', 'auto write preserves NULL');
+	assert.equal(record.run('ws_one', 'lease', 864003, 'sub_one', 'usr_x', 'cancel', 1).changes, 1);
+	assert.equal(pending.get('ws_one', 'sub_one')?.kind, 'cancel', 'manual write stays pending');
+	db.exec("DELETE FROM billing_customer_actions WHERE workspace_id = 'ws_one'");
+	assert.equal(record.run('ws_one', 'lease', 864004, 'sub_one', 'usr_x', 'cancel', 0).changes, 1);
+	assert.equal(pending.get('ws_one', 'sub_one'), undefined, 'auto row clears without end date');
+	db.prepare(
+		`INSERT INTO billing_customer_actions (workspace_id, subscription_id, owner_id, kind, requested_at)
+		 VALUES ('ws_one', 'sub_one', 'usr_x', 'cancel', 864005)
+		 ON CONFLICT(workspace_id, subscription_id, kind) DO UPDATE SET kind = excluded.kind`
+	).run();
+	const row = db
+		.prepare("SELECT manual_review FROM billing_customer_actions WHERE workspace_id = 'ws_one'")
+		.get();
+	assert.equal(row.manual_review, null);
+	assert.equal(pending.get('ws_one', 'sub_one')?.kind, 'cancel', 'rollback retry stays pending');
+});
+
 test('a closed workspace gets no billing account or lease, and lifecycle work needs a paid invoice', () => {
 	const db = database();
 	const create = db.prepare(
