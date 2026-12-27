@@ -430,10 +430,8 @@ mod tests {
         ] {
             let e = json_body::<AccessKeyCreate>(&body(json)).expect_err("repeated field");
             assert_eq!(e.code, "validation_failed");
-            assert_eq!(
-                (e.errors[0].code, e.errors[0].pointer.as_str()),
-                ("repeated", at)
-            );
+            assert_eq!(e.errors[0].code, "repeated");
+            assert_eq!(e.errors[0].pointer, at);
         }
         let mut r = body(r#"{"name":"backups"}"#);
         r.headers.clear();
