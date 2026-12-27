@@ -1087,15 +1087,17 @@ mod tests {
             ))
             .unwrap()
             .unwrap();
-            assert_eq!(measured.days, expected_days as u128);
+            let days = measured.days;
+            assert_eq!(days, expected_days as u128);
             assert_eq!(measured.storage_mb, 300_000);
             assert_eq!(measured.storage_mb / 1000, 300);
             assert_eq!(
-                quantities(&measured, payg.clone(), &policy).unwrap(),
+                quantities(&Billable::Metered(measured), payg.clone(), &policy).unwrap(),
                 (Some(300_000), 1500)
             );
+            let fixed = Billable::Fixed { downloads, days };
             assert_eq!(
-                quantities(&measured, vault.clone(), &policy).unwrap(),
+                quantities(&fixed, vault.clone(), &policy).unwrap(),
                 (None, 0)
             );
         }
