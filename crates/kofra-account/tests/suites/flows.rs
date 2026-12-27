@@ -381,13 +381,167 @@ fn invite_sign_up_needs_a_matching_unused_invite() {
     let me = h.call("POST", "session/resolve", Some(&session), None);
     assert_eq!(me.status, 200, "{}", me.body);
     assert_eq!(me.body["needs"], json!("workspace"), "{}", me.body);
-    let again = h.call(
+}
+
+fn signup_interrupted_after_save(
+    email: &str,
+    make_invite: impl Fn(&Harness) -> String,
+) -> (Harness, String) {
+    (0..)
+        .find_map(|step| {
+            let h = Harness::new(SignupMode::Invite);
+            let invite = make_invite(&h);
+            let form = json!({"invite": invite, "email": email, "name": "Ada", "password": PW});
+            h.ports().store.set_outage_after(Some(step));
+            let first = h.call("POST", "signup", None, Some(form));
+            h.ports().store.set_outage_after(None);
+            assert_eq!(first.status, 503, "step {step}");
+            assert_eq!(first.code(), "service_unavailable", "step {step}");
+            let user = pollster::block_on(h.ports().store.user_by_email(email)).unwrap();
+            user.is_some().then_some((h, invite))
+        })
+        .unwrap()
+}
+
+#[test]
+fn legacy_invite_retry_recovers_after_save() {
+    let email = addr("ada");
+    let (h, invite) =
+        signup_interrupted_after_save(&email, |h| h.invite_with_id(&email, "inv_legacy"));
+    let store = &h.ports().store;
+    let user = || {
+        pollster::block_on(store.user_by_email(&email))
+            .unwrap()
+            .unwrap()
+    };
+    let saved = user();
+    assert!(saved.email_verified_at.is_none());
+    assert!(h.ports().mailer.last_to(&email).is_none());
+    let repeat = |name: &str, password: &str| {
+        let form = json!({"invite": invite, "email": email, "name": name, "password": password});
+        let answer = h.call("POST", "signup", None, Some(form));
+        assert_eq!(
+            (answer.status, answer.body),
+            (202, json!({"state": "verify_email"}))
+        );
+        h.ports().mailer.last_to(&email).unwrap()
+    };
+    let mail = repeat("Ada", PW);
+    let login = h.call(
         "POST",
-        "signup",
+        "login/password",
         None,
-        Some(json!({"invite": inv, "email": email, "name": "Ada", "password": PW})),
+        Some(json!({"email": email, "password": PW})),
     );
-    assert_eq!(again.code(), "invite_invalid", "an invite works once");
+    assert_eq!((login.status, login.code()), (401, "invalid_credentials"));
+    assert_eq!(mail.subject, "Confirm your email address");
+    let token = h.mailed_token(&email);
+    let other = "another long pass phrase";
+    assert_eq!(repeat("Eve", other).subject, "Confirm your email address");
+    let second = h.mailed_token(&email);
+    assert_ne!(token, second);
+    assert_eq!(user(), saved);
+    let verify = |token: &str, password: &str| {
+        let body = json!({"token": token, "password": password});
+        h.call("POST", "email/verify", None, Some(body))
+    };
+    assert_eq!(verify(&token, other).code(), "invalid_credentials");
+    assert_eq!(verify(&token, PW).status, 200);
+    assert_eq!(verify(&token, PW).code(), "token_invalid");
+    assert_eq!(verify(&second, PW).code(), "token_invalid");
+    h.login(&email);
+    assert_eq!(
+        repeat("Ada", PW).subject,
+        "You already have a Kofra account"
+    );
+}
+
+#[test]
+fn legacy_invite_retries_share_the_duplicate_mail_limit() {
+    let h = Harness::new(SignupMode::Invite);
+    let email = addr("ada");
+    let invite = h.invite_with_id(&email, "inv_legacy");
+    let signup = |token: &str| {
+        let body = json!({"invite": token, "email": email, "name": "Ada", "password": PW});
+        let a = h.call("POST", "signup", None, Some(body));
+        assert_eq!((a.status, a.body), (202, json!({"state": "verify_email"})));
+        h.ports().mailer.sent.borrow().len()
+    };
+    assert_eq!(signup(&invite), 1);
+    assert_eq!(signup(&h.invite_with_id(&email, "inv_unused")), 2);
+    let notice = h.ports().mailer.last_to(&email).unwrap();
+    assert_eq!(notice.subject, "You already have a Kofra account");
+    assert_eq!([1, 2, 3].map(|_| signup(&invite)), [3, 4, 4]);
+    let recovery = h.ports().mailer.last_to(&email).unwrap();
+    assert_eq!(recovery.subject, "Confirm your email address");
+    h.advance(60 * MINUTE);
+    assert_eq!(signup(&invite), 5);
+}
+
+#[test]
+fn a_revoked_legacy_invite_cannot_create_an_account() {
+    let h = Harness::new(SignupMode::Invite);
+    let email = addr("ada");
+    let (invite, token_hash) = crypto::new_token([8; 32]);
+    let store = &h.ports().store;
+    store.add_invite(InviteRecord {
+        id: "inv_revoked".into(),
+        token_hash,
+        email_key: email.clone(),
+        created_at: T0,
+        expires_at: T0 + DAY_MS,
+        used_at: Some(T0),
+    });
+    let body = json!({"invite": invite, "email": email, "name": "Ada", "password": PW});
+    let a = h.call("POST", "signup", None, Some(body));
+    assert_eq!((a.status, a.code()), (403, "invite_invalid"));
+    assert!(
+        pollster::block_on(store.user_by_email(&email))
+            .unwrap()
+            .is_none()
+    );
+    assert!(h.ports().mailer.sent.borrow().is_empty());
+}
+
+#[test]
+fn a_repeated_invite_sign_up_leads_to_the_account_it_made() {
+    let (email, moved) = (addr("ada"), addr("ada.new"));
+    let user = |h: &Harness| pollster::block_on(h.ports().store.user_by_email(&email)).unwrap();
+    let (h, invite) = signup_interrupted_after_save(&email, |h| h.invite(&email));
+    let repeat = |password: &str| {
+        let form = json!({"invite": invite, "email": email, "name": "Eve", "password": password});
+        h.call("POST", "signup", None, Some(form))
+    };
+    let saved = user(&h);
+
+    let again = repeat(PW);
+    assert_eq!(
+        (again.status, again.body),
+        (202, json!({"state": "verify_email"}))
+    );
+    let mail = h.ports().mailer.last_to(&email).unwrap();
+    assert_eq!(mail.subject, "You already have a Kofra account");
+    assert_eq!(repeat("another long pass phrase").status, 202);
+    assert_eq!(user(&h), saved, "a repeat changes nothing");
+
+    let session = h.login(&email);
+    let body = Some(json!({"email": moved}));
+    h.call("POST", "email/change", Some(&session), body);
+    let link = Some(json!({"token": h.mailed_token(&moved)}));
+    assert_eq!(h.call("POST", "email/verify", None, link).status, 200);
+    assert_eq!(repeat(PW).code(), "invite_invalid", "no second account");
+}
+
+#[test]
+fn a_used_invite_still_expires() {
+    let h = Harness::new(SignupMode::Invite);
+    let email = addr("ada");
+    let form = json!({"invite": h.invite(&email), "email": email, "name": "Ada", "password": PW});
+    let first = h.call("POST", "signup", None, Some(form.clone()));
+    assert_eq!(first.status, 202);
+    h.advance(7 * 24 * 60 * MINUTE);
+    let late = h.call("POST", "signup", None, Some(form));
+    assert_eq!(late.code(), "invite_invalid");
 }
 
 #[test]
@@ -625,6 +779,62 @@ fn sign_up_does_not_reveal_existing_accounts() {
         (first.status, &first.body),
         "an account created in between answers the same"
     );
+}
+
+#[test]
+fn only_duplicate_invite_sign_ups_use_up_the_already_registered_mails() {
+    for (first_id, raced) in [
+        (kofra_account::email::CONFIRMING_INVITE_PREFIX, false),
+        ("inv_", false),
+        (kofra_account::email::CONFIRMING_INVITE_PREFIX, true),
+    ] {
+        let h = Harness::new(SignupMode::Invite);
+        let email = addr("ada");
+        let signup = |id: &str| {
+            let invite = h.invite_with_id(&email, id);
+            let a = h.call(
+                "POST",
+                "signup",
+                None,
+                Some(json!({"invite": invite, "email": email, "name": "Ada", "password": PW})),
+            );
+            assert_eq!((a.status, a.body), (202, json!({"state": "verify_email"})));
+        };
+        let notices = || {
+            let sent = h.ports().mailer.sent.borrow();
+            sent.iter()
+                .filter(|m| m.to == email && m.subject == "You already have a Kofra account")
+                .count()
+        };
+        h.ports().store.race_next_sign_up.set(raced);
+        signup(&format!("{first_id}first"));
+        assert_eq!(notices(), 0);
+        let sent = [1, 2, 3, 4].map(|n| {
+            signup(&format!("inv_conf_again{n}"));
+            notices()
+        });
+        assert_eq!(sent, [1, 2, 3, 3], "first invite {first_id}, raced: {raced}");
+        h.advance(60 * MINUTE);
+        signup("inv_conf_later");
+        assert_eq!(notices(), 4, "a new hour, a new allowance");
+    }
+}
+
+#[test]
+fn an_open_sign_up_shares_its_mail_limit_with_the_duplicates() {
+    let h = Harness::new(SignupMode::Open);
+    let email = addr("ada");
+    let sent = [1, 2, 3, 4].map(|_| {
+        let a = h.call(
+            "POST",
+            "signup",
+            None,
+            Some(json!({"email": email, "name": "Ada", "password": PW})),
+        );
+        assert_eq!(a.status, 202);
+        h.ports().mailer.sent.borrow().len()
+    });
+    assert_eq!(sent, [1, 2, 3, 3]);
 }
 
 #[test]
@@ -2935,7 +3145,7 @@ fn unknown_addresses_cost_the_same_work() {
     assert!(
         taken * 10 > new,
         "sign-up took {taken:?} for a taken address and {new:?} for a new one: \
-         same_work_as_a_new_account must hash the password"
+         a duplicate sign-up must also hash the password"
     );
 }
 
