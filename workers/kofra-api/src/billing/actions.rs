@@ -169,12 +169,10 @@ async fn schedule_end(
     };
     if current.cancel_at != Some(end) {
         let end_value = end.to_string();
+        // No idempotency key: Stripe repeats its first answer to a known key for at least a day.
+        // If the plan was resumed since then, that answer names an end date that is gone.
         let changed: RemoteSubscription = stripe
-            .post(
-                &path,
-                &[("cancel_at", &end_value)],
-                Some(&format!("cancel-{subscription}-{end}")),
-            )
+            .post(&path, &[("cancel_at", &end_value)], None)
             .await?;
         if changed.id != subscription
             || changed.customer != customer

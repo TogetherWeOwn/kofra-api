@@ -40,12 +40,22 @@ function readableGrant(row, created) {
 }
 
 const KINDS = {
-	versions: { name: 'version', id: VERSION_ID, readable: readableVersion },
-	grants: { name: 'grant', id: GRANT_ID, readable: readableGrant }
+	versions: {
+		name: 'version',
+		id: VERSION_ID,
+		dates: ['created_at'],
+		readable: readableVersion
+	},
+	grants: {
+		name: 'grant',
+		id: GRANT_ID,
+		dates: ['created_at', 'changed_at', 'revoked_at'],
+		readable: readableGrant
+	}
 };
 
 function readListing(side, inventory, kind, cutoff, flag) {
-	const { name, id, readable } = KINDS[kind];
+	const { name, id, dates, readable } = KINDS[kind];
 	const at = `${side}.${kind}`;
 	const rows = new Map();
 	const list = inventory?.[kind];
@@ -73,6 +83,9 @@ function readListing(side, inventory, kind, cutoff, flag) {
 		const created = parseUtc(row?.created_at);
 		const valid = key !== null && created !== null && readable(row, created);
 		if (!valid) flag('unknown', `${name}_unreadable`, { at: rowAt });
+		// A list cannot hold what happened after it was taken, so nothing says when this row is from.
+		else if (takenAt !== null && dates.some((field) => parseUtc(row[field]) > takenAt))
+			flag('unknown', `${name}_after_listing`, { at: rowAt });
 		if (key === null) whole = false;
 		else if (rows.has(key)) flag('wrong', `${name}_repeated`, { at: rowAt });
 		else rows.set(key, { row, at: rowAt, valid, created, after: valid && created > cutoff });
@@ -113,6 +126,13 @@ function staleLatest(source, restored) {
 		: undefined;
 }
 
+// Creation times cannot order two versions written together. Only the source's own latest can.
+function tiedLatest(source, restored, served) {
+	const latest = source.filter(({ row }) => row.is_latest);
+	if (latest.length === 1 && latest[0].row.version_id === served.row.version_id) return false;
+	return restored.some((entry) => entry !== served && entry.created === served.created);
+}
+
 function byObject(rows) {
 	return Map.groupBy(rows.values(), ({ row }) =>
 		JSON.stringify([row.workspace, row.bucket, row.key])
@@ -142,7 +162,10 @@ function compareLatest(source, restored, flag) {
 		const [served] = latest;
 		if (served.row.version_id === expected) continue;
 		const partial = copy.some((entry) => entry.after);
-		if (partial && copy.every((entry) => entry.created <= served.created)) continue;
+		if (partial && copy.every((entry) => entry.created <= served.created)) {
+			if (tiedLatest(entries, copy, served)) flag('unknown', 'latest_unclear', { at: served.at });
+			continue;
+		}
 		const target = copy.find((entry) => entry.row.version_id === expected);
 		if (target || partial) flag('wrong', 'latest_differs', { at: (target ?? served).at });
 	}
