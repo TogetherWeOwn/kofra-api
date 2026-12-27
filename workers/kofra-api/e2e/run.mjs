@@ -631,6 +631,8 @@ usageReplay({ skip: !!EXTERNAL });
 
 cancelAgain({ skip: !!EXTERNAL });
 
+cancelAgain({ skip: !!EXTERNAL });
+
 test('the account interface does not exist on the public entry point', async () => {
 	for (const m of ['GET', 'POST']) {
 		const r = await call(m, '/public/account/v1/session/resolve', {
