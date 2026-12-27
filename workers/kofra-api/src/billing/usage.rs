@@ -345,6 +345,17 @@ pub(super) async fn sample(db: &impl Db, storage: &StoragePlane) -> BillingResul
     Ok(())
 }
 
+/// Only a webhook records the next period. Without one, that period's usage is
+/// never billed, so report it once Stripe has had two days to retry.
+async fn report_missing_periods(db: &impl Db, time: i64) -> BillingResult<()> {
+    let ended = vec![(time - 34 * DAY).into(), (time - 2 * DAY).into()];
+    let missing = db::run(db, include_str!("missing-period.sql"), ended).await?;
+    for _ in missing.rows {
+        worker::console_error!("cron: billing usage period is missing");
+    }
+    Ok(())
+}
+
 pub(super) async fn report(
     db: &impl Db,
     env: &Env,
@@ -353,6 +364,7 @@ pub(super) async fn report(
 ) -> BillingResult<()> {
     let stripe = stripe_config(env)?;
     let time = now();
+    report_missing_periods(db, time).await?;
     let rows = db::run(
         db,
         "SELECT w.tenant_id, p.* FROM billing_usage_periods AS p
