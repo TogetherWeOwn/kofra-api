@@ -2,7 +2,7 @@
 # Runs a check from TogetherWeOwn/mausbot-tools at the commit below. Copy to scripts/shared-check.
 #   scripts/shared-check python --staged
 set -euo pipefail
-pin=4a0101b2516c8e95d9437ff86d6b2346251f816a
+pin=5a7131c8b20322210a5c79ee3bc9ffb885027c8d
 
 store="${RUNNER_TEMP:-${XDG_CACHE_HOME:-$HOME/.cache}}/shared-check"
 if [[ ! -d "$store/$pin" ]]; then
