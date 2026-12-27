@@ -9,7 +9,8 @@
 	"scripts": {
 		"build": "node tools/build.mjs",
 		"build:check": "node tools/build.mjs --check",
-		"lint": "prettier --check . && eslint . && redocly lint generated/openapi.yaml",
+		"lint": "prettier --check . && eslint . && pnpm run typecheck:e2e && redocly lint generated/openapi.yaml",
+		"typecheck:e2e": "pnpm --dir sdk/typescript exec tsc -p ../../tools/tsconfig.e2e-lifecycle.json --noEmit",
 		"format": "prettier --write .",
 		"test": "node --test \"test/*.test.mjs\"",
 		"f7": "node tools/f7/check.mjs",

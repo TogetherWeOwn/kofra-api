@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { billingSettings } from '../../../../test/fixtures/billing.mjs';
-import { FIXTURE_TIME, startBillingWorker } from './checkout-guard.mjs';
+import { FIXTURE_TIME, withBillingWorker } from './checkout-guard.mjs';
 
 const HOUR = 3600;
 const DAY = 24 * HOUR;
@@ -78,7 +78,7 @@ function cases() {
 }
 
 export function lateUsage(options) {
-	test('usage recorded late is reported once, by the next hourly run', options, async (t) => {
+	test('usage recorded late is reported once, by the next hourly run', options, async () => {
 		const all = cases();
 		const named = (id) => all.find(({ name }) => id.slice(4) === name);
 		const unfinished = all.find(({ name }) => name === 'unfinished').tenant;
@@ -164,10 +164,11 @@ export function lateUsage(options) {
 					if (pathname === `/v1/billing/meters/${billingSettings.STRIPE_METER_DOWNLOAD}`)
 						return Response.json({
 							id: billingSettings.STRIPE_METER_DOWNLOAD,
+							livemode: false,
 							status: 'active',
 							event_name: 'download_event',
 							default_aggregation: { formula: 'sum' },
-							customer_mapping: { event_payload_key: 'stripe_customer_id' },
+							customer_mapping: { type: 'by_id', event_payload_key: 'stripe_customer_id' },
 							value_settings: { event_payload_key: 'value' }
 						});
 					if (pathname === '/v1/billing/meter_events') {
@@ -187,132 +188,136 @@ export function lateUsage(options) {
 			}
 		};
 
-		const { mf, db } = await startBillingWorker(t, {
-			outbound,
-			plane,
-			settings: { BILLING_METER_EVENTS_ENABLED: 'true' },
-			fixtureClock: true
-		});
-		const statement = (sql, ...values) => db.prepare(sql).bind(...values);
-		await db.batch(
-			all.flatMap(({ name, tenant, contract, end, staggeredStart }) => [
-				statement(
-					"INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES (?1, ?2, 'active', 1)",
-					`ws_${name}`,
-					tenant
-				),
-				statement(
-					`INSERT INTO billing_accounts (workspace_id, customer_id, subscription_id, status, plan,
-					   plan_snapshot, base_price_id, overage_price_id, contract_started_at, funded_through)
-					 VALUES (?1, ?2, ?3, 'active', 'plan-12m', ?4, ?5, ?6, ?7, ?8)`,
-					`ws_${name}`,
-					`cus_${name}`,
-					`sub_${name}`,
-					PLAN,
-					PRICES.STRIPE_PRICE_PLAN_12M,
-					PRICES.STRIPE_PRICE_DOWNLOAD_OVERAGE,
-					contract,
-					START + 365 * DAY
-				),
-				statement(
-					`INSERT INTO billing_usage_periods (workspace_id, start_at, end_at, customer_id,
-					   subscription_id, plan, plan_snapshot, download_meter_id, next_check_at)
-					 VALUES (?1, ?2, ?3, ?4, ?5, 'plan-12m', ?6, ?7, ?8)`,
-					`ws_${name}`,
-					START,
-					end,
-					`cus_${name}`,
-					`sub_${name}`,
-					PLAN,
-					billingSettings.STRIPE_METER_DOWNLOAD,
-					staggeredStart
-				),
-				...DAILY_DOWNLOADS_MB.map((_, i) =>
-					statement(
-						'INSERT INTO billing_storage_daily VALUES (?1, ?2, 0)',
+		await withBillingWorker(
+			{
+				outbound,
+				plane,
+				settings: { BILLING_METER_EVENTS_ENABLED: 'true' },
+				fixtureClock: true
+			},
+			async ({ mf, db }) => {
+				const statement = (sql, ...values) => db.prepare(sql).bind(...values);
+				await db.batch(
+					all.flatMap(({ name, tenant, contract, end, staggeredStart }) => [
+						statement(
+							"INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES (?1, ?2, 'active', 1)",
+							`ws_${name}`,
+							tenant
+						),
+						statement(
+							`INSERT INTO billing_accounts (workspace_id, customer_id, subscription_id, status, plan,
+							   plan_snapshot, base_price_id, overage_price_id, contract_started_at, funded_through)
+							 VALUES (?1, ?2, ?3, 'active', 'plan-12m', ?4, ?5, ?6, ?7, ?8)`,
+							`ws_${name}`,
+							`cus_${name}`,
+							`sub_${name}`,
+							PLAN,
+							PRICES.STRIPE_PRICE_PLAN_12M,
+							PRICES.STRIPE_PRICE_DOWNLOAD_OVERAGE,
+							contract,
+							START + 365 * DAY
+						),
+						statement(
+							`INSERT INTO billing_usage_periods (workspace_id, start_at, end_at, customer_id,
+							   subscription_id, plan, plan_snapshot, download_meter_id, next_check_at)
+							 VALUES (?1, ?2, ?3, ?4, ?5, 'plan-12m', ?6, ?7, ?8)`,
+							`ws_${name}`,
+							START,
+							end,
+							`cus_${name}`,
+							`sub_${name}`,
+							PLAN,
+							billingSettings.STRIPE_METER_DOWNLOAD,
+							staggeredStart
+						),
+						...DAILY_DOWNLOADS_MB.map((_, i) =>
+							statement(
+								'INSERT INTO billing_storage_daily VALUES (?1, ?2, 0)',
+								`ws_${name}`,
+								MIDNIGHT + i * DAY
+							)
+						)
+					])
+				);
+
+				const api = await mf.getWorker('api');
+				const run = async (at) => {
+					clock = at;
+					const { outcome } = await api.scheduled({
+						scheduledTime: new Date(at * 1000),
+						cron: '* * * * *'
+					});
+					assert.equal(outcome, 'ok');
+				};
+				const recordEarlierPeriod = async (name, deliveredAt) => {
+					clock = deliveredAt;
+					const body = JSON.stringify({
+						id: `evt_${name}`,
+						created: deliveredAt,
+						livemode: false,
+						type: 'customer.subscription.updated',
+						data: { object: { id: `sub_${name}`, customer: `cus_${name}` } }
+					});
+					const tag = createHmac('sha256', billingSettings.STRIPE_WEBHOOK_SECRET)
+						.update(`${deliveredAt}.${body}`)
+						.digest('hex');
+					const response = await mf.dispatchFetch('http://console.invalid/billing/v1/webhook', {
+						method: 'POST',
+						headers: {
+							[FIXTURE_TIME]: String(deliveredAt * 1000),
+							'Stripe-Signature': `t=${deliveredAt},v1=${tag}`
+						},
+						body
+					});
+					assert.equal(response.status, 204, `${name}: ${await response.text()}`);
+					const row = await statement(
+						'SELECT end_at FROM billing_usage_periods WHERE workspace_id = ?1 AND start_at = ?2',
 						`ws_${name}`,
-						MIDNIGHT + i * DAY
+						EARLIER
+					).first();
+					assert.deepEqual(row, { end_at: START }, `${name}: the earlier period is recorded`);
+					const event = await statement(
+						'SELECT received_at, processed_at FROM billing_webhook_events WHERE id = ?1',
+						`evt_${name}`
+					).first();
+					assert.deepEqual(event, { received_at: deliveredAt, processed_at: deliveredAt });
+				};
+
+				await run(FIRST_RUN - HOUR);
+				for (let at = FIRST_RUN; at <= LAST_RUN + HOUR; at += HOUR) {
+					for (const { name, reportedBy } of all)
+						if (reportedBy === at) await recordEarlierPeriod(name, at - WEBHOOK_LEAD);
+					await run(at);
+				}
+
+				const byName = (a, b) => (a.name < b.name ? -1 : 1);
+				const expected = all
+					.filter(({ report }) => report)
+					.map(({ name, report }) => ({ name, ...report }))
+					.sort(byName);
+				const { results } = await db
+					.prepare(
+						`SELECT substr(workspace_id, 4) AS name, start_at, meter, quantity, event_at, accepted_at
+						 FROM billing_meter_reports LEFT JOIN billing_meter_delivery USING (identifier)`
 					)
-				)
-			])
+					.all();
+				assert.deepEqual(
+					results.sort(byName),
+					expected.map(({ name, at, quantity }) => ({
+						name,
+						start_at: START,
+						meter: 'download',
+						quantity,
+						event_at: at,
+						accepted_at: at
+					}))
+				);
+				assert.deepEqual(
+					sent.sort(byName),
+					expected.map(({ name, quantity, at }) => ({ name, quantity, at, arrivedAt: at }))
+				);
+				assert.deepEqual(unexpected, []);
+			}
 		);
-
-		const api = await mf.getWorker('api');
-		const run = async (at) => {
-			clock = at;
-			const { outcome } = await api.scheduled({
-				scheduledTime: new Date(at * 1000),
-				cron: '* * * * *'
-			});
-			assert.equal(outcome, 'ok');
-		};
-		const recordEarlierPeriod = async (name, deliveredAt) => {
-			clock = deliveredAt;
-			const body = JSON.stringify({
-				id: `evt_${name}`,
-				created: deliveredAt,
-				livemode: false,
-				type: 'customer.subscription.updated',
-				data: { object: { id: `sub_${name}`, customer: `cus_${name}` } }
-			});
-			const tag = createHmac('sha256', billingSettings.STRIPE_WEBHOOK_SECRET)
-				.update(`${deliveredAt}.${body}`)
-				.digest('hex');
-			const response = await mf.dispatchFetch('http://console.invalid/billing/v1/webhook', {
-				method: 'POST',
-				headers: {
-					[FIXTURE_TIME]: String(deliveredAt * 1000),
-					'Stripe-Signature': `t=${deliveredAt},v1=${tag}`
-				},
-				body
-			});
-			assert.equal(response.status, 204, `${name}: ${await response.text()}`);
-			const row = await statement(
-				'SELECT end_at FROM billing_usage_periods WHERE workspace_id = ?1 AND start_at = ?2',
-				`ws_${name}`,
-				EARLIER
-			).first();
-			assert.deepEqual(row, { end_at: START }, `${name}: the earlier period is recorded`);
-			const event = await statement(
-				'SELECT received_at, processed_at FROM billing_webhook_events WHERE id = ?1',
-				`evt_${name}`
-			).first();
-			assert.deepEqual(event, { received_at: deliveredAt, processed_at: deliveredAt });
-		};
-
-		await run(FIRST_RUN - HOUR);
-		for (let at = FIRST_RUN; at <= LAST_RUN + HOUR; at += HOUR) {
-			for (const { name, reportedBy } of all)
-				if (reportedBy === at) await recordEarlierPeriod(name, at - WEBHOOK_LEAD);
-			await run(at);
-		}
-
-		const byName = (a, b) => (a.name < b.name ? -1 : 1);
-		const expected = all
-			.filter(({ report }) => report)
-			.map(({ name, report }) => ({ name, ...report }))
-			.sort(byName);
-		const { results } = await db
-			.prepare(
-				`SELECT substr(workspace_id, 4) AS name, start_at, meter, quantity, event_at, accepted_at
-				 FROM billing_meter_reports LEFT JOIN billing_meter_delivery USING (identifier)`
-			)
-			.all();
-		assert.deepEqual(
-			results.sort(byName),
-			expected.map(({ name, at, quantity }) => ({
-				name,
-				start_at: START,
-				meter: 'download',
-				quantity,
-				event_at: at,
-				accepted_at: at
-			}))
-		);
-		assert.deepEqual(
-			sent.sort(byName),
-			expected.map(({ name, quantity, at }) => ({ name, quantity, at, arrivedAt: at }))
-		);
-		assert.deepEqual(unexpected, []);
 	});
 }
