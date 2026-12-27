@@ -4,7 +4,7 @@ TEST_ARGS ?=
 
 export RUSTC_WRAPPER ?= $(shell command -v sccache 2>/dev/null)
 
-.PHONY: setup fmt fmt-check lint typecheck test deny build check check-changed staged
+.PHONY: setup fmt fmt-check lint typecheck test deny build check check-changed staged python-check
 
 setup:
 	cargo fetch --locked
@@ -48,7 +48,13 @@ check: fmt-check lint typecheck test deny
 check-changed:
 	bash scripts/check-changed.sh
 
+python-check:
+	bash scripts/lint-python.sh
+	PYTHONPATH=.github/scripts python3 -B -m unittest discover -s .github/scripts/tests -p 'test_*.py'
+	uv run --directory sdk/python --locked pytest
+
 staged:
 	bash scripts/lint-workflows.sh --staged
+	bash scripts/lint-python.sh --staged
 	$(MAKE) fmt-check
 	cargo clippy --workspace --all-targets --locked -- -D warnings
