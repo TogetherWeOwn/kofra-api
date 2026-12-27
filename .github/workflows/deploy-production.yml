@@ -1,18 +1,6 @@
 name: Deploy production
 
 on:
-  push:
-    branches:
-      - main
-    # A push that changes only these files deploys nothing: no build reads them.
-    # The files listed by name only test, describe or steer deploys and releases. An edit to only those waits for the next
-    # deploy or a manual run.
-    paths-ignore:
-      - crates/*/tests/**
-      - .github/workflows/deploy-production.yml
-      - docs/operations/03_release.md
-      - docs/operations/04_console_api_deploy.md
-      - test/deploy-workflows.test.mjs
   workflow_dispatch:
     inputs:
       smoke_recover:
@@ -46,6 +34,7 @@ jobs:
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     permissions:
+      checks: read
       contents: read
       statuses: write
     environment:
@@ -56,6 +45,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Check the release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-gate.sh
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: console-api-bundle

@@ -1,16 +1,22 @@
 # Paired console and API deploy
 
-Every merge to `main` deploys production. `deploy-production.yml` (`Deploy production`) runs on each
-push to `main` that changes more than the `paths-ignore` files in that workflow: `build-bundle.yml` builds the API Worker and the
+A merge to `main` changes nothing in production. Start a deploy of the head of `main` once its `Check` is green:
+
+```sh
+gh workflow run deploy-production.yml --ref main
+```
+
+Nothing else starts `deploy-production.yml` (`Deploy production`). `build-bundle.yml` builds the API Worker and the
 [kofra-web](https://github.com/TogetherWeOwn/kofra-web) console (its `main`) into one archive, then a
 15-minute job in the `production` environment applies the pending D1 migrations, deploys both Workers
-and runs the checks of the deployed result. A passing run sets the `deploy / production` commit status on the
-merged commit. `tools/release/deploy.mjs` generates the deployed Worker configuration; the checked-in
+and runs the checks of the deployed result. In that job `.github/scripts/release-gate.sh` runs before the job reads a secret and stops the run when `main` has moved on or its `Check` has not passed. Start a new run then; a rerun keeps the old commit.
+A passing run sets the `deploy / production` commit status on the
+deployed commit. `tools/release/deploy.mjs` generates the deployed Worker configuration; the checked-in
 `workers/kofra-api/wrangler.toml` is for local development and tests only.
 
-There is no staging run to promote, no commit to pin and no approval to wait for. A run for a newer
-merge queues behind the running one and is never cancelled. Watch the run and the API and console
-errors after a merge, and fix forward or revert.
+There is no staging run to promote, no commit to pin and no approval to wait for. A running deploy is
+never cancelled. One more run can wait, and a newer one replaces it. Watch the run and the API and
+console errors after a deploy, and fix forward or revert.
 
 ## Migrations
 
@@ -22,7 +28,7 @@ shipped, and names the fix.
 
 ## Rollback
 
-Revert the change on `main`; the revert deploys itself. Migrations stay applied, which is safe because
+Revert the change on `main`, then deploy it. Migrations stay applied, which is safe because
 they are additive. `workflow_dispatch` of `Deploy production` redeploys `main` after a variable or
 secret change. Its optional inputs are for one-off operations: `prepaid_catalog` (`provision` or
 `archive`, see [billing-go-live.md](billing-go-live.md)) and `smoke_recover` (the run and attempt of
