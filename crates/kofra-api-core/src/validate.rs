@@ -249,7 +249,9 @@ pub fn check_body_envelope(req: &Request) -> Result<(), Problem> {
 
 pub fn json_body<T: DeserializeOwned>(req: &Request) -> Result<T, Problem> {
     check_body_envelope(req)?;
-    let value: serde_json::Value = serde_json::from_slice(&req.body).map_err(|_| {
+    // Only the syntax of the whole body. A parsed `Value` keeps the last of two
+    // equal fields, so the type is read from the bytes.
+    serde_json::from_slice::<serde_json::Value>(&req.body).map_err(|_| {
         Problem::new("validation_failed")
             .detail("The body is not valid JSON.")
             .errors(vec![FieldError::new(
@@ -258,9 +260,14 @@ pub fn json_body<T: DeserializeOwned>(req: &Request) -> Result<T, Problem> {
                 "The body is not valid JSON.",
             )])
     })?;
-    serde_path_to_error::deserialize(value).map_err(|e| {
-        let at = pointer(e.path());
-        let msg = e.inner().to_string();
+    let mut json = serde_json::Deserializer::from_slice(&req.body);
+    let mut track = serde_path_to_error::Track::new();
+    T::deserialize(serde_path_to_error::Deserializer::new(
+        &mut json, &mut track,
+    ))
+    .map_err(|e| {
+        let at = pointer(&track.path());
+        let msg = e.to_string();
         if msg.starts_with("unknown field") {
             let field = between_backticks(&msg).unwrap_or_default();
             let ptr = if at.ends_with(&format!("/{}", escape(field))) {
@@ -276,6 +283,15 @@ pub fn json_body<T: DeserializeOwned>(req: &Request) -> Result<T, Problem> {
                     ptr,
                     "unknown_field",
                     "This field is not accepted.",
+                )])
+        } else if msg.starts_with("duplicate field") {
+            let field = between_backticks(&msg).unwrap_or_default();
+            Problem::new("validation_failed")
+                .detail("The request has 1 invalid field(s).")
+                .errors(vec![FieldError::new(
+                    format!("{at}/{}", escape(field)),
+                    "repeated",
+                    "Send this field once.",
                 )])
         } else if msg.starts_with("missing field") {
             let field = between_backticks(&msg).unwrap_or_default();
