@@ -372,17 +372,6 @@ impl<P: Ports> Accounts<P> {
         Ok(self.ports.store().equalise().await?)
     }
 
-    async fn same_work_as_a_new_account(&self, pw: &str, confirmed: bool) -> Result<()> {
-        let _ = self.hash_password(pw)?;
-        let store = self.ports.store();
-        store.equalise().await?;
-        if confirmed {
-            // A confirmed address is also logged.
-            store.equalise().await?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn new_session(
         &self,
         user: &UserRecord,
@@ -722,6 +711,7 @@ impl<P: Ports> Accounts<P> {
         let fixture = email::is_fixture(&email.key);
         let needs_invite = self.config.signup == SignupMode::Invite || fixture || invite.is_some();
         let mut invite_confirms = false;
+        let mut legacy_retry = false;
         let invite_hash = match (needs_invite, invite) {
             (true, None) => return Err(Code::InviteInvalid.into()),
             (true, Some(t)) => {
@@ -737,12 +727,11 @@ impl<P: Ports> Accounts<P> {
                 }) else {
                     return Err(Code::InviteInvalid.into());
                 };
-                // The answer to a saved sign-up can get lost, so its repeat is
-                // answered below like any sign-up for a taken address.
                 if found.used_at.is_some() && store.user_by_email(&email.key).await?.is_none() {
                     return Err(Code::InviteInvalid.into());
                 }
                 invite_confirms = fixture || found.id.starts_with(email::CONFIRMING_INVITE_PREFIX);
+                legacy_retry = found.used_at.is_some() && !invite_confirms;
                 Some(h)
             }
             _ => None,
@@ -813,7 +802,17 @@ impl<P: Ports> Accounts<P> {
             .within(&format!("{mail_counter}:{}", email.key), 3, HOUR)
             .await?;
         if let Some(existing) = existing {
-            self.same_work_as_a_new_account(pw, invite_confirms).await?;
+            let _ = self.hash_password(pw)?;
+            if legacy_retry && existing.email_verified_at.is_none() && mail_allowed {
+                return self
+                    .send_link(&existing, Purpose::Verify, &existing.email)
+                    .await;
+            }
+            store.equalise().await?;
+            if invite_confirms {
+                // A confirmed address is also logged.
+                store.equalise().await?;
+            }
             if mail_allowed {
                 let url = format!("{}/sign-in", self.config.console_origin);
                 self.send(mail::already_registered(
