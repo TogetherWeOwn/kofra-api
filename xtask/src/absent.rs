@@ -23,7 +23,7 @@ const SCANNED: [&str; 4] = [
     "crates/kofra-storage-mgmt/src",
 ];
 
-const SAY_WHICH: &str = "say how it is read: `#[serde(deserialize_with = \"Option::deserialize\")]` for a field that is always sent and may be null, \
+const SAY_WHICH: &str = "say how a field is read: `#[serde(deserialize_with = \"Option::deserialize\")]` for a field that is always sent and may be null, \
      `#[serde(default, deserialize_with = \"kofra_api_types::bounded::deserialize_present\")]` for one that may be left out and is never null";
 
 const FROM_BYTES: &str = "reads a parsed `Value`, which has already dropped a repeated field: read the type from the bytes, as `validate::json_body` does";
@@ -142,13 +142,16 @@ fn scan(file: &str, source: &str, found: &mut Found) -> Result<(), String> {
 }
 
 fn judge(found: Found, listed: &[&str]) -> Vec<String> {
-    let mut out = found.calls;
+    let mut out = found.calls.clone();
     for field in &found.bare {
         if !listed.contains(&field.as_str()) {
             out.push(format!(
-                "{field}: a bare `Option` reads null as if it were left out; {SAY_WHICH}"
+                "{field}: a bare `Option` reads null as if it were left out"
             ));
         }
+    }
+    if out.len() > found.calls.len() {
+        out.push(SAY_WHICH.to_owned());
     }
     for old in listed {
         if !found.bare.iter().any(|f| f == old) {
@@ -202,8 +205,9 @@ mod tests {
     fn a_new_bare_option_is_refused_and_a_repaired_one_leaves_the_list() {
         let bare = "#[derive(Deserialize)] struct A { #[serde(default)] x: Option<u8> }";
         let got = judged("a.rs", bare, &[]);
-        assert_eq!(got.len(), 1);
+        assert_eq!(got.len(), 2, "{got:?}");
         assert!(got[0].starts_with("a.rs A.x: a bare `Option`"), "{got:?}");
+        assert!(got[1].contains("deserialize_present"), "{got:?}");
         assert!(judged("a.rs", bare, &["a.rs A.x"]).is_empty());
 
         let said = "#[derive(Deserialize)] struct A {
