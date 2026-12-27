@@ -4,7 +4,7 @@ use super::{Input, open_cursor, page_with, param, plan, to_json};
 use crate::{
     confirm,
     pipeline::{BucketListBody, Ctx, Reply, ReplyBody},
-    ports::{Ports, Reach, Storage},
+    ports::{Ports, Reach, Storage, StorageError},
     problem::{FieldError, Problem},
 };
 
@@ -99,14 +99,24 @@ pub(super) async fn delete<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Reply, Prob
                 b.object_count
             )));
         }
-        // Keys with a grant on the bucket: at most 20 active keys, so one
-        // page of 200 holds them all.
-        let keys = storage.keys(tenant, None, 200).await?;
-        let with_grant = keys
-            .items
-            .iter()
-            .filter(|k| k.grants.iter().any(|g| g.bucket.as_str() == name))
-            .count();
+        let mut with_grant = 0;
+        let mut after = None;
+        for _ in 0..super::SCAN_PAGES {
+            let keys = storage.keys(tenant, after.as_deref(), 200).await?;
+            with_grant += keys
+                .items
+                .iter()
+                .filter(|k| k.grants.iter().any(|g| g.bucket.as_str() == name))
+                .count();
+            after = keys.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        // Keys are left unread: no count is better than one that is too low.
+        if after.is_some() {
+            return Err(StorageError::Upstream.into());
+        }
         return Ok(plan(
             "buckets.delete",
             format!(
