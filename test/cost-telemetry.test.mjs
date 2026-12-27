@@ -4,6 +4,10 @@ import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { Linter } from 'eslint';
+import { contractedStorageUnitsRule } from '../tools/lint/contracted-storage-units.mjs';
+import { approvedCatalog } from '../tools/release/billing.mjs';
+import { costPolicy, validateMargins } from '../tools/release/pricing.mjs';
 import {
 	datasets,
 	measure,
@@ -12,6 +16,14 @@ import {
 	parseScope
 } from '../workers/kofra-api/cost-telemetry/analytics.mjs';
 import { collect, serveCostReport } from '../workers/kofra-api/cost-telemetry/runtime.mjs';
+import {
+	logicalStorageFromPortfolioSnapshot,
+	managedStorageFromDailySamples
+} from '../workers/kofra-api/cost-telemetry/storage-units.mjs';
+import {
+	prorateCalendarMonthFixedUsd,
+	storageUnitRates
+} from '../workers/kofra-api/cost-telemetry/unit-costs.mjs';
 
 const fixtures = JSON.parse(
 	readFileSync(new URL('./fixtures/cost-telemetry/cloudflare-day.json', import.meta.url))
@@ -734,19 +746,69 @@ test('reports covered management costs with API cron included once', async (t) =
 
 test('uses 30 days for both R2 storage and its logical storage denominator', async (t) => {
 	const { sql, env } = setup(t);
-	for (const month of ['2026-02', '2026-12']) {
+	sql.exec(
+		"INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES ('ws_fixture', 't_fixture', 'active', 0)"
+	);
+	const months = [
+		{ month: '2026-02', calDays: 28, nextFirst: '2026-03-01' },
+		{ month: '2028-02', calDays: 29, nextFirst: '2028-03-01' },
+		{ month: '2026-11', calDays: 30, nextFirst: '2026-12-01' },
+		{ month: '2026-12', calDays: 31, nextFirst: '2027-01-01' }
+	];
+	const normalizedByDataset = Object.fromEntries(
+		Object.entries(datasets).map(([key, ds]) => [
+			key,
+			normalize(fixtures[key], ds, parseScope(JSON.stringify(scope)))
+		])
+	);
+	const upsertAnalytics = sql.prepare(
+		'INSERT OR REPLACE INTO cost_analytics_days (day, dataset, observed_at, row_count, usage) VALUES (?, ?, ?, ?, ?)'
+	);
+	const upsertCoverage = sql.prepare(
+		'INSERT OR REPLACE INTO cost_workspace_coverage VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+	);
+	const upsertWorkspaceDay = sql.prepare(
+		'INSERT OR REPLACE INTO cost_workspace_days VALUES (?, ?, ?, ?)'
+	);
+	const catalog = approvedCatalog(
+		readFileSync(new URL('./fixtures/pricing/example-catalog.json', import.meta.url), 'utf8')
+	);
+	const baseMarginCosts = {
+		COST_INGEST_PER_TB_USD: 0.2,
+		COST_DOWNLOAD_PER_GB_USD: 0.00001,
+		COST_WORKER_GET_PER_GB_USD: 0,
+		COST_STRIPE_FEE_PCT: 0,
+		COST_STRIPE_FEE_PER_PAYMENT_USD: 0
+	};
+
+	for (const { month, calDays, nextFirst } of months) {
 		const reportTime = Date.parse(`${month}-03T02:15:00Z`);
 		await collect(reportTime, env, cloudflare(env));
 		for (const day of [`${month}-01`, `${month}-02`]) {
-			sql
-				.prepare('INSERT INTO cost_workspace_coverage VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-				.run(day, 'ws_fixture', 0, 1, 1, 300e9, 1, 1);
+			upsertCoverage.run(day, 'ws_fixture', 0, 1, 1, 300e9, 1, 1);
+			upsertWorkspaceDay.run(day, 'ws_fixture', reportTime, 150e9);
 		}
+
 		env.COST_TELEMETRY_SCOPE = JSON.stringify(scope);
-		const sampled = await (await serveCostReport(new Request(reportPath), env, reportTime)).json();
+		const sampled = await (
+			await serveCostReport(new Request(`${reportPath}?workspace=ws_fixture`), env, reportTime)
+		).json();
 		assert.equal(sampled.storageRates.basis.logicalTbMonths, 0.02);
+		assert.ok(Math.abs(sampled.storageRates.variableR2UsdPerTbMonth.hotCache - 1.5) < 1e-9);
+		assert.ok(Math.abs(sampled.storageRates.variableR2UsdPerTbMonth.safety - 30) < 1e-9);
 		assert.ok(Math.abs(sampled.storageRates.variableR2UsdPerTbMonth.total - 31.5) < 1e-9);
-		assert.equal(sampled.listUsd.planetScale, 48 / (month === '2026-02' ? 28 : 31));
+		assert.equal(sampled.workspace.observedGbMonths, 10);
+		assert.ok(Math.abs(sampled.workspace.r2StorageAllocationUsd - 0.315) < 1e-9);
+		assert.equal(sampled.listUsd.workersBase, 10 / calDays);
+		assert.equal(sampled.listUsd.planetScale, 48 / calDays);
+		assert.equal(sampled.listUsd.storageBackend, 12 / calDays);
+
+		const singleDay = await (
+			await serveCostReport(new Request(`${reportPath}?day=${month}-02`), env, reportTime)
+		).json();
+		assert.equal(singleDay.storageRates.basis.logicalTbMonths, 0.01);
+		assert.ok(Math.abs(singleDay.storageRates.variableR2UsdPerTbMonth.total - 31.5) < 1e-9);
+		assert.equal(singleDay.listUsd.planetScale, 24 / calDays);
 
 		env.COST_TELEMETRY_SCOPE = JSON.stringify({
 			...scope,
@@ -756,7 +818,195 @@ test('uses 30 days for both R2 storage and its logical storage denominator', asy
 		const snapshot = await (await serveCostReport(new Request(reportPath), env, reportTime)).json();
 		assert.equal(snapshot.storageRates.basis.logicalTbMonths, 4 / 30);
 		assert.ok(Math.abs(snapshot.storageRates.variableR2UsdPerTbMonth.total - 4.725) < 1e-9);
+
+		const fullNow = Date.parse(`${nextFirst}T02:15:00Z`);
+		for (let d = 1; d <= calDays; d++) {
+			const day = `${month}-${String(d).padStart(2, '0')}`;
+			for (const [key, usage] of Object.entries(normalizedByDataset)) {
+				upsertAnalytics.run(day, key, fullNow, usage.rowCount, JSON.stringify(usage));
+			}
+			upsertCoverage.run(day, 'ws_fixture', 0, 1, 1, 300e9, 1, 1);
+			upsertWorkspaceDay.run(day, 'ws_fixture', fullNow, 150e9);
+		}
+		env.COST_TELEMETRY_SCOPE = JSON.stringify(scope);
+		const fullSampled = await (
+			await serveCostReport(
+				new Request(`${reportPath}?month=${month}&workspace=ws_fixture`),
+				env,
+				fullNow
+			)
+		).json();
+		assert.ok(
+			Math.abs(fullSampled.storageRates.basis.logicalTbMonths - (0.3 * calDays) / 30) < 1e-12
+		);
+		assert.ok(Math.abs(fullSampled.storageRates.variableR2UsdPerTbMonth.total - 31.5) < 1e-9);
+		assert.ok(
+			Math.abs(
+				fullSampled.unitCosts.storageUsdPerManagedGbMonth -
+					sampled.unitCosts.storageUsdPerManagedGbMonth
+			) < 1e-9
+		);
+		assert.equal(fullSampled.listUsd.workersBase, 5);
+		assert.equal(fullSampled.listUsd.planetScale, 24);
+		assert.equal(fullSampled.listUsd.storageBackend, 6);
+
+		env.COST_TELEMETRY_SCOPE = JSON.stringify({
+			...scope,
+			managedStorageCoversScope: false,
+			portfolioStorage: { storedTb: 2, observedOn: `${month}-15` }
+		});
+		const fullSnapshot = await (
+			await serveCostReport(new Request(`${reportPath}?month=${month}`), env, fullNow)
+		).json();
+		assert.ok(
+			Math.abs(fullSnapshot.storageRates.basis.logicalTbMonths - (2 * calDays) / 30) < 1e-12
+		);
+		assert.ok(Math.abs(fullSnapshot.storageRates.variableR2UsdPerTbMonth.total - 4.725) < 1e-9);
+
+		const scaledVarCost = fullSnapshot.storageRates.variableR2UsdPerTbMonth.total / 3;
+		assert.doesNotThrow(() =>
+			validateMargins(
+				catalog,
+				costPolicy({ ...baseMarginCosts, COST_VAR_PER_TB_MONTH_USD: scaledVarCost })
+			)
+		);
 	}
+});
+
+test('storageUnitRates rejects unbranded numbers and forged storage objects', () => {
+	const variable = { hotCache: 0.03, safety: 0.6 };
+	const fromSamples = managedStorageFromDailySamples([
+		{ stored_bytes: 300e9 },
+		{ stored_bytes: 300e9 }
+	]);
+	const fromSnapshot = logicalStorageFromPortfolioSnapshot(2, 2);
+	for (const bad of [
+		0.02,
+		4 / 28,
+		0,
+		{ tbMonths: 0.02 },
+		{ [Symbol('Contracted30DayStorageTbMonths')]: true, tbMonths: 0.02 },
+		{ ...fromSamples, tbMonths: (fromSamples.gbMonths * 30) / 28 / 1000 },
+		Object.assign({}, fromSnapshot, { tbMonths: 4 / 28 }),
+		Object.create(fromSamples, { tbMonths: { value: 4 / 28 } }),
+		new Proxy(fromSamples, {
+			get(target, prop, receiver) {
+				return prop === 'tbMonths' ? 4 / 28 : Reflect.get(target, prop, receiver);
+			}
+		})
+	]) {
+		assert.throws(
+			() => storageUnitRates(bad, variable, 6, 24),
+			(err) => err instanceof TypeError && err.message.includes('storage-units.mjs')
+		);
+	}
+	assert.throws(
+		() => new fromSamples.constructor(Symbol('fake'), 4 / 28),
+		(err) => err instanceof TypeError && err.message.includes('storage-units.mjs')
+	);
+	assert.equal(storageUnitRates(null, variable, 6, 24).variableR2UsdPerTbMonth.total, null);
+	assert.ok(
+		Math.abs(storageUnitRates(fromSamples, variable, 6, 24).variableR2UsdPerTbMonth.total - 31.5) <
+			1e-9
+	);
+	assert.ok(
+		Math.abs(
+			storageUnitRates(fromSnapshot, variable, 6, 24).variableR2UsdPerTbMonth.total - 4.725
+		) < 1e-9
+	);
+
+	assert.throws(
+		() =>
+			prorateCalendarMonthFixedUsd({
+				calendarMonthDays: 27,
+				dayCount: 1,
+				planetScaleUsdPerMonth: 24,
+				storageBackendUsdPerMonth: 6
+			}),
+		RangeError
+	);
+	assert.throws(
+		() =>
+			prorateCalendarMonthFixedUsd({
+				calendarMonthDays: 28,
+				dayCount: 29,
+				planetScaleUsdPerMonth: 24,
+				storageBackendUsdPerMonth: 6
+			}),
+		RangeError
+	);
+});
+
+test('lint rule rejects calendar month length and raw 30-day storage arithmetic', () => {
+	const linter = new Linter({ configType: 'flat' });
+	const lint = (code, filename) =>
+		linter.verify(
+			code,
+			[
+				{
+					files: ['**/*.mjs'],
+					languageOptions: { ecmaVersion: 'latest', sourceType: 'module' },
+					plugins: { kofra: { rules: { 'contracted-storage-units': contractedStorageUnitsRule } } },
+					rules: { 'kofra/contracted-storage-units': 'error' }
+				}
+			],
+			filename
+		);
+
+	for (const [filename, code, expected] of [
+		[
+			'workers/kofra-api/cost-telemetry/report.mjs',
+			'const logicalTbMonths = (managedGbMonths * 30) / monthDays / 1000;',
+			/storage-units\.mjs|unit-costs\.mjs/
+		],
+		[
+			'workers/kofra-api/cost-telemetry/report.mjs',
+			'const logicalTbMonths = (portfolio.storedTb * days.length) / monthDays;',
+			/storage-units\.mjs|unit-costs\.mjs/
+		],
+		[
+			'workers/kofra-api/cost-telemetry/analytics.mjs',
+			'const GB_MONTH = 30e9; const x = max.payloadSize / GB_MONTH;',
+			/storage-units\.mjs/
+		],
+		[
+			'workers/kofra-api/cost-telemetry/runtime.mjs',
+			'buildReport({ month, bounds, monthDays: 28 });',
+			/prorateCalendarMonthFixedUsd/
+		],
+		[
+			'workers/kofra-api/cost-telemetry/report.mjs',
+			'storageUnitRates(managedGbMonths / 1000, variableStorageUsd, 6, 24);',
+			/storage-units\.mjs/
+		],
+		[
+			'workers/kofra-api/cost-telemetry/storage-units.mjs',
+			'const next = new Date(0); next.setUTCMonth(1);',
+			/calendar month length/
+		]
+	]) {
+		const messages = lint(code, filename);
+		assert.ok(messages.length > 0, `expected lint error for ${filename}: ${code}`);
+		assert.ok(
+			messages.some((item) => expected.test(item.message)),
+			`${filename}: ${messages.map((item) => item.message).join('; ')}`
+		);
+	}
+
+	assert.deepEqual(
+		lint(
+			'const allocation = (r2Usd * workspaceGbMonths) / managedGbMonths;',
+			'workers/kofra-api/cost-telemetry/report.mjs'
+		),
+		[]
+	);
+	assert.deepEqual(
+		lint(
+			'const GB_MONTH = 30e9; export const x = (bytes) => bytes / GB_MONTH;',
+			'workers/kofra-api/cost-telemetry/storage-units.mjs'
+		),
+		[]
+	);
 });
 
 test('period infrastructure costs distinguish an unknown backend fee from zero', async (t) => {

@@ -95,6 +95,26 @@ test('does not guess the latest version when a later write hides it', () => {
 	assert.deepEqual(found(result), ['unknown latest_unclear source.versions[4]']);
 });
 
+test('takes the latest version from the source flags when no later version exists', () => {
+	const flags = (inventory, latest) => {
+		inventory.versions[1].created_at = inventory.versions[0].created_at;
+		for (const row of inventory.versions.slice(0, 2))
+			row.is_latest = latest.includes(row.version_id);
+	};
+	const served = (inSource, inCopy) =>
+		found(
+			compare((copy, source) => {
+				flags(source, inSource);
+				flags(copy, inCopy);
+			})
+		);
+	assert.deepEqual(served(['v1'], ['v1']), []);
+	assert.deepEqual(served(['v1'], ['v2']), ['wrong latest_differs restored.versions[0]']);
+
+	const unflagged = compare((copy, source) => (source.versions[1].is_latest = false));
+	assert.deepEqual(found(unflagged), ['unknown latest_unclear source.versions[0]']);
+});
+
 test('finds wrong permissions', () => {
 	for (const [index, change, expected, actual] of [
 		[1, { access: 'read_write' }, 'read', 'read_write'],
@@ -236,6 +256,42 @@ test('checks the latest version of an object written only after the cutoff', () 
 	assert.deepEqual(found(partial('v1')), ['wrong latest_differs restored.versions[6]']);
 });
 
+test('does not choose between later versions with equal times', () => {
+	const partial = (held, latest, newest = 'v5', change = () => {}) =>
+		found(
+			compare((copy, source) => {
+				source.versions[1].is_latest = copy.versions[1].is_latest = false;
+				for (const [version_id, minute] of [
+					['v3', 1],
+					['v4', 1],
+					['v5', 4]
+				]) {
+					if (version_id > newest) continue;
+					const created_at = `2026-03-01T12:0${minute}:00Z`;
+					const row = { ...source.versions[1], version_id, created_at };
+					source.versions.push({ ...row, is_latest: version_id === newest });
+					source.totals.versions++;
+					if (!held.includes(version_id)) continue;
+					copy.versions.push(row);
+					copy.totals.versions++;
+				}
+				for (const row of copy.versions)
+					if (row.key === 'a.jpg') row.is_latest = row.version_id === latest;
+				change(source);
+			})
+		);
+	assert.deepEqual(partial(['v3', 'v4'], 'v3'), ['unknown latest_unclear restored.versions[6]']);
+	assert.deepEqual(partial(['v3', 'v4'], 'v4'), ['unknown latest_unclear restored.versions[7]']);
+	const twoLatest = (source) => (source.versions[7].is_latest = true);
+	assert.deepEqual(partial(['v3', 'v4'], 'v3', 'v5', twoLatest), [
+		'unknown latest_unclear restored.versions[6]'
+	]);
+	// Nothing to choose: the latest at the cutoff, the only one that came back, or the source's latest.
+	assert.deepEqual(partial(['v3', 'v4'], 'v2'), []);
+	assert.deepEqual(partial(['v3'], 'v3'), []);
+	assert.deepEqual(partial(['v3', 'v4'], 'v4', 'v4'), []);
+});
+
 test('counts what happened exactly at the cutoff', () => {
 	const at = sample.cutoff;
 	const written = compare((copy, source) => {
@@ -274,6 +330,54 @@ test('reports grant dates that the source contradicts although the access agrees
 		assert.deepEqual(result.findings[0].fields, Object.keys(change));
 		assert.equal(result.grants.matched, 2);
 	}
+});
+
+test('does not trust a date later than the list that holds it', () => {
+	const add = (inventory, kind, change) => {
+		inventory[kind].push({ ...inventory[kind][0], ...change });
+		inventory.totals[kind]++;
+	};
+	const version = (created_at) => ({ key: 'new.jpg', is_latest: true, created_at });
+	const grant = (at) => ({ key_id: 'key_new', created_at: at, changed_at: at });
+	const { taken_at } = sample.source;
+	const after = '2026-03-01T12:05:00.001Z';
+
+	for (const [kind, row, problem] of [
+		['versions', version, 'unknown version_after_listing source.versions[7]'],
+		['grants', grant, 'unknown grant_after_listing source.grants[4]']
+	]) {
+		assert.deepEqual(found(compare((copy, source) => add(source, kind, row(after)))), [problem]);
+		assert.deepEqual(found(compare((copy, source) => add(source, kind, row(taken_at)))), []);
+	}
+
+	const revoked = compare((copy, source) => (source.grants[0].revoked_at = after));
+	assert.deepEqual(found(revoked), ['unknown grant_after_listing source.grants[0]']);
+
+	const restored = compare((copy, source) => {
+		copy.taken_at = '2026-03-01T12:01:00Z';
+		for (const side of [source, copy]) add(side, 'versions', version('2026-03-01T12:03:00Z'));
+	});
+	assert.deepEqual(found(restored), ['unknown version_after_listing restored.versions[6]']);
+
+	const undated = compare((copy, source) => delete source.taken_at);
+	assert.deepEqual(found(undated), [
+		'unknown listing_before_cutoff source.versions',
+		'unknown listing_before_cutoff source.grants'
+	]);
+});
+
+test('does not accept a later grant that the source has revoked since', () => {
+	const at = '2026-03-01T12:01:00Z';
+	const result = compare((copy, source) => {
+		for (const side of [source, copy]) {
+			const row = { ...side.grants[0], key_id: 'key_new', created_at: at, changed_at: at };
+			side.grants.push(row);
+			side.totals.grants++;
+		}
+		source.grants.at(-1).revoked_at = '2026-03-01T12:04:00Z';
+	});
+	assert.deepEqual(found(result), ['unknown grant_differs restored.grants[4]']);
+	assert.deepEqual(result.findings[0].fields, ['revoked_at']);
 });
 
 test('reports records it cannot place instead of dropping them', () => {
