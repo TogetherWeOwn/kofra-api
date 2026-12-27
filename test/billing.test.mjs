@@ -898,6 +898,7 @@ test('a subscription without its next billing period is reported until the gap a
 		['sub_a', 'past_due', gap],
 		['sub_a', 'suspended', gap],
 		['sub_a', 'canceled', []],
+		['sub_a', 'incomplete_expired', []],
 		['sub_b', 'active', []]
 	]) {
 		account.run(subscription, status);
