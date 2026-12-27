@@ -65,6 +65,11 @@ jobs:
       - name: Test workflow scripts
         run: node --test .github/scripts/*.test.cjs
 
+      - name: Check Python
+        run: |
+          scripts/shared-check python
+          PYTHONPATH=.github/scripts python3 -B -m unittest discover -s .github/scripts/tests
+
       - name: Setup Rust
         uses: ./.github/actions/setup-ci-deps
 

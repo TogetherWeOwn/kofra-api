@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Runs a check from TogetherWeOwn/mausbot-tools at the commit below. Copy to scripts/shared-check.
+#   scripts/shared-check python --staged
+set -euo pipefail
+pin=4a0101b2516c8e95d9437ff86d6b2346251f816a
+
+store="${RUNNER_TEMP:-${XDG_CACHE_HOME:-$HOME/.cache}}/shared-check"
+if [[ ! -d "$store/$pin" ]]; then
+  mkdir -p "$store"
+  work=$(mktemp -d "$store/.$pin.XXXXXX")
+  trap 'rm -rf -- "$work"' EXIT
+  # A commit hook sets GIT_DIR and GIT_INDEX_FILE for the project, not for this copy.
+  git() { env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE git -C "$work" "$@"; }
+  git init -q
+  git fetch -q --depth 1 "${SHARED_CHECK_SOURCE:-https://github.com/TogetherWeOwn/mausbot-tools}" "$pin"
+  git -c advice.detachedHead=false checkout -q "$pin"
+  mv -- "$work" "$store/$pin" 2>/dev/null || [[ -d "$store/$pin" ]]
+fi
+exec python3 -B "$store/$pin/checks/$1/check.py" "${@:2}"

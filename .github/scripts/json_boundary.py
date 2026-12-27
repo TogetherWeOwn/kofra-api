@@ -1,38 +1,28 @@
-"""Typed JSON boundary helpers for CI and release scripts."""
+"""Typed access to outside JSON. Written by the shared Python check, do not edit."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 import json
 import math
-from typing import IO, Any, TypeAlias, final
+from typing import IO, Any, TypeAlias, TypeVar, final
 
-
-def _wrap_json_value(value: Any) -> JsonValue:
-    if isinstance(value, JsonObject):
-        return value
-    if isinstance(value, dict):
-        return JsonObject(value)
-    if isinstance(value, list):
-        return [_wrap_json_value(item) for item in value]
-    return value
+T = TypeVar("T")
 
 
 @final
 class JsonObject:
-    """Opaque validated JSON object; fields must be read through typed accessors."""
+    """A decoded JSON object. Its fields are only readable through the functions below."""
 
     __slots__ = ("_data",)
 
     def __init__(self, data: Mapping[str, Any]) -> None:
-        self._data: dict[str, JsonValue] = {
-            str(key): _wrap_json_value(value) for key, value in data.items()
-        }
+        if not all(isinstance(key, str) for key in data):
+            raise ValueError("JSON object keys must be strings")
+        self._data: dict[str, JsonValue] = {key: _wrap(value) for key, value in data.items()}
 
     def __eq__(self, other: object) -> bool:
-        if isinstance(other, JsonObject):
-            return self._data == other._data
-        return NotImplemented
+        return self._data == other._data if isinstance(other, JsonObject) else NotImplemented
 
     def __repr__(self) -> str:
         return f"JsonObject({self._data!r})"
@@ -41,87 +31,123 @@ class JsonObject:
 JsonValue: TypeAlias = None | bool | int | float | str | JsonObject | list["JsonValue"]
 
 
+def _wrap(value: Any) -> JsonValue:
+    if isinstance(value, dict):
+        return JsonObject(value)
+    if isinstance(value, list):
+        return [_wrap(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    if value is None or isinstance(value, (str, bool, int, float, JsonObject)):
+        return value
+    raise ValueError(f"not a JSON value: {type(value).__name__}")
+
+
 def _unique_object(pairs: list[tuple[str, object]]) -> JsonObject:
-    out: dict[str, object] = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError(f"duplicate JSON object key {key!r}")
-        out[key] = value
-    return JsonObject(out)
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        keys = [key for key, _ in pairs]
+        raise ValueError(f"duplicate JSON object key {next(k for k in keys if keys.count(k) > 1)!r}")
+    return JsonObject(data)
 
 
 def _reject_constant(token: str) -> object:
     raise ValueError(f"non-finite JSON constant {token!r}")
 
 
-def _check_finite(value: object) -> None:
-    stack: list[object] = [value]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, float) and not math.isfinite(current):
-            raise ValueError("non-finite JSON number")
-        if isinstance(current, list):
-            stack.extend(current)
-        elif isinstance(current, JsonObject):
-            stack.extend(current._data.values())
-        elif isinstance(current, dict):
-            stack.extend(current.values())
+def decode_json(
+    raw: str | bytes | bytearray,
+    *,
+    label: str = "JSON payload",
+    error: type[Exception] = ValueError,
+) -> JsonValue:
+    try:
+        text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+        return _wrap(
+            json.loads(text, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+        )
+    except (ValueError, RecursionError) as exc:
+        raise error(f"{label} is not valid JSON: {exc}") from exc
 
 
-def decode_json(raw: str | bytes | bytearray) -> JsonValue:
-    if isinstance(raw, (bytes, bytearray)):
-        text = bytes(raw).decode("utf-8")
-    else:
-        text = raw
-    value = json.loads(
-        text,
-        object_pairs_hook=_unique_object,
-        parse_constant=_reject_constant,
-    )
-    _check_finite(value)
-    return value
+def load_json_stream(
+    stream: IO[str] | IO[bytes],
+    *,
+    label: str = "JSON payload",
+    error: type[Exception] = ValueError,
+) -> JsonValue:
+    return decode_json(stream.read(), label=label, error=error)
 
 
-def load_json_stream(stream: IO[str] | IO[bytes]) -> JsonValue:
-    return decode_json(stream.read())
-
-
-def _json_default(value: object) -> object:
+def _plain(value: object) -> object:
     if isinstance(value, JsonObject):
         return value._data
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
+def dump_json(value: object, *, indent: int | None = None, sort_keys: bool = False) -> str:
+    return json.dumps(value, indent=indent, sort_keys=sort_keys, default=_plain)
+
+
 def canonical_json(obj: JsonObject) -> str:
-    return json.dumps(obj._data, sort_keys=True, default=_json_default)
+    return dump_json(obj, sort_keys=True)
 
 
-def expect_object(value: object, *, label: str = "JSON payload") -> JsonObject:
+def expect_object(
+    value: object, *, label: str = "JSON payload", error: type[Exception] = ValueError
+) -> JsonObject:
     if isinstance(value, JsonObject):
         return value
-    if not isinstance(value, dict) or not all(isinstance(k, str) for k in value):
-        raise ValueError(f"{label} must be a JSON object")
+    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+        raise error(f"{label} must be a JSON object")
     return JsonObject(value)
 
 
-def expect_list(value: object, *, label: str = "JSON payload") -> list[JsonValue]:
+def expect_list(
+    value: object, *, label: str = "JSON payload", error: type[Exception] = ValueError
+) -> list[JsonValue]:
     if not isinstance(value, list):
-        raise ValueError(f"{label} must be a JSON array")
-    return [_wrap_json_value(item) for item in value]
-
-
-def require_field(obj: JsonObject, key: str, *, label: str = "JSON object") -> JsonValue:
-    if key not in obj._data:
-        raise ValueError(f"{label} missing required field {key!r}")
-    return obj._data[key]
+        raise error(f"{label} must be a JSON array")
+    return [_wrap(item) for item in value]
 
 
 def has_field(obj: JsonObject, key: str) -> bool:
     return key in obj._data
 
 
+def object_keys(obj: JsonObject) -> tuple[str, ...]:
+    return tuple(obj._data)
+
+
 def optional_value(obj: JsonObject, key: str) -> JsonValue:
     return obj._data.get(key)
+
+
+def require_field(
+    obj: JsonObject,
+    key: str,
+    *,
+    label: str = "JSON object",
+    error: type[Exception] = ValueError,
+) -> JsonValue:
+    if key not in obj._data:
+        raise error(f"{label} missing required field {key!r}")
+    return obj._data[key]
+
+
+def _typed(value: JsonValue, kind: type[T], name: str, expected: str, error: type[Exception]) -> T:
+    if not isinstance(value, kind) or (isinstance(value, bool) and kind is not bool):
+        raise error(f"{name} must be {expected}")
+    return value
+
+
+def _in_range(
+    value: float, low: float | None, high: float | None, name: str, error: type[Exception]
+) -> None:
+    if low is not None and value < low:
+        raise error(f"{name} must be >= {low}")
+    if high is not None and value > high:
+        raise error(f"{name} must be <= {high}")
 
 
 def require_str(
@@ -130,48 +156,20 @@ def require_str(
     *,
     label: str = "JSON object",
     non_empty: bool = False,
+    error: type[Exception] = ValueError,
 ) -> str:
-    if key not in obj._data:
-        raise ValueError(f"{label} missing required field {key!r}")
-    value = obj._data[key]
-    if not isinstance(value, str) or (non_empty and not value):
-        kind = "non-empty string" if non_empty else "string"
-        raise ValueError(f"{label}.{key} must be a {kind}")
+    kind = "a non-empty string" if non_empty else "a string"
+    value = _typed(require_field(obj, key, label=label, error=error), str, f"{label}.{key}", kind, error)
+    if non_empty and not value:
+        raise error(f"{label}.{key} must be {kind}")
     return value
 
 
-def optional_str(
-    obj: JsonObject,
-    key: str,
-    *,
-    label: str = "JSON object",
-    non_empty: bool = False,
-) -> str | None:
-    if key not in obj._data or obj._data[key] is None:
-        return None
-    value = obj._data[key]
-    if not isinstance(value, str) or (non_empty and not value):
-        kind = "non-empty string" if non_empty else "string"
-        raise ValueError(f"{label}.{key} must be a {kind} or null")
-    return value
-
-
-def require_bool(obj: JsonObject, key: str, *, label: str = "JSON object") -> bool:
-    if key not in obj._data:
-        raise ValueError(f"{label} missing required field {key!r}")
-    value = obj._data[key]
-    if not isinstance(value, bool):
-        raise ValueError(f"{label}.{key} must be a boolean")
-    return value
-
-
-def optional_bool(obj: JsonObject, key: str, *, label: str = "JSON object") -> bool | None:
-    if key not in obj._data or obj._data[key] is None:
-        return None
-    value = obj._data[key]
-    if not isinstance(value, bool):
-        raise ValueError(f"{label}.{key} must be a boolean or null")
-    return value
+def require_bool(
+    obj: JsonObject, key: str, *, label: str = "JSON object", error: type[Exception] = ValueError
+) -> bool:
+    value = require_field(obj, key, label=label, error=error)
+    return _typed(value, bool, f"{label}.{key}", "a boolean", error)
 
 
 def require_int(
@@ -181,17 +179,63 @@ def require_int(
     label: str = "JSON object",
     low: int | None = None,
     high: int | None = None,
+    error: type[Exception] = ValueError,
 ) -> int:
-    if key not in obj._data:
-        raise ValueError(f"{label} missing required field {key!r}")
-    value = obj._data[key]
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{label}.{key} must be an integer")
-    if low is not None and value < low:
-        raise ValueError(f"{label}.{key} must be >= {low}")
-    if high is not None and value > high:
-        raise ValueError(f"{label}.{key} must be <= {high}")
+    name = f"{label}.{key}"
+    value = _typed(require_field(obj, key, label=label, error=error), int, name, "an integer", error)
+    _in_range(value, low, high, name, error)
     return value
+
+
+def require_number(
+    obj: JsonObject,
+    key: str,
+    *,
+    label: str = "JSON object",
+    low: float | None = None,
+    high: float | None = None,
+    error: type[Exception] = ValueError,
+) -> float:
+    name = f"{label}.{key}"
+    value = require_field(obj, key, label=label, error=error)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise error(f"{name} must be a number")
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise error(f"{name} must be a finite number") from exc
+    _in_range(number, low, high, name, error)
+    return number
+
+
+def require_object(
+    obj: JsonObject, key: str, *, label: str = "JSON object", error: type[Exception] = ValueError
+) -> JsonObject:
+    value = require_field(obj, key, label=label, error=error)
+    return expect_object(value, label=f"{label}.{key}", error=error)
+
+
+def require_list(
+    obj: JsonObject, key: str, *, label: str = "JSON object", error: type[Exception] = ValueError
+) -> list[JsonValue]:
+    value = require_field(obj, key, label=label, error=error)
+    return expect_list(value, label=f"{label}.{key}", error=error)
+
+
+# A nullable field must be present and may be null. An optional field may also be missing.
+
+
+def require_nullable_str(
+    obj: JsonObject,
+    key: str,
+    *,
+    label: str = "JSON object",
+    non_empty: bool = False,
+    error: type[Exception] = ValueError,
+) -> str | None:
+    if require_field(obj, key, label=label, error=error) is None:
+        return None
+    return require_str(obj, key, label=label, non_empty=non_empty, error=error)
 
 
 def require_nullable_int(
@@ -201,38 +245,59 @@ def require_nullable_int(
     label: str = "JSON object",
     low: int | None = None,
     high: int | None = None,
+    error: type[Exception] = ValueError,
 ) -> int | None:
-    if key not in obj._data:
-        raise ValueError(f"{label} missing required field {key!r}")
-    value = obj._data[key]
-    if value is None:
+    if require_field(obj, key, label=label, error=error) is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{label}.{key} must be an integer or null")
-    if low is not None and value < low:
-        raise ValueError(f"{label}.{key} must be >= {low}")
-    if high is not None and value > high:
-        raise ValueError(f"{label}.{key} must be <= {high}")
-    return value
+    return require_int(obj, key, label=label, low=low, high=high, error=error)
+
+
+def optional_str(
+    obj: JsonObject,
+    key: str,
+    *,
+    label: str = "JSON object",
+    non_empty: bool = False,
+    error: type[Exception] = ValueError,
+) -> str | None:
+    if optional_value(obj, key) is None:
+        return None
+    return require_str(obj, key, label=label, non_empty=non_empty, error=error)
+
+
+def optional_bool(
+    obj: JsonObject, key: str, *, label: str = "JSON object", error: type[Exception] = ValueError
+) -> bool | None:
+    if optional_value(obj, key) is None:
+        return None
+    return require_bool(obj, key, label=label, error=error)
+
+
+def optional_int(
+    obj: JsonObject,
+    key: str,
+    *,
+    label: str = "JSON object",
+    low: int | None = None,
+    high: int | None = None,
+    error: type[Exception] = ValueError,
+) -> int | None:
+    if optional_value(obj, key) is None:
+        return None
+    return require_int(obj, key, label=label, low=low, high=high, error=error)
 
 
 def optional_object(
-    obj: JsonObject,
-    key: str,
-    *,
-    label: str = "JSON object",
+    obj: JsonObject, key: str, *, label: str = "JSON object", error: type[Exception] = ValueError
 ) -> JsonObject | None:
-    if key not in obj._data or obj._data[key] is None:
+    if optional_value(obj, key) is None:
         return None
-    return expect_object(obj._data[key], label=f"{label}.{key}")
+    return require_object(obj, key, label=label, error=error)
 
 
 def optional_list(
-    obj: JsonObject,
-    key: str,
-    *,
-    label: str = "JSON object",
+    obj: JsonObject, key: str, *, label: str = "JSON object", error: type[Exception] = ValueError
 ) -> list[JsonValue] | None:
-    if key not in obj._data or obj._data[key] is None:
+    if optional_value(obj, key) is None:
         return None
-    return expect_list(obj._data[key], label=f"{label}.{key}")
+    return require_list(obj, key, label=label, error=error)
