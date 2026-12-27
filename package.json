@@ -9,7 +9,8 @@
 	"scripts": {
 		"build": "node tools/build.mjs",
 		"build:check": "node tools/build.mjs --check",
-		"lint": "prettier --check . && eslint . && redocly lint generated/openapi.yaml",
+		"lint": "prettier --check . && eslint . && pnpm run typecheck:cost-telemetry && redocly lint generated/openapi.yaml",
+		"typecheck:cost-telemetry": "pnpm --filter @kofra/sdk exec tsc -p ../../tools/tsconfig.cost-telemetry.json",
 		"format": "prettier --write .",
 		"test": "node --test \"test/*.test.mjs\"",
 		"f7": "node tools/f7/check.mjs",
