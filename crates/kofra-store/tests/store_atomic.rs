@@ -7,9 +7,9 @@ use std::rc::Rc;
 
 use kofra_account::{
     model::{
-        ChallengePurpose, ChallengeRecord, EmailToken, EventKind, FactorCode, InviteRecord,
-        MemberRecord, PasskeyRecord, PasskeyUse, Purpose, Role, SecurityEvent, SessionRecord,
-        Stage, TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
+        ChallengePurpose, ChallengeRecord, EmailToken, EventKind, FactorAdded, FactorCode,
+        InviteRecord, MemberRecord, PasskeyRecord, PasskeyUse, Purpose, Role, SecurityEvent,
+        SessionRecord, Stage, TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
     },
     ports::{
         DeletePasskey, InsertPasskey, InsertUser, ResetPassword, StepUp, Store, UserSecuritySummary,
@@ -21,7 +21,7 @@ use pollster::block_on;
 use sqlite::SqliteDb;
 
 const T0: u64 = 1_763_546_400_000;
-const TABLES: [&str; 13] = [
+const TABLES: [&str; 15] = [
     "account_users",
     "account_sessions",
     "account_email_tokens",
@@ -30,6 +30,8 @@ const TABLES: [&str; 13] = [
     "account_recovery_codes",
     "account_provisioning",
     "account_security_events",
+    "account_notices",
+    "account_event_notices",
     "account_passkeys",
     "account_challenges",
     "api_workspaces",
@@ -116,11 +118,23 @@ fn pending(user: &str, sealed: &[u8]) -> TotpRecord {
 }
 
 fn removal(user: &str, kind: EventKind, epoch: u64) -> SecurityEvent {
+    event(&format!("sev_{epoch}"), user, kind, T0)
+}
+
+fn added(user: &str, epoch: u64) -> FactorAdded {
+    let event = |kind: EventKind| event(&format!("{kind:?}_{user}_{epoch}"), user, kind, T0);
+    FactorAdded {
+        factor: event(EventKind::PasskeyAdded),
+        codes: event(EventKind::RecoveryCodesCreated),
+    }
+}
+
+fn event(id: &str, user: &str, kind: EventKind, at: u64) -> SecurityEvent {
     SecurityEvent {
-        id: format!("sev_{epoch}"),
+        id: id.into(),
         user_id: user.into(),
         kind,
-        at: T0,
+        at,
         ip: None,
         country: None,
         user_agent: String::new(),
@@ -184,7 +198,12 @@ impl S {
         keep: &str,
     ) -> Option<(u64, bool)> {
         let pending = pending("usr_a", sealed);
-        block_on(self.store.enable_totp(&pending, 7, codes, epoch, keep, T0)).unwrap()
+        let added = added("usr_a", epoch);
+        block_on(
+            self.store
+                .enable_totp(&pending, 7, codes, epoch, keep, &added),
+        )
+        .unwrap()
     }
     fn disable_totp(&self, epoch: u64, keep: &str) -> Option<(u64, bool)> {
         let removed = removal("usr_a", EventKind::TotpDisabled, epoch);
@@ -209,10 +228,13 @@ fn user_security_summary_counts_only_the_requested_users_current_factors() {
     s.pending_totp("usr_b", b"b");
     assert_eq!(s.enable_totp(b"a", &[], 3, "ses_a"), Some((4, false)));
     assert_eq!(
-        block_on(
-            s.store
-                .insert_passkey(&passkey("pk_a", "usr_a", 1), &[], 4, "ses_a", T0)
-        )
+        block_on(s.store.insert_passkey(
+            &passkey("pk_a", "usr_a", 1),
+            &[],
+            4,
+            "ses_a",
+            &added("usr_a", 4)
+        ))
         .unwrap(),
         InsertPasskey::Created {
             epoch: 5,
@@ -317,10 +339,13 @@ fn disabling_totp_voids_codes_only_without_a_passkey() {
 
     let s = setup();
     assert_eq!(
-        block_on(
-            s.store
-                .insert_passkey(&passkey("pk_1", "usr_a", 1), &[], 3, "ses_a", T0)
-        )
+        block_on(s.store.insert_passkey(
+            &passkey("pk_1", "usr_a", 1),
+            &[],
+            3,
+            "ses_a",
+            &added("usr_a", 3)
+        ))
         .unwrap(),
         InsertPasskey::Created {
             epoch: 4,
@@ -339,10 +364,13 @@ fn disabling_totp_voids_codes_only_without_a_passkey() {
 fn passkey_inserts_refuse_stale_and_duplicate_without_writing() {
     let s = setup();
     assert_eq!(
-        block_on(
-            s.store
-                .insert_passkey(&passkey("pk_1", "usr_a", 1), &[], 3, "ses_a", T0)
-        )
+        block_on(s.store.insert_passkey(
+            &passkey("pk_1", "usr_a", 1),
+            &[],
+            3,
+            "ses_a",
+            &added("usr_a", 3)
+        ))
         .unwrap(),
         InsertPasskey::Created {
             epoch: 4,
@@ -356,7 +384,7 @@ fn passkey_inserts_refuse_stale_and_duplicate_without_writing() {
             &[[1; 32]],
             3,
             "ses_b",
-            T0
+            &added("usr_b", 3)
         ))
         .unwrap()),
         InsertPasskey::Duplicate
@@ -368,7 +396,7 @@ fn passkey_inserts_refuse_stale_and_duplicate_without_writing() {
                 &[[1; 32]],
                 epoch,
                 keep,
-                T0
+                &added("usr_a", epoch)
             ))
             .unwrap()),
             InsertPasskey::Stale
@@ -380,10 +408,13 @@ fn passkey_inserts_refuse_stale_and_duplicate_without_writing() {
 fn passkey_deletes_tell_not_found_from_stale_and_keep_factors() {
     let s = setup();
     assert_eq!(
-        block_on(
-            s.store
-                .insert_passkey(&passkey("pk_1", "usr_a", 1), &[], 3, "ses_a", T0)
-        )
+        block_on(s.store.insert_passkey(
+            &passkey("pk_1", "usr_a", 1),
+            &[],
+            3,
+            "ses_a",
+            &added("usr_a", 3)
+        ))
         .unwrap(),
         InsertPasskey::Created {
             epoch: 4,
@@ -391,10 +422,13 @@ fn passkey_deletes_tell_not_found_from_stale_and_keep_factors() {
         }
     );
     assert_eq!(
-        block_on(
-            s.store
-                .insert_passkey(&passkey("pk_2", "usr_a", 2), &[], 4, "ses_a", T0)
-        )
+        block_on(s.store.insert_passkey(
+            &passkey("pk_2", "usr_a", 2),
+            &[],
+            4,
+            "ses_a",
+            &added("usr_a", 4)
+        ))
         .unwrap(),
         InsertPasskey::Created {
             epoch: 5,
@@ -481,7 +515,12 @@ fn a_new_factor_saves_first_codes_unless_one_is_unused() {
     };
     let passkey: Add = |s, codes| {
         let pk = passkey("pk_1", "usr_a", 1);
-        match block_on(s.store.insert_passkey(&pk, codes, 3, "ses_a", T0)).unwrap() {
+        match block_on(
+            s.store
+                .insert_passkey(&pk, codes, 3, "ses_a", &added("usr_a", 3)),
+        )
+        .unwrap()
+        {
             InsertPasskey::Created { epoch, codes_saved } => (epoch, codes_saved),
             refused => panic!("{refused:?}"),
         }
@@ -672,10 +711,13 @@ fn workspace_creation_respects_the_owner_cap_in_one_statement() {
 fn a_keep_session_ahead_of_its_user_never_lets_a_batch_through() {
     let s = setup();
     assert_eq!(
-        block_on(
-            s.store
-                .insert_passkey(&passkey("pk_1", "usr_a", 1), &[], 3, "ses_a", T0)
-        )
+        block_on(s.store.insert_passkey(
+            &passkey("pk_1", "usr_a", 1),
+            &[],
+            3,
+            "ses_a",
+            &added("usr_a", 3)
+        ))
         .unwrap(),
         InsertPasskey::Created {
             epoch: 4,
@@ -698,7 +740,7 @@ fn a_keep_session_ahead_of_its_user_never_lets_a_batch_through() {
             &[],
             4,
             "ses_a2",
-            T0
+            &added("usr_a", 4)
         ))
         .unwrap()),
         InsertPasskey::Stale
@@ -761,9 +803,11 @@ fn an_address_change_spends_every_link_or_writes_nothing() {
         link(5, "usr_b", Purpose::EmailChange, 3),
     ]);
     let change = |l: &EmailToken, display: &str, at: u64| {
+        let changed = event("sev_1", &l.user_id, EventKind::EmailChanged, at);
+        let key = display.to_lowercase();
         block_on(
             s.store
-                .change_email(l, display, &display.to_lowercase(), at),
+                .change_email(l, "old@example.com", display, &key, &changed),
         )
         .unwrap()
     };
@@ -856,7 +900,8 @@ fn a_refused_passkey_step_writes_nothing() {
             ("pk_b", 2)
         };
         let passkey = passkey(id, user, credential);
-        let added = s.store.insert_passkey(&passkey, &[], 3, keep, T0);
+        let events = added(user, 3);
+        let added = s.store.insert_passkey(&passkey, &[], 3, keep, &events);
         let created = InsertPasskey::Created {
             epoch: 4,
             codes_saved: false,
@@ -941,13 +986,28 @@ fn a_code_or_password_write_stays_with_its_user_and_a_refused_one_writes_nothing
         created_at: T0,
         expires_at: T0 + 1,
     };
+    let used = |id: &str| {
+        event(
+            &format!("sev_{id}"),
+            "usr_a",
+            EventKind::RecoveryCodeUsed,
+            T0,
+        )
+    };
+    let changed = event("sev_pw", "usr_a", EventKind::PasswordChanged, T0 + 1);
 
     let s = setup();
     let before = theirs(&s);
     let refused = |from: &SessionRecord| {
-        let step = || block_on(s.store.step_up(from, from, &code, &receipt("chl_1"))).unwrap();
+        let step = || {
+            block_on(
+                s.store
+                    .step_up(from, from, &code, Some(&used("chl_1")), &receipt("chl_1")),
+            )
+            .unwrap()
+        };
         assert_eq!(s.unchanged(step), StepUp::SessionEnded);
-        let change = || block_on(s.store.change_password(from, from, "new", T0)).unwrap();
+        let change = || block_on(s.store.change_password(from, from, "new", &changed)).unwrap();
         assert!(!s.unchanged(change));
     };
     for from in [stale(2), stale(4), session("ses_b", "usr_a", 3, 1)] {
@@ -961,7 +1021,13 @@ fn a_code_or_password_write_stays_with_its_user_and_a_refused_one_writes_nothing
         level: 2,
         ..session("ses_new", "usr_a", 3, 2)
     };
-    let step = |from, to, id| block_on(s.store.step_up(from, to, &code, &receipt(id))).unwrap();
+    let step = |from, to, id| {
+        block_on(
+            s.store
+                .step_up(from, to, &code, Some(&used(id)), &receipt(id)),
+        )
+        .unwrap()
+    };
     let saved = |id| {
         let reauth = ChallengePurpose::Reauth;
         block_on(s.store.take_challenge(id, reauth, T0)).unwrap()
@@ -984,15 +1050,26 @@ fn a_code_or_password_write_stays_with_its_user_and_a_refused_one_writes_nothing
 
     let s = setup();
     let next = session("ses_new", "usr_a", 4, 1);
-    assert!(block_on(s.store.change_password(&from, &next, "new", T0 + 1)).unwrap());
+    assert!(block_on(s.store.change_password(&from, &next, "new", &changed)).unwrap());
     let mine = block_on(s.store.sessions("usr_a", T0)).unwrap();
     assert_eq!(mine, [next]);
     assert_eq!(s.epoch("usr_a"), 4);
     assert_eq!(theirs(&s), before);
 
     let s = setup();
-    let write = |link: &EmailToken, code| {
-        block_on(s.store.reset_password(link, Some(code), "new", T0 + 1)).unwrap()
+    let write = |link: &EmailToken, code, hash| {
+        let done = event("sev_reset", &link.user_id, EventKind::PasswordReset, T0 + 1);
+        let used = event(
+            "sev_code",
+            &link.user_id,
+            EventKind::RecoveryCodeUsed,
+            T0 + 1,
+        );
+        block_on(
+            s.store
+                .reset_password(link, Some(code), Some(&used), hash, &done),
+        )
+        .unwrap()
     };
     for bad in [
         link(1, "usr_a", Purpose::Reset, 2),
@@ -1001,16 +1078,16 @@ fn a_code_or_password_write_stays_with_its_user_and_a_refused_one_writes_nothing
         link(9, "usr_a", Purpose::Reset, 3),
     ] {
         assert_eq!(
-            s.unchanged(|| write(&bad, &code)),
+            s.unchanged(|| write(&bad, &code, "new")),
             ResetPassword::LinkUnusable
         );
     }
-    assert_eq!(write(&reset, &code), ResetPassword::Saved);
+    assert_eq!(write(&reset, &code, "new"), ResetPassword::Saved);
     assert!(block_on(s.store.sessions("usr_a", T0)).unwrap().is_empty());
     assert_eq!(s.epoch("usr_a"), 4);
     assert_eq!(theirs(&s), before);
     assert_eq!(
-        s.unchanged(|| write(&reset, &code)),
+        s.unchanged(|| write(&reset, &code, "newer")),
         ResetPassword::LinkUnusable
     );
 }
