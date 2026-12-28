@@ -1,3 +1,5 @@
+mod absent;
+
 use std::{fs, path::PathBuf, process::ExitCode};
 
 use serde_json::Value;
@@ -370,18 +372,14 @@ fn gen_types(spec: &Value) -> Result<String, String> {
         .map_err(|e| format!("typify: {e}"))?;
     let mut file: syn::File = syn::parse2(space.to_stream().map_err(|e| format!("typify: {e}"))?)
         .map_err(|e| format!("generated code: {e}"))?;
-    // Only omission means unrestricted on creation. Token responses allow null.
+    // typify marks a required nullable field itself. Every other `Option` is a
+    // field the contract lets a caller leave out, and never lets be null.
     for item in &mut file.items {
         let syn::Item::Struct(s) = item else { continue };
-        if s.ident != "ApiTokenCreate" {
-            continue;
-        }
-        for field in &mut s.fields {
-            if matches!(&field.ident, Some(name) if name == "buckets" || name == "allowed_ips") {
-                field.attrs.push(syn::parse_quote! {
-                    #[serde(default, deserialize_with = "crate::bounded::deserialize_present")]
-                });
-            }
+        for field in s.fields.iter_mut().filter(|f| absent::is_bare(f)) {
+            field.attrs.push(syn::parse_quote! {
+                #[serde(default, deserialize_with = "crate::bounded::deserialize_present")]
+            });
         }
     }
     Ok(format!(
@@ -493,6 +491,20 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "check" => {
+            let refused = match absent::problems(&root()) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("xtask: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if !refused.is_empty() {
+                eprintln!(
+                    "missing, null and repeated fields must stay apart:\n  {}",
+                    refused.join("\n  ")
+                );
+                return ExitCode::FAILURE;
+            }
             let stale: Vec<&str> = files
                 .iter()
                 .filter(|(path, text)| {
