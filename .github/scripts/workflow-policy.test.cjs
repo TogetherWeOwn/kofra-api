@@ -226,7 +226,7 @@ test("a deploy checks its migrations against the live release, not against the m
   const repo = mkdtempSync(join(tmpdir(), "live-release-"));
   t.after(() => rmSync(repo, { recursive: true }));
   const git = (...args) => {
-    const done = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=/dev/null", ...args], { cwd: repo, encoding: "utf8" });
+    const done = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t", "-c", "core.hooksPath=/dev/null", ...args], { cwd: repo, encoding: "utf8" });
     assert.equal(done.status, 0, done.stderr);
     return done.stdout.trim();
   };
