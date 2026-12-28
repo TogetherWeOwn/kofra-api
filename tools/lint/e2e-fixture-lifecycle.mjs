@@ -66,6 +66,13 @@ function findVariable(scope, name) {
 	return null;
 }
 
+function defaultInitializerForIdent(ident) {
+	if (ident?.parent?.type === 'AssignmentPattern' && ident.parent.left === ident) {
+		return ident.parent.right;
+	}
+	return null;
+}
+
 function destructuredPropertyKeyForIdent(ident) {
 	let target = ident;
 	while (target?.parent) {
@@ -167,14 +174,28 @@ function resolveCalleeNames(node, sourceCode, seen = new Set()) {
 							for (const n of resolveCalleeNames(arrVal, sourceCode, seen)) names.add(n);
 						}
 					}
+					const defaultInit = defaultInitializerForIdent(def.name);
+					if (defaultInit) {
+						for (const n of resolveCalleeNames(defaultInit, sourceCode, seen)) names.add(n);
+					}
 				}
 			} else {
+				const key = destructuredPropertyKeyForIdent(def.name);
+				if (key) names.add(key);
 				names.add(node.name);
+				const defaultInit = defaultInitializerForIdent(def.name);
+				if (defaultInit) {
+					for (const n of resolveCalleeNames(defaultInit, sourceCode, seen)) names.add(n);
+				}
 			}
 		}
 
 		for (const ref of variable.references) {
 			if (!ref.isWrite()) continue;
+			const defaultInit = defaultInitializerForIdent(ref.identifier);
+			if (defaultInit) {
+				for (const n of resolveCalleeNames(defaultInit, sourceCode, seen)) names.add(n);
+			}
 			const key = destructuredPropertyKeyForIdent(ref.identifier);
 			if (key) {
 				names.add(key);

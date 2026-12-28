@@ -1,15 +1,58 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import * as nodeFs from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { getTestContext } from 'node:test';
 
 /** @type {unique symbol} */
 const SCOPE_BRAND = Symbol('kofra.e2e.lifecycleScope');
 const TRIGGER_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /** @type {Set<() => void>} */
 const activeExitCleanups = new Set();
+/** @typedef {{ after?: (fn: () => void | Promise<void>) => void; signal?: AbortSignal }} TestContextLike */
+/** @type {WeakMap<object, Set<() => Promise<unknown>>>} */
+const activeTestCleanups = new WeakMap();
+
+/** @returns {TestContextLike | undefined} */
+function currentTestContext() {
+	const ctx = getTestContext();
+	if (!ctx || typeof ctx !== 'object') return undefined;
+	return /** @type {TestContextLike} */ (ctx);
+}
+
+/**
+ * @param {TestContextLike | null | undefined} testContext
+ * @param {() => Promise<unknown>} cleanup
+ * @returns {() => void}
+ */
+function registerTestCleanup(testContext, cleanup) {
+	if (!testContext || typeof testContext.after !== 'function') return () => {};
+	let entries = activeTestCleanups.get(testContext);
+	if (!entries) {
+		entries = new Set();
+		activeTestCleanups.set(testContext, entries);
+		const owned = entries;
+		testContext.after(async () => {
+			activeTestCleanups.delete(testContext);
+			const pending = [...owned];
+			owned.clear();
+			for (let i = pending.length - 1; i >= 0; i--) {
+				try {
+					await pending[i]();
+				} catch {
+					void 0;
+				}
+			}
+		});
+	}
+	entries.add(cleanup);
+	return () => {
+		entries?.delete(cleanup);
+	};
+}
 
 function runActiveExitCleanups() {
 	const pending = [...activeExitCleanups];
@@ -87,11 +130,13 @@ function registerExitCleanup(fn) {
  *   root: string;
  *   wrangler: string;
  *   envVars: Record<string, string>;
+ *   readyToken?: string;
  *   baseDir?: string;
  *   killGraceMs?: number;
  *   cleanupTimeoutMs?: number;
  *   readyPollMs?: number;
  *   readyAttempts?: number;
+ *   testContext?: TestContextLike | null;
  *   deps?: {
  *     fs?: FsLike;
  *     checkPort?: (port: number) => Promise<void>;
@@ -166,30 +211,43 @@ function combineErrors(primary, hasPrimary, cleanupErrors, context) {
 /**
  * @template T
  * @param {(scope: LifecycleScope) => Promise<T> | T} fn
- * @param {{ fs?: FsLike; baseDir?: string }} [options]
+ * @param {{ fs?: FsLike; baseDir?: string; testContext?: TestContextLike | null }} [options]
  * @returns {Promise<T>}
  */
-export async function withLifecycle(fn, { fs = nodeFs, baseDir = tmpdir() } = {}) {
+export async function withLifecycle(fn, { fs = nodeFs, baseDir = tmpdir(), testContext } = {}) {
+	const activeTest = testContext === undefined ? currentTestContext() : testContext;
+	if (activeTest?.signal?.aborted) {
+		throw (
+			activeTest.signal.reason ?? new Error('lifecycle cancelled: test context already aborted')
+		);
+	}
 	/** @type {Array<{ label: string; undo: () => void | Promise<void> }>} */
 	const cleanups = [];
 	let closed = false;
+	/** @type {Promise<unknown[]> | null} */
+	let closing = null;
 
 	/** @returns {Promise<unknown[]>} */
-	async function runCleanups() {
-		if (closed) return [];
+	function runCleanups() {
+		if (closing) return closing;
 		closed = true;
-		/** @type {unknown[]} */
-		const errors = [];
-		for (let i = cleanups.length - 1; i >= 0; i--) {
-			const entry = cleanups[i];
-			try {
-				await entry.undo();
-			} catch (error) {
-				errors.push(error);
+		closing = (async () => {
+			/** @type {unknown[]} */
+			const errors = [];
+			for (let i = cleanups.length - 1; i >= 0; i--) {
+				const entry = cleanups[i];
+				try {
+					await entry.undo();
+				} catch (error) {
+					errors.push(error);
+				}
 			}
-		}
-		return errors;
+			return errors;
+		})();
+		return closing;
 	}
+
+	const unregisterTest = registerTestCleanup(activeTest, runCleanups);
 
 	/** @type {LifecycleScope} */
 	const scope = Object.freeze({
@@ -214,12 +272,20 @@ export async function withLifecycle(fn, { fs = nodeFs, baseDir = tmpdir() } = {}
 		},
 		async trigger(db, name, clause) {
 			assertTriggerName(name);
-			scope.defer(`drop-trigger:${name}`, async () => {
-				await db.prepare(`DROP TRIGGER IF EXISTS ${name}`).run();
-			});
+			if (closed) {
+				throw new Error(`Cannot create trigger "${name}" after lifecycle closed`);
+			}
 			await db
 				.prepare(`CREATE TRIGGER ${name} ${clause} BEGIN SELECT RAISE(ABORT, 'injected'); END`)
 				.run();
+			const drop = async () => {
+				await db.prepare(`DROP TRIGGER IF EXISTS ${name}`).run();
+			};
+			if (closed) {
+				await drop();
+				throw new Error(`Cannot register cleanup "drop-trigger:${name}" after lifecycle closed`);
+			}
+			scope.defer(`drop-trigger:${name}`, drop);
 		}
 	});
 
@@ -229,6 +295,8 @@ export async function withLifecycle(fn, { fs = nodeFs, baseDir = tmpdir() } = {}
 		outcome = { ok: true, value: await fn(scope) };
 	} catch (error) {
 		outcome = { ok: false, error };
+	} finally {
+		unregisterTest();
 	}
 	const cleanupErrors = await runCleanups();
 	combineErrors(
@@ -556,11 +624,23 @@ function buildIsolatedApiConfig(root, stateDir, fs) {
  * @param {FsLike} fs
  * @param {string} configName
  * @param {string} mainFile
+ * @param {Record<string, string>} [vars]
  */
-function buildIsolatedSidecarConfig(root, stateDir, fs, configName, mainFile) {
+function buildIsolatedSidecarConfig(root, stateDir, fs, configName, mainFile, vars) {
 	const relMain = path.relative(stateDir, path.join(root, 'e2e', mainFile));
 	const base = fs.readFileSync(path.join(root, 'e2e', configName), 'utf8');
-	return base.replace(`main = "${mainFile}"`, `main = ${JSON.stringify(relMain)}`);
+	let rendered = base.replace(`main = "${mainFile}"`, `main = ${JSON.stringify(relMain)}`);
+	if (vars && Object.keys(vars).length > 0) {
+		const entries = Object.entries(vars)
+			.map(([k, v]) => `${k} = ${JSON.stringify(v)}`)
+			.join('\n');
+		if (/^\[vars\]\s*$/m.test(rendered)) {
+			rendered = rendered.replace(/^\[vars\]\s*$/m, `[vars]\n${entries}`);
+		} else {
+			rendered = `${rendered.trimEnd()}\n\n[vars]\n${entries}\n`;
+		}
+	}
+	return rendered;
 }
 
 /**
@@ -575,6 +655,7 @@ export function createLocalWorkerLifecycle({
 	root,
 	wrangler,
 	envVars,
+	readyToken = randomBytes(16).toString('hex'),
 	baseDir = tmpdir(),
 	killGraceMs = 5_000,
 	cleanupTimeoutMs = 30_000,
@@ -649,6 +730,8 @@ export function createLocalWorkerLifecycle({
 	let stopping = null;
 	/** @type {AbortController | null} */
 	let cleanupAbort = null;
+	/** @type {AbortController | null} */
+	let readyAbort = null;
 
 	const detachSignals = () => {
 		signals.off('SIGINT', onSignal);
@@ -688,6 +771,7 @@ export function createLocalWorkerLifecycle({
 		if (signalHandled) return;
 		signalHandled = true;
 		shutdownRequested = true;
+		readyAbort?.abort();
 		cleanupAbort?.abort();
 		void stop({ failedSetup: true })
 			.catch(() => undefined)
@@ -809,7 +893,9 @@ export function createLocalWorkerLifecycle({
 			fs.writeFileSync(apiConfig, buildIsolatedApiConfig(root, ownedState, fs), { flag: 'wx' });
 			fs.writeFileSync(
 				callerConfig,
-				buildIsolatedSidecarConfig(root, ownedState, fs, 'caller.wrangler.toml', 'caller.mjs'),
+				buildIsolatedSidecarConfig(root, ownedState, fs, 'caller.wrangler.toml', 'caller.mjs', {
+					KOFRA_E2E_READY_TOKEN: readyToken
+				}),
 				{ flag: 'wx' }
 			);
 			fs.writeFileSync(
@@ -868,26 +954,51 @@ export function createLocalWorkerLifecycle({
 			let exitDetail = null;
 			server.once('exit', (code, signal) => {
 				exitDetail = `code=${code ?? 'null'} signal=${signal ?? 'null'}`;
+				readyAbort?.abort();
 			});
 			server.once('error', (error) => {
 				exitDetail = error instanceof Error ? error.message : String(error);
+				readyAbort?.abort();
 			});
 			for (let i = 0; i < readyAttempts; i++) {
 				assertOpen();
 				if (exitDetail !== null) {
 					throw new Error(`the local Worker exited before becoming ready (${exitDetail})`);
 				}
+				const probeController = new AbortController();
+				readyAbort = probeController;
+				/** @type {boolean} */
+				let foreignOwner = false;
 				try {
-					const r = await runFetch(`${base}/public/`);
+					const r = await runFetch(`${base}/__test/ready`, { signal: probeController.signal });
 					assertOpen();
 					if (exitDetail !== null || server.exitCode !== null || server.signalCode !== null) {
 						throw new Error(
 							`the local Worker exited before becoming ready (${exitDetail ?? `code=${server.exitCode ?? 'null'} signal=${server.signalCode ?? 'null'}`})`
 						);
 					}
-					if (r.status === 404) {
-						ready = true;
-						return { base, stateDir: ownedState, ready: true };
+					if (r.status === 200) {
+						/** @type {unknown} */
+						const body = await r.json().catch(() => null);
+						assertOpen();
+						if (exitDetail !== null || server.exitCode !== null || server.signalCode !== null) {
+							throw new Error(
+								`the local Worker exited before becoming ready (${exitDetail ?? `code=${server.exitCode ?? 'null'} signal=${server.signalCode ?? 'null'}`})`
+							);
+						}
+						if (body && typeof body === 'object' && 'ready_token' in body) {
+							if (
+								body.ready_token === readyToken &&
+								'public_status' in body &&
+								body.public_status === 404
+							) {
+								ready = true;
+								return { base, stateDir: ownedState, ready: true };
+							}
+							if (typeof body.ready_token === 'string' && body.ready_token !== readyToken) {
+								foreignOwner = true;
+							}
+						}
 					}
 				} catch (probeError) {
 					assertOpen();
@@ -898,6 +1009,11 @@ export function createLocalWorkerLifecycle({
 						);
 					}
 					void probeError;
+				} finally {
+					if (readyAbort === probeController) readyAbort = null;
+				}
+				if (foreignOwner) {
+					throw new Error(`local Worker port 127.0.0.1:${port} answered for a different run`);
 				}
 				await sleep(readyPollMs);
 				assertOpen();
@@ -935,7 +1051,16 @@ export function createLocalWorkerLifecycle({
  * @returns {Promise<T>}
  */
 export async function withLocalWorker(options, fn) {
+	const activeTest = options.testContext === undefined ? currentTestContext() : options.testContext;
+	if (activeTest?.signal?.aborted) {
+		throw (
+			activeTest.signal.reason ?? new Error('lifecycle cancelled: test context already aborted')
+		);
+	}
 	const lifecycle = createLocalWorkerLifecycle(options);
+	const unregisterTest = registerTestCleanup(activeTest, () =>
+		lifecycle.stop({ failedSetup: !lifecycle.ready })
+	);
 	/** @type {{ ok: true; value: T } | { ok: false; error: unknown }} */
 	let outcome;
 	/** @type {unknown[]} */
@@ -946,6 +1071,7 @@ export async function withLocalWorker(options, fn) {
 	} catch (error) {
 		outcome = { ok: false, error };
 	} finally {
+		unregisterTest();
 		try {
 			await lifecycle.stop({ failedSetup: !lifecycle.ready });
 		} catch (error) {

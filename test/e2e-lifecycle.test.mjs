@@ -27,6 +27,14 @@ import {
 	withTempDirSync,
 	withTrigger
 } from '../workers/kofra-api/e2e/lifecycle.mjs';
+import {
+	collectOwnedProcesses,
+	copyWorkspace
+} from '../.agents/skills/verify-e2e-fixture-lifecycle/self-test.mjs';
+
+function readyJson(readyToken) {
+	return Response.json({ ready_token: readyToken, public_status: 404 });
+}
 
 function makeSqliteAdapter(db) {
 	return {
@@ -137,6 +145,55 @@ test('withLifecycle runs cleanups in LIFO order on partial setup, body throw, an
 	assert.deepEqual(events, ['undo-3', 'undo-2-throws', 'undo-1']);
 });
 
+test('withLifecycle runs deferred cleanups when a node:test case times out', async () => {
+	const lifecycleUrl = pathToFileURL(path.resolve('workers/kofra-api/e2e/lifecycle.mjs')).href;
+	const script = [
+		"import { test, after } from 'node:test';",
+		`import { withLifecycle } from ${JSON.stringify(lifecycleUrl)};`,
+		'let cleaned = false;',
+		'test("stall", { timeout: 250 }, () =>',
+		'\twithLifecycle(async (scope) => {',
+		'\t\tscope.defer("cleanup", async () => {',
+		'\t\t\tawait new Promise((r) => setTimeout(r, 20));',
+		'\t\t\tcleaned = true;',
+		'\t\t});',
+		'\t\tawait new Promise(() => {});',
+		'\t})',
+		');',
+		'after(() => {',
+		'\tconsole.log(cleaned ? "CLEANED_BEFORE_ROOT_AFTER" : "STILL_OPEN_AFTER_TIMEOUT");',
+		'});'
+	].join('\n');
+	const env = { ...process.env };
+	delete env.NODE_TEST_CONTEXT;
+	const child = spawn(process.execPath, ['-e', script], {
+		stdio: ['ignore', 'pipe', 'pipe'],
+		env
+	});
+	let stdout = '';
+	let stderr = '';
+	child.stdout.on('data', (chunk) => {
+		stdout += chunk.toString();
+	});
+	child.stderr.on('data', (chunk) => {
+		stderr += chunk.toString();
+	});
+	const result = await new Promise((resolve) => {
+		const timer = setTimeout(() => {
+			child.kill('SIGKILL');
+			resolve({ code: null, timedOut: true });
+		}, 4_000);
+		child.once('close', (code) => {
+			clearTimeout(timer);
+			resolve({ code, timedOut: false });
+		});
+	});
+	assert.equal(result.timedOut, false, `runner hung after test timeout:\n${stdout}\n${stderr}`);
+	assert.equal(result.code, 1, `expected exit 1 after timeout:\n${stdout}\n${stderr}`);
+	assert.match(stdout, /CLEANED_BEFORE_ROOT_AFTER/);
+	assert.doesNotMatch(stdout, /STILL_OPEN_AFTER_TIMEOUT/);
+});
+
 test('assertLifecycleScope rejects unbranded and forged objects', () => {
 	for (const bad of [null, undefined, 42, {}, { defer() {}, tempDir() {}, trigger() {} }]) {
 		assert.throws(() => assertLifecycleScope(bad), TypeError);
@@ -191,6 +248,28 @@ test('withTrigger drops injected SQLite triggers on failure and rejects unsafe n
 		() => withTrigger(db, 'bad; DROP TABLE items', 'BEFORE INSERT ON items', () => {}),
 		TypeError
 	);
+	sqlite.close();
+});
+
+test('withTrigger preserves an enclosing trigger when a duplicate CREATE TRIGGER fails', async () => {
+	const sqlite = new DatabaseSync(':memory:');
+	sqlite.exec('CREATE TABLE items (id INTEGER PRIMARY KEY)');
+	const db = makeSqliteAdapter(sqlite);
+	await withTrigger(db, 'injected', 'BEFORE INSERT ON items', async () => {
+		await assert.rejects(
+			() => withTrigger(db, 'injected', 'BEFORE INSERT ON items', () => {}),
+			/already exists/
+		);
+		const count = sqlite
+			.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name = ?")
+			.get('injected').n;
+		assert.equal(count, 1, 'duplicate trigger failure must not drop enclosing trigger');
+		assert.throws(() => sqlite.exec('INSERT INTO items VALUES (1)'), /injected/);
+	});
+	const afterOuter = sqlite
+		.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name = ?")
+		.get('injected').n;
+	assert.equal(afterOuter, 0, 'outer scope drops its trigger on exit');
 	sqlite.close();
 });
 
@@ -288,11 +367,13 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 					return realFs.rmSync(target, options);
 				}
 			};
+			const readyToken = 'tok-unresponsive-19993';
 			await withLocalWorker(
 				{
 					base: 'http://127.0.0.1:19993',
 					port: 19993,
 					runId: 'cafebabe',
+					readyToken,
 					root,
 					wrangler: '/bin/wrangler',
 					envVars: { ACCOUNT_SECRET_KEY: 'abc' },
@@ -307,7 +388,7 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 						},
 						fetch: async (url) => {
 							fetched.push(url);
-							if (url.endsWith('/public/')) return new Response(null, { status: 404 });
+							if (url.endsWith('/__test/ready')) return readyJson(readyToken);
 							return new Response(null, { status: 204 });
 						},
 						sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 5))),
@@ -318,6 +399,11 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 					assert.equal(handle.ready, true);
 					assert.equal(existsSync(path.join(handle.stateDir, '.dev.vars')), true);
 					assert.equal(existsSync(path.join(handle.stateDir, 'wrangler.toml')), true);
+					const callerToml = readFileSync(
+						path.join(handle.stateDir, 'caller.wrangler.toml'),
+						'utf8'
+					);
+					assert.match(callerToml, new RegExp(`KOFRA_E2E_READY_TOKEN = "${readyToken}"`));
 				}
 			);
 			assert.equal(spawnOptions.length, 1);
@@ -332,7 +418,7 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 			assert.equal(order[1], 'wrangler.toml:SIGKILL', 'unlinks wrangler.toml second');
 			assert.match(order[2], /^kofra-api-e2e-.*:SIGKILL$/, 'removes stateDir after child exits');
 			assert.deepEqual(fetched, [
-				'http://127.0.0.1:19993/public/',
+				'http://127.0.0.1:19993/__test/ready',
 				'http://127.0.0.1:19993/__test/cleanup'
 			]);
 			assert.deepEqual(readdirSync(tempBase), []);
@@ -353,10 +439,12 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 					return realFs.rmSync(target, options);
 				}
 			};
+			const readyToken = 'tok-sigint-sigterm-19994';
 			const lifecycle = createLocalWorkerLifecycle({
 				base: 'http://127.0.0.1:19994',
 				port: 19994,
 				runId: '12345678',
+				readyToken,
 				root,
 				wrangler: '/bin/wrangler',
 				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
@@ -367,7 +455,9 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 					execFileSync() {},
 					spawn: () => child,
 					fetch: async (url) =>
-						new Response(null, { status: url.endsWith('/public/') ? 404 : 204 }),
+						url.endsWith('/__test/ready')
+							? readyJson(readyToken)
+							: new Response(null, { status: 204 }),
 					sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 15))),
 					signals,
 					exit: (signal) => exitedWith.push(signal)
@@ -397,10 +487,12 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 		await test('exit event firing mid-stop still runs cleanupSync and removes .dev.vars and stateDir', async () => {
 			const child = makeFakeChild({ exitOn: 'NEVER' });
 			const signals = new EventEmitter();
+			const readyToken = 'tok-exit-mid-stop-19995';
 			const lifecycle = createLocalWorkerLifecycle({
 				base: 'http://127.0.0.1:19995',
 				port: 19995,
 				runId: 'aabbccdd',
+				readyToken,
 				root,
 				wrangler: '/bin/wrangler',
 				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
@@ -410,7 +502,9 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 					execFileSync() {},
 					spawn: () => child,
 					fetch: async (url) =>
-						new Response(null, { status: url.endsWith('/public/') ? 404 : 204 }),
+						url.endsWith('/__test/ready')
+							? readyJson(readyToken)
+							: new Response(null, { status: 204 }),
 					signals,
 					exit: () => {}
 				}
@@ -473,10 +567,12 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 			const signals2 = new EventEmitter();
 			let resolveFetch;
 			const child2 = makeFakeChild({ exitOn: 'SIGINT' });
+			const readyToken2 = 'tok-fence-19997';
 			const lifecycle2 = createLocalWorkerLifecycle({
 				base: 'http://127.0.0.1:19997',
 				port: 19997,
 				runId: '55667788',
+				readyToken: readyToken2,
 				root,
 				wrangler: '/bin/wrangler',
 				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
@@ -496,7 +592,7 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 			const startPromise2 = lifecycle2.start();
 			await new Promise((resolve) => setTimeout(resolve, 10));
 			signals2.emit('SIGINT', 'SIGINT');
-			resolveFetch(new Response(null, { status: 404 }));
+			resolveFetch(readyJson(readyToken2));
 			await assert.rejects(() => startPromise2, /cancelled by shutdown/);
 			assert.equal(lifecycle2.ready, false, 'must not mark ready after shutdown began');
 			assert.deepEqual(readdirSync(tempBase), []);
@@ -508,10 +604,12 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 			const stdout = new EventEmitter();
 			const stderr = new EventEmitter();
 			const exitedWith = [];
+			const readyToken = 'tok-epipe-19998';
 			const lifecycle = createLocalWorkerLifecycle({
 				base: 'http://127.0.0.1:19998',
 				port: 19998,
 				runId: '10203040',
+				readyToken,
 				root,
 				wrangler: '/bin/wrangler',
 				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
@@ -521,7 +619,9 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 					execFileSync() {},
 					spawn: () => child,
 					fetch: async (url) =>
-						new Response(null, { status: url.endsWith('/public/') ? 404 : 204 }),
+						url.endsWith('/__test/ready')
+							? readyJson(readyToken)
+							: new Response(null, { status: 204 }),
 					sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 10))),
 					signals,
 					stdout,
@@ -544,10 +644,12 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 		await test('stalled cleanup fetch times out and aborts immediately on SIGINT', async () => {
 			const child1 = makeFakeChild({ exitOn: 'SIGINT' });
 			const signals1 = new EventEmitter();
+			const readyToken1 = 'tok-cleanup-19999';
 			const lifecycle1 = createLocalWorkerLifecycle({
 				base: 'http://127.0.0.1:19999',
 				port: 19999,
 				runId: 'deadbeef',
+				readyToken: readyToken1,
 				root,
 				wrangler: '/bin/wrangler',
 				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
@@ -557,8 +659,7 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 					execFileSync() {},
 					spawn: () => child1,
 					fetch: (url, init) => {
-						if (url.endsWith('/public/'))
-							return Promise.resolve(new Response(null, { status: 404 }));
+						if (url.endsWith('/__test/ready')) return Promise.resolve(readyJson(readyToken1));
 						return new Promise((_resolve, reject) => {
 							init?.signal?.addEventListener('abort', () => reject(new Error('timeout abort')));
 						});
@@ -576,10 +677,12 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 			const signals2 = new EventEmitter();
 			const exitedWith = [];
 			let cleanupSignal = null;
+			const readyToken2 = 'tok-cleanup-20000';
 			const lifecycle2 = createLocalWorkerLifecycle({
 				base: 'http://127.0.0.1:20000',
 				port: 20000,
 				runId: 'feedface',
+				readyToken: readyToken2,
 				root,
 				wrangler: '/bin/wrangler',
 				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
@@ -589,8 +692,7 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 					execFileSync() {},
 					spawn: () => child2,
 					fetch: (url, init) => {
-						if (url.endsWith('/public/'))
-							return Promise.resolve(new Response(null, { status: 404 }));
+						if (url.endsWith('/__test/ready')) return Promise.resolve(readyJson(readyToken2));
 						cleanupSignal = init?.signal ?? null;
 						return new Promise((_resolve, reject) => {
 							init?.signal?.addEventListener('abort', () => reject(new Error('signal abort')));
@@ -620,10 +722,12 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 			const child = makeFakeChild({ exitOn: 'SIGKILL' });
 			const signals = new EventEmitter();
 			const exitedWith = [];
+			const readyToken = 'tok-sighup-20001';
 			const lifecycle = createLocalWorkerLifecycle({
 				base: 'http://127.0.0.1:20001',
 				port: 20001,
 				runId: 'cafe1234',
+				readyToken,
 				root,
 				wrangler: '/bin/wrangler',
 				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
@@ -632,7 +736,7 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 				deps: {
 					execFileSync() {},
 					spawn: () => child,
-					fetch: async () => new Response(null, { status: 404 }),
+					fetch: async () => readyJson(readyToken),
 					sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 15))),
 					signals,
 					exit: (sig) => exitedWith.push(sig)
@@ -663,10 +767,12 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 			const done = new Promise((resolve) => {
 				resolveDone = resolve;
 			});
+			const readyToken = 'tok-active-exit-20002';
 			const lifecycle = createLocalWorkerLifecycle({
 				base: 'http://127.0.0.1:20002',
 				port: 20002,
 				runId: 'babe5678',
+				readyToken,
 				root,
 				wrangler: '/bin/wrangler',
 				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
@@ -674,7 +780,7 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 				deps: {
 					execFileSync() {},
 					spawn: () => child,
-					fetch: async () => new Response(null, { status: 404 }),
+					fetch: async () => readyJson(readyToken),
 					sleep: async () => {},
 					stdout: null,
 					stderr: null,
@@ -759,6 +865,73 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 				await new Promise((resolve) => blocker.close(resolve));
 			}
 		});
+
+		await test('refuses a competing listener that answers 404 or a different run token and skips cleanup', async () => {
+			const seen404 = [];
+			const child404 = makeFakeChild({ exitOn: 'SIGINT' });
+			const lifecycle404 = createLocalWorkerLifecycle({
+				base: 'http://127.0.0.1:20003',
+				port: 20003,
+				runId: 'deadbeef',
+				readyToken: 'expected-token-1',
+				root,
+				wrangler: '/bin/wrangler',
+				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
+				baseDir: tempBase,
+				readyAttempts: 3,
+				deps: {
+					execFileSync() {},
+					spawn: () => child404,
+					fetch: async (url, init) => {
+						seen404.push(`${init?.method ?? 'GET'} ${url}`);
+						return new Response(null, { status: 404 });
+					},
+					sleep: async () => {},
+					signals: new EventEmitter()
+				}
+			});
+			await assert.rejects(() => lifecycle404.start(), /did not start/);
+			assert.equal(lifecycle404.ready, false);
+			assert.deepEqual(
+				seen404.filter((entry) => entry.startsWith('POST ')),
+				[],
+				'must not send /__test/cleanup to a competing 404 listener'
+			);
+			assert.deepEqual(readdirSync(tempBase), []);
+
+			const seenOther = [];
+			const childOther = makeFakeChild({ exitOn: 'SIGINT' });
+			const lifecycleOther = createLocalWorkerLifecycle({
+				base: 'http://127.0.0.1:20004',
+				port: 20004,
+				runId: 'deadbeef',
+				readyToken: 'expected-token-2',
+				root,
+				wrangler: '/bin/wrangler',
+				envVars: { ACCOUNT_SECRET_KEY: 'abc' },
+				baseDir: tempBase,
+				readyAttempts: 5,
+				deps: {
+					execFileSync() {},
+					spawn: () => childOther,
+					fetch: async (url, init) => {
+						seenOther.push(`${init?.method ?? 'GET'} ${url}`);
+						return readyJson('foreign-run-token');
+					},
+					sleep: async () => {},
+					signals: new EventEmitter()
+				}
+			});
+			await assert.rejects(() => lifecycleOther.start(), /different run/);
+			assert.equal(lifecycleOther.ready, false);
+			assert.deepEqual(
+				seenOther.filter((entry) => entry.startsWith('POST ')),
+				[],
+				'must not send /__test/cleanup to another run'
+			);
+			assert.deepEqual(childOther.signals, ['SIGINT']);
+			assert.deepEqual(readdirSync(tempBase), []);
+		});
 	} finally {
 		rmSync(sandbox, { recursive: true, force: true });
 	}
@@ -775,7 +948,7 @@ test('real node --test Ctrl-C SIGINT cleans subprocesses, temp dirs, and allows 
 			fakeWrangler,
 			[
 				"import http from 'node:http';",
-				"import { writeFileSync } from 'node:fs';",
+				"import { readFileSync, writeFileSync } from 'node:fs';",
 				'const mode = process.argv[2];',
 				"if (mode === 'd1') {",
 				'  const pidFile = process.env.FAKE_MIGRATOR_PID_FILE;',
@@ -785,9 +958,21 @@ test('real node --test Ctrl-C SIGINT cleans subprocesses, temp dirs, and allows 
 				"} else if (mode === 'dev') {",
 				"  const portIdx = process.argv.indexOf('--port');",
 				'  const port = Number(process.argv[portIdx + 1]);',
+				"  const cfgIdx = process.argv.indexOf('-c');",
+				"  const cfg = cfgIdx !== -1 ? readFileSync(process.argv[cfgIdx + 1], 'utf8') : '';",
+				'  const tokMatch = /KOFRA_E2E_READY_TOKEN\\s*=\\s*"([^"]+)"/.exec(cfg);',
+				"  const readyToken = tokMatch ? tokMatch[1] : '';",
 				'  const pidFile = process.env.FAKE_SERVER_PID_FILE;',
 				'  if (pidFile) writeFileSync(pidFile, String(process.pid));',
-				'  const srv = http.createServer((_req, res) => { res.statusCode = 404; res.end(); });',
+				'  const srv = http.createServer((req, res) => {',
+				"    if (req.url === '/__test/ready' && readyToken) {",
+				"      res.writeHead(200, { 'Content-Type': 'application/json' });",
+				'      res.end(JSON.stringify({ ready_token: readyToken, public_status: 404 }));',
+				'      return;',
+				'    }',
+				'    res.statusCode = 404;',
+				'    res.end();',
+				'  });',
 				'  srv.keepAliveTimeout = 1;',
 				"  srv.listen(port, '127.0.0.1');",
 				'  const stop = () => { srv.closeAllConnections?.(); srv.close(() => process.exit(0)); setTimeout(() => process.exit(0), 50); };',
@@ -1117,6 +1302,41 @@ test('kofra/e2e-fixture-lifecycle ESLint rule rejects unscoped and aliased resou
 			/createLocalWorkerLifecycle/
 		],
 		[
+			'destructured renamed spawn parameter',
+			"import * as cp from 'node:child_process';\nfunction start({ spawn: launch }) { return launch('wrangler', ['dev']); }\nexport const server = start(cp);\n",
+			/createLocalWorkerLifecycle/
+		],
+		[
+			'destructured parameter renamed to spawn',
+			"export function start({ other: spawn }) { return spawn('wrangler', ['dev']); }\n",
+			/createLocalWorkerLifecycle/
+		],
+		[
+			'computed destructured renamed spawn parameter',
+			"export function start({ ['spawn']: launch }) { return launch('wrangler', ['dev']); }\n",
+			/createLocalWorkerLifecycle/
+		],
+		[
+			'nested destructured renamed mkdtempSync parameter',
+			"export function start({ fs: { mkdtempSync: make } }) { return make('/tmp/x'); }\n",
+			/withTempDir/
+		],
+		[
+			'default parameter assigned from cp.spawn',
+			"import * as cp from 'node:child_process';\nexport function start(launch = cp.spawn) { return launch('wrangler', ['dev']); }\n",
+			/createLocalWorkerLifecycle/
+		],
+		[
+			'destructured default assigned from cp.spawn',
+			"import * as cp from 'node:child_process';\nexport function start({ run: launch = cp.spawn }) { return launch('wrangler', ['dev']); }\n",
+			/createLocalWorkerLifecycle/
+		],
+		[
+			'catch-clause destructured spawn alias',
+			"export function start() { try { throw {}; } catch ({ spawn: launch }) { return launch('wrangler', []); } }\n",
+			/createLocalWorkerLifecycle/
+		],
+		[
 			'raw Miniflare',
 			'export function f(Miniflare) { return new Miniflare({}); }\n',
 			/withBillingWorker/
@@ -1262,6 +1482,8 @@ test('kofra/e2e-fixture-lifecycle ESLint rule rejects unscoped and aliased resou
 		"\treturn spawn(process.execPath, ['probe.mjs'], cb);",
 		'}',
 		"export function permitted(cb) { return execFile(process.execPath, ['probe.mjs'], cb); }",
+		"export function safeParam({ execFile: run }) { return run(process.execPath, ['probe.mjs']); }",
+		"export function safeDefault(run = execFile) { return run(process.execPath, ['probe.mjs']); }",
 		"export const hasVars = existsSync('.dev.vars') || existsSync(path.join('/tmp', '.dev.vars'));",
 		"export const readVars = readFileSync(path.resolve('/tmp', '.dev.vars'), 'utf8');",
 		"export const sqlLineComment = '-- [note] CREATE TRIGGER is forbidden here\\nSELECT 1;';",
@@ -1274,4 +1496,55 @@ test('kofra/e2e-fixture-lifecycle ESLint rule rejects unscoped and aliased resou
 		reverseClean.messages.filter((m) => m.ruleId === 'kofra/e2e-fixture-lifecycle'),
 		[]
 	);
+});
+
+test('self-test copyWorkspace includes every lint module required by eslint.config.js', async () => {
+	await withTempDir('kofra-selftest-copy-', async (dest) => {
+		copyWorkspace(dest);
+		const eslint = new ESLint({ cwd: dest });
+		const [result] = await eslint.lintFiles([
+			path.join(dest, 'workers/kofra-api/e2e/tests/external-mode.mjs')
+		]);
+		assert.deepEqual(result.messages, []);
+	});
+});
+
+test('self-test collectOwnedProcesses ignores unrelated processes whose argv matches port or tmpdir', async () => {
+	if (process.platform === 'win32') return;
+	const owned = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20_000)'], {
+		detached: true,
+		stdio: 'ignore'
+	});
+	const unrelated = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20_000)'], {
+		argv0: 'esbuild --define:PORT=41999 /tmp/kofra-self-int',
+		stdio: 'ignore'
+	});
+	try {
+		assert.ok(owned.pid && unrelated.pid);
+		const ownedGroups = new Set([owned.pid]);
+		const ownedPids = new Map([[owned.pid, '']]);
+		const found = collectOwnedProcesses(ownedGroups, ownedPids, { requireArgs: true });
+		const foundPids = found.map((proc) => proc.pid);
+		assert.equal(foundPids.includes(owned.pid), true, 'owned process group member is tracked');
+		assert.equal(
+			foundPids.includes(unrelated.pid),
+			false,
+			'unrelated process matching argv substring must never be treated as owned'
+		);
+	} finally {
+		try {
+			if (owned.pid) process.kill(-owned.pid, 'SIGKILL');
+		} catch {
+			void 0;
+		}
+		try {
+			unrelated.kill('SIGKILL');
+		} catch {
+			void 0;
+		}
+		await Promise.all([
+			new Promise((resolve) => owned.once('close', resolve)),
+			new Promise((resolve) => unrelated.once('close', resolve))
+		]);
+	}
 });
