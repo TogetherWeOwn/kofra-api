@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes } from 'node:crypto';
 import { billingSettings } from '../../../../test/fixtures/billing.mjs';
-import { startBillingWorker } from './checkout-guard.mjs';
+import { FIXTURE_TIME, startBillingWorker } from './checkout-guard.mjs';
 
 const DAY = 86_400;
 const now = () => Math.floor(Date.now() / 1000);
@@ -39,7 +39,8 @@ function fakeStripe(subscription) {
 }
 
 async function subscriber(t, { age = 60 } = {}) {
-	const contractStart = now() - age * DAY;
+	let clock = now();
+	const contractStart = clock - age * DAY;
 	const start = contractStart + Math.floor(age / 365) * 365 * DAY;
 	const end = start + 365 * DAY;
 	const subscription = {
@@ -70,6 +71,7 @@ async function subscriber(t, { age = 60 } = {}) {
 	};
 	const stripe = fakeStripe(subscription);
 	const { mf, db } = await startBillingWorker(t, {
+		fixtureClock: true,
 		outbound: stripe,
 		settings: { ASSERTION_KEY: assertionKey }
 	});
@@ -105,7 +107,7 @@ async function subscriber(t, { age = 60 } = {}) {
 			.bind(plan.id, JSON.stringify(plan), contractStart, end)
 	]);
 	const call = async (method, route) => {
-		const payload = Buffer.from(`v1|ws_owner|usr_owner|ses_fixture|${now() + 50}`).toString(
+		const payload = Buffer.from(`v1|ws_owner|usr_owner|ses_fixture|${clock + 50}`).toString(
 			'base64url'
 		);
 		const tag = createHmac('sha256', Buffer.from(assertionKey, 'hex'))
@@ -113,7 +115,10 @@ async function subscriber(t, { age = 60 } = {}) {
 			.digest('base64url');
 		return mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
 			method,
-			headers: { Authorization: `Bearer kofra_cs_${payload}.${tag}` }
+			headers: {
+				[FIXTURE_TIME]: String(clock * 1000),
+				Authorization: `Bearer kofra_cs_${payload}.${tag}`
+			}
 		});
 	};
 	const cancel = async () => (await call('POST', 'cancel')).status;
@@ -122,26 +127,29 @@ async function subscriber(t, { age = 60 } = {}) {
 		const response = await call('GET', 'state');
 		const body = await response.json();
 		assert.equal(response.status, 200, JSON.stringify(body));
-		assert.equal(body.status, 'active');
+		assert.equal(body.status, subscription.status);
 		return { pending: body.actions.pending, ends_at: body.actions.ends_at };
 	};
-	const deliver = async (id, cancelAt = subscription.cancel_at, created = now()) => {
+	const deliver = async (id, cancelAt = subscription.cancel_at, created = clock) => {
 		const body = JSON.stringify({
 			id,
 			created,
-			type: 'customer.subscription.updated',
+			type: subscription.ended_at
+				? 'customer.subscription.deleted'
+				: 'customer.subscription.updated',
 			livemode: false,
 			data: {
 				object: { id: subscription.id, customer: subscription.customer, cancel_at: cancelAt }
 			}
 		});
-		const stamp = now();
+		const stamp = clock;
 		const signature = createHmac('sha256', billingSettings.STRIPE_WEBHOOK_SECRET)
 			.update(`${stamp}.${body}`)
 			.digest('hex');
 		const response = await mf.dispatchFetch('http://console.invalid/billing/v1/webhook', {
 			method: 'POST',
 			headers: {
+				[FIXTURE_TIME]: String(clock * 1000),
 				'Stripe-Signature': `t=${stamp},v1=${signature}`,
 				'Content-Type': 'application/json'
 			},
@@ -155,7 +163,12 @@ async function subscriber(t, { age = 60 } = {}) {
 				.first('processed_at')
 		);
 	};
-	return { cancel, withdraw, shown, subscription, deliver, end, db };
+	const finish = async () => {
+		clock = end + 60;
+		Object.assign(subscription, { status: 'canceled', ended_at: end });
+		await deliver('evt_deleted');
+	};
+	return { cancel, withdraw, shown, subscription, deliver, finish, end, db };
 }
 
 export function pendingActions(options) {
@@ -167,7 +180,7 @@ export function pendingActions(options) {
 			`a signed update recovers Stripe cancellation after a failed ${write}`,
 			options,
 			async (t) => {
-				const { cancel, db, deliver, end, shown, subscription } = await subscriber(t);
+				const { cancel, db, deliver, end, finish, shown, subscription } = await subscriber(t);
 				await db
 					.prepare(
 						`CREATE TRIGGER fail_write BEFORE ${operation}
@@ -186,9 +199,30 @@ export function pendingActions(options) {
 				subscription.cancel_at = null;
 				await deliver('evt_resumed');
 				assert.deepEqual(await shown(), { pending: false, ends_at: null });
+				subscription.cancel_at = end;
+				await finish();
+				assert.deepEqual(await shown(), { pending: false, ends_at: null });
 			}
 		);
 	}
+
+	test('a completed automatic cancellation no longer looks pending', options, async (t) => {
+		const { cancel, db, end, finish, shown } = await subscriber(t);
+		assert.equal(await cancel(), 200);
+		assert.deepEqual(await shown(), { pending: true, ends_at: end });
+		await finish();
+		assert.deepEqual(await shown(), { pending: false, ends_at: null });
+		assert.equal(
+			await db
+				.prepare('SELECT cancellation_scheduled_at FROM billing_accounts')
+				.first('cancellation_scheduled_at'),
+			null
+		);
+
+		// A deletion processed before the fix may never be delivered again.
+		await db.prepare('UPDATE billing_accounts SET cancellation_scheduled_at = ?').bind(end).run();
+		assert.deepEqual(await shown(), { pending: false, ends_at: null });
+	});
 
 	test(
 		'a signed resume clears the request and a late resume cannot undo another cancellation',
@@ -288,6 +322,9 @@ export function pendingActions(options) {
 			const subject = await subscriber(t, { age });
 			assert.equal(await subject[action](), 200);
 			await subject.deliver('evt_active');
+			assert.deepEqual(await subject.shown(), { pending: true, ends_at: null });
+			subject.subscription.cancel_at = subject.end;
+			await subject.finish();
 			assert.deepEqual(await subject.shown(), { pending: true, ends_at: null });
 			assert.equal(
 				await subject.db.prepare('SELECT kind FROM billing_customer_actions').first('kind'),

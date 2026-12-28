@@ -15,12 +15,15 @@ pub(super) async fn status(
     let Some(row) = account else {
         return Ok(serde_json::json!({"cancel": false, "withdraw": false, "pending": false}));
     };
+    let status = row.text("status")?;
     let can_cancel = row.opt_text("subscription_id")?.is_some()
-        && !matches!(
-            row.text("status")?.as_str(),
-            "none" | "canceled" | "checkout_pending"
-        );
-    let ends_at = row.opt_u64("cancellation_scheduled_at")?;
+        && !matches!(status.as_str(), "none" | "canceled" | "checkout_pending");
+    // Older webhook deliveries may have stored a completed cancellation as scheduled.
+    let ends_at = if status == "canceled" {
+        None
+    } else {
+        row.opt_u64("cancellation_scheduled_at")?
+    };
     let pending = if ends_at.is_some() {
         true
     } else if let Some(subscription) = row.opt_text("subscription_id")? {

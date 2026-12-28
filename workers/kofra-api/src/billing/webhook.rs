@@ -560,8 +560,11 @@ async fn apply_status(
     };
     let start = recorded_contract_start(status, sub.start_date, clock)
         .map_or(kofra_store::Value::Null, kofra_store::Value::from);
-    let cancel_scheduled =
-        scheduled_cancellation(sub).map_or(kofra_store::Value::Null, kofra_store::Value::from);
+    let cancel_scheduled = if status == "canceled" {
+        None
+    } else {
+        scheduled_cancellation(sub)
+    };
     let next = lifecycle_due(billed, &failed, &ended, clock);
     lease.update(
         "status = ?4, ever_billed = ?5, payment_failed_at = ?6, billing_ended_at = ?7, next_lifecycle_at = ?8,
@@ -569,7 +572,7 @@ async fn apply_status(
          cancellation_scheduled_at = ?10,
          founding_state = CASE WHEN founding_state = 1 AND ?4 = 'active' AND ?5 = 1 THEN 2 WHEN founding_state = 1 AND ?4 = 'canceled' THEN 0 ELSE founding_state END,
          founder_group = CASE WHEN founding_state = 1 AND ?4 = 'canceled' THEN NULL ELSE founder_group END",
-        vec![status.into(), i64::from(billed).into(), failed, ended, next, start, cancel_scheduled],
+        vec![status.into(), i64::from(billed).into(), failed, ended, next, start, cancel_scheduled.into()],
     ).await
 }
 
@@ -1519,6 +1522,7 @@ mod tests {
             let state = self.0.borrow();
             Row(vec![
                 ("status".into(), "active".into()),
+                ("attempt_id".into(), kofra_store::Value::Null),
                 ("subscription_id".into(), "sub_fixture".into()),
                 ("base_price_id".into(), "price_base".into()),
                 ("overage_price_id".into(), "price_over".into()),
