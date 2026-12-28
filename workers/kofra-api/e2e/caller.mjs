@@ -1,6 +1,14 @@
 export default {
 	async fetch(request, env) {
 		const url = new URL(request.url);
+		if (url.pathname === '/__test/ready' && request.method === 'GET') {
+			if (!env.KOFRA_E2E_READY_TOKEN) return new Response('not configured', { status: 404 });
+			const probe = await env.PUBLIC.fetch(new Request(new URL('/', url), { method: 'GET' }));
+			return Response.json({
+				ready_token: env.KOFRA_E2E_READY_TOKEN,
+				public_status: probe.status
+			});
+		}
 		if (url.pathname === '/__test/outbox') {
 			const row = await env.DB.prepare(
 				'SELECT text_body FROM account_mail_outbox WHERE to_addr = ?1 ORDER BY id DESC LIMIT 1'

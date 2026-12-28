@@ -6,8 +6,8 @@ import {
 	assertion,
 	billingVariables,
 	checkoutUrl,
-	startBillingWorker,
-	stripe
+	stripe,
+	withBillingWorker
 } from './checkout-guard.mjs';
 
 const DAY = 86_400;
@@ -160,102 +160,111 @@ function subscription(id, customer, status, invoice) {
 	};
 }
 
-async function customers(t, names, { billing, settings } = {}) {
-	const remote = fakeStripe();
-	const { mf, db } = await startBillingWorker(t, { outbound: remote, billing, settings });
-	const at = Date.now();
-	const call = async (method, route, headers, body) => {
-		const response = await mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
-			method,
-			headers,
-			body
-		});
-		const text = await response.text();
-		return { status: response.status, json: text ? JSON.parse(text) : null };
-	};
-	const people = [];
-	for (const [i, name] of names.entries()) {
-		const workspace = `ws_${name}`;
-		await db.batch([
-			db
-				.prepare(
-					`INSERT INTO account_users
-					   (id, email, email_key, name, password_hash, email_verified_at, created_at, updated_at)
-					 VALUES (?1, ?2, ?2, 'Fixture', 'x', ?3, ?3, ?3)`
-				)
-				.bind(`usr_${name}`, `${name}${'@'}example.com`, at),
-			db
-				.prepare(
-					`INSERT INTO api_workspaces (id, tenant_id, state, created_at)
-					 VALUES (?1, ?2, 'active', ?3)`
-				)
-				.bind(workspace, `t_${String(i + 3).repeat(16)}`, at),
-			db
-				.prepare(
-					`INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
-					 VALUES (?1, ?2, 'owner', 'active', ?3)`
-				)
-				.bind(workspace, `usr_${name}`, at)
-		]);
-		const auth = () => ({ Authorization: `Bearer ${assertion(workspace, `usr_${name}`)}` });
-		const state = async () => (await call('GET', 'state', auth())).json;
-		const { checkout: offered, preferred_plan: plan, terms } = await state();
-		assert.equal(offered, true, 'a new customer is offered checkout');
-		let events = 0;
-		const send = async (type, id, event = `evt_${name}_${++events}`) => {
-			const object = type.startsWith('invoice.')
-				? { id: 'in_fixture', parent: { subscription_details: { subscription: id } } }
-				: { id };
-			const body = JSON.stringify({
-				id: event,
-				created: now(),
-				livemode: false,
-				type,
-				data: { object: { ...object, customer: stripeCustomer(workspace) } }
-			});
-			const sent = now();
-			const tag = createHmac('sha256', billingSettings.STRIPE_WEBHOOK_SECRET)
-				.update(`${sent}.${body}`)
-				.digest('hex');
-			const header = { 'Stripe-Signature': `t=${sent},v1=${tag}` };
-			return (await call('POST', 'webhook', header, body)).status;
-		};
-		people.push({
-			db,
-			mf,
-			remote,
-			state,
-			send,
-			workspace,
-			deliver: async (type, id) => assert.equal(await send(type, id), 204, `${type} ${id}`),
-			row: () =>
-				db
-					.prepare('SELECT * FROM billing_accounts WHERE workspace_id = ?1')
-					.bind(workspace)
-					.first(),
-			act: async (kind) => (await call('POST', kind, auth())).status,
-			checkout: async () => {
-				const before = remote.calls.length;
-				const { status, json } = await call(
-					'POST',
-					'checkout',
-					auth(),
-					JSON.stringify({
-						plan,
-						auto_renew_consent: true,
-						terms_revision: terms.revision,
-						start_now: true,
-						tax_region: 'other'
-					})
-				);
-				return { status, url: json?.url, calls: remote.calls.slice(before) };
-			}
-		});
+async function withCustomers(names, options, run) {
+	if (typeof options === 'function') {
+		run = options;
+		options = {};
 	}
-	return people;
+	const { settings } = options ?? {};
+	const remote = fakeStripe();
+	return await withBillingWorker({ outbound: remote, settings }, async ({ mf, db }) => {
+		const at = Date.now();
+		const call = async (method, route, headers, body) => {
+			const response = await mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
+				method,
+				headers,
+				body
+			});
+			const text = await response.text();
+			return { status: response.status, json: text ? JSON.parse(text) : null };
+		};
+		const people = [];
+		for (const [i, name] of names.entries()) {
+			const workspace = `ws_${name}`;
+			await db.batch([
+				db
+					.prepare(
+						`INSERT INTO account_users
+						   (id, email, email_key, name, password_hash, email_verified_at, created_at, updated_at)
+						 VALUES (?1, ?2, ?2, 'Fixture', 'x', ?3, ?3, ?3)`
+					)
+					.bind(`usr_${name}`, `${name}${'@'}example.com`, at),
+				db
+					.prepare(
+						`INSERT INTO api_workspaces (id, tenant_id, state, created_at)
+						 VALUES (?1, ?2, 'active', ?3)`
+					)
+					.bind(workspace, `t_${String(i + 3).repeat(16)}`, at),
+				db
+					.prepare(
+						`INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
+						 VALUES (?1, ?2, 'owner', 'active', ?3)`
+					)
+					.bind(workspace, `usr_${name}`, at)
+			]);
+			const auth = () => ({ Authorization: `Bearer ${assertion(workspace, `usr_${name}`)}` });
+			const state = async () => (await call('GET', 'state', auth())).json;
+			const { checkout: offered, preferred_plan: plan, terms } = await state();
+			assert.equal(offered, true, 'a new customer is offered checkout');
+			let events = 0;
+			const send = async (type, id, event = `evt_${name}_${++events}`) => {
+				const object = type.startsWith('invoice.')
+					? { id: 'in_fixture', parent: { subscription_details: { subscription: id } } }
+					: { id };
+				const body = JSON.stringify({
+					id: event,
+					created: now(),
+					livemode: false,
+					type,
+					data: { object: { ...object, customer: stripeCustomer(workspace) } }
+				});
+				const sent = now();
+				const tag = createHmac('sha256', billingSettings.STRIPE_WEBHOOK_SECRET)
+					.update(`${sent}.${body}`)
+					.digest('hex');
+				const header = { 'Stripe-Signature': `t=${sent},v1=${tag}` };
+				return (await call('POST', 'webhook', header, body)).status;
+			};
+			people.push({
+				db,
+				mf,
+				remote,
+				state,
+				send,
+				workspace,
+				deliver: async (type, id) => assert.equal(await send(type, id), 204, `${type} ${id}`),
+				row: () =>
+					db
+						.prepare('SELECT * FROM billing_accounts WHERE workspace_id = ?1')
+						.bind(workspace)
+						.first(),
+				act: async (kind) => (await call('POST', kind, auth())).status,
+				checkout: async () => {
+					const before = remote.calls.length;
+					const { status, json } = await call(
+						'POST',
+						'checkout',
+						auth(),
+						JSON.stringify({
+							plan,
+							auto_renew_consent: true,
+							terms_revision: terms.revision,
+							start_now: true,
+							tax_region: 'other'
+						})
+					);
+					return { status, url: json?.url, calls: remote.calls.slice(before) };
+				}
+			});
+		}
+		return await run(people);
+	});
 }
 
-const customer = async (t, options) => (await customers(t, ['owner'], options))[0];
+const withCustomer = (options, run) =>
+	typeof options === 'function'
+		? withCustomers(['owner'], {}, ([person]) => options(person))
+		: withCustomers(['owner'], options, ([person]) => run(person));
 
 function completeAtStripe(person, id, status, invoice) {
 	const session = [...person.remote.sessions.values()].findLast(
@@ -321,73 +330,74 @@ const refused = { status: 409, url: undefined, calls: [] };
 
 export function returningCustomer(options) {
 	test('checkout after a subscription', options, async (t) => {
-		await t.test('is refused while the subscription is active', async (t) => {
-			const person = await customer(t);
-			await buy(person, 'sub_one', 'active', paidInvoice);
-			const before = await person.row();
-			assert.deepEqual([before.status, before.subscription_id], ['active', 'sub_one']);
-			assert.equal(overagePrices(person), 1);
-			assert.deepEqual(await person.checkout(), refused);
-			assert.deepEqual(await person.row(), before);
-		});
+		await t.test('is refused while the subscription is active', () =>
+			withCustomer(async (person) => {
+				await buy(person, 'sub_one', 'active', paidInvoice);
+				const before = await person.row();
+				assert.deepEqual([before.status, before.subscription_id], ['active', 'sub_one']);
+				assert.equal(overagePrices(person), 1);
+				assert.deepEqual(await person.checkout(), refused);
+				assert.deepEqual(await person.row(), before);
+			})
+		);
 
-		await t.test('is refused while the first payment can still complete', async (t) => {
-			const person = await customer(t);
-			await buy(person, 'sub_one', 'incomplete', unpaidInvoice);
-			const before = await person.row();
-			assert.deepEqual([before.status, before.subscription_id], ['checkout_pending', 'sub_one']);
-			assert.equal(overagePrices(person), 0);
-			assert.deepEqual(await person.checkout(), refused);
-			assert.deepEqual(await person.row(), before);
-		});
+		await t.test('is refused while the first payment can still complete', () =>
+			withCustomer(async (person) => {
+				await buy(person, 'sub_one', 'incomplete', unpaidInvoice);
+				const before = await person.row();
+				assert.deepEqual([before.status, before.subscription_id], ['checkout_pending', 'sub_one']);
+				assert.equal(overagePrices(person), 0);
+				assert.deepEqual(await person.checkout(), refused);
+				assert.deepEqual(await person.row(), before);
+			})
+		);
 
-		await t.test('opens again once the first payment has expired', async (t) => {
-			const person = await customer(t);
-			const old = await buy(person, 'sub_one', 'incomplete', unpaidInvoice);
+		await t.test('opens again once the first payment has expired', () =>
+			withCustomer(async (person) => {
+				const old = await buy(person, 'sub_one', 'incomplete', unpaidInvoice);
 
-			end(person, 'sub_one', 'incomplete_expired');
-			assert.deepEqual(await person.checkout(), refused, 'the final event is still on its way');
+				end(person, 'sub_one', 'incomplete_expired');
+				assert.deepEqual(await person.checkout(), refused, 'the final event is still on its way');
 
-			await person.deliver('customer.subscription.updated', 'sub_one');
-			const ended = await person.row();
-			assert.deepEqual(
-				[ended.status, ended.subscription_id, ended.ever_billed, ended.contract_started_at],
-				['incomplete_expired', 'sub_one', 0, null]
-			);
-			assert.ok(ended.billing_ended_at);
-			const { status, checkout: offered, actions } = await person.state();
-			assert.equal(status, 'canceled', 'the console sees the same status as before');
-			assert.deepEqual([actions.cancel, actions.withdraw], [false, false]);
-			await person.deliver('customer.subscription.updated', 'sub_one');
-			assert.deepEqual(await person.row(), ended, 'a repeated final event');
+				await person.deliver('customer.subscription.updated', 'sub_one');
+				const ended = await person.row();
+				assert.deepEqual(
+					[ended.status, ended.subscription_id, ended.ever_billed, ended.contract_started_at],
+					['incomplete_expired', 'sub_one', 0, null]
+				);
+				assert.ok(ended.billing_ended_at);
+				const { status, checkout: offered, actions } = await person.state();
+				assert.equal(status, 'canceled', 'the console sees the same status as before');
+				assert.deepEqual([actions.cancel, actions.withdraw], [false, false]);
+				await person.deliver('customer.subscription.updated', 'sub_one');
+				assert.deepEqual(await person.row(), ended, 'a repeated final event');
 
-			const again = await person.checkout();
-			assert.deepEqual([again.status, again.url], [200, checkoutUrl], again.calls.join('\n'));
-			assert.equal(offered, true, 'the console offers checkout');
-			const pending = await person.row();
-			assert.deepEqual(
-				[pending.status, pending.subscription_id, pending.checkout_id, pending.billing_ended_at],
-				['checkout_pending', null, 'cs_test_2', null]
-			);
-			assert.equal(pending.customer_id, ended.customer_id);
-			assert.notEqual(pending.attempt_id, ended.attempt_id);
+				const again = await person.checkout();
+				assert.deepEqual([again.status, again.url], [200, checkoutUrl], again.calls.join('\n'));
+				assert.equal(offered, true, 'the console offers checkout');
+				const pending = await person.row();
+				assert.deepEqual(
+					[pending.status, pending.subscription_id, pending.checkout_id, pending.billing_ended_at],
+					['checkout_pending', null, 'cs_test_2', null]
+				);
+				assert.equal(pending.customer_id, ended.customer_id);
+				assert.notEqual(pending.attempt_id, ended.attempt_id);
 
-			await person.deliver('customer.subscription.updated', 'sub_one');
-			await person.deliver('checkout.session.completed', old.id);
-			assert.deepEqual(await person.row(), pending, 'late events for the old subscription');
-			assert.equal(overagePrices(person), 0);
+				await person.deliver('customer.subscription.updated', 'sub_one');
+				await person.deliver('checkout.session.completed', old.id);
+				assert.deepEqual(await person.row(), pending, 'late events for the old subscription');
+				assert.equal(overagePrices(person), 0);
 
-			await buy(person, 'sub_two', 'active', paidInvoice);
-			const active = await person.row();
-			assert.deepEqual([active.status, active.subscription_id], ['active', 'sub_two']);
-			assert.equal(overagePrices(person), 1);
-			assert.equal(person.remote.sessions.size, 2, 'the open checkout is reused');
-		});
+				await buy(person, 'sub_two', 'active', paidInvoice);
+				const active = await person.row();
+				assert.deepEqual([active.status, active.subscription_id], ['active', 'sub_two']);
+				assert.equal(overagePrices(person), 1);
+				assert.equal(person.remote.sessions.size, 2, 'the open checkout is reused');
+			})
+		);
 
-		await t.test(
-			'is refused before and after a paid subscription’s cancellation arrives',
-			async (t) => {
-				const person = await customer(t);
+		await t.test('is refused before and after a paid subscription’s cancellation arrives', () =>
+			withCustomer(async (person) => {
 				await buy(person, 'sub_one', 'active', paidInvoice);
 				const active = await person.row();
 				end(person, 'sub_one', 'canceled');
@@ -404,19 +414,20 @@ export function returningCustomer(options) {
 				assert.deepEqual(await person.checkout(), refused, 'the subscription was paid');
 				assert.deepEqual(await person.row(), ended);
 				assert.equal(offered, false, 'the console does not offer checkout');
-			}
+			})
 		);
 
-		await t.test('opens again when the expiry is first seen after it happened', async (t) => {
-			const person = await customer(t);
-			await buy(person, 'sub_one', 'incomplete_expired', voidInvoice);
-			assert.equal((await person.row()).status, 'incomplete_expired');
-			const { checkout: offered } = await person.state();
-			const again = await person.checkout();
-			assert.deepEqual([again.status, again.url], [200, checkoutUrl], again.calls.join('\n'));
-			assert.equal(offered, true, 'the console offers checkout');
-			assert.equal(overagePrices(person), 0);
-		});
+		await t.test('opens again when the expiry is first seen after it happened', () =>
+			withCustomer(async (person) => {
+				await buy(person, 'sub_one', 'incomplete_expired', voidInvoice);
+				assert.equal((await person.row()).status, 'incomplete_expired');
+				const { checkout: offered } = await person.state();
+				const again = await person.checkout();
+				assert.deepEqual([again.status, again.url], [200, checkoutUrl], again.calls.join('\n'));
+				assert.equal(offered, true, 'the console offers checkout');
+				assert.equal(overagePrices(person), 0);
+			})
+		);
 
 		const unproven = {
 			'whose active life was missed': async (person) => {
@@ -436,28 +447,34 @@ export function returningCustomer(options) {
 			}
 		};
 		for (const [name, cancel] of Object.entries(unproven))
-			await t.test(`is refused for a canceled subscription ${name}`, async (t) => {
-				const person = await customer(t);
-				await cancel(person);
-				const ended = await person.row();
-				assert.deepEqual(
-					[ended.status, ended.subscription_id, ended.ever_billed, ended.contract_started_at],
-					['canceled', 'sub_one', 0, null]
-				);
-				const { checkout: offered } = await person.state();
-				assert.deepEqual(await person.checkout(), refused);
-				assert.deepEqual(await person.row(), ended);
-				assert.equal(offered, false, 'the console does not offer checkout');
-			});
+			await t.test(`is refused for a canceled subscription ${name}`, () =>
+				withCustomer(async (person) => {
+					await cancel(person);
+					const ended = await person.row();
+					assert.deepEqual(
+						[ended.status, ended.subscription_id, ended.ever_billed, ended.contract_started_at],
+						['canceled', 'sub_one', 0, null]
+					);
+					const { checkout: offered } = await person.state();
+					assert.deepEqual(await person.checkout(), refused);
+					assert.deepEqual(await person.row(), ended);
+					assert.equal(offered, false, 'the console does not offer checkout');
+				})
+			);
 
-		const retrying = async (t, options) => {
-			const person = await customer(t, options);
-			await buy(person, 'sub_one', 'incomplete', unpaidInvoice);
-			end(person, 'sub_one', 'incomplete_expired');
-			await person.deliver('customer.subscription.updated', 'sub_one');
-			const again = await person.checkout();
-			assert.deepEqual([again.status, again.url], [200, checkoutUrl]);
-			return person;
+		const withRetrying = (options, run) => {
+			if (typeof options === 'function') {
+				run = options;
+				options = {};
+			}
+			return withCustomer(options, async (person) => {
+				await buy(person, 'sub_one', 'incomplete', unpaidInvoice);
+				end(person, 'sub_one', 'incomplete_expired');
+				await person.deliver('customer.subscription.updated', 'sub_one');
+				const again = await person.checkout();
+				assert.deepEqual([again.status, again.url], [200, checkoutUrl]);
+				return await run(person);
+			});
 		};
 		const processed = (person, event) =>
 			person.db
@@ -467,53 +484,60 @@ export function returningCustomer(options) {
 				.bind(event)
 				.first('done');
 
-		await t.test('settles late events for the expired subscription during a retry', async (t) => {
-			const person = await retrying(t);
-			const pending = await person.row();
-			assert.equal(pending.subscription_id, null);
-			for (const type of [
-				'customer.subscription.updated',
-				'customer.subscription.deleted',
-				'invoice.payment_failed'
-			]) {
-				const event = `evt_late_${type.replaceAll('.', '_')}`;
-				assert.equal(await person.send(type, 'sub_one', event), 204, type);
-				assert.equal(await processed(person, event), 1, type);
-				const calls = person.remote.calls.length;
-				assert.equal(await person.send(type, 'sub_one', event), 204, `${type} again`);
-				assert.equal(person.remote.calls.length, calls, 'a settled event is not looked up again');
-				assert.deepEqual(await person.row(), pending, type);
-			}
-		});
+		await t.test('settles late events for the expired subscription during a retry', () =>
+			withRetrying(async (person) => {
+				const pending = await person.row();
+				assert.equal(pending.subscription_id, null);
+				for (const type of [
+					'customer.subscription.updated',
+					'customer.subscription.deleted',
+					'invoice.payment_failed'
+				]) {
+					const event = `evt_late_${type.replaceAll('.', '_')}`;
+					assert.equal(await person.send(type, 'sub_one', event), 204, type);
+					assert.equal(await processed(person, event), 1, type);
+					const calls = person.remote.calls.length;
+					assert.equal(await person.send(type, 'sub_one', event), 204, `${type} again`);
+					assert.equal(person.remote.calls.length, calls, 'a settled event is not looked up again');
+					assert.deepEqual(await person.row(), pending, type);
+				}
+			})
+		);
 
 		for (const status of ['active', 'incomplete_expired'])
-			await t.test(`retries an early event for the new ${status} subscription`, async (t) => {
-				const person = await retrying(t);
-				const pending = await person.row();
-				const session = completeAtStripe(
-					person,
-					'sub_two',
-					status,
-					status === 'active' ? paidInvoice : voidInvoice
-				);
-				const early = () => person.send('customer.subscription.updated', 'sub_two', 'evt_early');
-				assert.equal(await early(), 503);
-				assert.equal(await early(), 503);
-				assert.equal(await processed(person, 'evt_early'), 0);
-				assert.deepEqual(await person.row(), pending);
+			await t.test(`retries an early event for the new ${status} subscription`, () =>
+				withRetrying(async (person) => {
+					const pending = await person.row();
+					const session = completeAtStripe(
+						person,
+						'sub_two',
+						status,
+						status === 'active' ? paidInvoice : voidInvoice
+					);
+					const early = () => person.send('customer.subscription.updated', 'sub_two', 'evt_early');
+					assert.equal(await early(), 503);
+					assert.equal(await early(), 503);
+					assert.equal(await processed(person, 'evt_early'), 0);
+					assert.deepEqual(await person.row(), pending);
 
-				await person.deliver('checkout.session.completed', session.id);
-				assert.equal(await early(), 204);
-				assert.equal(await processed(person, 'evt_early'), 1);
-				const row = await person.row();
-				assert.deepEqual([row.status, row.subscription_id], [status, 'sub_two']);
-			});
+					await person.deliver('checkout.session.completed', session.id);
+					assert.equal(await early(), 204);
+					assert.equal(await processed(person, 'evt_early'), 1);
+					const row = await person.row();
+					assert.deepEqual([row.status, row.subscription_id], [status, 'sub_two']);
+				})
+			);
 
 		const counted = { settings: { SELF_SERVE_ENABLED: 'true' } };
-		const opened = async (t, options) => {
-			const person = await customer(t, options);
-			assert.equal((await person.checkout()).status, 200);
-			return person;
+		const withOpened = (options, run) => {
+			if (typeof options === 'function') {
+				run = options;
+				options = {};
+			}
+			return withCustomer(options, async (person) => {
+				assert.equal((await person.checkout()).status, 200);
+				return await run(person);
+			});
 		};
 		const billed = async (person) => {
 			const rows = async (table) =>
@@ -543,14 +567,12 @@ export function returningCustomer(options) {
 		};
 
 		for (const [purchase, start] of [
-			['first purchase', opened],
-			['retry', retrying]
+			['first purchase', withOpened],
+			['retry', withRetrying]
 		])
 			for (const type of ['invoice.paid', 'customer.subscription.updated'])
-				await t.test(
-					`a ${purchase} activates while an early ${type} waits on Stripe`,
-					async (t) => {
-						const person = await start(t, counted);
+				await t.test(`a ${purchase} activates while an early ${type} waits on Stripe`, () =>
+					start(counted, async (person) => {
 						const session = completeAtStripe(person, 'sub_new', 'active', paidInvoice);
 						let sold;
 						const [early] = await withSubscriptionReadsBlocked(
@@ -586,42 +608,41 @@ export function returningCustomer(options) {
 						assert.equal(person.remote.calls.length, calls, 'processed events are not repeated');
 						assert.deepEqual(await billed(person), sold, 'duplicate deliveries');
 						assert.equal(overagePrices(person), 1);
-					}
+					})
 				);
 
-		await t.test('a retry activates while late events wait on Stripe', async (t) => {
-			const person = await retrying(t, counted);
-			let sold;
-			const late = [
-				['customer.subscription.updated', 'evt_late'],
-				['customer.subscription.updated', 'evt_late'],
-				['invoice.payment_failed', 'evt_failed']
-			];
-			const answers = await withSubscriptionReadsBlocked(
-				person,
-				'sub_one',
-				late,
-				async (waiting) => {
-					assert.equal(waiting, late.length, 'no late event holds up another');
-					assert.equal(await sell(person, 'sub_new'), 204, 'the first delivery of the sale');
-					sold = await billed(person);
-					assertSold(sold, 'sub_new');
+		await t.test('a retry activates while late events wait on Stripe', () =>
+			withRetrying(counted, async (person) => {
+				let sold;
+				const late = [
+					['customer.subscription.updated', 'evt_late'],
+					['customer.subscription.updated', 'evt_late'],
+					['invoice.payment_failed', 'evt_failed']
+				];
+				const answers = await withSubscriptionReadsBlocked(
+					person,
+					'sub_one',
+					late,
+					async (waiting) => {
+						assert.equal(waiting, late.length, 'no late event holds up another');
+						assert.equal(await sell(person, 'sub_new'), 204, 'the first delivery of the sale');
+						sold = await billed(person);
+						assertSold(sold, 'sub_new');
+					}
+				);
+				assert.ok(answers.includes(204), 'one late event is settled');
+				for (const answer of answers) assert.ok([204, 503].includes(answer), `${answer}`);
+				for (const [type, event] of late) {
+					assert.equal(await person.send(type, 'sub_one', event), 204);
+					assert.equal(await processed(person, event), 1);
 				}
-			);
-			assert.ok(answers.includes(204), 'one late event is settled');
-			for (const answer of answers) assert.ok([204, 503].includes(answer), `${answer}`);
-			for (const [type, event] of late) {
-				assert.equal(await person.send(type, 'sub_one', event), 204);
-				assert.equal(await processed(person, event), 1);
-			}
-			assert.deepEqual(await billed(person), sold);
-			assert.equal(overagePrices(person), 1);
-		});
+				assert.deepEqual(await billed(person), sold);
+				assert.equal(overagePrices(person), 1);
+			})
+		);
 
-		await t.test(
-			'settles a late event against the checkout open when Stripe answers',
-			async (t) => {
-				const person = await retrying(t);
+		await t.test('settles a late event against the checkout open when Stripe answers', () =>
+			withRetrying(async (person) => {
 				const second = [...person.remote.sessions.values()].at(-1);
 				let third;
 				const [late] = await withSubscriptionReadsBlocked(
@@ -638,47 +659,50 @@ export function returningCustomer(options) {
 				);
 				assert.equal(late, 204);
 				assert.deepEqual(await person.row(), third);
-			}
+			})
 		);
 
-		await t.test('an expired sale linked while its event waits is still reconciled', async (t) => {
-			const person = await opened(t);
-			const session = completeAtStripe(person, 'sub_new', 'incomplete_expired', voidInvoice);
-			const early = [['customer.subscription.updated', 'evt_early']];
-			let linked;
-			const link = async () => {
-				assert.equal(await person.send('checkout.session.completed', session.id), 204);
-				linked = await person.row();
+		await t.test('an expired sale linked while its event waits is still reconciled', () =>
+			withOpened(async (person) => {
+				const session = completeAtStripe(person, 'sub_new', 'incomplete_expired', voidInvoice);
+				const early = [['customer.subscription.updated', 'evt_early']];
+				let linked;
+				const link = async () => {
+					assert.equal(await person.send('checkout.session.completed', session.id), 204);
+					linked = await person.row();
+					assert.deepEqual(
+						[linked.status, linked.subscription_id],
+						['incomplete_expired', 'sub_new']
+					);
+				};
+				assert.deepEqual(await withSubscriptionReadsBlocked(person, 'sub_new', early, link), [204]);
+				assert.deepEqual(await person.row(), linked);
+				assert.equal((await person.checkout()).status, 200);
+			})
+		);
+
+		await t.test('an event is retried if the account changes customer meanwhile', () =>
+			withRetrying(async (person) => {
+				const pending = await person.row();
+				const move = (customer) =>
+					person.db.prepare('UPDATE billing_accounts SET customer_id = ?1').bind(customer).run();
+				const late = [['customer.subscription.updated', 'evt_late']];
 				assert.deepEqual(
-					[linked.status, linked.subscription_id],
-					['incomplete_expired', 'sub_new']
+					await withSubscriptionReadsBlocked(person, 'sub_one', late, () => move('cus_other')),
+					[503]
 				);
-			};
-			assert.deepEqual(await withSubscriptionReadsBlocked(person, 'sub_new', early, link), [204]);
-			assert.deepEqual(await person.row(), linked);
-			assert.equal((await person.checkout()).status, 200);
-		});
+				assert.equal(await processed(person, 'evt_late'), 0);
+				await move(pending.customer_id);
+				assert.equal(
+					await person.send('customer.subscription.updated', 'sub_one', 'evt_late'),
+					204
+				);
+				assert.deepEqual(await person.row(), pending);
+			})
+		);
 
-		await t.test('an event is retried if the account changes customer meanwhile', async (t) => {
-			const person = await retrying(t);
-			const pending = await person.row();
-			const move = (customer) =>
-				person.db.prepare('UPDATE billing_accounts SET customer_id = ?1').bind(customer).run();
-			const late = [['customer.subscription.updated', 'evt_late']];
-			assert.deepEqual(
-				await withSubscriptionReadsBlocked(person, 'sub_one', late, () => move('cus_other')),
-				[503]
-			);
-			assert.equal(await processed(person, 'evt_late'), 0);
-			await move(pending.customer_id);
-			assert.equal(await person.send('customer.subscription.updated', 'sub_one', 'evt_late'), 204);
-			assert.deepEqual(await person.row(), pending);
-		});
-
-		await t.test(
-			'retries a late event unless Stripe proves which checkout it is from',
-			async (t) => {
-				const person = await retrying(t);
+		await t.test('retries a late event unless Stripe proves which checkout it is from', () =>
+			withRetrying(async (person) => {
 				const pending = await person.row();
 				const { remote } = person;
 				const old = [...remote.sessions.values()][0];
@@ -715,51 +739,53 @@ export function returningCustomer(options) {
 					);
 				}
 				assert.deepEqual(await person.row(), pending);
-			}
+			})
 		);
 
-		await t.test('retries a late event until the open checkout is known', async (t) => {
-			const person = await retrying(t);
-			const pending = await person.row();
-			const know = (id) =>
-				person.db.prepare('UPDATE billing_accounts SET checkout_id = ?1').bind(id).run();
-			const late = () => person.send('customer.subscription.updated', 'sub_one', 'evt_late');
-			await know(null);
-			assert.equal(await late(), 503);
-			assert.equal(await processed(person, 'evt_late'), 0);
-			await know(pending.checkout_id);
-			assert.equal(await late(), 204);
-			assert.deepEqual(await person.row(), pending);
-		});
+		await t.test('retries a late event until the open checkout is known', () =>
+			withRetrying(async (person) => {
+				const pending = await person.row();
+				const know = (id) =>
+					person.db.prepare('UPDATE billing_accounts SET checkout_id = ?1').bind(id).run();
+				const late = () => person.send('customer.subscription.updated', 'sub_one', 'evt_late');
+				await know(null);
+				assert.equal(await late(), 503);
+				assert.equal(await processed(person, 'evt_late'), 0);
+				await know(pending.checkout_id);
+				assert.equal(await late(), 204);
+				assert.deepEqual(await person.row(), pending);
+			})
+		);
 
 		for (const [status, invoice] of [
 			['active', paidInvoice],
 			['incomplete_expired', voidInvoice]
 		])
-			await t.test(`retries an ${status} sale’s event whatever its metadata says`, async (t) => {
-				const person = await retrying(t);
-				const pending = await person.row();
-				const [old] = person.remote.sessions.values();
-				const session = completeAtStripe(person, 'sub_new', status, invoice);
-				const { metadata } = session;
-				const early = () => person.send('customer.subscription.updated', 'sub_new', 'evt_early');
-				for (const [name, altered] of Object.entries({
-					missing: {},
-					unknown: { kofra_attempt: 'attempt_unknown' },
-					'the earlier attempt': old.metadata
-				})) {
-					session.metadata = altered;
-					assert.equal(await early(), 503, name);
-					assert.equal(await processed(person, 'evt_early'), 0, name);
-					assert.deepEqual(await person.row(), pending, name);
-				}
-				session.metadata = metadata;
-				await person.deliver('checkout.session.completed', session.id);
-				const linked = await person.row();
-				assert.deepEqual([linked.status, linked.subscription_id], [status, 'sub_new']);
-				assert.equal(await early(), 204);
-				assert.deepEqual(await person.row(), linked);
-			});
+			await t.test(`retries an ${status} sale’s event whatever its metadata says`, () =>
+				withRetrying(async (person) => {
+					const pending = await person.row();
+					const [old] = person.remote.sessions.values();
+					const session = completeAtStripe(person, 'sub_new', status, invoice);
+					const { metadata } = session;
+					const early = () => person.send('customer.subscription.updated', 'sub_new', 'evt_early');
+					for (const [name, altered] of Object.entries({
+						missing: {},
+						unknown: { kofra_attempt: 'attempt_unknown' },
+						'the earlier attempt': old.metadata
+					})) {
+						session.metadata = altered;
+						assert.equal(await early(), 503, name);
+						assert.equal(await processed(person, 'evt_early'), 0, name);
+						assert.deepEqual(await person.row(), pending, name);
+					}
+					session.metadata = metadata;
+					await person.deliver('checkout.session.completed', session.id);
+					const linked = await person.row();
+					assert.deepEqual([linked.status, linked.subscription_id], [status, 'sub_new']);
+					assert.equal(await early(), 204);
+					assert.deepEqual(await person.row(), linked);
+				})
+			);
 
 		const endsAt = async (person) => (await person.state()).actions.ends_at;
 		const scheduleEnd = async (person, id, days) => {
@@ -770,10 +796,8 @@ export function returningCustomer(options) {
 			return at;
 		};
 
-		await t.test(
-			'an expired subscription’s end date never reaches the next checkout',
-			async (t) => {
-				const person = await customer(t);
+		await t.test('an expired subscription’s end date never reaches the next checkout', () =>
+			withCustomer(async (person) => {
 				await buy(person, 'sub_one', 'incomplete', unpaidInvoice);
 				await scheduleEnd(person, 'sub_one', 30);
 				const seen = {};
@@ -790,77 +814,83 @@ export function returningCustomer(options) {
 				seen.sold = await endsAt(person);
 				assert.deepEqual(seen, { expired: null, open: null, abandoned: null, sold: null });
 				await scheduleEnd(person, 'sub_two', 60);
-			}
+			})
 		);
 
-		await t.test('a paid subscription keeps its end date once canceled', async (t) => {
-			const person = await customer(t);
-			await buy(person, 'sub_one', 'active', paidInvoice);
-			const at = await scheduleEnd(person, 'sub_one', 30);
-			end(person, 'sub_one', 'canceled');
-			await person.deliver('customer.subscription.deleted', 'sub_one');
-			assert.equal(await endsAt(person), at);
-			assert.deepEqual(await person.checkout(), refused);
-		});
+		await t.test('a paid subscription keeps its end date once canceled', () =>
+			withCustomer(async (person) => {
+				await buy(person, 'sub_one', 'active', paidInvoice);
+				const at = await scheduleEnd(person, 'sub_one', 30);
+				end(person, 'sub_one', 'canceled');
+				await person.deliver('customer.subscription.deleted', 'sub_one');
+				assert.equal(await endsAt(person), at);
+				assert.deepEqual(await person.checkout(), refused);
+			})
+		);
 
-		await t.test('an expired first payment frees its Founders place', async (t) => {
-			const policy = JSON.parse(billingVariables(t).KOFRA_BILLING_POLICY);
+		await t.test('an expired first payment frees its Founders place', () => {
+			const policy = JSON.parse(billingVariables().KOFRA_BILLING_POLICY);
 			policy.PLANS[0].FOUNDERS_LIMIT = 1;
-			const [first, second] = await customers(t, ['first', 'second'], {
-				settings: { KOFRA_BILLING_POLICY: JSON.stringify(policy) }
-			});
-			await buy(first, 'sub_one', 'incomplete', unpaidInvoice);
-			assert.equal((await first.row()).founding_state, 1);
-			assert.equal((await second.checkout()).status, 409, 'the only place is held');
+			return withCustomers(
+				['first', 'second'],
+				{ settings: { KOFRA_BILLING_POLICY: JSON.stringify(policy) } },
+				async ([first, second]) => {
+					await buy(first, 'sub_one', 'incomplete', unpaidInvoice);
+					assert.equal((await first.row()).founding_state, 1);
+					assert.equal((await second.checkout()).status, 409, 'the only place is held');
 
-			end(first, 'sub_one', 'incomplete_expired');
-			await first.deliver('customer.subscription.updated', 'sub_one');
-			const { founding_state, founder_group } = await first.row();
-			assert.deepEqual([founding_state, founder_group], [0, null]);
-			await buy(second, 'sub_two', 'active', paidInvoice);
-			assert.equal((await second.row()).founding_state, 2);
+					end(first, 'sub_one', 'incomplete_expired');
+					await first.deliver('customer.subscription.updated', 'sub_one');
+					const { founding_state, founder_group } = await first.row();
+					assert.deepEqual([founding_state, founder_group], [0, null]);
+					await buy(second, 'sub_two', 'active', paidInvoice);
+					assert.equal((await second.row()).founding_state, 2);
 
-			assert.equal((await first.checkout()).status, 409, 'the only place is taken');
-			await first.deliver('customer.subscription.updated', 'sub_one');
-		});
-
-		await t.test('retires notices for the expired subscription', async (t) => {
-			const [person, other] = await customers(t, ['owner', 'other']);
-			await buy(other, 'sub_other', 'active', paidInvoice);
-			await buy(person, 'sub_one', 'incomplete_expired', voidInvoice);
-			const jobs = ['subscription_confirmation', 'renewal_reminder', 'payment_failed'];
-			await person.db.batch(
-				jobs.map((kind) =>
-					person.db
-						.prepare(
-							`INSERT INTO billing_lifecycle_jobs
-							   (workspace_id, subscription_id, kind, due_at, message)
-							 VALUES (?1, 'sub_one', ?2, ?3, 'Obsolete')`
-						)
-						.bind(person.workspace, kind, now() - 60)
-				)
+					assert.equal((await first.checkout()).status, 409, 'the only place is taken');
+					await first.deliver('customer.subscription.updated', 'sub_one');
+				}
 			);
-			const api = await person.mf.getWorker('api');
-			await api.scheduled({ scheduledTime: new Date(Math.floor(Date.now() / 3.6e6) * 3.6e6) });
-			const { results: left } = await person.db
-				.prepare(
-					`SELECT kind FROM billing_lifecycle_jobs
-					 WHERE subscription_id = 'sub_one' AND message IS NOT NULL`
-				)
-				.all();
-			const { results: mail } = await person.db
-				.prepare('SELECT to_addr, subject FROM account_mail_outbox')
-				.all();
-			assert.deepEqual(mail, [
-				{ to_addr: `other${'@'}example.com`, subject: 'Your Kofra subscription' }
-			]);
-			assert.deepEqual(left, []);
 		});
 
-		await t.test('an expired subscription cannot be canceled or withdrawn from', async (t) => {
-			const person = await customer(t);
-			await buy(person, 'sub_one', 'incomplete_expired', voidInvoice);
-			assert.deepEqual([await person.act('cancel'), await person.act('withdraw')], [409, 409]);
-		});
+		await t.test('retires notices for the expired subscription', () =>
+			withCustomers(['owner', 'other'], async ([person, other]) => {
+				await buy(other, 'sub_other', 'active', paidInvoice);
+				await buy(person, 'sub_one', 'incomplete_expired', voidInvoice);
+				const jobs = ['subscription_confirmation', 'renewal_reminder', 'payment_failed'];
+				await person.db.batch(
+					jobs.map((kind) =>
+						person.db
+							.prepare(
+								`INSERT INTO billing_lifecycle_jobs
+								   (workspace_id, subscription_id, kind, due_at, message)
+								 VALUES (?1, 'sub_one', ?2, ?3, 'Obsolete')`
+							)
+							.bind(person.workspace, kind, now() - 60)
+					)
+				);
+				const api = await person.mf.getWorker('api');
+				await api.scheduled({ scheduledTime: new Date(Math.floor(Date.now() / 3.6e6) * 3.6e6) });
+				const { results: left } = await person.db
+					.prepare(
+						`SELECT kind FROM billing_lifecycle_jobs
+						 WHERE subscription_id = 'sub_one' AND message IS NOT NULL`
+					)
+					.all();
+				const { results: mail } = await person.db
+					.prepare('SELECT to_addr, subject FROM account_mail_outbox')
+					.all();
+				assert.deepEqual(mail, [
+					{ to_addr: `other${'@'}example.com`, subject: 'Your Kofra subscription' }
+				]);
+				assert.deepEqual(left, []);
+			})
+		);
+
+		await t.test('an expired subscription cannot be canceled or withdrawn from', () =>
+			withCustomer(async (person) => {
+				await buy(person, 'sub_one', 'incomplete_expired', voidInvoice);
+				assert.deepEqual([await person.act('cancel'), await person.act('withdraw')], [409, 409]);
+			})
+		);
 	});
 }
