@@ -4,9 +4,9 @@
 #![allow(async_fn_in_trait)]
 
 use crate::model::{
-    ChallengePurpose, ChallengeRecord, EmailToken, EventKind, FactorCode, InviteRecord,
-    MemberRecord, PasskeyRecord, PasskeyUse, Purpose, SecurityEvent, SessionRecord, TotpRecord,
-    UserRecord, WorkspaceRecord,
+    ChallengePurpose, ChallengeRecord, EmailToken, EventKind, EventNotice, FactorAdded, FactorCode,
+    InviteRecord, MemberRecord, PasskeyRecord, PasskeyUse, Purpose, SecurityEvent, SessionRecord,
+    TotpRecord, UserRecord, WorkspaceRecord,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +24,27 @@ pub struct UserSecuritySummary {
     pub passkeys: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertWorkspace {
+    Created,
+    LimitReached,
+    Stale,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenamePasskey {
+    Renamed,
+    NotFound,
+    Stale,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteSession {
+    Deleted,
+    NotFound,
+    Stale,
+}
+
 pub trait Store {
     async fn user(&self, id: &str) -> PortResult<Option<UserRecord>>;
     async fn user_by_email(&self, email_key: &str) -> PortResult<Option<UserRecord>>;
@@ -37,7 +58,14 @@ pub trait Store {
         now_ms: u64,
         legal_version: Option<&str>,
     ) -> PortResult<InsertUser>;
-    async fn set_name(&self, user_id: &str, name: &str, now_ms: u64) -> PortResult<()>;
+    async fn set_name(
+        &self,
+        user_id: &str,
+        name: &str,
+        expected_epoch: u64,
+        keep: &str,
+        now_ms: u64,
+    ) -> PortResult<bool>;
     /// Sets the password and replaces session `from` with `to`, which is of the
     /// next epoch, in one transaction, which also ends the user's other
     /// sessions and voids their links. `false` writes nothing: `from` ended or
@@ -47,17 +75,19 @@ pub trait Store {
         from: &SessionRecord,
         to: &SessionRecord,
         hash: &str,
-        now_ms: u64,
+        changed: &SecurityEvent,
     ) -> PortResult<bool>;
     /// Spends `link` and `code` and sets the password in one transaction, which
     /// also confirms the address, ends the user's sessions and voids their
-    /// other links. A code that was spent before still spends the link.
+    /// other links. A code that was spent before still spends the link. `used`
+    /// records the use of a recovery code.
     async fn reset_password(
         &self,
         link: &EmailToken,
         code: Option<&FactorCode>,
+        used: Option<&SecurityEvent>,
         hash: &str,
-        now_ms: u64,
+        reset: &SecurityEvent,
     ) -> PortResult<ResetPassword>;
     async fn bump_epoch(
         &self,
@@ -72,27 +102,31 @@ pub trait Store {
     /// epoch, or the address is already confirmed.
     async fn confirm_email(&self, link: &EmailToken, now_ms: u64) -> PortResult<bool>;
     /// Spends `link` and moves its user to the new address in one transaction,
-    /// which also voids the user's other links. `false` writes nothing: the
-    /// link is spent, expired or from an older epoch, or the address is taken.
+    /// which also voids the user's other links. The notice goes to `old`, the
+    /// address until then. `false` writes nothing: the link is spent, expired or
+    /// from an older epoch, or the address is taken.
     async fn change_email(
         &self,
         link: &EmailToken,
+        old: &str,
         display: &str,
         key: &str,
-        now_ms: u64,
+        changed: &SecurityEvent,
     ) -> PortResult<bool>;
 
-    async fn insert_session(&self, session: &SessionRecord) -> PortResult<()>;
+    async fn insert_session(&self, session: &SessionRecord) -> PortResult<bool>;
     async fn session_by_hash(&self, hash: &[u8; 32]) -> PortResult<Option<SessionRecord>>;
     async fn update_session(&self, session: &SessionRecord) -> PortResult<bool>;
     /// Spends `code` and replaces session `from` with `to` at
     /// `receipt.created_at`, in one transaction, which also stores `receipt`
-    /// for `take_challenge`. Any answer but `Done` writes nothing.
+    /// for `take_challenge`. `used` records the use of a recovery code. Any
+    /// answer but `Done` writes nothing.
     async fn step_up(
         &self,
         from: &SessionRecord,
         to: &SessionRecord,
         code: &FactorCode,
+        used: Option<&SecurityEvent>,
         receipt: &ChallengeRecord,
     ) -> PortResult<StepUp>;
     /// Records the passkey use `used` and saves `to`, in place of session
@@ -105,11 +139,31 @@ pub trait Store {
         receipt: &ChallengeRecord,
     ) -> PortResult<StepUp>;
     async fn touch_session(&self, id: &str, epoch: u64, last_seen_at: u64) -> PortResult<bool>;
-    async fn delete_session(&self, user_id: &str, id: &str) -> PortResult<bool>;
-    async fn delete_sessions(&self, user_id: &str, keep: Option<&str>) -> PortResult<u32>;
+    async fn check_session(
+        &self,
+        user_id: &str,
+        keep: &str,
+        expected_epoch: u64,
+    ) -> PortResult<bool>;
+    async fn delete_session(
+        &self,
+        user_id: &str,
+        id: &str,
+        caller: Option<(&str, u64)>,
+    ) -> PortResult<DeleteSession>;
+    async fn delete_sessions(
+        &self,
+        user_id: &str,
+        keep: Option<&str>,
+        expected_epoch: Option<u64>,
+    ) -> PortResult<Option<u32>>;
     async fn sessions(&self, user_id: &str, now_ms: u64) -> PortResult<Vec<SessionRecord>>;
 
-    async fn insert_email_token(&self, token: &EmailToken) -> PortResult<()>;
+    async fn insert_email_token(
+        &self,
+        token: &EmailToken,
+        session: Option<(&str, u64)>,
+    ) -> PortResult<bool>;
     async fn email_token(
         &self,
         hash: &[u8; 32],
@@ -126,7 +180,12 @@ pub trait Store {
     async fn invite(&self, hash: &[u8; 32]) -> PortResult<Option<InviteRecord>>;
 
     async fn totp(&self, user_id: &str) -> PortResult<Option<TotpRecord>>;
-    async fn begin_totp(&self, record: &TotpRecord, expected_epoch: u64) -> PortResult<bool>;
+    async fn begin_totp(
+        &self,
+        record: &TotpRecord,
+        expected_epoch: u64,
+        keep: &str,
+    ) -> PortResult<bool>;
     /// Turns on the `pending` setup and, when the user has no unused recovery
     /// code, saves `first_codes`, in one transaction. Answers the new epoch and
     /// whether the codes were saved. `None` writes nothing.
@@ -137,7 +196,7 @@ pub trait Store {
         first_codes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        added: &FactorAdded,
     ) -> PortResult<Option<(u64, bool)>>;
     /// Removes the authenticator app of `removed`'s user and stores `removed`
     /// and its pending notice in one transaction, which also ends the user's
@@ -155,6 +214,7 @@ pub trait Store {
         user_id: &str,
         hashes: &[[u8; 32]],
         expected_epoch: u64,
+        keep: &str,
         now_ms: u64,
     ) -> PortResult<bool>;
     async fn recovery_codes_left(&self, user_id: &str) -> PortResult<u32>;
@@ -180,7 +240,8 @@ pub trait Store {
         workspace: &WorkspaceRecord,
         owner: &MemberRecord,
         max_owned: u32,
-    ) -> PortResult<bool>;
+        session: Option<(&str, u64)>,
+    ) -> PortResult<InsertWorkspace>;
     async fn claim_provisioning(&self, workspace_id: &str, now_ms: u64) -> PortResult<bool>;
     async fn set_tenant(&self, workspace_id: &str, tenant_id: &str) -> PortResult<()>;
     async fn close_workspace(&self, workspace_id: &str) -> PortResult<()>;
@@ -194,6 +255,10 @@ pub trait Store {
     async fn equalise(&self) -> PortResult<()>;
 
     async fn insert_event(&self, event: &SecurityEvent) -> PortResult<()>;
+    /// Whether event `id` is stored. A write that takes a `SecurityEvent` stores
+    /// it and its pending notice in the transaction of the change, so this tells
+    /// whether a write whose answer was lost was saved.
+    async fn has_event(&self, id: &str) -> PortResult<bool>;
     async fn events(&self, user_id: &str, limit: usize) -> PortResult<Vec<SecurityEvent>>;
     /// Claims up to `limit` removal notices that are due, or only the one of
     /// event `only`, for one try each: no other caller gets them before
@@ -205,26 +270,39 @@ pub trait Store {
         now_ms: u64,
         limit: usize,
     ) -> PortResult<Vec<RemovalNotice>>;
+    /// Claims the notices of other events as `claim_notices` does.
+    async fn claim_event_notices(
+        &self,
+        only: Option<&str>,
+        now_ms: u64,
+        limit: usize,
+    ) -> PortResult<Vec<EventNotice>>;
     /// Forgets the notice of `event_id`: its mail was accepted.
     async fn finish_notice(&self, event_id: &str) -> PortResult<()>;
 
     /// Adds `passkey` and, when the user has no unused recovery code, saves
-    /// `first_codes` (empty for a passkey that is not the first second factor),
-    /// in one transaction. Any answer but `Created` writes nothing.
+    /// `first_codes`, in one transaction. Any answer but `Created` writes nothing.
     async fn insert_passkey(
         &self,
         passkey: &PasskeyRecord,
         first_codes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        added: &FactorAdded,
     ) -> PortResult<InsertPasskey>;
     async fn passkey_by_credential(
         &self,
         credential_id: &[u8],
     ) -> PortResult<Option<PasskeyRecord>>;
     async fn passkeys(&self, user_id: &str) -> PortResult<Vec<PasskeyRecord>>;
-    async fn rename_passkey(&self, user_id: &str, id: &str, name: &str) -> PortResult<bool>;
+    async fn rename_passkey(
+        &self,
+        user_id: &str,
+        id: &str,
+        name: &str,
+        expected_epoch: u64,
+        keep: &str,
+    ) -> PortResult<RenamePasskey>;
     /// Removes passkey `id` of `removed`'s user as `disable_totp` removes an
     /// authenticator app. Any answer but `Deleted` writes nothing.
     async fn delete_passkey(
@@ -235,7 +313,11 @@ pub trait Store {
         removed: &SecurityEvent,
     ) -> PortResult<DeletePasskey>;
 
-    async fn insert_challenge(&self, challenge: &ChallengeRecord) -> PortResult<()>;
+    async fn insert_challenge(
+        &self,
+        challenge: &ChallengeRecord,
+        session: Option<(&str, u64)>,
+    ) -> PortResult<bool>;
     async fn delete_expired_challenges(&self, now_ms: u64) -> PortResult<()>;
     async fn take_challenge(
         &self,

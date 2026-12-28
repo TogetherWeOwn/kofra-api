@@ -137,8 +137,8 @@ function failures(stripe) {
 				answer: UNAVAILABLE
 			}))
 		);
-	const audit = (outcome) =>
-		`BEFORE INSERT ON api_audit WHEN NEW.outcome = '${outcome}' AND NEW.id LIKE 'aud_%'`;
+	const audit = (write, outcome) =>
+		`BEFORE ${write} ON api_audit WHEN NEW.outcome = '${outcome}' AND NEW.id LIKE 'aud_%'`;
 	const lease = (ws, held) =>
 		`BEFORE UPDATE OF lease_token ON billing_accounts
 		 WHEN NEW.workspace_id = '${ws}' AND NEW.lease_token IS ${held ? 'NOT NULL' : 'NULL'}`;
@@ -148,10 +148,10 @@ function failures(stripe) {
 		change: { call: lastCall, sql },
 		undo,
 		answer: CHANGED,
-		audited: ['pending', 'refused']
+		audited: ['refused']
 	});
 	return [
-		write('the opening audit record', audit('pending'), { audited: [] }),
+		write('the opening audit record', audit('INSERT', 'pending'), { audited: [] }),
 		...BILLED.flatMap((ws) => [
 			write(`the billing reservation of ${ws}`, lease(ws, true)),
 			...calls(ws)
@@ -189,7 +189,10 @@ function failures(stripe) {
 				`BEFORE DELETE ON ${table} WHEN ${owned(BILLED.at(-1), `OLD.${column}`)}`
 			);
 		}),
-		write('the closing audit record', audit('succeeded'), { audited: ['pending'], finished: true })
+		write('the closing audit record', audit('UPDATE', 'succeeded'), {
+			audited: ['pending'],
+			finished: true
+		})
 	];
 }
 
@@ -319,7 +322,7 @@ export function journeyTeardown(options) {
 				} finally {
 					await run('DROP TRIGGER IF EXISTS injected');
 				}
-				assert.deepEqual(await audited(), failure.audited ?? ['pending', 'failed']);
+				assert.deepEqual(await audited(), failure.audited ?? ['failed']);
 				if (failure.fault) assert.ok(stripe.calls.includes(failure.fault.call));
 				if (failure.undo) {
 					assert.equal(changes, 1);

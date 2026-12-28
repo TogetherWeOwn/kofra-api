@@ -7,6 +7,7 @@ use mgmt_types::{
 };
 
 use crate::{
+    answer,
     codes::{Refusal, tenancy_refusal},
     tokens::Tokens,
     transport::{Method, Request, Transport, TransportError},
@@ -46,7 +47,7 @@ impl<T: Transport, P: Pager> MgmtTenancy<T, P> {
         }
     }
 
-    async fn send<X: serde::de::DeserializeOwned>(
+    async fn send<X: serde::de::DeserializeOwned + serde::Serialize>(
         &self,
         call: &'static str,
         path: String,
@@ -73,7 +74,7 @@ impl<T: Transport, P: Pager> MgmtTenancy<T, P> {
             }
         };
         if (200..300).contains(&r.status) {
-            return serde_json::from_slice(&r.body).map_err(|_| {
+            return answer::read(&r.body).map_err(|_| {
                 self.pager.page(call, "unreadable_answer");
                 TenancyError::Retry
             });

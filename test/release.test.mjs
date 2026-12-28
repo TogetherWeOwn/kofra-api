@@ -283,6 +283,7 @@ if [ "$1 $2 $3" = 'd1 time-travel info' ]; then printf '%s\\n' '${snapshot}'; fi
 			HOME: dir,
 			TARGET: target,
 			GITHUB_RUN_ID: '1',
+			GITHUB_SHA: 'd'.repeat(40),
 			API_WORKER: 'test-api',
 			CONSOLE_WORKER: 'test-console',
 			CONSOLE_ORIGIN: 'https://console.example.com',

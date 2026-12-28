@@ -520,12 +520,9 @@ async fn answer(
     let billing_closed = target == Target::Billing
         && (!billing::enabled(&env)
             || (ingress == Ingress::Public && !billing::public_webhook_enabled(&env)));
-    let plans_closed = ((target == Target::Plans
+    let plans_closed = (target == Target::Plans
         || (target == Target::Billing && path == billing::FIRST_PUT))
-        && !self_serve)
-        || (target == Target::Operator
-            && path == journey_teardown::PATH
-            && !billing::enabled(&env));
+        && !self_serve;
     if target == Target::NotFound {
         return refuse(kofra_api_core::router::not_found(&method, path));
     }
@@ -536,6 +533,9 @@ async fn answer(
         && let Some(refused) = operator::gate(&req, operator_setting(&env).as_deref())
     {
         return refused;
+    }
+    if target == Target::Operator && path == journey_teardown::PATH && !billing::enabled(&env) {
+        return problem("not_found", None);
     }
     let s = match settings(&env) {
         Ok(s) => s,
@@ -694,6 +694,11 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
         Ok(0) => {}
         Ok(sent) => worker::console_log!("cron: retried {sent} removal notices"),
         Err(_) => worker::console_error!("cron: removal notices failed"),
+    }
+    match acc.send_event_notices(None).await {
+        Ok(0) => {}
+        Ok(sent) => worker::console_log!("cron: retried {sent} security notices"),
+        Err(_) => worker::console_error!("cron: security notices failed"),
     }
     match acc.retry_provisioning(10).await {
         Ok(outcomes) if hourly || outcomes.active + outcomes.pending + outcomes.closed > 0 => {

@@ -243,7 +243,10 @@ fn accounts<'a>(fake: &'a Fake, pages: &'a Pages) -> Accounts<AccountPorts<'a>> 
         updated_at: T0,
     };
     block_on(ports.store.insert_user(&user, None, None, T0, None)).unwrap();
-    assert!(block_on(ports.store.insert_workspace(&ws, &owner, 2)).unwrap());
+    assert_eq!(
+        block_on(ports.store.insert_workspace(&ws, &owner, 2, None)).unwrap(),
+        kofra_account::ports::InsertWorkspace::Created
+    );
     Accounts::new(ports, &[7; 32], Config::new("https://console.kofra.app"))
 }
 

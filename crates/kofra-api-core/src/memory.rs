@@ -40,6 +40,7 @@ impl Memory {
                 objects: RefCell::default(),
                 fail_next: Cell::default(),
                 fail_skip: Cell::default(),
+                smoke_erased: Cell::default(),
             },
             env,
             directory: MemoryDirectory::default(),
@@ -168,6 +169,25 @@ impl Directory for MemoryDirectory {
         Ok(self.tokens.borrow().get(id).cloned())
     }
 
+    async fn token_by_idempotency(
+        &self,
+        workspace: &str,
+        key: &str,
+        now_ms: u64,
+    ) -> Result<Option<TokenRecord>, PortError> {
+        check_failure(&self.fail)?;
+        Ok(self
+            .tokens
+            .borrow()
+            .values()
+            .find(|t| {
+                t.workspace_id == workspace
+                    && t.idempotency_key.as_deref() == Some(key)
+                    && now_ms < t.created_at_ms.saturating_add(crate::idempotency::TTL_MS)
+            })
+            .cloned())
+    }
+
     async fn workspace(&self, id: &str) -> Result<Option<WorkspaceRecord>, PortError> {
         check_failure(&self.fail)?;
         Ok(self.workspaces.borrow().get(id).cloned())
@@ -182,27 +202,34 @@ impl Directory for MemoryDirectory {
             .cloned())
     }
 
-    async fn insert_token(&self, token: &TokenRecord) -> Result<Option<TokenRecord>, PortError> {
+    async fn insert_token(
+        &self,
+        token: &TokenRecord,
+    ) -> Result<crate::ports::InsertToken, PortError> {
         check_failure(&self.fail)?;
         let mut tokens = self.tokens.borrow_mut();
         if let Some(key) = &token.idempotency_key {
             for t in tokens.values_mut().filter(|t| {
                 t.workspace_id == token.workspace_id && t.idempotency_key.as_ref() == Some(key)
             }) {
-                let same_request = t.revoked_at_ms.is_none()
-                    && t.idempotency_fingerprint == token.idempotency_fingerprint
-                    && t.user_id == token.user_id
-                    && token.created_at_ms
-                        < t.created_at_ms.saturating_add(crate::idempotency::TTL_MS);
-                if same_request {
-                    return Ok(Some(t.clone()));
+                if token.created_at_ms < t.created_at_ms.saturating_add(crate::idempotency::TTL_MS)
+                {
+                    return Ok(
+                        if t.idempotency_fingerprint == token.idempotency_fingerprint
+                            && t.user_id == token.user_id
+                        {
+                            crate::ports::InsertToken::Replayed(Box::new(t.clone()))
+                        } else {
+                            crate::ports::InsertToken::KeyReused
+                        },
+                    );
                 }
                 t.idempotency_key = None;
                 t.idempotency_fingerprint = None;
             }
         }
         tokens.insert(token.id.clone(), token.clone());
-        Ok(None)
+        Ok(crate::ports::InsertToken::Created)
     }
 
     async fn list_tokens(
@@ -256,31 +283,56 @@ impl Directory for MemoryDirectory {
         new_id: &str,
         hash: &[u8; 32],
         at_ms: u64,
-    ) -> Result<bool, PortError> {
+        idempotency: Option<(&str, &[u8; 32])>,
+    ) -> Result<crate::ports::RollToken, PortError> {
         check_failure(&self.fail)?;
         let mut tokens = self.tokens.borrow_mut();
+        if let Some((key, fp)) = idempotency {
+            for t in tokens.values_mut().filter(|t| {
+                t.workspace_id == workspace && t.idempotency_key.as_deref() == Some(key)
+            }) {
+                if at_ms < t.created_at_ms.saturating_add(crate::idempotency::TTL_MS) {
+                    return Ok(if t.idempotency_fingerprint.as_ref() == Some(fp) {
+                        crate::ports::RollToken::Replayed(Box::new(t.clone()))
+                    } else {
+                        crate::ports::RollToken::KeyReused
+                    });
+                }
+                t.idempotency_key = None;
+                t.idempotency_fingerprint = None;
+            }
+        }
+        if new_id.is_empty() {
+            return Ok(crate::ports::RollToken::NotFound);
+        }
+        let Some(old_snapshot) = tokens
+            .get(id)
+            .filter(|row| {
+                row.workspace_id == workspace
+                    && row.revoked_at_ms.is_none()
+                    && row.expires_at_ms > at_ms
+            })
+            .cloned()
+        else {
+            return Ok(crate::ports::RollToken::NotFound);
+        };
         if tokens.contains_key(new_id) {
             return Err(PortError::Internal);
         }
-        let Some(old) = tokens.get_mut(id).filter(|row| {
-            row.workspace_id == workspace
-                && row.revoked_at_ms.is_none()
-                && row.expires_at_ms > at_ms
-        }) else {
-            return Ok(false);
-        };
         let replacement = TokenRecord {
             id: new_id.to_owned(),
             secret_hash: *hash,
             created_at_ms: at_ms,
             last_used_at_ms: None,
-            idempotency_key: None,
-            idempotency_fingerprint: None,
-            ..old.clone()
+            idempotency_key: idempotency.map(|(k, _)| k.to_owned()),
+            idempotency_fingerprint: idempotency.map(|(_, fp)| *fp),
+            ..old_snapshot
         };
-        old.revoked_at_ms = Some(at_ms);
+        if let Some(old) = tokens.get_mut(id) {
+            old.revoked_at_ms = Some(at_ms);
+        }
         tokens.insert(replacement.id.clone(), replacement);
-        Ok(true)
+        Ok(crate::ports::RollToken::Rolled)
     }
 
     async fn deletion_request(
@@ -514,6 +566,30 @@ impl AuditStore for MemoryAudit {
             if row.target.is_none() {
                 row.target = target.map(str::to_owned);
             }
+        }
+        Ok(())
+    }
+
+    async fn finish_replacing_target(
+        &self,
+        workspace: &str,
+        id: &str,
+        outcome: Outcome,
+        status: u16,
+        code: Option<&str>,
+        target: &str,
+    ) -> Result<(), PortError> {
+        self.check()?;
+        if let Some(row) = self
+            .rows
+            .borrow_mut()
+            .iter_mut()
+            .find(|row| row.workspace_id == workspace && row.id == id)
+        {
+            row.outcome = outcome;
+            row.status = Some(status);
+            row.code = code.map(str::to_owned);
+            row.target = Some(target.to_owned());
         }
         Ok(())
     }
@@ -773,6 +849,8 @@ pub struct MemoryStorage {
     pub fail_next: Cell<Option<StorageError>>,
     /// Storage calls that succeed before `fail_next` fires.
     pub fail_skip: Cell<u32>,
+    /// When set, `erase_smoke_tenant` removes the tenant and returns this before count.
+    pub smoke_erased: Cell<Option<u8>>,
     env: Rc<MemoryEnv>,
     tenants: RefCell<BTreeMap<String, TenantData>>,
     objects: RefCell<BTreeMap<(String, String), BTreeMap<String, t::ObjectSummary>>>,
@@ -1065,6 +1143,23 @@ impl Storage for MemoryStorage {
 
     async fn tenant_reach(&self, tenant: &str) -> Result<Reach, StorageError> {
         Ok(self.read(tenant)?.reach())
+    }
+
+    async fn erase_smoke_tenant(
+        &self,
+        _workspace: &str,
+        tenant: Option<&str>,
+    ) -> Result<Option<u8>, StorageError> {
+        let Some(before) = self.smoke_erased.get() else {
+            return Ok(None);
+        };
+        if let Some(id) = tenant {
+            self.tenants.borrow_mut().remove(id);
+            self.objects
+                .borrow_mut()
+                .retain(|(owner, _), _| owner != id);
+        }
+        Ok(Some(before))
     }
 
     async fn delete_tenant(&self, acting: Acting<'_>) -> Result<t::Deletion, StorageError> {

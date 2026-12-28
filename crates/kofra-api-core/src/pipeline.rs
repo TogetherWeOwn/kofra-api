@@ -56,9 +56,22 @@ pub struct Ctx<'a, P: Ports> {
     pub tenant: Option<(String, Tenant)>,
     pub now_ms: u64,
     pub request_id: String,
+    pub(crate) limits: &'a mut Limits,
+    pending_audit: Option<AuditRecord>,
+    started_audit: Option<AuditRecord>,
 }
 
 impl<P: Ports> Ctx<'_, P> {
+    pub(crate) async fn begin_creation(&mut self) -> Result<(), Problem> {
+        self.api
+            .take_creation(&self.principal, self.now_ms, self.limits)
+            .await?;
+        if let Some(row) = self.pending_audit.take() {
+            self.api.ports.audit().begin(&row).await?;
+            self.started_audit = Some(row);
+        }
+        Ok(())
+    }
     pub fn tenant_id(&self) -> Result<&str, Problem> {
         self.tenant
             .as_ref()
@@ -186,7 +199,7 @@ fn is_write(method: &str) -> bool {
 }
 
 #[derive(Default)]
-struct Limits {
+pub(crate) struct Limits {
     policies: Vec<Policy>,
     taken: Vec<(Policy, Decision)>,
 }
@@ -484,33 +497,30 @@ impl<P: Ports> Api<P> {
             self.audit_refusal(&principal, audit_ctx.clone(), &p).await;
             return Err(p);
         }
-        if creates_credential(op.id)
-            && let Err(p) = self.take_creation(&principal, now_ms, limits).await
-        {
-            if let Some((key, fp, at)) = &claim {
-                let _ = self.ports.idempotency().release(&ws_id, key, fp, *at).await;
-            }
-            return Err(p);
-        }
 
         let target = handlers::input_target(&input).or_else(|| audit_ctx.target.clone());
-        let row = if write {
+        let defer_audit = write && creates_credential(op.id);
+        let (started_audit, pending_audit) = if write {
             let mut row = AuditCtx {
                 target,
                 dry_run,
-                ..audit_ctx
+                ..audit_ctx.clone()
             }
             .row(&principal);
             row.outcome = Outcome::Pending;
-            if let Err(e) = self.ports.audit().begin(&row).await {
-                if let Some((key, fp, at)) = &claim {
-                    let _ = self.ports.idempotency().release(&ws_id, key, fp, *at).await;
+            if defer_audit {
+                (None, Some(row))
+            } else {
+                if let Err(e) = self.ports.audit().begin(&row).await {
+                    if let Some((key, fp, at)) = &claim {
+                        let _ = self.ports.idempotency().release(&ws_id, key, fp, *at).await;
+                    }
+                    return Err(e.into());
                 }
-                return Err(e.into());
+                (Some(row), None)
             }
-            Some(row)
         } else {
-            None
+            (None, None)
         };
 
         let mut ctx = Ctx {
@@ -526,20 +536,25 @@ impl<P: Ports> Api<P> {
             tenant,
             now_ms,
             request_id: request_id.to_owned(),
+            limits,
+            pending_audit,
+            started_audit,
         };
         let result = handlers::dispatch(&mut ctx).await;
-        let (resp, replay_body, created, code, no_store) = match result {
+        let started_audit = ctx.started_audit.take();
+        let principal = ctx.principal;
+        let (resp, replay_body, created, code, no_store) = match &result {
             Ok(reply) => (
                 reply.response(),
-                reply.replay_body,
-                reply.created,
+                reply.replay_body.clone(),
+                reply.created.clone(),
                 None,
                 reply.no_store,
             ),
             Err(p) => (p.render(request_id), None, None, Some(p.code), false),
         };
 
-        if let Some(row) = row {
+        if let Some(row) = started_audit {
             let code = code.map(|c| {
                 if crate::problem::catalogue().contains_key(c) {
                     c
@@ -547,18 +562,36 @@ impl<P: Ports> Api<P> {
                     "internal_error"
                 }
             });
-            let _ = self
-                .ports
-                .audit()
-                .finish(
-                    &ws_id,
-                    &row.id,
-                    Outcome::of_status(resp.status),
-                    resp.status,
-                    code,
-                    created.as_deref(),
-                )
-                .await;
+            let outcome = Outcome::of_status(resp.status);
+            if let Some(new_id) = created
+                .as_deref()
+                .filter(|_| matches!(op.id, "keys.rotate" | "tokens.roll"))
+            {
+                let _ = self
+                    .ports
+                    .audit()
+                    .finish_replacing_target(&ws_id, &row.id, outcome, resp.status, code, new_id)
+                    .await;
+            } else {
+                let _ = self
+                    .ports
+                    .audit()
+                    .finish(
+                        &ws_id,
+                        &row.id,
+                        outcome,
+                        resp.status,
+                        code,
+                        created.as_deref(),
+                    )
+                    .await;
+            }
+        } else if defer_audit
+            && let Err(p) = &result
+            && resp.status < 500
+            && resp.status != 429
+        {
+            self.audit_refusal(&principal, audit_ctx, p).await;
         }
         if let Some((key, fp, at)) = claim {
             let store = self.ports.idempotency();
@@ -574,6 +607,8 @@ impl<P: Ports> Api<P> {
                 && code != Some("idempotency_key_reused")
                 && code != Some("idempotency_key_in_use")
                 && code != Some("confirmation_required")
+                && code != Some("account_read_only")
+                && code != Some("account_unavailable")
             {
                 let stored = Stored {
                     status: resp.status,

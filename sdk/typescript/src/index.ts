@@ -5,8 +5,11 @@ export { KofraError, type Problem, type ClientOptions, type CallOptions } from '
 export type { Plan } from './operations.ts';
 export type { components, operations, paths } from './schema.ts';
 
-/** `const kofra = new Kofra({ token })`, then `await kofra.buckets.list()`. */
-export class Kofra {
+/**
+ * `const kofra = new Kofra({ token })`, then `await kofra.buckets.list()`.
+ * `implements` stops the build when a generated resource is missing here.
+ */
+export class Kofra implements ReturnType<typeof resources> {
 	readonly core: Core;
 	readonly account;
 	readonly buckets;
@@ -14,6 +17,8 @@ export class Kofra {
 	readonly usage;
 	readonly events;
 	readonly objects;
+	readonly tokens;
+	readonly audit;
 
 	constructor(options: ClientOptions = {}) {
 		this.core = new Core(options);
@@ -24,6 +29,8 @@ export class Kofra {
 		this.usage = r.usage;
 		this.events = r.events;
 		this.objects = r.objects;
+		this.tokens = r.tokens;
+		this.audit = r.audit;
 	}
 }
 

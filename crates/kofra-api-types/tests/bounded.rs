@@ -153,3 +153,24 @@ fn a_key_update_is_built_only_through_its_checks() {
     let v = serde_json::to_value(&u).expect("ser");
     assert_ne!(v, json!({}));
 }
+
+#[test]
+fn an_optional_request_field_may_be_left_out_and_is_never_null() {
+    fn check<T: serde::de::DeserializeOwned>(body: Value, optional: &[&str]) {
+        assert!(serde_json::from_value::<T>(body.clone()).is_ok(), "{body}");
+        for field in optional {
+            let mut null = body.clone();
+            null[field] = Value::Null;
+            assert!(serde_json::from_value::<T>(null).is_err(), "{field}: null");
+        }
+    }
+    check::<AccessKeyCreate>(json!({ "grants": grants(1) }), &["name"]);
+    check::<kofra_api_types::ApiTokenCreate>(
+        json!({ "name": "ci", "scopes": ["buckets:read"] }),
+        &["buckets", "allowed_ips", "expires_in_days"],
+    );
+    check::<kofra_api_types::PresignWriteRequest>(
+        json!({ "bucket": "photos", "op": "delete_objects" }),
+        &["key", "upload_id", "part_number"],
+    );
+}
