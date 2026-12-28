@@ -54,6 +54,8 @@ impl From<DbError> for Fault {
     }
 }
 
+pub(super) const MAX_PERIOD_DAYS: i64 = 32;
+
 const STATE: &str = "/billing/v1/state";
 const CHECKOUT: &str = "/billing/v1/checkout";
 const PORTAL: &str = "/billing/v1/portal";
@@ -147,7 +149,7 @@ fn checkout_allowed(env: &Env, workspace: &str) -> bool {
 }
 
 fn production_checkout_allowed(allowed: Option<&str>, workspace: &str) -> bool {
-    allowed.is_some_and(|ids| ids.split(',').any(|id| id == workspace))
+    allowed.is_some_and(|ids| ids.split(',').any(|id| id.trim() == workspace))
 }
 
 fn plan_available(plan: &Plan, live: bool, storage_limit_bytes: Option<i64>) -> bool {
@@ -610,16 +612,23 @@ pub(super) async fn scheduled(env: &Env, db: &D1Db, settings: &Settings) -> Bill
     let Some(storage) = crate::storage_plane(settings, env) else {
         return Err(Fault::Unavailable);
     };
-    lifecycle::schedule_due(db, &policy).await?;
-    notices::deliver(db, env, settings).await?;
-    if matches!(settings.storage, StorageSetting::Stub) {
-        return Ok(());
+    let mut first_err = None;
+    let mut record = |result: BillingResult<()>| {
+        if let Err(err) = result
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    };
+    record(lifecycle::schedule_due(db, &policy).await);
+    record(notices::deliver(db, env, settings).await);
+    if !matches!(settings.storage, StorageSetting::Stub) {
+        record(usage::sample(db, &storage).await);
+        if variable(env, "BILLING_METER_EVENTS_ENABLED").as_deref() == Some("true") {
+            record(usage::report(db, env, &storage, &policy).await);
+        }
     }
-    usage::sample(db, &storage).await?;
-    if variable(env, "BILLING_METER_EVENTS_ENABLED").as_deref() == Some("true") {
-        usage::report(db, env, &storage, &policy).await?;
-    }
-    Ok(())
+    first_err.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -632,6 +641,10 @@ mod tests {
         assert!(production_checkout_allowed(
             Some("ws_first,ws_second"),
             "ws_first"
+        ));
+        assert!(production_checkout_allowed(
+            Some("ws_first, ws_second"),
+            "ws_second"
         ));
         assert!(!production_checkout_allowed(
             Some("ws_first,ws_second"),

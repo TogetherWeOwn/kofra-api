@@ -57,7 +57,7 @@ pub async fn fixture_kind<D: Db>(db: &D, workspace: &str) -> Result<Fixture, DbE
             "SELECT count(*) AS members, \
              count(CASE WHEN u.email_key LIKE ?2 THEN 1 END) AS fixtures, \
              count(CASE WHEN u.email_key LIKE ?3 THEN 1 END) AS journeys \
-             FROM api_members AS m JOIN account_users AS u ON u.id = m.user_id \
+             FROM api_members AS m LEFT JOIN account_users AS u ON u.id = m.user_id \
              WHERE m.workspace_id = ?1",
             params![workspace, any, journey],
         ))

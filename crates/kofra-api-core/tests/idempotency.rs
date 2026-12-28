@@ -332,4 +332,136 @@ fn a_replay_returns_the_first_answer_whatever_the_account_state_is_now() {
     );
     assert_eq!(code(&r), "account_read_only");
     assert_eq!(h.api.ports.idempotency.len(), 1);
+
+    let mut presign = H::with_body(
+        h.console_req("POST", "/v1/objects/presign-write", "usr_owner"),
+        &json!({ "op": "put", "bucket": "photos", "key": "a.bin" }),
+    );
+    presign
+        .headers
+        .push(("Idempotency-Key".into(), "k-presign".into()));
+    let r = h.send(presign);
+    assert_eq!(code(&r), "account_read_only");
+    assert_eq!(h.api.ports.idempotency.len(), 1);
+
+    h.api.ports.storage.set_access(
+        "t_a",
+        kofra_api_types::AccountState::Suspended,
+        kofra_api_types::AccountAccess::None,
+    );
+    let r = keyed(
+        &h,
+        "POST",
+        "/v1/buckets",
+        &owner,
+        "k-unavail",
+        json!({ "name": "after-unavail" }),
+    );
+    assert_eq!(code(&r), "account_unavailable");
+    assert_eq!(h.api.ports.idempotency.len(), 1);
+
+    h.api.ports.storage.set_access(
+        "t_a",
+        kofra_api_types::AccountState::Active,
+        kofra_api_types::AccountAccess::Full,
+    );
+    let retried_ro = keyed(
+        &h,
+        "POST",
+        "/v1/buckets",
+        &owner,
+        "k9",
+        json!({ "name": "later" }),
+    );
+    assert_eq!(retried_ro.status, 201);
+    let retried_unavail = keyed(
+        &h,
+        "POST",
+        "/v1/buckets",
+        &owner,
+        "k-unavail",
+        json!({ "name": "after-unavail" }),
+    );
+    assert_eq!(retried_unavail.status, 201);
+
+    h.api.ports.storage.fail_skip.set(1);
+    h.api.ports.storage.fail_next.set(Some(
+        kofra_api_core::ports::StorageError::AccountUnavailable,
+    ));
+    let raced = keyed(
+        &h,
+        "POST",
+        "/v1/buckets",
+        &owner,
+        "k-unavail-race",
+        json!({ "name": "after-race" }),
+    );
+    assert_eq!(code(&raced), "account_unavailable");
+    assert_eq!(h.api.ports.idempotency.len(), 3);
+    let retried_race = keyed(
+        &h,
+        "POST",
+        "/v1/buckets",
+        &owner,
+        "k-unavail-race",
+        json!({ "name": "after-race" }),
+    );
+    assert_eq!(retried_race.status, 201);
+}
+
+#[test]
+fn token_create_and_roll_recover_safely_after_lost_idempotency_record() {
+    let h = setup();
+    let owner = h.owner();
+    let body = json!({ "name": "ci", "scopes": ["buckets:read"] });
+    let first = keyed(&h, "POST", "/v1/tokens", &owner, "tk-1", body.clone());
+    assert_eq!(first.status, 201);
+    let first_id = first.json_body()["id"].as_str().expect("id").to_owned();
+    assert_eq!(
+        h.call("DELETE", &format!("/v1/tokens/{first_id}"), &owner, None)
+            .status,
+        204
+    );
+    h.api.ports.idempotency.forget("ws_a", "tk-1");
+    let retry = keyed(&h, "POST", "/v1/tokens", &owner, "tk-1", body);
+    assert_eq!(retry.status, 201);
+    assert_eq!(retry.json_body()["id"], first_id);
+    assert!(retry.json_body()["token"].is_null());
+    h.api.ports.idempotency.forget("ws_a", "tk-1");
+    let reused = keyed(
+        &h,
+        "POST",
+        "/v1/tokens",
+        &owner,
+        "tk-1",
+        json!({ "name": "different", "scopes": ["buckets:write"] }),
+    );
+    assert_eq!(
+        (reused.status, code(&reused).as_str()),
+        (422, "idempotency_key_reused")
+    );
+
+    let live = h
+        .call(
+            "POST",
+            "/v1/tokens",
+            &owner,
+            Some(json!({ "name": "roll-me", "scopes": ["usage:read"] })),
+        )
+        .json_body();
+    let old_id = live["id"].as_str().expect("id").to_owned();
+    let roll = || {
+        let mut r = h.req("POST", &format!("/v1/tokens/{old_id}/roll"), Some(&owner));
+        r.headers
+            .push(("Idempotency-Key".into(), "roll-recover".into()));
+        h.send(r)
+    };
+    let rolled = roll();
+    assert_eq!(rolled.status, 201);
+    let new_id = rolled.json_body()["id"].as_str().expect("id").to_owned();
+    h.api.ports.idempotency.forget("ws_a", "roll-recover");
+    let recovered = roll();
+    assert_eq!(recovered.status, 201);
+    assert_eq!(recovered.json_body()["id"], new_id);
+    assert!(recovered.json_body()["token"].is_null());
 }
