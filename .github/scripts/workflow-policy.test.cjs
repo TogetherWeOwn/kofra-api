@@ -262,6 +262,24 @@ test("a deploy asks production before it changes anything", () => {
   assert.match(all[check], /--d1 "migrations\/=\$D1_DATABASE_ID" -- node \.github\/scripts\/check-migration-safety\.cjs \{base\} migrations\//);
 });
 
+test("ci.yml: a migration finding only warns, and a check that crashed fails", (t) => {
+  const step = steps(jobs(workflow("ci.yml"))["migrations"]).find((text) => text.includes("check-migration-safety.cjs"));
+  const script = /^ {8}run: \|\n((?: {10}.*\n)+)/m.exec(step)[1].replace(/^ {10}/gm, "");
+  const root = mkdtempSync(join(tmpdir(), "migration-warning-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  writeFileSync(join(root, "node"), '#!/usr/bin/env bash\n[[ $1 == --test ]] && exit 0\nprintf "%s" "$SAID"\nexit "$FOUND"\n', { mode: 0o755 });
+  const run = (FOUND, SAID) => spawnSync("bash", ["-e", "-c", script], { cwd: root, encoding: "utf8", env: { PATH: `${root}:${process.env.PATH}`, BASE_SHA: "a", FOUND, SAID } });
+  const finding = "::error file=a.sql::drops a\n";
+  assert.equal(run("0", "Checked 1 migration file(s): rollback-safe.\n").status, 0);
+  const warned = run("1", `${finding}Migrations are not safe to deploy.\n`);
+  assert.equal(warned.status, 0);
+  assert.equal(warned.stdout, "::warning file=a.sql::drops a\nMigrations are not safe to deploy.\n");
+  // Node also exits with 1 when the check crashes, before or after its first finding.
+  for (const [code, said] of [["1", ""], ["1", finding], ["2", ""], ["137", finding]]) {
+    assert.notEqual(run(code, said).status, 0, `a check that stopped with ${code} passes`);
+  }
+});
+
 test("every job that checks out code does not keep the token unless it pushes", () => {
   for (const { file, text } of workflows) {
     for (const [name, block] of Object.entries(jobs(text))) {
