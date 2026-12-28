@@ -209,6 +209,40 @@ test("a release stops unless its commit is the head of main with a passed Check"
   }
 });
 
+test("Check waits for every other job and accepts only an intended skip", () => {
+  // A new advisory can fail the dependency scan without a change here, so it does not hold a release.
+  const { check, deps, ...others } = jobs(workflow("ci.yml"));
+  const needs = /^ {4}needs:\s*\[([^\]]*)\]/m.exec(check)[1].match(/[\w-]+/g);
+  assert.deepEqual(needs.sort(), Object.keys(others).sort(), "a job that Check does not wait for can fail unseen");
+
+  const script = /^ {8}run: \|\n((?: {10}.*\n)+)/m.exec(check)[1].replace(/^ {10}/gm, "");
+  const passes = (event, results = {}, outputs = {}) => {
+    const all = Object.fromEntries(needs.map((name) => [name, { result: results[name] ?? "success", outputs: {} }]));
+    all.changes.outputs = { typecheck: "true", build: "true", test: "true", ...outputs };
+    const { status, stderr } = spawnSync("bash", ["-e", "-c", script], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, EVENT_NAME: event, RESULTS: JSON.stringify(all) },
+    });
+    // jq exits with 1 for a refused result. Anything else is a script that broke.
+    assert.ok(status === 0 || status === 1, stderr);
+    return status === 0;
+  };
+
+  assert.ok(passes("push"));
+  for (const event of ["push", "pull_request"]) {
+    for (const name of needs) {
+      for (const result of ["failure", "cancelled"]) assert.ok(!passes(event, { [name]: result }), `${event}: ${name} ${result}`);
+    }
+    for (const name of needs.filter((name) => name !== "worker_e2e")) {
+      assert.ok(!passes(event, { [name]: "skipped" }), `${event}: ${name} skipped without a reason`);
+    }
+    const unaffected = { typecheck: "false", build: "false", test: "false" };
+    assert.ok(passes(event, { build: "skipped", sdk: "skipped", test: "skipped" }, unaffected), `${event}: nothing to build`);
+  }
+  assert.ok(passes("pull_request", { worker_e2e: "skipped" }), "a pull request does not run the Worker suite");
+  assert.ok(!passes("push", { worker_e2e: "skipped" }), "main went without the Worker suite");
+});
+
 // The gate counts only as a step of its own that always runs and whose failure stops the job.
 const gateStep = (step) =>
   /^ {8}run: bash \.github\/scripts\/release-gate\.sh$/m.test(step) && !otherShell(step) && !/^(?: {8})?["']?(?:if|continue-on-error)["']?\s*:/m.test(step);
