@@ -103,10 +103,14 @@ function storage(request) {
 		});
 	if (route === '/usage/days') {
 		const after = Date.parse(url.searchParams.get('after_day'));
-		const day = new Date(after + 86_400_000).toISOString().slice(0, 10);
 		const measured = { peak_stored_bytes: 0, uploaded_bytes: 0, downloaded_bytes: 0 };
+		const items = [];
+		for (let at = after + 86_400_000; at + 86_400_000 <= Date.now(); at += 86_400_000) {
+			const day = new Date(at).toISOString().slice(0, 10);
+			items.push({ day, status: 'final', requests_approx: 0, ...measured });
+		}
 		return Response.json({
-			items: [{ day, status: 'final', requests_approx: 0, ...measured }],
+			items,
 			next: null
 		});
 	}
