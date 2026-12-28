@@ -49,13 +49,13 @@ check-changed:
 	bash scripts/check-changed.sh
 
 python-check:
-	bash scripts/lint-python.sh
+	scripts/shared-check python
 	PYTHONPATH=.github/scripts python3 -B -m unittest discover -s .github/scripts/tests -p 'test_*.py'
 	uv run --directory sdk/python --locked pytest
 
 staged:
 	bash scripts/lint-workflows.sh --staged
-	bash scripts/lint-python.sh --staged
+	scripts/shared-check python --staged
 	$(MAKE) fmt-check
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 	cargo run --locked -q -p xtask -- check

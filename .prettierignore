@@ -11,7 +11,7 @@ sdk/typescript/src/schema.ts
 sdk/typescript/src/operations.ts
 sdk/python/
 sdk/go/
-.basedpyright/
+.python-check.json
 .agents/
 .cursor/
 .macroscope/
