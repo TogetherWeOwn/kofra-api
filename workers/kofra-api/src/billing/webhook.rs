@@ -6,7 +6,7 @@ use std::ops::Range;
 use worker::Env;
 
 use super::{
-    BillingResult, Fault, Plan, db, now,
+    BillingResult, Fault, Plan, db, ended, now,
     policy::{Policy, Terms},
     sessions, stripe, stripe_config,
 };
@@ -128,14 +128,32 @@ pub(super) async fn handle(
     }
     if let Some(row) = db::one(
         database,
-        "SELECT workspace_id FROM billing_accounts WHERE customer_id = ?1",
+        "SELECT workspace_id, subscription_id, attempt_id FROM billing_accounts WHERE customer_id = ?1",
         vec![customer.into()],
     )
     .await?
     {
         let workspace = row.text("workspace_id")?;
+        // Asked before the lease is taken, so that a sale never waits for the answer.
+        let expired = match &signal {
+            Signal::Subscription(id) if awaits_link(&row)? => Some(
+                expired_checkout(&stripe, id, customer, &workspace)
+                    .await?
+                    .ok_or(Fault::Unavailable)?,
+            ),
+            _ => None,
+        };
         let lease = db::Lease::acquire(database, &workspace).await?;
-        let outcome = reconcile(&lease, &stripe, customer, signal, policy, &event).await;
+        let outcome = reconcile(
+            &lease,
+            &stripe,
+            customer,
+            signal,
+            expired.as_ref(),
+            policy,
+            &event,
+        )
+        .await;
         let paid = match &outcome {
             Ok(()) if super::self_serve(env) => lease.mark_paid_counted().await,
             _ => Ok(None),
@@ -161,11 +179,20 @@ pub(super) async fn handle(
     Ok(None)
 }
 
+fn awaits_link(row: &Row) -> BillingResult<bool> {
+    Ok(row.opt_text("subscription_id")?.is_none() && row.opt_text("attempt_id")?.is_some())
+}
+
+/// `expired` is the checkout that made the signal's subscription, if Stripe showed that its
+/// first payment expired. The account may have moved on since, so the leased row decides.
+/// Stripe lets a session's metadata be edited but not its ID, so both must differ from the
+/// open checkout.
 async fn reconcile(
     lease: &db::Lease<'_, impl Db>,
     stripe: &stripe::Stripe,
     customer: &str,
     signal: Signal<'_>,
+    expired: Option<&sessions::Checkout>,
     policy: &Policy,
     event: &Event,
 ) -> BillingResult<()> {
@@ -177,7 +204,13 @@ async fn reconcile(
     let attempt = row.opt_text("attempt_id")?;
     let subscription_id = match signal {
         Signal::Subscription(id) if linked_sub.as_deref() == Some(id) => id.to_owned(),
-        Signal::Subscription(_) if linked_sub.is_none() && attempt.is_some() => {
+        Signal::Subscription(_) if awaits_link(&row)? => {
+            let superseded = expired.zip(linked_checkout).is_some_and(|(made_by, open)| {
+                made_by.id != open && made_by.metadata.kofra_attempt != attempt
+            });
+            if superseded && row.opt_text("customer_id")?.as_deref() == Some(customer) {
+                return Ok(());
+            }
             return Err(Fault::Unavailable);
         }
         Signal::Subscription(_) => return Ok(()),
@@ -230,7 +263,8 @@ async fn reconcile(
         let status = match sub.status.as_str() {
             "past_due" => "past_due",
             "unpaid" => "unpaid",
-            "canceled" | "incomplete_expired" => "canceled",
+            "canceled" => "canceled",
+            "incomplete_expired" => "incomplete_expired",
             "incomplete" => "checkout_pending",
             _ => "suspended",
         };
@@ -295,8 +329,6 @@ async fn reconcile(
     let Some((item, storage_meter)) = verify_items(&sub, &row, &plan)? else {
         return apply_status(lease, &sub, &row, "checkout_pending", None).await;
     };
-    let previous = row.text("status")?;
-    let _ = previous;
     let card = sub.default_payment_method.as_ref().is_some_and(|method| {
         method.kind == "card" && method.customer.as_deref() == Some(customer)
     });
@@ -444,11 +476,7 @@ fn failure_timestamp(
         return Some(event_created.min(clock));
     }
     if existing_failed_at.is_none() {
-        let fallback = unpaid
-            .and_then(|invoice| invoice.created)
-            .filter(|&created| created > 0)
-            .unwrap_or(clock);
-        return Some(fallback.min(clock));
+        return Some(clock);
     }
     None
 }
@@ -538,7 +566,7 @@ async fn apply_status(
         .as_ref()
         .is_some_and(Invoice::has_collected_payment);
     let billed = actually_paid || row.i64("ever_billed")? == 1;
-    let failed = if matches!(status, "past_due" | "unpaid" | "canceled") {
+    let failed = if ended(status) || matches!(status, "past_due" | "unpaid") {
         let old = row
             .opt_u64("payment_failed_at")?
             .and_then(|at| i64::try_from(at).ok());
@@ -549,7 +577,7 @@ async fn apply_status(
     } else {
         kofra_store::Value::Null
     };
-    let ended = if status == "canceled" {
+    let ended_at = if ended(status) {
         row.get("billing_ended_at")?
             .clone()
             .or_timestamp(sub.ended_at.unwrap_or(clock).min(clock))
@@ -558,16 +586,17 @@ async fn apply_status(
     };
     let start = recorded_contract_start(status, sub.start_date, clock)
         .map_or(kofra_store::Value::Null, kofra_store::Value::from);
-    let cancel_scheduled =
-        scheduled_cancellation(sub).map_or(kofra_store::Value::Null, kofra_store::Value::from);
-    let next = lifecycle_due(billed, &failed, &ended, clock);
+    let cancel_scheduled = scheduled_cancellation(sub)
+        .filter(|_| status != "incomplete_expired")
+        .map_or(kofra_store::Value::Null, kofra_store::Value::from);
+    let next = lifecycle_due(billed, &failed, &ended_at, clock);
     lease.update(
         "status = ?4, ever_billed = ?5, payment_failed_at = ?6, billing_ended_at = ?7, next_lifecycle_at = ?8,
          contract_started_at = coalesce(contract_started_at, ?9),
          cancellation_scheduled_at = ?10,
-         founding_state = CASE WHEN founding_state = 1 AND ?4 = 'active' AND ?5 = 1 THEN 2 WHEN founding_state = 1 AND ?4 = 'canceled' THEN 0 ELSE founding_state END,
-         founder_group = CASE WHEN founding_state = 1 AND ?4 = 'canceled' THEN NULL ELSE founder_group END",
-        vec![status.into(), i64::from(billed).into(), failed, ended, next, start, cancel_scheduled],
+         founding_state = CASE WHEN founding_state = 1 AND ?4 = 'active' AND ?5 = 1 THEN 2 WHEN founding_state = 1 AND ?4 IN ('canceled', 'incomplete_expired') THEN 0 ELSE founding_state END,
+         founder_group = CASE WHEN founding_state = 1 AND ?4 IN ('canceled', 'incomplete_expired') THEN NULL ELSE founder_group END",
+        vec![status.into(), i64::from(billed).into(), failed, ended_at, next, start, cancel_scheduled],
     ).await
 }
 
@@ -654,6 +683,23 @@ impl ItemPrice {
             .as_deref()
             .filter(|id| stripe::object_id(id, "mtr_"))
     }
+}
+
+/// The checkout that made `id`, if Stripe shows that its first payment expired.
+/// Without that proof the subscription may belong to the open checkout, so Stripe must retry.
+async fn expired_checkout(
+    stripe: &stripe::Stripe,
+    id: &str,
+    customer: &str,
+    workspace: &str,
+) -> BillingResult<Option<sessions::Checkout>> {
+    if get_subscription(stripe, id, customer).await?.status != "incomplete_expired" {
+        return Ok(None);
+    }
+    let sessions: sessions::SessionList = stripe
+        .get(&format!("/checkout/sessions?subscription={id}&limit=2"))
+        .await?;
+    Ok(sessions.only_checkout_for(stripe.live, customer, workspace, id))
 }
 
 async fn get_subscription(
@@ -933,32 +979,60 @@ mod tests {
             }
         }
 
+        let session = |id: &str, attempt: &str| -> sessions::Checkout {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "livemode": false, "status": "complete",
+                "customer": "cus_fixture", "subscription": "sub_fixture",
+                "client_reference_id": "ws_1", "metadata": {"kofra_attempt": attempt},
+                "url": null
+            }))
+            .unwrap()
+        };
         let stripe = stripe::Stripe::offline(false);
         let policy = super::super::tests::test_policy();
         let event = Event::parse(KEY, &sign(INVOICE, CLOCK), INVOICE, false, CLOCK).unwrap();
-        let handled = |subscription: Option<&str>, attempt: Option<&str>| {
+        let handled = |subscription: Option<&str>, attempt: Option<&str>, expired: Option<&_>| {
             let text = |value: Option<&str>| value.map_or(kofra_store::Value::Null, Into::into);
             let db = Account(vec![
                 ("subscription_id".into(), text(subscription)),
-                ("checkout_id".into(), kofra_store::Value::Null),
+                ("checkout_id".into(), "cs_test_open".into()),
                 ("attempt_id".into(), text(attempt)),
+                ("customer_id".into(), "cus_fixture".into()),
             ]);
             pollster::block_on(reconcile(
                 &db::Lease::held(&db, "ws_1"),
                 &stripe,
                 "cus_fixture",
                 Signal::Subscription("sub_fixture"),
+                expired,
                 &policy,
                 &event,
             ))
         };
         assert!(matches!(
-            handled(None, Some("att_1")),
+            handled(None, Some("att_1"), None),
             Err(Fault::Unavailable)
         ));
-        assert!(handled(None, None).is_ok(), "no checkout to wait for");
+        for (id, made_by) in [
+            ("cs_test_open", "att_1"),
+            ("cs_test_open", "att_0"),
+            ("cs_test_old", "att_1"),
+        ] {
+            assert!(
+                matches!(
+                    handled(None, Some("att_1"), Some(&session(id, made_by))),
+                    Err(Fault::Unavailable)
+                ),
+                "the open checkout may have made it: {id} {made_by}"
+            );
+        }
         assert!(
-            handled(Some("sub_other"), Some("att_1")).is_ok(),
+            handled(None, Some("att_1"), Some(&session("cs_test_old", "att_0"))).is_ok(),
+            "an earlier checkout made it, and it expired"
+        );
+        assert!(handled(None, None, None).is_ok(), "no checkout to wait for");
+        assert!(
+            handled(Some("sub_other"), Some("att_1"), None).is_ok(),
             "another subscription is linked"
         );
     }
@@ -1038,9 +1112,8 @@ mod tests {
 
     #[test]
     fn failure_timestamp_survives_out_of_order_webhooks_and_clock_skew() {
-        let mut unpaid: Invoice =
+        let unpaid: Invoice =
             serde_json::from_value(receipt("price_base", "open", 0, 200)).unwrap();
-        unpaid.created = Some(990);
         assert_eq!(
             failure_timestamp(
                 "customer.subscription.updated",
@@ -1051,7 +1124,19 @@ mod tests {
                 None,
                 1_000,
             ),
-            Some(990)
+            Some(1_000)
+        );
+        assert_eq!(
+            failure_timestamp(
+                "invoice.payment_failed",
+                995,
+                Some("in_fixture"),
+                "past_due",
+                Some(&unpaid),
+                Some(1_000),
+                1_005,
+            ),
+            Some(995)
         );
         assert_eq!(
             failure_timestamp(
@@ -1104,14 +1189,14 @@ mod tests {
 
     #[test]
     fn failure_timestamp_ignores_paid_latest_invoice_created_at() {
-        let mut paid: Invoice =
+        let paid: Invoice =
             serde_json::from_value(receipt("price_base", "paid", 1000, 200)).unwrap();
-        paid.created = Some(1_763_546_400);
+        let old_failure = 1_763_546_400;
         let clock = 1_795_082_400;
         assert_eq!(
             failure_timestamp(
                 "customer.subscription.updated",
-                clock,
+                old_failure,
                 Some("sub_fixture"),
                 "past_due",
                 Some(&paid),
@@ -1123,7 +1208,7 @@ mod tests {
         assert_eq!(
             failure_timestamp(
                 "invoice.payment_failed",
-                clock,
+                old_failure,
                 Some("in_fixture"),
                 "past_due",
                 Some(&paid),
@@ -1131,6 +1216,18 @@ mod tests {
                 clock,
             ),
             Some(clock)
+        );
+        assert_eq!(
+            failure_timestamp(
+                "invoice.payment_failed",
+                old_failure,
+                Some("in_fixture"),
+                "past_due",
+                Some(&paid),
+                Some(clock),
+                clock,
+            ),
+            None
         );
     }
 

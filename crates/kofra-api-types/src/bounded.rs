@@ -198,9 +198,8 @@ impl<'de> Deserialize<'de> for AccessKeyUpdate {
                     match key.as_ref() {
                         "name" if name.is_none() => name = Some(map.next_value()?),
                         "grants" if grants.is_none() => grants = Some(map.next_value()?),
-                        "name" | "grants" => {
-                            return Err(de::Error::duplicate_field("name or grants"));
-                        }
+                        "name" => return Err(de::Error::duplicate_field("name")),
+                        "grants" => return Err(de::Error::duplicate_field("grants")),
                         other => return Err(de::Error::unknown_field(other, &["name", "grants"])),
                     }
                 }
@@ -299,6 +298,13 @@ distinct_list!(AllowedIps, crate::IpRange);
 impl AllowedIps {
     pub const MIN: usize = 1;
     pub const MAX: usize = 32;
+}
+
+/// Reads a field that may be left out and is never null. Goes with `default`.
+pub fn deserialize_present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]

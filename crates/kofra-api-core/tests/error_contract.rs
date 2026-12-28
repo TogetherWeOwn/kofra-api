@@ -1617,28 +1617,40 @@ fn error_variants_cover_dual_channels_and_ingresses() {
             "service_unavailable",
         ),
     ] {
-        let (h, owner, _) = seed_fixture();
-        let op = &contract.operations["tokens.verify"];
-        h.api.ports.rate.fail.set(Some(err));
-        let resp = send_raw(
-            &h,
-            build_request(&h, "GET", "/v1/tokens/verify", Some(&owner), None),
-        );
-        assert_error_response(
-            &contract,
-            Some(op),
-            expected,
-            Expect {
-                rate_limit: RateLimitExpect::PreAdmitAbsent,
-                caller_secret: Some(&owner),
-                ..Expect::default()
-            },
-            &resp,
-        );
-        assert!(
-            resp.header("RateLimit-Policy").is_some(),
-            "mid-admit rate fault should still emit RateLimit-Policy"
-        );
+        for (op_id, policy) in [
+            (
+                "tokens.verify",
+                r#""default";q=50;w=5, "workspace";q=250;w=5"#,
+            ),
+            (
+                "buckets.create",
+                r#""default";q=50;w=5, "writes";q=10;w=5, "workspace";q=250;w=5, "workspace-writes";q=50;w=5"#,
+            ),
+        ] {
+            let (h, owner, _) = seed_fixture();
+            let op = &contract.operations[op_id];
+            h.api.ports.rate.fail.set(Some(err));
+            let resp = send_raw(
+                &h,
+                build_request(&h, &op.method, &op.path, Some(&owner), valid_body(op_id)),
+            );
+            assert_error_response(
+                &contract,
+                Some(op),
+                expected,
+                Expect {
+                    rate_limit: RateLimitExpect::PreAdmitAbsent,
+                    caller_secret: Some(&owner),
+                    ..Expect::default()
+                },
+                &resp,
+            );
+            assert_eq!(
+                header_values(&resp, "RateLimit-Policy"),
+                [policy],
+                "{op_id} -> {expected}"
+            );
+        }
     }
 }
 

@@ -4,6 +4,7 @@ const MESSAGE = '$metadata.message';
 const SIGNALS = new Map([
 	['cron: billing usage report could not be prepared', 'preparationFailures'],
 	['cron: billing usage report is missing daily usage', 'missingDailyUsage'],
+	['cron: billing usage period is missing', 'missingPeriods'],
 	['cron: billing meter event delivery failed', 'deliveryFailures'],
 	['cron: billing usage left for reconciliation', 'leftForReconciliation'],
 	['cron: billing work failed', 'billingJobFailures']

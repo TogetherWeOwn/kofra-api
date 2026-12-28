@@ -34,8 +34,6 @@ pub(super) fn licensed_receipt(
 #[derive(Deserialize)]
 pub(super) struct Invoice {
     pub id: String,
-    #[serde(default)]
-    pub created: Option<i64>,
     pub status: String,
     pub amount_paid: i64,
     collection_method: String,

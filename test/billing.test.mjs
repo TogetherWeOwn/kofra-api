@@ -636,7 +636,17 @@ test('the 51st Founders purchase waits until an active subscription ends', () =>
 	);
 	assert.equal(active.get('vault').active, 50);
 	assert.equal(reserve(ids[50]), 0);
-	db.prepare("UPDATE billing_accounts SET status = 'canceled' WHERE workspace_id = ?").run(ids[0]);
+	const setStatus = db.prepare('UPDATE billing_accounts SET status = ? WHERE workspace_id = ?');
+	setStatus.run('incomplete_expired', ids[0]);
+	assert.equal(active.get('vault').active, 49);
+	assert.equal(reserve(ids[50]), 1);
+	db.prepare(
+		`UPDATE billing_accounts SET attempt_id = NULL, attempt_started_at = NULL,
+		 founding_state = 0, founder_group = NULL WHERE workspace_id = ?`
+	).run(ids[50]);
+	setStatus.run('active', ids[0]);
+	assert.equal(reserve(ids[50]), 0);
+	setStatus.run('canceled', ids[0]);
 	assert.equal(active.get('vault').active, 49);
 	assert.equal(reserve(ids[50]), 1);
 });
@@ -846,6 +856,57 @@ test('a retired window cannot be retried or reported by a stale cron run', () =>
 	assert.equal(due.all(midnight + day, midnight - 33 * day, midnight + 2 * day).length, 0);
 	const guard = db.prepare(`SELECT 1 WHERE ${reporterQuery('const CAN_ENQUEUE', '";')}`);
 	assert.equal(guard.get({ 2: 'ws_one', 3: start, 9: midnight - day, 10: midnight }), undefined);
+});
+
+test('a subscription without its next billing period is reported until the gap ages out', () => {
+	const db = database();
+	const sql = readFileSync('workers/kofra-api/src/billing/missing-period.sql', 'utf8');
+	const day = 86400;
+	const start = 20_000 * day + 3600;
+	const end = start + 30 * day;
+	const missing = (now) =>
+		db
+			.prepare(sql)
+			.all(now - 34 * day, now - 2 * day)
+			.map((row) => ({ ...row }));
+	const gap = [{ workspace_id: 'ws_one', end_at: end }];
+	const account = db.prepare(
+		`UPDATE billing_accounts SET subscription_id = ?, status = ? WHERE workspace_id = 'ws_one'`
+	);
+	const period = db.prepare(
+		`INSERT INTO billing_usage_periods (workspace_id, start_at, end_at, customer_id, subscription_id, plan, plan_snapshot, download_meter_id)
+		 VALUES ('ws_one', ?, ?, 'cus_fixture', 'sub_a', 'payg', '{}', 'mtr')`
+	);
+	const recorded = (from, to) => {
+		db.exec('SAVEPOINT gap');
+		period.run(from, to);
+		const rows = missing(end + 2 * day);
+		db.exec('ROLLBACK TO gap');
+		return rows;
+	};
+	account.run('sub_a', 'active');
+	period.run(start, end);
+
+	assert.deepEqual(missing(end + 2 * day - 1), [], 'Stripe can still retry');
+	assert.deepEqual(missing(end + 2 * day), gap);
+	assert.deepEqual(missing(end + 34 * day - 1), gap);
+	assert.deepEqual(missing(end + 34 * day), []);
+	assert.deepEqual(recorded(end, end + 31 * day), [], 'renewed');
+	assert.deepEqual(recorded(end - day, end + 30 * day), [], 'reset before the renewal');
+	assert.deepEqual(recorded(end + 31 * day, end + 61 * day), gap, 'only a later renewal arrived');
+	for (const [subscription, status, found] of [
+		['sub_a', 'past_due', gap],
+		['sub_a', 'suspended', gap],
+		['sub_a', 'canceled', []],
+		['sub_a', 'incomplete_expired', []],
+		['sub_b', 'active', []]
+	]) {
+		account.run(subscription, status);
+		assert.deepEqual(missing(end + 2 * day), found, `${subscription} ${status}`);
+	}
+	const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(0, 1);
+	assert.ok(plan.some(({ detail }) => detail.includes('billing_usage_periods_close (end_at>')));
+	assert.ok(!plan.some(({ detail }) => detail.startsWith('SCAN')));
 });
 
 test('a duplicate meter event leaves the queue without confirming delivery', () => {
@@ -1153,7 +1214,7 @@ test('a shortened cycle-reset period is due at its effective close and out-of-or
 	);
 });
 
-test('unpaid canceled founders reservation releases its seat and satisfies schema checks', () => {
+function endedReservationReleasesSeat(status) {
 	const db = database();
 	const hold = db.prepare(
 		readFileSync('workers/kofra-api/src/billing/reserve-checkout.sql', 'utf8')
@@ -1203,7 +1264,7 @@ test('unpaid canceled founders reservation releases its seat and satisfies schem
 		`UPDATE billing_accounts SET ${setClause} WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3`
 	);
 	assert.equal(
-		apply.run('ws_f1', 'l1', 200, 'canceled', 0, null, 200, null, null, 1_826_618_400).changes,
+		apply.run('ws_f1', 'l1', 200, status, 0, null, 200, null, null, 1_826_618_400).changes,
 		1
 	);
 	assert.deepEqual(
@@ -1217,7 +1278,7 @@ test('unpaid canceled founders reservation releases its seat and satisfies schem
 		{
 			founding_state: 0,
 			founder_group: null,
-			status: 'canceled',
+			status,
 			cancellation_scheduled_at: 1_826_618_400
 		}
 	);
@@ -1240,7 +1301,13 @@ test('unpaid canceled founders reservation releases its seat and satisfies schem
 		1,
 		'released seat is immediately available for the next buyer'
 	);
-});
+}
+
+test('unpaid canceled founders reservation releases its seat and satisfies schema checks', () =>
+	endedReservationReleasesSeat('canceled'));
+
+test('expired founders reservation releases its seat and satisfies schema checks', () =>
+	endedReservationReleasesSeat('incomplete_expired'));
 
 // Rules of the `verify-usage-totals` catalog that are false today. Each test
 // states the rule and passes only while it fails, so a fix turns the test red:

@@ -58,6 +58,8 @@ test('every operation is callable as client.<resource>.<method>() and returns th
 			.method,
 		'GET'
 	);
+	assert.ok((await kofra.tokens.list()).data.length > 0);
+	assert.ok((await kofra.audit.list()).data.length > 0);
 	const deletion = await kofra.account.delete();
 	assert.ok(deletion && 'status' in deletion && deletion.status === 'pending_confirmation');
 	assert.equal((await kofra.account.cancelDeletion()).state, 'active');
