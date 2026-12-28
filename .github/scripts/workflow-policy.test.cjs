@@ -251,7 +251,7 @@ test("a deploy asks production before it changes anything", () => {
   const block = jobs(workflow("deploy-production.yml"))["deploy_production"];
   assert.match(block, /fetch-depth: 0/, "the live commit is not in a shallow checkout");
   const all = steps(block);
-  const check = all.findIndex((step) => step.includes("live-base.cjs"));
+  const check = all.findIndex((step) => step.includes("scripts/shared-check live-base "));
   assert.ok(check > all.findIndex((step) => step.includes("release-gate.sh")), "no check follows the release gate");
   assert.doesNotMatch(all[check], /^(?: {8})?["']?(?:if|continue-on-error|shell)["']?\s*:|\|\||set \+e/m);
   assert.ok(all.slice(0, check).every((step) => !/\$\{\{(?:(?!\}\}).)*\bsecrets\b/i.test(step)), "a step before the check reads a secret");

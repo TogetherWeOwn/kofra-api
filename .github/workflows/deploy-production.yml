@@ -59,7 +59,7 @@ jobs:
           D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
         # The two known versions are the release of run 52213541980, from before a deploy marked its versions.
         run: |
-          node .github/scripts/live-base.cjs --worker "$API_WORKER" --worker "$CONSOLE_WORKER" \
+          scripts/shared-check live-base --worker "$API_WORKER" --worker "$CONSOLE_WORKER" \
             --known acca9edc-667e-4f99-8103-a4a786565a9b=d028075141ab7f3bb7a482bdcc71e348bc29ebc0 \
             --known 8cfacafc-e301-4133-b8c0-f1c8dd3d2d8d=d028075141ab7f3bb7a482bdcc71e348bc29ebc0 \
             --d1 "migrations/=$D1_DATABASE_ID" -- node .github/scripts/check-migration-safety.cjs {base} migrations/
