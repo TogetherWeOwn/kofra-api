@@ -2,7 +2,7 @@ use kofra_account::ports::Mail;
 use kofra_store::Row;
 use worker::Env;
 
-use super::{BillingResult, Fault, db, now};
+use super::{BillingResult, Fault, db, ended, now};
 use crate::{Settings, d1::D1Db};
 
 pub(super) async fn deliver(db: &D1Db, env: &Env, settings: &Settings) -> BillingResult<()> {
@@ -41,7 +41,7 @@ fn notice_action(
     due_at: i64,
     clock: i64,
 ) -> NoticeAction {
-    if account_subscription != Some(job_subscription) || status == "canceled" {
+    if account_subscription != Some(job_subscription) || ended(status) {
         return NoticeAction::Retire;
     }
     match kind {
@@ -219,18 +219,21 @@ mod tests {
             ),
             NoticeAction::Retire
         );
-        assert_eq!(
-            notice_action(
-                "subscription_confirmation",
-                Some("sub_1"),
-                "sub_1",
-                "canceled",
-                None,
-                100,
-                110
-            ),
-            NoticeAction::Retire
-        );
+        for status in ["canceled", "incomplete_expired"] {
+            assert_eq!(
+                notice_action(
+                    "subscription_confirmation",
+                    Some("sub_1"),
+                    "sub_1",
+                    status,
+                    None,
+                    100,
+                    110
+                ),
+                NoticeAction::Retire,
+                "{status}"
+            );
+        }
         assert_eq!(
             notice_action(
                 "subscription_confirmation",

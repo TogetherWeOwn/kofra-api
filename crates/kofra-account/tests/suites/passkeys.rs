@@ -576,6 +576,17 @@ fn passkey_added(user_id: &str, at: u64) -> FactorAdded {
     }
 }
 
+/// Saves `hashes` as the user's recovery codes, already told of `sev_given`.
+fn give_codes(store: &impl Store, session: &SessionRecord, hashes: &[[u8; 32]]) {
+    pollster::block_on(async {
+        let kind = EventKind::RecoveryCodesCreated;
+        let given = event_of(&session.user_id, "sev_given", kind, T0);
+        let saved = store.replace_recovery_codes(hashes, session.epoch, &session.id, &given);
+        assert!(saved.await.unwrap());
+        store.finish_notice(&given.id).await.unwrap();
+    });
+}
+
 /// Spends a recovery code the way the user's own session would.
 fn use_code(store: &impl Store, user_id: &str, hash: &[u8; 32]) -> bool {
     pollster::block_on(async {
@@ -598,14 +609,7 @@ fn registration_survives_outages(once: bool, unused: &[[u8; 32]]) {
         let session = h.stored_session(&s);
         let user_id = &session.user_id;
         let store = &h.acc.ports().store;
-        pollster::block_on(store.replace_recovery_codes(
-            user_id,
-            unused,
-            session.epoch,
-            &session.id,
-            T0,
-        ))
-        .unwrap();
+        give_codes(store, &session, unused);
         let mut a = Authenticator::es256(11);
         let begin = h.call("POST", "passkeys/register/begin", Some(&s), None);
         let finish = json!({
@@ -670,7 +674,8 @@ fn registration_survives_outages(once: bool, unused: &[[u8; 32]]) {
         h.acc.ports().env.advance(NOTICE_RETRY_MS);
         h.cron();
         let log = pollster::block_on(store.events(user_id, 100)).unwrap();
-        let logged = |kind| log.iter().filter(|e| e.kind == kind).count();
+        let new = |e: &&SecurityEvent| e.id != "sev_given";
+        let logged = |kind| log.iter().filter(new).filter(|e| e.kind == kind).count();
         let created = usize::from(unused.is_empty());
         assert_eq!(logged(EventKind::PasskeyAdded), 1, "outage after {steps}");
         assert_eq!(
@@ -767,17 +772,10 @@ fn passkey_setup_shows_and_logs_only_codes_it_saved() {
         let h = Harness::new();
         let s = h.signed_up("ada");
         let session = h.stored_session(&s);
-        let id = session.user_id;
+        let id = session.user_id.clone();
         let store = &h.acc.ports().store;
         let hashes: Vec<[u8; 32]> = old.iter().map(|(c, _)| *c).collect();
-        pollster::block_on(store.replace_recovery_codes(
-            &id,
-            &hashes,
-            session.epoch,
-            &session.id,
-            T0,
-        ))
-        .unwrap();
+        give_codes(store, &session, &hashes);
         for (code, _) in old.iter().filter(|(_, used)| *used) {
             assert!(use_code(store, &id, code));
         }
@@ -828,7 +826,8 @@ fn passkey_setup_shows_and_logs_only_codes_it_saved() {
         assert_eq!(&answer.body["recovery_codes"], shown, "{case}");
         let store = &h.acc.ports().store;
         let events = pollster::block_on(store.events(&id, 50)).unwrap();
-        let count = |kind| events.iter().filter(|e| e.kind == kind).count();
+        let new = |e: &&SecurityEvent| e.id != "sev_given";
+        let count = |kind| events.iter().filter(new).filter(|e| e.kind == kind).count();
         assert_eq!(
             count(EventKind::RecoveryCodesCreated),
             usize::from(saves),

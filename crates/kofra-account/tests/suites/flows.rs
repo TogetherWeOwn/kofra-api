@@ -2095,6 +2095,30 @@ fn confirming_identity_with_a_code_is_all_or_nothing_in_an_outage() {
 }
 
 #[test]
+fn new_recovery_codes_are_all_or_nothing_in_an_outage() {
+    saves_survive_outages(
+        || {
+            let h = Harness::new(SignupMode::Invite);
+            let s = h.signed_up("ada");
+            let (_, mut codes) = h.enable_totp(&s);
+            h.advance(MINUTE);
+            (h, (s, codes.remove(0)))
+        },
+        |h, (s, _)| h.call("POST", "recovery-codes", Some(s), None),
+        &["recovery_codes_created"],
+        &["New recovery codes were created for your account on 2025-11-19 at 10:01:00 UTC"],
+        |h, (s, old), answer| {
+            assert_eq!(codes_left(h), 10);
+            assert_eq!(confirm(h, s, old).code(), "code_invalid");
+            if answer.status == 200 {
+                let new = answer.body["recovery_codes"][0].as_str().unwrap();
+                assert_eq!(confirm(h, s, new).status, 200, "the answered codes work");
+            }
+        },
+    );
+}
+
+#[test]
 fn a_failed_confirmation_never_claims_another_requests_save() {
     let h = Harness::new(SignupMode::Invite);
     let s = h.signed_up("ada");
@@ -3644,6 +3668,16 @@ fn receipt(id: &str, user_id: &str, at: u64) -> ChallengeRecord {
     }
 }
 
+/// Saves `hashes` as the user's recovery codes, already told of `sev_given`.
+fn give_codes(store: &impl Store, session: &SessionRecord, hashes: &[[u8; 32]]) {
+    pollster::block_on(async {
+        let given = event_of(session, "sev_given", EventKind::RecoveryCodesCreated, T0);
+        let saved = store.replace_recovery_codes(hashes, session.epoch, &session.id, &given);
+        assert!(saved.await.unwrap());
+        store.finish_notice(&given.id).await.unwrap();
+    });
+}
+
 /// Spends a recovery code the way the user's own session would.
 fn use_code(store: &impl Store, user_id: &str, hash: &[u8; 32]) -> bool {
     pollster::block_on(async {
@@ -3666,14 +3700,7 @@ fn totp_confirm_survives_outages(once: bool, unused: &[[u8; 32]]) {
         let session = h.stored_session(&s);
         let user_id = &session.user_id;
         let store = &h.ports().store;
-        pollster::block_on(store.replace_recovery_codes(
-            user_id,
-            unused,
-            session.epoch,
-            &session.id,
-            T0,
-        ))
-        .unwrap();
+        give_codes(store, &session, unused);
         let begin = h.call("POST", "totp/begin", Some(&s), None);
         let code = h.totp_code(begin.body["secret"].as_str().unwrap(), 0);
         let confirm = || {
@@ -3757,17 +3784,10 @@ fn totp_setup_shows_and_logs_only_codes_it_saved() {
         let h = Harness::new(SignupMode::Invite);
         let s = h.signed_up("ada");
         let session = h.stored_session(&s);
-        let id = session.user_id;
+        let id = session.user_id.clone();
         let store = &h.ports().store;
         let hashes: Vec<[u8; 32]> = old.iter().map(|(c, _)| *c).collect();
-        pollster::block_on(store.replace_recovery_codes(
-            &id,
-            &hashes,
-            session.epoch,
-            &session.id,
-            T0,
-        ))
-        .unwrap();
+        give_codes(store, &session, &hashes);
         for (code, _) in old.iter().filter(|(_, used)| *used) {
             assert!(use_code(store, &id, code));
         }
@@ -3814,7 +3834,8 @@ fn totp_setup_shows_and_logs_only_codes_it_saved() {
         assert_eq!(&answer.body["recovery_codes"], shown, "{case}");
         let store = &h.ports().store;
         let events = pollster::block_on(store.events(&id, 50)).unwrap();
-        let count = |kind| events.iter().filter(|e| e.kind == kind).count();
+        let new = |e: &&SecurityEvent| e.id != "sev_given";
+        let count = |kind| events.iter().filter(new).filter(|e| e.kind == kind).count();
         assert_eq!(
             count(EventKind::RecoveryCodesCreated),
             usize::from(saves),
@@ -3981,9 +4002,10 @@ fn credential_writes_reject_stale_foreign_and_missing_keep_sessions() {
         );
 
         let hash = [1; 32];
+        let created = event_of(&old, "sev_0", EventKind::RecoveryCodesCreated, T0);
         assert!(
             store
-                .replace_recovery_codes(&old.user_id, &[hash], epoch, &current.id, T0)
+                .replace_recovery_codes(&[hash], epoch, &current.id, &created)
                 .await
                 .unwrap()
         );
@@ -4655,6 +4677,36 @@ fn workspace_creation_returns_setting_up_when_provisioning_hits_transient_outage
                 assert!(saw_201_setting_up >= 1, "no provisioning outage hit");
                 return;
             }
+        }
+    }
+}
+
+/// Creates a workspace while one step of the store fails, each step in turn. An
+/// error must mean that nothing was saved, or the caller's retry makes a second
+/// workspace and uses up the limit.
+#[test]
+fn a_retried_workspace_creation_makes_one_workspace() {
+    for step in 0.. {
+        let h = Harness::new(SignupMode::Invite);
+        let s = h.signed_up("ada");
+        let create = || {
+            let body = json!({"name": "Photos"});
+            h.call("POST", "workspaces", Some(&s), Some(body))
+        };
+        h.ports().store.fail_once_after(step);
+        let mut answer = create();
+        h.ports().store.set_outage_after(None);
+        if answer.status != 201 {
+            assert_eq!(answer.code(), "service_unavailable", "step {step}");
+            answer = create();
+        }
+        assert_eq!(answer.status, 201, "step {step}: {}", answer.body);
+        let saved = h.ports().store.all_workspaces();
+        assert_eq!(saved.len(), 1, "step {step} failed: {saved:?}");
+        assert_eq!(answer.body["id"], saved[0].id, "step {step}");
+        if !h.ports().store.outage_hit() {
+            assert!(step > 0, "the outage never reached the store");
+            return;
         }
     }
 }

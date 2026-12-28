@@ -101,7 +101,7 @@ enum ReportWindow {
 ///
 /// Stripe computes a renewal invoice's metered lines when it creates the
 /// invoice and ignores events dated in a period that has already ended, so
-/// [`deliver`] dates each attempt when it sends it: a timely report is billed
+/// [`deliver_at`] dates each attempt when it sends it: a timely report is billed
 /// on the period's own invoice and a late one on the next, never dropped.
 fn report_window(
     start: i64,

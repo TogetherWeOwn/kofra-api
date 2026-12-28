@@ -1,4 +1,4 @@
--- A pre-0012 Worker omits manual_review and on conflict updates only kind.
+-- A pre-0013 Worker omits manual_review and on conflict updates only kind.
 -- Replace that no-op with one unclassified request. The old Worker requires
 -- exactly one changed row, including trigger writes.
 CREATE TRIGGER billing_legacy_cancel_retry
