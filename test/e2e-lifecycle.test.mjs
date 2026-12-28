@@ -29,7 +29,8 @@ import {
 } from '../workers/kofra-api/e2e/lifecycle.mjs';
 import {
 	collectOwnedProcesses,
-	copyWorkspace
+	copyWorkspace,
+	snapshotDir
 } from '../.agents/skills/verify-e2e-fixture-lifecycle/self-test.mjs';
 
 function readyJson(readyToken) {
@@ -192,6 +193,125 @@ test('withLifecycle runs deferred cleanups when a node:test case times out', asy
 	assert.equal(result.code, 1, `expected exit 1 after timeout:\n${stdout}\n${stderr}`);
 	assert.match(stdout, /CLEANED_BEFORE_ROOT_AFTER/);
 	assert.doesNotMatch(stdout, /STILL_OPEN_AFTER_TIMEOUT/);
+});
+
+test('withLifecycle keeps test cleanup registered until deferred cleanups finish on timeout', async () => {
+	const lifecycleUrl = pathToFileURL(path.resolve('workers/kofra-api/e2e/lifecycle.mjs')).href;
+	const script = [
+		"import assert from 'node:assert/strict';",
+		"import { DatabaseSync } from 'node:sqlite';",
+		"import { test } from 'node:test';",
+		"import { setTimeout as delay } from 'node:timers/promises';",
+		`import { withLifecycle } from ${JSON.stringify(lifecycleUrl)};`,
+		"const sqlite = new DatabaseSync(':memory:');",
+		'sqlite.exec("CREATE TABLE sample(n INTEGER)");',
+		'const db = { prepare(sql) { return { async run() { return sqlite.prepare(sql).run(); } }; }, async batch(stmts) { for (const s of stmts) await s.run(); } };',
+		'test("shared sqlite", async (t) => {',
+		'\tawait t.test("slow cleanup", { timeout: 100 }, () =>',
+		'\t\twithLifecycle(async (s) => {',
+		'\t\t\tawait s.trigger(db, "fault", "BEFORE INSERT ON sample");',
+		'\t\t\ts.defer("finish", () => delay(250));',
+		'\t\t})',
+		'\t);',
+		'\tawait t.test("next fixture", async () => {',
+		'\t\tawait assert.doesNotReject(db.prepare("INSERT INTO sample VALUES (1)").run());',
+		'\t\tconsole.log("NEXT_FIXTURE_PASSED");',
+		'\t});',
+		'});'
+	].join('\n');
+	const env = { ...process.env };
+	delete env.NODE_TEST_CONTEXT;
+	const child = spawn(process.execPath, ['-e', script], {
+		stdio: ['ignore', 'pipe', 'pipe'],
+		env
+	});
+	let stdout = '';
+	let stderr = '';
+	child.stdout.on('data', (chunk) => {
+		stdout += chunk.toString();
+	});
+	child.stderr.on('data', (chunk) => {
+		stderr += chunk.toString();
+	});
+	const result = await new Promise((resolve) => {
+		const timer = setTimeout(() => {
+			child.kill('SIGKILL');
+			resolve({ code: null, timedOut: true });
+		}, 5_000);
+		child.once('close', (code) => {
+			clearTimeout(timer);
+			resolve({ code, timedOut: false });
+		});
+	});
+	assert.equal(result.timedOut, false, `runner timed out:\n${stdout}\n${stderr}`);
+	assert.match(stdout, /NEXT_FIXTURE_PASSED/, `next fixture failed:\n${stdout}\n${stderr}`);
+	assert.doesNotMatch(stdout + stderr, /injected/);
+});
+
+test('withJourneyFixture coordinates teardown with slow setup and skips body after timeout', async () => {
+	const lifecycleUrl = pathToFileURL(path.resolve('workers/kofra-api/e2e/lifecycle.mjs')).href;
+	const script = [
+		"import assert from 'node:assert/strict';",
+		"import { DatabaseSync } from 'node:sqlite';",
+		"import { test } from 'node:test';",
+		"import { setTimeout as delay } from 'node:timers/promises';",
+		`import { withJourneyFixture } from ${JSON.stringify(lifecycleUrl)};`,
+		"const sqlite = new DatabaseSync(':memory:');",
+		'sqlite.exec("CREATE TABLE fixture(id INTEGER)");',
+		'const run = async (sql) => sqlite.prepare(sql).run();',
+		'test("journeys", async (t) => {',
+		'\tawait t.test("slow setup", { timeout: 100 }, () =>',
+		'\t\twithJourneyFixture(',
+		'\t\t\t{',
+		'\t\t\t\tsetup: async () => {',
+		'\t\t\t\t\tawait delay(220);',
+		'\t\t\t\t\tawait run("INSERT INTO fixture VALUES (2)");',
+		'\t\t\t\t},',
+		'\t\t\t\tteardown: () => run("DELETE FROM fixture"),',
+		'\t\t\t\tonReset: () => console.log("RESET_CALLED")',
+		'\t\t\t},',
+		'\t\t\t() => {',
+		'\t\t\t\tconsole.log("BODY_CALLED");',
+		'\t\t\t\treturn run("INSERT INTO fixture VALUES (1)");',
+		'\t\t\t}',
+		'\t\t)',
+		'\t);',
+		'\tawait t.test("next fixture", async () => {',
+		'\t\tassert.equal(sqlite.prepare("SELECT count(*) AS n FROM fixture").get().n, 0);',
+		'\t\tawait delay(100);',
+		'\t\tassert.equal(sqlite.prepare("SELECT count(*) AS n FROM fixture").get().n, 0);',
+		'\t\tconsole.log("JOURNEY_NEXT_CLEAN");',
+		'\t});',
+		'});'
+	].join('\n');
+	const env = { ...process.env };
+	delete env.NODE_TEST_CONTEXT;
+	const child = spawn(process.execPath, ['-e', script], {
+		stdio: ['ignore', 'pipe', 'pipe'],
+		env
+	});
+	let stdout = '';
+	let stderr = '';
+	child.stdout.on('data', (chunk) => {
+		stdout += chunk.toString();
+	});
+	child.stderr.on('data', (chunk) => {
+		stderr += chunk.toString();
+	});
+	const result = await new Promise((resolve) => {
+		const timer = setTimeout(() => {
+			child.kill('SIGKILL');
+			resolve({ code: null, timedOut: true });
+		}, 5_000);
+		child.once('close', (code) => {
+			clearTimeout(timer);
+			resolve({ code, timedOut: false });
+		});
+	});
+	assert.equal(result.timedOut, false, `runner timed out:\n${stdout}\n${stderr}`);
+	assert.match(stdout, /RESET_CALLED/, `reset did not run:\n${stdout}\n${stderr}`);
+	assert.doesNotMatch(stdout, /BODY_CALLED/, `body ran after cancellation:\n${stdout}\n${stderr}`);
+	assert.match(stdout, /JOURNEY_NEXT_CLEAN/, `next fixture saw leaked rows:\n${stdout}\n${stderr}`);
 });
 
 test('assertLifecycleScope rejects unbranded and forged objects', () => {
@@ -1547,4 +1667,23 @@ test('self-test collectOwnedProcesses ignores unrelated processes whose argv mat
 			new Promise((resolve) => unrelated.once('close', resolve))
 		]);
 	}
+});
+
+test('self-test snapshotDir ignores unchanged pre-existing dirs and detects new wrangler writes', async () => {
+	await withTempDir('kofra-snapshot-dir-', async (dir) => {
+		const wranglerDir = path.join(dir, '.wrangler');
+		assert.equal(snapshotDir(wranglerDir), null);
+		mkdirSync(wranglerDir, { recursive: true });
+		const emptyBefore = snapshotDir(wranglerDir);
+		assert.notEqual(emptyBefore, null);
+		assert.equal(snapshotDir(wranglerDir), emptyBefore, 'pre-existing empty dir stays unchanged');
+		writeFileSync(path.join(wranglerDir, 'existing.txt'), 'keep');
+		const populatedBefore = snapshotDir(wranglerDir);
+		assert.notEqual(populatedBefore, emptyBefore, 'new file inside existing dir is detected');
+		assert.equal(
+			snapshotDir(wranglerDir),
+			populatedBefore,
+			'unchanged pre-existing populated dir stays equal'
+		);
+	});
 });

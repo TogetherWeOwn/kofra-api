@@ -264,6 +264,9 @@ export async function withBillingWorker(
 			await db.batch(
 				splitSql(readFileSync(path.join(migrationsDir, file), 'utf8')).map((sql) => db.prepare(sql))
 			);
+		if (scope.closed) {
+			throw new Error('billing worker cancelled before body');
+		}
 		return await run({ mf, db, calls: outbound.calls, scope });
 	});
 }

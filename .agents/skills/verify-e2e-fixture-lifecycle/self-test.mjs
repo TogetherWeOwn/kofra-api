@@ -3,6 +3,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import {
 	cpSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -272,6 +273,15 @@ const BREAKS = [
 			/✖ withLifecycle runs deferred cleanups when a node:test case times out[\s\S]*(ERR_ASSERTION|timed out)/
 	},
 	{
+		name: 'unregister-test-cleanup-before-await',
+		file: 'workers/kofra-api/e2e/lifecycle.mjs',
+		from: '\t/** @type {unknown[]} */\n\tlet cleanupErrors;\n\ttry {\n\t\tcleanupErrors = await runCleanups();\n\t} finally {\n\t\tunregisterTest();\n\t}',
+		to: '\tunregisterTest();\n\tconst cleanupErrors = await runCleanups();',
+		check: 'unit',
+		expect:
+			/✖ withLifecycle keeps test cleanup registered until deferred cleanups finish on timeout[\s\S]*ERR_ASSERTION/
+	},
+	{
 		name: 'drop-trigger-before-create',
 		file: 'workers/kofra-api/e2e/lifecycle.mjs',
 		from: "\t\t\tawait db\n\t\t\t\t.prepare(`CREATE TRIGGER ${name} ${clause} BEGIN SELECT RAISE(ABORT, 'injected'); END`)\n\t\t\t\t.run();\n\t\t\tconst drop = async () => {\n\t\t\t\tawait db.prepare(`DROP TRIGGER IF EXISTS ${name}`).run();\n\t\t\t};\n\t\t\tif (closed) {\n\t\t\t\tawait drop();\n\t\t\t\tthrow new Error(`Cannot register cleanup \"drop-trigger:${name}\" after lifecycle closed`);\n\t\t\t}\n\t\t\tscope.defer(`drop-trigger:${name}`, drop);",
@@ -310,11 +320,20 @@ const BREAKS = [
 	{
 		name: 'defer-journey-teardown-after-setup',
 		file: 'workers/kofra-api/e2e/lifecycle.mjs',
-		from: "\t\tif (onReset) scope.defer('journey.reset', onReset);\n\t\tscope.defer('journey.teardown', teardown);\n\t\tconst fixture = await setup(scope);",
-		to: "\t\tif (onReset) scope.defer('journey.reset', onReset);\n\t\tconst fixture = await setup(scope);\n\t\tscope.defer('journey.teardown', teardown);",
+		from: "\t\tif (onReset) scope.defer('journey.reset', onReset);\n\t\tscope.defer('journey.teardown', async () => {",
+		to: "\t\tif (onReset) scope.defer('journey.reset', onReset);\n\t\tif (false) scope.defer('journey.teardown', async () => {",
 		check: 'unit',
 		expect:
 			/✖ withJourneyFixture runs teardown and onReset on partial setup throw, body throw, and teardown error[\s\S]*ERR_ASSERTION/
+	},
+	{
+		name: 'run-journey-body-after-cancel',
+		file: 'workers/kofra-api/e2e/lifecycle.mjs',
+		from: "\t\tif (scope.closed) {\n\t\t\tthrow new Error('journey fixture cancelled during setup');\n\t\t}",
+		to: '\t\tvoid scope.closed;',
+		check: 'unit',
+		expect:
+			/✖ withJourneyFixture coordinates teardown with slow setup and skips body after timeout[\s\S]*ERR_ASSERTION/
 	},
 	{
 		name: 'drop-scope-brand-check',
@@ -671,6 +690,24 @@ function localWorkerEnv(extra) {
 	return env;
 }
 
+export function snapshotDir(dir) {
+	if (!existsSync(dir)) return null;
+	const entries = [];
+	const walk = (current, prefix) => {
+		for (const entry of readdirSync(current, { withFileTypes: true }).sort((a, b) =>
+			a.name.localeCompare(b.name)
+		)) {
+			const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+			const full = path.join(current, entry.name);
+			const stat = lstatSync(full);
+			entries.push(`${rel}:${stat.mode}:${stat.size}:${stat.mtimeMs}`);
+			if (entry.isDirectory()) walk(full, rel);
+		}
+	};
+	walk(dir, '');
+	return entries.join('\n');
+}
+
 export async function runRealInterruptCheck({ port: requestedPort } = {}) {
 	if (process.platform === 'win32') return { ok: true, detail: 'windows skipped' };
 	if (!existsSync(path.join(root, 'workers/kofra-api/build'))) {
@@ -682,6 +719,8 @@ export async function runRealInterruptCheck({ port: requestedPort } = {}) {
 		};
 	}
 	const workerDir = path.join(root, 'workers/kofra-api');
+	const initialWrangler = snapshotDir(path.join(workerDir, '.wrangler'));
+	const initialE2eWrangler = snapshotDir(path.join(workerDir, 'e2e/.wrangler'));
 	const port = requestedPort ?? (await allocatePort());
 	const cases = [
 		{
@@ -866,8 +905,8 @@ export async function runRealInterruptCheck({ port: requestedPort } = {}) {
 		}
 		const left = readdirSync(rerunTmp).filter((f) => f !== 'update-check');
 		const checkoutWrangler =
-			existsSync(path.join(workerDir, '.wrangler')) ||
-			existsSync(path.join(workerDir, 'e2e/.wrangler'));
+			snapshotDir(path.join(workerDir, '.wrangler')) !== initialWrangler ||
+			snapshotDir(path.join(workerDir, 'e2e/.wrangler')) !== initialE2eWrangler;
 		if (rerunStatus !== 0 || left.length > 0 || checkoutWrangler) {
 			return {
 				ok: false,

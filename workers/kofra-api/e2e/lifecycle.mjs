@@ -94,6 +94,7 @@ function registerExitCleanup(fn) {
 /**
  * @typedef {{
  *   readonly [SCOPE_BRAND]: true;
+ *   readonly closed: boolean;
  *   defer(label: string, undo: () => void | Promise<void>): void;
  *   tempDir(prefix: string): string;
  *   trigger(db: D1Like, name: string, clause: string): Promise<void>;
@@ -251,7 +252,10 @@ export async function withLifecycle(fn, { fs = nodeFs, baseDir = tmpdir(), testC
 
 	/** @type {LifecycleScope} */
 	const scope = Object.freeze({
-		[SCOPE_BRAND]: true,
+		[SCOPE_BRAND]: /** @type {const} */ (true),
+		get closed() {
+			return closed;
+		},
 		defer(label, undo) {
 			if (closed) {
 				throw new Error(`Cannot register cleanup "${label}" after lifecycle closed`);
@@ -259,6 +263,9 @@ export async function withLifecycle(fn, { fs = nodeFs, baseDir = tmpdir(), testC
 			cleanups.push({ label, undo });
 		},
 		tempDir(prefix) {
+			if (closed) {
+				throw new Error(`Cannot create tempDir "${prefix}" after lifecycle closed`);
+			}
 			const dir = fs.mkdtempSync(path.join(baseDir, prefix));
 			const removeDir = () => {
 				fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
@@ -295,10 +302,14 @@ export async function withLifecycle(fn, { fs = nodeFs, baseDir = tmpdir(), testC
 		outcome = { ok: true, value: await fn(scope) };
 	} catch (error) {
 		outcome = { ok: false, error };
+	}
+	/** @type {unknown[]} */
+	let cleanupErrors;
+	try {
+		cleanupErrors = await runCleanups();
 	} finally {
 		unregisterTest();
 	}
-	const cleanupErrors = await runCleanups();
 	combineErrors(
 		outcome.ok ? undefined : outcome.error,
 		!outcome.ok,
@@ -370,6 +381,9 @@ export function withTempDir(prefix, fn, options) {
 export function withTrigger(db, name, clause, fn) {
 	return withLifecycle(async (scope) => {
 		await scope.trigger(db, name, clause);
+		if (scope.closed) {
+			throw new Error(`trigger "${name}" cancelled before body`);
+		}
 		return await fn();
 	});
 }
@@ -381,15 +395,41 @@ export function withTrigger(db, name, clause, fn) {
  *   setup: (scope: LifecycleScope) => Promise<T> | T;
  *   teardown: () => Promise<void> | void;
  *   onReset?: () => Promise<void> | void;
+ *   setupDrainMs?: number;
  * }} hooks
  * @param {(fixture: T, scope: LifecycleScope) => Promise<R> | R} body
  * @returns {Promise<R>}
  */
-export function withJourneyFixture({ setup, teardown, onReset }, body) {
+export function withJourneyFixture({ setup, teardown, onReset, setupDrainMs = 5_000 }, body) {
 	return withLifecycle(async (scope) => {
+		let setupSettled = false;
+		/** @type {Promise<T> | null} */
+		let setupPromise = null;
 		if (onReset) scope.defer('journey.reset', onReset);
-		scope.defer('journey.teardown', teardown);
-		const fixture = await setup(scope);
+		scope.defer('journey.teardown', async () => {
+			if (setupPromise && !setupSettled) {
+				/** @type {ReturnType<typeof setTimeout> | null} */
+				let drainTimer = null;
+				await Promise.race([
+					setupPromise.catch(() => undefined),
+					new Promise((resolve) => {
+						drainTimer = setTimeout(resolve, setupDrainMs);
+						drainTimer.unref?.();
+					})
+				]);
+				if (drainTimer !== null) clearTimeout(drainTimer);
+			}
+			await teardown();
+		});
+		setupPromise = Promise.resolve()
+			.then(() => setup(scope))
+			.finally(() => {
+				setupSettled = true;
+			});
+		const fixture = await setupPromise;
+		if (scope.closed) {
+			throw new Error('journey fixture cancelled during setup');
+		}
 		return await body(fixture, scope);
 	});
 }
@@ -1067,15 +1107,19 @@ export async function withLocalWorker(options, fn) {
 	const cleanupErrors = [];
 	try {
 		const handle = await lifecycle.start();
+		if (lifecycle.closed) {
+			throw new Error('local Worker cancelled before body');
+		}
 		outcome = { ok: true, value: await fn(handle) };
 	} catch (error) {
 		outcome = { ok: false, error };
 	} finally {
-		unregisterTest();
 		try {
 			await lifecycle.stop({ failedSetup: !lifecycle.ready });
 		} catch (error) {
 			cleanupErrors.push(error);
+		} finally {
+			unregisterTest();
 		}
 	}
 	combineErrors(
