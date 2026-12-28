@@ -4,9 +4,9 @@
 #![allow(async_fn_in_trait)]
 
 use crate::model::{
-    ChallengePurpose, ChallengeRecord, EmailToken, EventKind, FactorCode, InviteRecord,
-    MemberRecord, PasskeyRecord, PasskeyUse, Purpose, SecurityEvent, SessionRecord, TotpRecord,
-    UserRecord, WorkspaceRecord,
+    ChallengePurpose, ChallengeRecord, EmailToken, EventKind, EventNotice, FactorAdded, FactorCode,
+    InviteRecord, MemberRecord, PasskeyRecord, PasskeyUse, Purpose, SecurityEvent, SessionRecord,
+    TotpRecord, UserRecord, WorkspaceRecord,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,17 +47,19 @@ pub trait Store {
         from: &SessionRecord,
         to: &SessionRecord,
         hash: &str,
-        now_ms: u64,
+        changed: &SecurityEvent,
     ) -> PortResult<bool>;
     /// Spends `link` and `code` and sets the password in one transaction, which
     /// also confirms the address, ends the user's sessions and voids their
-    /// other links. A code that was spent before still spends the link.
+    /// other links. A code that was spent before still spends the link. `used`
+    /// records the use of a recovery code.
     async fn reset_password(
         &self,
         link: &EmailToken,
         code: Option<&FactorCode>,
+        used: Option<&SecurityEvent>,
         hash: &str,
-        now_ms: u64,
+        reset: &SecurityEvent,
     ) -> PortResult<ResetPassword>;
     async fn bump_epoch(
         &self,
@@ -72,14 +74,16 @@ pub trait Store {
     /// epoch, or the address is already confirmed.
     async fn confirm_email(&self, link: &EmailToken, now_ms: u64) -> PortResult<bool>;
     /// Spends `link` and moves its user to the new address in one transaction,
-    /// which also voids the user's other links. `false` writes nothing: the
-    /// link is spent, expired or from an older epoch, or the address is taken.
+    /// which also voids the user's other links. The notice goes to `old`, the
+    /// address until then. `false` writes nothing: the link is spent, expired or
+    /// from an older epoch, or the address is taken.
     async fn change_email(
         &self,
         link: &EmailToken,
+        old: &str,
         display: &str,
         key: &str,
-        now_ms: u64,
+        changed: &SecurityEvent,
     ) -> PortResult<bool>;
 
     async fn insert_session(&self, session: &SessionRecord) -> PortResult<()>;
@@ -87,12 +91,14 @@ pub trait Store {
     async fn update_session(&self, session: &SessionRecord) -> PortResult<bool>;
     /// Spends `code` and replaces session `from` with `to` at
     /// `receipt.created_at`, in one transaction, which also stores `receipt`
-    /// for `take_challenge`. Any answer but `Done` writes nothing.
+    /// for `take_challenge`. `used` records the use of a recovery code. Any
+    /// answer but `Done` writes nothing.
     async fn step_up(
         &self,
         from: &SessionRecord,
         to: &SessionRecord,
         code: &FactorCode,
+        used: Option<&SecurityEvent>,
         receipt: &ChallengeRecord,
     ) -> PortResult<StepUp>;
     /// Records the passkey use `used` and saves `to`, in place of session
@@ -137,7 +143,7 @@ pub trait Store {
         first_codes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        added: &FactorAdded,
     ) -> PortResult<Option<(u64, bool)>>;
     /// Removes the authenticator app of `removed`'s user and stores `removed`
     /// and its pending notice in one transaction, which also ends the user's
@@ -194,6 +200,10 @@ pub trait Store {
     async fn equalise(&self) -> PortResult<()>;
 
     async fn insert_event(&self, event: &SecurityEvent) -> PortResult<()>;
+    /// Whether event `id` is stored. A write that takes a `SecurityEvent` stores
+    /// it and its pending notice in the transaction of the change, so this tells
+    /// whether a write whose answer was lost was saved.
+    async fn has_event(&self, id: &str) -> PortResult<bool>;
     async fn events(&self, user_id: &str, limit: usize) -> PortResult<Vec<SecurityEvent>>;
     /// Claims up to `limit` removal notices that are due, or only the one of
     /// event `only`, for one try each: no other caller gets them before
@@ -205,19 +215,25 @@ pub trait Store {
         now_ms: u64,
         limit: usize,
     ) -> PortResult<Vec<RemovalNotice>>;
+    /// Claims the notices of other events as `claim_notices` does.
+    async fn claim_event_notices(
+        &self,
+        only: Option<&str>,
+        now_ms: u64,
+        limit: usize,
+    ) -> PortResult<Vec<EventNotice>>;
     /// Forgets the notice of `event_id`: its mail was accepted.
     async fn finish_notice(&self, event_id: &str) -> PortResult<()>;
 
     /// Adds `passkey` and, when the user has no unused recovery code, saves
-    /// `first_codes` (empty for a passkey that is not the first second factor),
-    /// in one transaction. Any answer but `Created` writes nothing.
+    /// `first_codes`, in one transaction. Any answer but `Created` writes nothing.
     async fn insert_passkey(
         &self,
         passkey: &PasskeyRecord,
         first_codes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        added: &FactorAdded,
     ) -> PortResult<InsertPasskey>;
     async fn passkey_by_credential(
         &self,

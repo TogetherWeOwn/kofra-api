@@ -8,9 +8,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     model::{
-        ChallengePurpose, ChallengeRecord, EmailToken, FactorCode, InviteRecord, MemberRecord,
-        PasskeyRecord, PasskeyUse, Purpose, SecurityEvent, SessionRecord, TotpRecord, UserRecord,
-        WorkspaceRecord, WorkspaceState,
+        ChallengePurpose, ChallengeRecord, EmailToken, EventKind, EventNotice, FactorAdded,
+        FactorCode, InviteRecord, MemberRecord, PasskeyRecord, PasskeyUse, Purpose, SecurityEvent,
+        SessionRecord, TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
     },
     ports::{
         BreachCheck, Captcha, CreateTenant, DeletePasskey, EVENT_RETENTION_MS, Env, InsertPasskey,
@@ -21,11 +21,15 @@ use crate::{
 
 type RecoveryRow = (String, [u8; 32], Option<u64>);
 
-struct NoticeRow {
+struct NoticeRow<T> {
     event_id: String,
-    last_factor: bool,
+    what: T,
     last_try_at: u64,
 }
+
+/// Where the notice of an event goes, if not to the user's address, and its
+/// detail.
+type Told = (Option<String>, Option<String>);
 
 #[derive(Default)]
 pub struct MemoryStore {
@@ -39,7 +43,9 @@ pub struct MemoryStore {
     workspaces: RefCell<Vec<WorkspaceRecord>>,
     members: RefCell<Vec<MemberRecord>>,
     events: RefCell<Vec<SecurityEvent>>,
-    notices: RefCell<Vec<NoticeRow>>,
+    /// Whether a removed factor was the last one.
+    notices: RefCell<Vec<NoticeRow<bool>>>,
+    event_notices: RefCell<Vec<NoticeRow<Told>>>,
     passkeys: RefCell<Vec<PasskeyRecord>>,
     challenges: RefCell<Vec<ChallengeRecord>>,
     pub fail: Cell<Option<PortError>>,
@@ -220,7 +226,67 @@ impl MemoryStore {
         true
     }
 
-    fn save_first_codes(&self, user_id: &str, hashes: &[[u8; 32]]) -> bool {
+    /// Stores `event` and its pending notice.
+    fn record(&self, event: &SecurityEvent, to: Option<&str>, detail: Option<&str>) {
+        let detail = if event.kind == EventKind::RecoveryCodeUsed {
+            Some(self.codes_left(&event.user_id).to_string())
+        } else {
+            detail.map(str::to_owned)
+        };
+        self.events.borrow_mut().push(event.clone());
+        self.event_notices.borrow_mut().push(NoticeRow {
+            event_id: event.id.clone(),
+            what: (to.map(str::to_owned), detail),
+            last_try_at: 0,
+        });
+    }
+
+    fn codes_left(&self, user_id: &str) -> usize {
+        self.recovery
+            .borrow()
+            .iter()
+            .filter(|(u, _, used)| u == user_id && used.is_none())
+            .count()
+    }
+
+    /// Claims the due notices of `rows`, with their event and user.
+    fn claim<T: Clone>(
+        &self,
+        rows: &RefCell<Vec<NoticeRow<T>>>,
+        only: Option<&str>,
+        now_ms: u64,
+        limit: usize,
+    ) -> PortResult<Vec<(SecurityEvent, UserRecord, T)>> {
+        self.check()?;
+        let (events, users) = (self.events.borrow(), self.users.borrow());
+        let mut notices = rows.borrow_mut();
+        notices.sort_by_key(|n| n.last_try_at);
+        let mut claimed = Vec::new();
+        for n in notices.iter_mut() {
+            let Some(event) = events.iter().find(|e| e.id == n.event_id) else {
+                continue;
+            };
+            let wait = NOTICE_RETRY_MS.max(n.last_try_at.saturating_sub(event.at));
+            if claimed.len() == limit
+                || only.is_some_and(|id| id != n.event_id)
+                || n.last_try_at + wait > now_ms
+                || event.at < now_ms.saturating_sub(EVENT_RETENTION_MS)
+            {
+                continue;
+            }
+            let Some(user) = users.iter().find(|u| u.id == event.user_id) else {
+                continue;
+            };
+            n.last_try_at = now_ms;
+            claimed.push((event.clone(), user.clone(), n.what.clone()));
+        }
+        // An outage here loses the answer of a claim that was saved.
+        self.check()?;
+        Ok(claimed)
+    }
+
+    fn save_first_codes(&self, hashes: &[[u8; 32]], created: &SecurityEvent) -> bool {
+        let user_id = created.user_id.as_str();
         let mut codes = self.recovery.borrow_mut();
         if hashes.is_empty()
             || codes
@@ -231,6 +297,7 @@ impl MemoryStore {
         }
         codes.retain(|(u, _, _)| u != user_id);
         codes.extend(hashes.iter().map(|h| (user_id.to_owned(), *h, None)));
+        self.events.borrow_mut().push(created.clone());
         true
     }
 
@@ -275,7 +342,7 @@ impl MemoryStore {
         self.events.borrow_mut().push(removed.clone());
         self.notices.borrow_mut().push(NoticeRow {
             event_id: removed.id.clone(),
-            last_factor,
+            what: last_factor,
             last_try_at: 0,
         });
     }
@@ -397,8 +464,9 @@ impl Store for MemoryStore {
         from: &SessionRecord,
         to: &SessionRecord,
         hash: &str,
-        now_ms: u64,
+        changed: &SecurityEvent,
     ) -> PortResult<bool> {
+        let now_ms = changed.at;
         self.race_credential_write(&from.user_id, now_ms);
         self.race_session_write(&from.user_id);
         self.check()?;
@@ -424,6 +492,7 @@ impl Store for MemoryStore {
         let mut sessions = self.sessions.borrow_mut();
         sessions.retain(|s| s.user_id != from.user_id);
         sessions.push(to.clone());
+        self.record(changed, None, None);
         // An outage here loses the answer of a change that was saved.
         self.check()?;
         Ok(true)
@@ -433,9 +502,11 @@ impl Store for MemoryStore {
         &self,
         link: &EmailToken,
         code: Option<&FactorCode>,
+        used: Option<&SecurityEvent>,
         hash: &str,
-        now_ms: u64,
+        reset: &SecurityEvent,
     ) -> PortResult<ResetPassword> {
+        let now_ms = reset.at;
         self.race_credential_write(&link.user_id, now_ms);
         self.race_link_expiry(&link.token_hash, now_ms);
         if let Some(code) = code {
@@ -470,6 +541,9 @@ impl Store for MemoryStore {
         self.sessions
             .borrow_mut()
             .retain(|s| s.user_id != link.user_id);
+        for event in used.into_iter().chain([reset]) {
+            self.record(event, None, None);
+        }
         // An outage here loses the answer of a reset that was saved.
         self.check()?;
         Ok(ResetPassword::Saved)
@@ -523,10 +597,12 @@ impl Store for MemoryStore {
     async fn change_email(
         &self,
         link: &EmailToken,
+        old: &str,
         display: &str,
         key: &str,
-        now_ms: u64,
+        changed: &SecurityEvent,
     ) -> PortResult<bool> {
+        let now_ms = changed.at;
         self.race_credential_write(&link.user_id, now_ms);
         self.check()?;
         let mut users = self.users.borrow_mut();
@@ -549,6 +625,9 @@ impl Store for MemoryStore {
         u.email_verified_at = Some(now_ms);
         u.updated_at = now_ms;
         void_links(&mut tokens, &link.user_id, &Purpose::ALL, now_ms);
+        self.record(changed, Some(old), Some(display));
+        // An outage here loses the answer of a change that was saved.
+        self.check()?;
         Ok(true)
     }
 
@@ -589,6 +668,7 @@ impl Store for MemoryStore {
         from: &SessionRecord,
         to: &SessionRecord,
         code: &FactorCode,
+        used: Option<&SecurityEvent>,
         receipt: &ChallengeRecord,
     ) -> PortResult<StepUp> {
         let now_ms = receipt.created_at;
@@ -606,6 +686,9 @@ impl Store for MemoryStore {
             return Ok(StepUp::SessionEnded);
         }
         self.spend_code(&from.user_id, code, now_ms);
+        if let Some(used) = used {
+            self.record(used, None, None);
+        }
         // An outage here loses the answer of a step that was saved.
         self.check()?;
         Ok(StepUp::Done)
@@ -776,9 +859,9 @@ impl Store for MemoryStore {
         first_codes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        added: &FactorAdded,
     ) -> PortResult<Option<(u64, bool)>> {
-        let user_id = pending.user_id.as_str();
+        let (user_id, now_ms) = (pending.user_id.as_str(), added.factor.at);
         self.race_credential_write(user_id, now_ms);
         self.check()?;
         if !self.keep_at_epoch(keep, user_id, expected_epoch) {
@@ -800,8 +883,11 @@ impl Store for MemoryStore {
         };
         record.enabled = true;
         record.last_step = step;
-        let codes_saved = self.save_first_codes(user_id, first_codes);
+        let codes_saved = self.save_first_codes(first_codes, &added.codes);
         let epoch = self.raise_epoch(u, Some(keep), Some(2), now_ms);
+        self.record(&added.factor, None, None);
+        // An outage here loses the answer of a setup that was saved.
+        self.check()?;
         Ok(Some((epoch, codes_saved)))
     }
 
@@ -863,13 +949,7 @@ impl Store for MemoryStore {
 
     async fn recovery_codes_left(&self, user_id: &str) -> PortResult<u32> {
         self.check()?;
-        let n = self
-            .recovery
-            .borrow()
-            .iter()
-            .filter(|(u, _, used)| u == user_id && used.is_none())
-            .count();
-        Ok(u32::try_from(n).unwrap_or(u32::MAX))
+        Ok(u32::try_from(self.codes_left(user_id)).unwrap_or(u32::MAX))
     }
 
     async fn memberships(&self, user_id: &str) -> PortResult<Vec<(WorkspaceRecord, MemberRecord)>> {
@@ -1006,6 +1086,11 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    async fn has_event(&self, id: &str) -> PortResult<bool> {
+        self.check()?;
+        Ok(self.events.borrow().iter().any(|e| e.id == id))
+    }
+
     async fn events(&self, user_id: &str, limit: usize) -> PortResult<Vec<SecurityEvent>> {
         self.check()?;
         let mut v: Vec<SecurityEvent> = self
@@ -1026,44 +1111,46 @@ impl Store for MemoryStore {
         now_ms: u64,
         limit: usize,
     ) -> PortResult<Vec<RemovalNotice>> {
-        self.check()?;
-        let (events, users) = (self.events.borrow(), self.users.borrow());
-        let mut notices = self.notices.borrow_mut();
-        notices.sort_by_key(|n| n.last_try_at);
-        let mut claimed = Vec::new();
-        for n in notices.iter_mut() {
-            let Some(event) = events.iter().find(|e| e.id == n.event_id) else {
-                continue;
-            };
-            let wait = NOTICE_RETRY_MS.max(n.last_try_at.saturating_sub(event.at));
-            if claimed.len() == limit
-                || only.is_some_and(|id| id != n.event_id)
-                || n.last_try_at + wait > now_ms
-                || event.at < now_ms.saturating_sub(EVENT_RETENTION_MS)
-            {
-                continue;
-            }
-            let Some(user) = users.iter().find(|u| u.id == event.user_id) else {
-                continue;
-            };
-            n.last_try_at = now_ms;
-            claimed.push(RemovalNotice {
-                event_id: n.event_id.clone(),
+        let claimed = self.claim(&self.notices, only, now_ms, limit)?;
+        Ok(claimed
+            .into_iter()
+            .map(|(event, user, last_factor)| RemovalNotice {
+                event_id: event.id,
                 kind: event.kind,
                 at: event.at,
-                last_factor: n.last_factor,
-                email: user.email.clone(),
-                name: user.name.clone(),
-            });
-        }
-        // An outage here loses the answer of a claim that was saved.
-        self.check()?;
-        Ok(claimed)
+                last_factor,
+                email: user.email,
+                name: user.name,
+            })
+            .collect())
+    }
+
+    async fn claim_event_notices(
+        &self,
+        only: Option<&str>,
+        now_ms: u64,
+        limit: usize,
+    ) -> PortResult<Vec<EventNotice>> {
+        let claimed = self.claim(&self.event_notices, only, now_ms, limit)?;
+        Ok(claimed
+            .into_iter()
+            .map(|(event, user, (to, detail))| EventNotice {
+                event_id: event.id,
+                kind: event.kind,
+                at: event.at,
+                to: to.unwrap_or(user.email),
+                name: user.name,
+                detail,
+            })
+            .collect())
     }
 
     async fn finish_notice(&self, event_id: &str) -> PortResult<()> {
         self.check()?;
         self.notices.borrow_mut().retain(|n| n.event_id != event_id);
+        self.event_notices
+            .borrow_mut()
+            .retain(|n| n.event_id != event_id);
         Ok(())
     }
 
@@ -1073,8 +1160,9 @@ impl Store for MemoryStore {
         first_codes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        added: &FactorAdded,
     ) -> PortResult<InsertPasskey> {
+        let now_ms = added.factor.at;
         self.check()?;
         if self.bump_epoch_before_passkey_insert.replace(false) {
             for u in self.users.borrow_mut().iter_mut() {
@@ -1099,8 +1187,11 @@ impl Store for MemoryStore {
             return Ok(InsertPasskey::Duplicate);
         }
         all.push(passkey.clone());
-        let codes_saved = self.save_first_codes(&passkey.user_id, first_codes);
+        let codes_saved = self.save_first_codes(first_codes, &added.codes);
         let epoch = self.raise_epoch(user, Some(keep), Some(2), now_ms);
+        self.record(&added.factor, None, Some(&passkey.name));
+        // An outage here loses the answer of a passkey that was saved.
+        self.check()?;
         Ok(InsertPasskey::Created { epoch, codes_saved })
     }
 
