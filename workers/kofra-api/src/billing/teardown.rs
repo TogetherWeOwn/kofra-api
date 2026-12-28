@@ -141,12 +141,12 @@ pub(crate) async fn journey(
     let mut cleanup = Vec::new();
 
     let mut result = async {
-        let mut ended = 0;
+        let config = stripe_config(env)?;
+        let stripe = config.test_mode()?;
+        let mut billed = Vec::new();
         for workspace in workspaces {
             let mut token = Value::Null;
             if db::account(database, workspace).await?.is_some() {
-                let config = stripe_config(env)?;
-                let stripe = config.test_mode()?;
                 let lease = db::Lease::acquire(database, workspace).await?;
                 token = lease.token().into();
                 leases.push(lease);
@@ -165,14 +165,27 @@ pub(crate) async fn journey(
                 )
                 .await?
                 .ok_or(Fault::Conflict)?;
-                ended += clear_stripe(&stripe, workspace, &row).await?;
+                billed.push((workspace, row));
                 cleanup.extend(deletes().map(|sql| Stmt::new(sql, vec![workspace.into()])));
+            } else {
+                db::one(
+                    database,
+                    &format!("SELECT 1 AS ok FROM api_workspaces WHERE id = ?1 AND {ONLY_JOURNEY}"),
+                    vec![workspace.into(), (&pattern).into()],
+                )
+                .await?
+                .ok_or(Fault::Conflict)?;
             }
             guards.push((workspace, token));
             close.push(Stmt::new(
                 "UPDATE api_workspaces SET state = 'closed' WHERE id = ?1",
                 vec![workspace.into()],
             ));
+        }
+
+        let mut ended = 0;
+        for (workspace, row) in billed {
+            ended += clear_stripe(&stripe, workspace, &row).await?;
         }
 
         let now = super::now();
