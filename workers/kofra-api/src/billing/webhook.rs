@@ -593,7 +593,7 @@ async fn apply_status(
     let start = recorded_contract_start(status, sub.start_date, clock)
         .map_or(kofra_store::Value::Null, kofra_store::Value::from);
     let cancel_scheduled = scheduled_cancellation(sub)
-        .filter(|_| !ended(status))
+        .filter(|&at| super::visible_end(status, at, clock))
         .map_or(kofra_store::Value::Null, kofra_store::Value::from);
     let next = lifecycle_due(billed, &failed, &ended_at, clock);
     lease.update(

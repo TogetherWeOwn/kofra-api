@@ -21,13 +21,11 @@ pub(super) async fn status(
     };
     let status = row.text("status")?;
     let can_cancel = row.opt_text("subscription_id")?.is_some() && cancelable(&status);
-    // Older webhook deliveries may have stored a completed cancellation as scheduled.
-    let ends_at = if ended(&status) {
-        None
-    } else {
-        row.opt_u64("cancellation_scheduled_at")?
-    };
-    let pending = if ends_at.is_some() {
+    let ends_at = row
+        .opt_u64("cancellation_scheduled_at")?
+        .and_then(|at| i64::try_from(at).ok())
+        .filter(|&at| super::visible_end(&status, at, now()));
+    let pending = if ends_at.is_some() && !ended(&status) {
         true
     } else if let Some(subscription) = row.opt_text("subscription_id")? {
         db::one(

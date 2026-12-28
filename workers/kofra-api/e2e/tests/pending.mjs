@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes } from 'node:crypto';
 import { billingSettings } from '../../../../test/fixtures/billing.mjs';
+import { withTrigger } from '../lifecycle.mjs';
 import { FIXTURE_TIME, withBillingWorker } from './checkout-guard.mjs';
 
 const DAY = 86_400;
@@ -182,15 +183,10 @@ export function pendingActions(options) {
 	]) {
 		test(`a signed update recovers Stripe cancellation after a failed ${write}`, options, () =>
 			withSubscriber({}, async ({ cancel, db, deliver, end, finish, shown, subscription }) => {
-				await db
-					.prepare(
-						`CREATE TRIGGER fail_write BEFORE ${operation}
-						 BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END`
-					)
-					.run();
-				assert.equal(await cancel(), 503);
-				assert.equal(subscription.cancel_at, end);
-				await db.prepare('DROP TRIGGER fail_write').run();
+				await withTrigger(db, 'fail_write', `BEFORE ${operation}`, async () => {
+					assert.equal(await cancel(), 503);
+					assert.equal(subscription.cancel_at, end);
+				});
 				assert.equal(
 					await db.prepare('SELECT count(*) AS n FROM billing_customer_actions').first('n'),
 					0
@@ -208,9 +204,12 @@ export function pendingActions(options) {
 	}
 
 	test('a completed automatic cancellation no longer looks pending', options, () =>
-		withSubscriber({}, async ({ cancel, db, end, finish, shown }) => {
+		withSubscriber({}, async ({ cancel, db, deliver, end, finish, shown, subscription }) => {
 			assert.equal(await cancel(), 200);
 			assert.deepEqual(await shown(), { pending: true, ends_at: end });
+			Object.assign(subscription, { status: 'canceled', ended_at: now() });
+			await deliver('evt_canceled');
+			assert.deepEqual(await shown(), { pending: false, ends_at: end });
 			await finish();
 			assert.deepEqual(await shown(), { pending: false, ends_at: null });
 			assert.equal(
