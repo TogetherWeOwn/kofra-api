@@ -8,20 +8,8 @@ const read = (name) =>
 const production = read('deploy-production.yml');
 const preview = read('deploy-preview.yml');
 
-test('production deploys every push to main that changes more than tests, one at a time, with no gate in front of it', () => {
-	assert.deepEqual(production.on.push, {
-		branches: ['main'],
-		'paths-ignore': [
-			'crates/*/tests/**',
-			'.github/workflows/deploy-production.yml',
-			'docs/operations/03_release.md',
-			'docs/operations/04_console_api_deploy.md',
-			'test/deploy-workflows.test.mjs'
-		]
-	});
-	assert.ok('workflow_dispatch' in production.on);
-	assert.equal(production.on.workflow_run, undefined);
-	assert.equal(production.on.schedule, undefined);
+test('production deploys only by a manual run of main, one at a time', () => {
+	assert.deepEqual(Object.keys(production.on), ['workflow_dispatch']);
 	assert.equal(production.concurrency['cancel-in-progress'], false);
 	const job = production.jobs.deploy_production;
 	assert.match(job.if, /github\.ref == 'refs\/heads\/main'/);

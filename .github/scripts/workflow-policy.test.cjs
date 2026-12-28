@@ -1,5 +1,7 @@
 const assert = require("node:assert/strict");
-const { readdirSync, readFileSync } = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = require("node:fs");
+const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
 
@@ -21,6 +23,7 @@ function jobs(text) {
   return found;
 }
 
+const workflow = (file) => workflows.find((w) => w.file === file).text;
 const header = (block) => block.split(/^ {4}steps:\n/m)[0];
 const steps = (block) => block.split(/^ {6}- /m).slice(1);
 const canWrite = (block) =>
@@ -90,6 +93,389 @@ for (const { file, text } of workflows) {
     });
   }
 }
+
+// The names under `on:`, in any of the forms that GitHub accepts. An inline mapping also returns its inner keys.
+function startsOn(text) {
+  const [, inline, block] = /^["']?on["']?:(.*)\n((?:(?: .*)?\n)*)/m.exec(text);
+  const flow = inline.replace(/#.*/, "").trim();
+  if (flow) return `${flow}\n${block.replace(/#.*/g, "")}`.match(/\w+/g) ?? [];
+  const indent = /^ +/.exec(block)[0];
+  return [...block.matchAll(new RegExp(`^${indent}(?:- *)?["']?(\\w+)`, "gm"))].map((m) => m[1]);
+}
+
+// A job reaches production through the environment that holds its credentials, or by starting a workflow that does.
+// A workflow that names a production deploy counts, however it would start one. A message about it does not.
+const reachesProduction = (text) =>
+  Object.values(jobs(text)).some((block) =>
+    /production|\$\{\{/i.test(/^ {4}environment:(.*\n(?: {6}.*\n)*)/m.exec(block)?.[1] ?? ""),
+  ) || /deploy(?:-[\w-]*| )production/i.test(text.replace(/^name:.*$|^ *#.*$|^ *echo "(?:[^"$`]|\$\{?\w)*"(?: >&2)?$/gm, ""));
+
+// These hold a production credential and run on a schedule. None of them publishes code.
+const scheduled = {
+  // Times one signup and API request, then erases its own fixtures.
+  "onboard-probe.yml": ["schedule", "workflow_dispatch"],
+};
+
+test("only a manual run starts a workflow that can reach production", () => {
+  const reaching = workflows.filter(({ text }) => reachesProduction(text));
+  assert.ok(reaching.some(({ file }) => file === "deploy-production.yml"), "deploy-production.yml is not recognized");
+  for (const { file, text } of reaching) {
+    assert.deepEqual(startsOn(text), scheduled[file] ?? ["workflow_dispatch"], `${file} can reach production without a manual run`);
+  }
+});
+
+test("the manual-run rule sees every way to name a production deploy", () => {
+  for (const command of [
+    "gh workflow run deploy-production.yml --ref main",
+    "gh workflow run \\\n            deploy-production.yml",
+    "gh workflow run --ref main deploy-production.yml",
+    "gh workflow run -R o/r 'Deploy production'",
+    "gh api -X POST repos/o/r/actions/workflows/deploy-production.yml/dispatches",
+    'echo "$(gh workflow run --ref main deploy-production.yml)"',
+  ]) {
+    assert.equal(reachesProduction(`on: push\njobs:\n  a:\n    steps:\n      - run: |\n            ${command}\n`), true, command);
+  }
+  assert.equal(reachesProduction('on: push\njobs:\n  a:\n    steps:\n      # deploy-production.yml\n      - run: |\n          echo "Start deploy-production.yml."\n'), false);
+});
+
+test("no automatic workflow has a token that can start another workflow", () => {
+  const starts = (text) => /actions["']?: *["']?write|write-all/.test(text) || !/^permissions:/m.test(text);
+  // Closes issues without an answer; it needs the permission for its own saved state.
+  const allowed = ["stale-needs-more-info.yml"];
+  const found = workflows.filter(({ file, text }) => starts(text) && startsOn(text).some((name) => name !== "workflow_dispatch") && !allowed.includes(file));
+  assert.deepEqual(found.map(({ file }) => file), []);
+});
+
+test("the manual-run rule sees an automatic trigger in every form", () => {
+  for (const on of [
+    "on:\n  push:\n    branches:\n      - main\n  workflow_dispatch:\n",
+    "on:\n  workflow_dispatch:\n  schedule:\n    - cron: \"17 9 * * *\"\n",
+    "on:\n  workflow_run: # after CI\n    workflows: [CI]\n",
+    "on:\n  - workflow_dispatch\n  - push\n",
+    "on: [push, workflow_dispatch]\n",
+    "on: [workflow_dispatch,\n  push]\n",
+    "on: [\n  workflow_dispatch, push]\n",
+    "on: push\n",
+    "on: { push: { branches: [main] } }\n",
+  ]) {
+    assert.notDeepEqual(startsOn(`name: x\n\n${on}\njobs:\n`), ["workflow_dispatch"], on);
+  }
+  assert.deepEqual(startsOn("on:\n  workflow_dispatch:\n    inputs:\n      push:\n        type: string\n\njobs:\n"), [
+    "workflow_dispatch",
+  ]);
+});
+
+test("a release stops unless its commit is the head of main with a passed Check", (t) => {
+  const bin = mkdtempSync(join(tmpdir(), "release-gate-"));
+  t.after(() => rmSync(bin, { recursive: true }));
+  writeFileSync(
+    join(bin, "gh"),
+    '#!/usr/bin/env bash\ncase $2 in\n  */commits/main) cat "$MAIN" ;;\n  */check-runs\\?check_name=Check*) echo "$CHECKS"; [[ -z $NEXT ]] || echo "$NEXT" > "$MAIN" ;;\n  *) exit 1 ;;\nesac\n',
+    { mode: 0o755 },
+  );
+  const sha = "a".repeat(40);
+  // `next` is where main moves to while the gate reads the Check.
+  const gateWhile = (next, main, ...check_runs) => {
+    writeFileSync(join(bin, "main"), main && JSON.stringify({ sha: main }));
+    return spawnSync("bash", [join(__dirname, "release-gate.sh")], {
+      encoding: "utf8",
+      env: {
+        PATH: `${bin}:${process.env.PATH}`,
+        GITHUB_REPOSITORY: "o/r",
+        GITHUB_SHA: sha,
+        MAIN: join(bin, "main"),
+        NEXT: next && JSON.stringify({ sha: next }),
+        CHECKS: JSON.stringify({ check_runs }),
+      },
+    });
+  };
+  const gate = (...answers) => gateWhile("", ...answers);
+  const passed = { status: "completed", conclusion: "success" };
+  assert.equal(gate(sha, passed).status, 0);
+  const moved = gate("b".repeat(40), passed);
+  assert.equal(moved.status, 1);
+  assert.match(moved.stdout, /main is at b{40}/);
+  assert.equal(gateWhile("b".repeat(40), sha, passed).status, 1, "main moved while the gate read the Check");
+  for (const [name, stopped] of Object.entries({
+    failed: gate(sha, { status: "completed", conclusion: "failure" }),
+    "still running": gate(sha, { status: "in_progress", conclusion: null }),
+    "one of two failed": gate(sha, passed, { status: "completed", conclusion: "failure" }),
+    missing: gate(sha),
+    "unreadable main": gate("", passed),
+  })) {
+    assert.notEqual(stopped.status, 0, `a release starts with a Check that is ${name}`);
+  }
+});
+
+// The gate counts only as a step of its own that always runs and whose failure stops the job.
+const gateStep = (step) =>
+  /^ {8}run: bash \.github\/scripts\/release-gate\.sh$/m.test(step) && !/^(?: {8})?(?:if|continue-on-error):/m.test(step);
+
+function ungatedJobs(text) {
+  return Object.entries(jobs(text))
+    .filter(([, block]) => {
+      const all = steps(block);
+      const secret = all.findIndex((step) => /secrets\./.test(step));
+      const gate = all.findIndex(gateStep);
+      return /^ {4}continue-on-error:/m.test(header(block)) || (secret >= 0 && (gate < 0 || gate >= secret));
+    })
+    .map(([name]) => name);
+}
+
+test("each production job checks its commit before it reads a secret", () => {
+  const text = workflow("deploy-production.yml");
+  assert.deepEqual(ungatedJobs(text), []);
+  const run = "        run: bash .github/scripts/release-gate.sh\n";
+  for (const broken of [
+    "",
+    `        if: false\n${run}`,
+    `        continue-on-error: true\n${run}`,
+    `${run}        env:\n          TOKEN: \${{ secrets.TOKEN }}\n`,
+  ]) {
+    assert.notDeepEqual(ungatedJobs(text.replace(run, broken)), [], broken || "the gate removed");
+  }
+});
+
+test("a deploy checks its migrations against every release that can be live, not against the merge before", (t) => {
+  const block = jobs(workflow("deploy-production.yml"))["deploy_production"];
+  assert.match(block, /fetch-depth: 0/, "the live release is not in a shallow checkout");
+  assert.match(block, /^ {6}actions: read\b/m, "the deploy runs are unreadable");
+  const all = steps(block);
+  const check = all.findIndex((step) => step.includes("live-release.sh"));
+  assert.ok(check > all.findIndex((step) => step.includes("release-gate.sh")), "no check follows the release gate");
+  assert.doesNotMatch(all[check], /^(?: {8})?(?:if|continue-on-error):/m);
+  assert.ok(all.slice(0, check).every((step) => !/secrets\./.test(step)), "a step before the check reads a secret");
+  const script = /^ {8}run: \|\n((?: {10}.*\n)+)/m.exec(all[check])[1].replace(/^ {10}/gm, "");
+
+  const repo = mkdtempSync(join(tmpdir(), "live-release-"));
+  t.after(() => rmSync(repo, { recursive: true }));
+  const git = (...args) => {
+    const done = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", ...args], { cwd: repo, encoding: "utf8" });
+    assert.equal(done.status, 0, done.stderr);
+    return done.stdout.trim();
+  };
+  const commit = (files) => {
+    for (const [file, text] of Object.entries(files)) {
+      spawnSync("mkdir", ["-p", join(repo, file, "..")]);
+      writeFileSync(join(repo, file), text);
+    }
+    git("add", "-A");
+    git("commit", "-qm", "x");
+    return git("rev-parse", "HEAD");
+  };
+  git("init", "-q");
+  const scripts = Object.fromEntries(
+    [".github/scripts/live-release.sh", ".github/scripts/check-migration-safety.cjs"].map((file) => [file, readFileSync(join(__dirname, "../..", file), "utf8")]),
+  );
+  const before = commit({ ...scripts, "workers/a.rs": "SELECT id FROM things\n", "migrations/0001_things.sql": "CREATE TABLE things (id TEXT, live_col TEXT);\n" });
+  const reads = commit({ "workers/a.rs": "SELECT live_col FROM things\n" });
+  // GitHub names the step that decides whether a deploy goes on, so its name has to be the one the script looks for.
+  const liveCheck = /^check="(.+)"$/m.exec(scripts[".github/scripts/live-release.sh"])?.[1] ?? "Check the migrations against the live release";
+  const named = `      - name: ${liveCheck}\n`;
+  assert.ok(block.includes(named), "the script looks for another step");
+  const stopped = commit({ "workers/a.rs": "SELECT id FROM things\n", ".github/workflows/deploy-production.yml": named });
+  const drops = commit({ "migrations/0002_drop.sql": "ALTER TABLE things DROP COLUMN live_col;\n" });
+  writeFileSync(
+    join(repo, ".git/gh"),
+    '#!/usr/bin/env bash\n[[ -z $BROKEN || $2 != *"$BROKEN"* ]] || exit 1\npath=${2#repos/o/r/}\nif [[ $path == *created=* ]]; then\n  range=${path#*created=} range=${range%%&*} range=${range/"%3C%3D"/0..}\n  jq -c --arg from "${range%..*}" --arg to "${range#*..}" --argjson all "$([[ $* == *--paginate* ]] && echo true || echo false)" "[.runs[] | select(.created_at >= \\$from and .created_at <= \\$to)] | sort_by(.created_at) | reverse | (length + (\\$ENV.UNLISTED | tonumber)) as \\$total | range(0; if \\$all then ([length, 1] | max) else 1 end; 100) as \\$i | {total_count: \\$total, workflow_runs: .[\\$i:\\$i + 100]}" <<<"$ANSWERS"\n  exit\nfi\nif [[ $path == */statuses* ]]; then none="[]"; else none="{\\"total_count\\": 0, \\"workflow_runs\\": []}"; fi\njq -c --arg path "${path%[?&]per_page=*}" --argjson none "$none" ".[\\$path] // \\$none" <<<"$ANSWERS"\n',
+    { mode: 0o755 },
+  );
+  writeFileSync(
+    join(repo, ".git/curl"),
+    '#!/usr/bin/env bash\nfor url; do :; done\npath=${url##*/scripts/}\n[[ -z $BROKEN || $path != *"$BROKEN"* ]] || exit 22\nkey=${path#*/}\n[[ $key != deployments || -z $ONLY || ${path%%/*} == "$ONLY" ]] || key=unchanged\njq -ec --arg key "$key" ".[\\$key]" <<<"$SERVING"\n',
+    { mode: 0o755 },
+  );
+  // The newest success serves, and `back` serves next to it after a rollback by hand. A version was uploaded inside the
+  // run that deployed it, or by hand, when no run was going on.
+  const serving = (states, { back, by = "version_upload", hand = false, ended = "success", rerun = false, busy = false, twin, other, during, stuck } = {}) => {
+    const live = git("rev-list", "HEAD").split("\n").filter((sha) => states[sha]?.includes("success"));
+    const ran = (head_sha, from, to, conclusion = "success") => ({ head_sha, status: "completed", conclusion, created_at: from, updated_at: to });
+    const runs = live.map((sha) => ran(sha, "2026-01-01T00:00:00Z", "2026-01-01T00:15:00Z"));
+    if (stuck) runs.push({ head_sha: stuck, status: "queued", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" });
+    // Later runs that fill the first page of GitHub's answer.
+    if (busy) runs.push(...Array.from({ length: 100 }, () => ran(live[0], "2026-01-02T00:05:00Z", "2026-01-02T00:06:00Z")));
+    const cloudflare = {};
+    const items = [];
+    const version = (id, number, code, day, trigger, run) => {
+      const annotations = { "workers/triggered_by": trigger };
+      items.unshift({ id, number, annotations });
+      cloudflare[`versions/${id}`] = { result: { number, resources: { script: { etag: code } }, metadata: { created_on: `2026-01-0${day}T00:10:00.123456Z` }, annotations } };
+      if (run) runs.push(ran(code, `2026-01-0${day}T00:00:00Z`, `2026-01-0${day}T00:15:00Z`, ended));
+    };
+    const secret = back && by === "secret";
+    if (twin) {
+      version("twin", 5, back, 1, "upload", false);
+      runs.push(ran(twin, "2026-01-01T00:00:00Z", "2026-01-01T00:15:00Z"));
+    }
+    if (other) {
+      version("other", 6, other, 1, "upload", false);
+      runs.push(ran(other, "2026-01-01T00:00:00Z", "2026-01-01T00:15:00Z"));
+    }
+    if (during) runs.push(ran(during, "2026-01-04T00:00:00Z", "2026-01-04T00:15:00Z"));
+    if (secret) version("source", 10, back, 2, "upload", !rerun);
+    if (back && !secret) version("back", 20, back, 2, by, !hand && !rerun);
+    if (back && rerun) runs.push(ran(back, "2025-12-10T00:00:00Z", "2026-01-02T00:15:00Z"));
+    if (live.length) version("now", 30, live[0], 3, "upload", true);
+    if (secret) version("back", 40, back, 4, by, false);
+    const list = (names) => ({ result: { deployments: [{ versions: names.map((name) => ({ version_id: name, percentage: 50 })) }] } });
+    const names = [...(live.length ? ["now"] : []), ...(back ? ["back"] : [])];
+    Object.assign(cloudflare, { deployments: list(names), unchanged: list(["now"]), "versions?per_page=100": { result: { items } } });
+    return { cloudflare, github: { runs } };
+  };
+  // A started deploy is a commit, or a commit with what its migration check said in each attempt.
+  const answers = (states, started) => {
+    const all = {};
+    for (const [sha, list] of Object.entries(states)) {
+      all[`commits/${sha}/statuses`] = list.map((state) => ({ context: "deploy / production", state }));
+    }
+    for (const [id, run] of (started ?? []).entries()) {
+      const { sha = run, checks = ["success"], status = "completed", listed = checks, unlisted = {} } = run;
+      all[`actions/workflows/deploy-production.yml/runs?head_sha=${sha}`] = {
+        total_count: 1 + (unlisted.runs ?? 0),
+        workflow_runs: [{ id, status, run_attempt: checks.length }],
+      };
+      all[`actions/runs/${id}/jobs?filter=all`] = {
+        total_count: listed.length * 2 + (unlisted.jobs ?? 0),
+        jobs: listed.flatMap((conclusion, attempt) => [
+          { run_attempt: attempt + 1, conclusion: "failure", steps: [{ name: "Checkout", conclusion: "success" }, { name: liveCheck, conclusion }] },
+          { run_attempt: attempt + 1, conclusion: "skipped", steps: [] },
+        ]),
+      };
+    }
+    if (!started) {
+      for (const sha of git("rev-list", "HEAD").split("\n")) {
+        all[`actions/workflows/deploy-production.yml/runs?head_sha=${sha}`] = {};
+      }
+    }
+    return all;
+  };
+  const deploy = (states, broken = "", started = [], run = script, base = "", hand = {}) =>
+    spawnSync("bash", ["-e", "-c", run], {
+      cwd: repo,
+      encoding: "utf8",
+      env: {
+        PATH: `${join(repo, ".git")}:${process.env.PATH}`,
+        GITHUB_REPOSITORY: "o/r",
+        BROKEN: broken,
+        UNLISTED: String(hand.unlisted ?? 0),
+        BASE_SHA: base,
+        ANSWERS: JSON.stringify({ ...answers(states, started), ...serving(states, hand).github }),
+        SERVING: JSON.stringify(serving(states, hand).cloudflare),
+        ONLY: hand.only ?? "",
+        CLOUDFLARE_ACCOUNT_ID: "account",
+        CLOUDFLARE_API_TOKEN: "token",
+        API_WORKER: "API_WORKER",
+        CONSOLE_WORKER: "CONSOLE_WORKER",
+      },
+    });
+  const batch = deploy({ [reads]: ["success"] });
+  assert.notEqual(batch.status, 0, "a column goes while the live release still reads it");
+  assert.match(batch.stdout + batch.stderr, /live_col/);
+  assert.notEqual(deploy({ [stopped]: ["failure"], [reads]: ["success"] }).status, 0, "a failed deploy counts as live");
+  const next = deploy({ [stopped]: ["success"], [reads]: ["success"] });
+  assert.equal(next.status, 0, next.stdout + next.stderr);
+  assert.equal(deploy({ [stopped]: ["failure", "success"] }).status, 0, "a later failed run hides the live release");
+  assert.equal(deploy({ [drops]: ["success"] }).status, 0, "the live release cannot be deployed again");
+  assert.notEqual(deploy({}).status, 0, "a deploy goes on without a known live release");
+  assert.notEqual(deploy({ [stopped]: ["success"] }, drops).status, 0, "a deploy goes on when GitHub does not answer");
+  assert.equal(deploy({ [before]: ["success"] }).status, 0, "a merge that was never deployed counts as live");
+  for (const states of [{}, { [reads]: ["failure"] }]) {
+    const lost = deploy({ ...states, [before]: ["success"] }, "", [reads]);
+    assert.notEqual(lost.status, 0, "a column goes while a deploy without a recorded success can still read it");
+    assert.match(lost.stdout + lost.stderr, /live_col/);
+  }
+  assert.equal(deploy({ [stopped]: ["success"] }, "", [reads]).status, 0, "a deploy before the live release counts as live");
+  assert.notEqual(deploy({ [before]: ["success"] }, "", null).status, 0, "a deploy goes on when the deploy runs are unreadable");
+
+  // A rollback by hand puts an older release back. GitHub still calls the newer one the last success.
+  const releases = { [reads]: ["success"], [stopped]: ["success"] };
+  const after = (hand, broken) => deploy(releases, broken, [], script, "", hand);
+  assert.equal(after({}).status, 0, "a drop that no serving version reads is refused");
+  const workers = [...script.matchAll(/live-release\.sh((?: [^\s)]+)*)\)/g)].flatMap(([, list]) => list.trim().split(" ")).map((name) => name.replace(/["$]|:.*/g, ""));
+  assert.deepEqual(workers, ["API_WORKER", "CONSOLE_WORKER"], "the deploy ships other Workers than the check asks for");
+  for (const only of workers) {
+    const rolled = after({ back: reads, only });
+    assert.notEqual(rolled.status, 0, `a column goes while a rollback of ${only} still reads it`);
+    assert.match(rolled.stdout + rolled.stderr, /live_col/);
+  }
+  const unknown = after({ back: stopped, hand: true });
+  assert.notEqual(unknown.status, 0, "a version that no deploy uploaded counts as the newest release");
+  assert.match(unknown.stderr, /No deploy uploaded the code/);
+  // A changed secret makes a new version of older code, so the upload of that code tells which releases it can be.
+  for (const [why, hand] of Object.entries({
+    "after a hundred later runs": { back: reads, by: "secret", busy: true },
+    "from a deploy that failed later": { back: reads, by: "secret", ended: "failure" },
+    "that two releases share": { back: stopped, by: "secret", twin: reads },
+    "when the secret changed during another deploy": { back: reads, by: "secret", during: stopped },
+    "from a run that started again after a hundred others": { back: reads, rerun: true, busy: true },
+  })) {
+    const hidden = deploy({ [stopped]: ["success"] }, "", [], script, "", hand);
+    assert.notEqual(hidden.status, 0, `a column goes while Cloudflare serves code ${why}`);
+    assert.match(hidden.stdout + hidden.stderr, /live_col/, why);
+  }
+  assert.equal(after({ back: stopped, by: "secret", other: reads }).status, 0, "a changed secret stops a deploy although its code is known");
+  assert.notEqual(after({ unlisted: 1 }).status, 0, "a deploy goes on when GitHub does not list every run");
+  for (const broken of ["/deployments", "/versions/", "created=", "created=2025-12-02"]) {
+    assert.notEqual(after({}, broken).status, 0, `a deploy goes on when ${broken} does not answer`);
+  }
+  assert.equal(after({ stuck: reads }).status, 0, "a deploy that never started counts as serving");
+  // A drop that is applied already must not stop the deploy that brings newer code back.
+  for (const hand of [{ back: reads }, { back: reads, by: "secret" }]) {
+    const past = deploy({ ...releases, [drops]: ["success"] }, "", [], script, "", hand);
+    assert.equal(past.status, 0, `a rollback past an applied drop stops every deploy: ${past.stdout}${past.stderr}`);
+  }
+  // The check also reads the code of this commit, so a Worker whose source did not change since needs no older release.
+  const asks = (worker) => deploy(releases, "", [], `bash .github/scripts/live-release.sh ${worker}`, "", { back: reads }).stdout.trim().split("\n").length === 3;
+  assert.equal(asks("one"), true, "the release that serves again is missing");
+  assert.equal(asks("one:workers"), true, "a Worker with other source than this commit is left out");
+  assert.equal(asks("one:docs"), false, "a Worker with the source of this commit still counts as older");
+
+  // A merge is no release: the pull request that takes the drop out again has to pass CI, or no deploy can start any more.
+  const runs = [...workflow("ci.yml").matchAll(/^ {8}run: (?:\|\n((?: {10}.*\n)+)|(.*)\n)/gm)].map(([, lines, line]) => lines ?? line);
+  const ci = runs.find((run) => run.includes('node .github/scripts/check-migration-safety.cjs "$BASE_SHA" migrations/')).replace(/^ {10}/gm, "");
+  git("rm", "-q", "migrations/0002_drop.sql");
+  commit({});
+  const revert = (states, broken, started) => deploy(states, broken, started, ci, drops);
+  const undone = revert({ [reads]: ["success"] });
+  assert.equal(undone.status, 0, `a drop that was never deployed cannot be reverted: ${undone.stdout}${undone.stderr}`);
+  assert.notEqual(revert({ [reads]: ["success"] }, "", [drops]).status, 0, "a migration that a deploy can have applied goes");
+  assert.notEqual(revert({ [reads]: ["success"] }, drops).status, 0, "a migration goes when GitHub does not answer");
+
+  // The live check stopped a deploy of the drop before it changed anything. That deploy must not stand in the way of the revert.
+  const live = { [reads]: ["success"] };
+  const refusedRun = (checks, more) => revert(live, "", [{ sha: drops, checks, ...more }]);
+  const names = (checks, more, sha = drops) => {
+    const run = deploy(live, "", [{ sha, checks, ...more }], "bash .github/scripts/live-release.sh");
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    return run.stdout.split("\n").includes(sha);
+  };
+  for (const checks of [["failure"], ["skipped"], ["cancelled"], ["failure", "failure"]]) {
+    const refused = refusedRun(checks);
+    assert.equal(refused.status, 0, `a deploy that was stopped (${checks}) blocks its revert: ${refused.stdout}${refused.stderr}`);
+    assert.equal(names(checks), false, `a deploy that was stopped (${checks}) counts as live`);
+  }
+  for (const [why, checks, more, sha] of [
+    ["passed the check", ["success"]],
+    ["passed it before a retry was stopped", ["success", "failure"]],
+    ["passed it in a retry", ["failure", "success"]],
+    ["lost its runner", [null]],
+    ["is still running", ["failure"], { status: "in_progress" }],
+    ["has an attempt that GitHub does not list", ["failure", "failure"], { listed: ["failure"] }],
+    ["has a job that GitHub does not list", ["failure"], { unlisted: { jobs: 1 } }],
+    ["has a run that GitHub does not list", ["failure"], { unlisted: { runs: 1 } }],
+    ["had no such check yet", ["failure"], {}, reads],
+  ]) {
+    if (sha) assert.equal(deploy({ [before]: ["success"] }, "", [{ sha, checks, ...more }], "bash .github/scripts/live-release.sh").stdout.split("\n").includes(sha), true, `a deploy that ${why} does not count as live`);
+    else assert.equal(names(checks, more), true, `a deploy that ${why} does not count as live`);
+  }
+  assert.notEqual(deploy(live, "/jobs", [{ sha: drops, checks: ["failure"] }]).status, 0, "a deploy goes on when the jobs of a run are unreadable");
+
+  // Main reads the column again and nothing is deployed yet. A drop now breaks the code that the same deploy ships.
+  const again = commit({ "workers/a.rs": "SELECT live_col FROM things\n" });
+  commit({ "migrations/0002_drop.sql": "ALTER TABLE things DROP COLUMN live_col;\n" });
+  assert.notEqual(deploy({ [before]: ["success"] }, "", [], ci, again).status, 0, "a column goes that the new code reads");
+  assert.notEqual(deploy({ [before]: ["success"] }).status, 0, "a deploy drops a column that its own code reads");
+});
 
 test("every job that checks out code does not keep the token unless it pushes", () => {
   for (const { file, text } of workflows) {
