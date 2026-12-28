@@ -1,12 +1,13 @@
 // Checks the pending migrations against production as it is: Cloudflare says which commit serves, the database says which
 // migrations it has. Run it right before the deploy changes anything. No clear answer stops the deploy.
 //
-//   live-base.cjs --worker NAME... [--known VERSION=COMMIT]... --d1 DIR=DATABASE_ID... -- CHECK {base}
+//   live-base.cjs --worker NAME... [--known VERSION=COMMIT]... --d1 DIR=DATABASE_ID... [--applied FILE=BLOB]... -- CHECK {base}
 //
 // CHECK runs once for each serving commit and once for this commit, in a worktree of this commit. {base} is a commit with
 // that code and only the migrations that the database has, so its diff to HEAD is what the deploy will apply.
 // Needs the full history, CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN. The deploy uploads each Worker with its commit as
 // the variable RELEASE_SHA and as the version tag. --known names the commit of one exact version from before that.
+// The database records the name of a migration and not its text. --applied states the text after somebody has looked.
 const { spawnSync } = require("node:child_process");
 const { mkdtempSync, rmSync } = require("node:fs");
 const { tmpdir } = require("node:os");
@@ -69,6 +70,21 @@ function migrations(commit, folder) {
   return found;
 }
 
+// The text of an applied migration that the serving code does not have, because a deploy stopped before its upload. Every
+// deploy runs a commit of main, so the text is certain when main never had another one.
+function appliedText(folder, name, { path, blob }, stated) {
+  const log = git(["log", "--full-history", "-m", "--no-renames", "--format=", "--raw", "--no-abbrev", "HEAD", "--", folder]);
+  const had = new Set([blob]);
+  for (const line of log.split("\n")) {
+    const [meta, changed] = line.split("\t");
+    if (changed && basename(changed) === name) had.add(meta.split(" ")[3]);
+  }
+  had.delete("0".repeat(40));
+  if (had.size === 1) return { path, blob };
+  if (had.has(stated.get(path))) return { path, blob: stated.get(path) };
+  throw new Error(`${path} had ${had.size} versions on main, and the database does not say which one it applied. Compare its schema and data with them, then state the right one with --applied ${path}=BLOB`);
+}
+
 // A pending CREATE ... IF NOT EXISTS is skipped in silence when the name is taken. SQLite says so once those words are gone.
 function skippedCreates(applied, files) {
   const text = ({ blob }) => git(["cat-file", "blob", blob]);
@@ -91,14 +107,14 @@ const commitTree = (tree, ...parents) =>
   git(["-c", "user.name=live-base", "-c", "user.email=none", "commit-tree", tree, ...parents.flatMap((parent) => ["-p", parent]), "-m", "live base"]).trim();
 
 // A commit with the code of one commit and only the migrations that are applied.
-function base(code, databases, scratch) {
+function base(code, databases, stated, scratch) {
   const env = { ...process.env, GIT_INDEX_FILE: join(scratch, "index") };
   git(["read-tree", code], { env });
   for (const [folder, applied] of databases) {
     const [then, now] = [migrations(code, folder), migrations("HEAD", folder)];
     for (const { path } of then.values()) git(["update-index", "--force-remove", path], { env });
     for (const name of applied) {
-      const { path, blob } = then.get(name) ?? now.get(name);
+      const { path, blob } = then.get(name) ?? appliedText(folder, name, now.get(name), stated);
       git(["update-index", "--add", "--cacheinfo", `100644,${blob},${path}`], { env });
     }
   }
@@ -107,7 +123,7 @@ function base(code, databases, scratch) {
 
 async function main(argv, ask = cloudflare) {
   const list = { type: "string", multiple: true, default: [] };
-  const { values, positionals: check } = parseArgs({ args: argv, allowPositionals: true, options: { worker: list, known: list, d1: list } });
+  const { values, positionals: check } = parseArgs({ args: argv, allowPositionals: true, options: { worker: list, known: list, d1: list, applied: list } });
   const pairs = (texts) => texts.map((text) => [text.slice(0, text.indexOf("=")), text.slice(text.indexOf("=") + 1)]);
   if (!values.worker.length || !values.d1.length || !check.includes("{base}")) throw new Error("name a Worker, a database and a check");
 
@@ -128,7 +144,7 @@ async function main(argv, ask = cloudflare) {
     const scratch = mkdtempSync(join(tmpdir(), "live-base-"));
     const tree = join(scratch, "head");
     try {
-      const made = base(commit, databases, scratch);
+      const made = base(commit, databases, new Map(pairs(values.applied)), scratch);
       git(["worktree", "add", "--quiet", "--detach", tree, commitTree("HEAD^{tree}", made)]);
       console.log(`Checking the pending migrations with the code of ${commit}.`);
       const [command, ...args] = check.map((word) => (word === "{base}" ? made : word));

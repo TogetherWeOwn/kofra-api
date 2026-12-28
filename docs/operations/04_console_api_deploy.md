@@ -15,6 +15,8 @@ A merged migration that production does not have can still be changed or taken o
 
 The deploy marks each version with its commit, as the variable `RELEASE_SHA` and as the version tag. A version that somebody uploaded by hand has no such mark. Roll back to a version from a deploy, then start again.
 
+The database records the name of an applied migration, not its text. When a deploy stopped between its migrations and the upload, the serving code does not have that migration either. The check then accepts it only if `main` never had another text under that name. Otherwise it stops and names the file. Compare the production schema and data with each version of the file (`git log -p -- FILE`), then add `--applied FILE=BLOB` to the step in a pull request, with the blob from `git rev-parse COMMIT:FILE`. Never edit a migration after a deploy has started with it: add a new one.
+
 A passing run sets the `deploy / production` commit status on the
 deployed commit. `tools/release/deploy.mjs` generates the deployed Worker configuration; the checked-in
 `workers/kofra-api/wrangler.toml` is for local development and tests only.

@@ -74,7 +74,7 @@ function production(t) {
     }
   };
   live.serves = merge({ [things]: "CREATE TABLE things(id TEXT, rank TEXT);", ...reads });
-  return { live, merge, deploy };
+  return { live, merge, deploy, blob: (path) => git("rev-parse", `HEAD:${path}`) };
 }
 const unsafe = /0002_second\.sql.* not rollback-safe/;
 const unmarked = /version 7, which no deploy marked with its commit/;
@@ -157,10 +157,40 @@ test("a migration can change until it is applied", async (t) => {
   merge({ [second]: "ALTER TABLE things ADD COLUMN extra TEXT;" });
   assert.equal(await deploy(), true);
   live.applied.push("0002_second.sql");
-  assert.equal(await deploy(), true);
   live.serves = merge({});
+  assert.equal(await deploy(), true);
   merge({ [second]: "ALTER TABLE things ADD COLUMN other TEXT;" });
   assert.match(await deploy(), /0002_second\.sql already shipped/);
+});
+
+// The database has the name of a migration, and the serving code is older than that migration.
+test("a deploy that stopped after its migrations does not hide what they were", async (t) => {
+  const { live, merge, deploy, blob } = production(t);
+  const adds = (column) => ({ [second]: `ALTER TABLE things ADD COLUMN ${column} TEXT;` });
+  const unclear = /0002_second\.sql had 2 versions/;
+  merge(adds("extra"));
+  live.applied.push("0002_second.sql");
+  const first = blob(second);
+  assert.equal(await deploy(), true, "the same commit again");
+  merge({ "app.js": "SELECT extra FROM things" });
+  assert.equal(await deploy(), true, "a later commit with the same migration");
+  merge({ ...adds("other"), "app.js": "SELECT other FROM things" });
+  assert.match(await deploy(), unclear);
+  assert.match(await deploy("--applied", `${second}=${first}`), /0002_second\.sql already shipped/);
+  assert.equal(await deploy("--applied", `${second}=${blob(second)}`), true, "somebody looked, and it was the new text");
+  assert.match(await deploy("--applied", `${second}=${"c".repeat(40)}`), unclear, "a text that main never had");
+  assert.match(await deploy("--applied", `${things}=${first}`), unclear, "stated for another migration");
+  merge(adds("extra"));
+  assert.match(await deploy(), unclear, "changed back, but the other text can be the applied one");
+});
+
+test("a migration that came back in another text is not certain either", async (t) => {
+  const { live, merge, deploy } = production(t);
+  merge({ [second]: "ALTER TABLE things ADD COLUMN extra TEXT;" });
+  merge({ [second]: null });
+  merge({ "migrations/later/0002_second.sql": "ALTER TABLE things ADD COLUMN other TEXT;" });
+  live.applied.push("0002_second.sql");
+  assert.match(await deploy(), /0002_second\.sql had 2 versions/);
 });
 
 test("a create that production would skip stops the deploy", async (t) => {
