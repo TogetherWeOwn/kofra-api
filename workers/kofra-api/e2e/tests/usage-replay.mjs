@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { assertion, FIXTURE_ERRORS, FIXTURE_TIME, startBillingWorker } from './checkout-guard.mjs';
+import { assertion, FIXTURE_ERRORS, FIXTURE_TIME, withBillingWorker } from './checkout-guard.mjs';
 import {
 	accountRows,
 	closed,
@@ -165,7 +165,7 @@ const history = ACCOUNTS.flatMap(({ name, failed, renewed }) => {
 // The same history, delivered either once or as Stripe and Cron can also deliver it: every run
 // and webhook twice at the same time and then again, each webhook under a second event ID as
 // well, and every answer lost in the hour in which a meter event first arrives.
-async function replay(t, repeats) {
+async function replay(repeats) {
 	let clock = START;
 	const subscription = (id) => {
 		const account = ACCOUNTS.find(({ name }) => id === `sub_${name}`);
@@ -190,134 +190,144 @@ async function replay(t, repeats) {
 		return repeats && arrived.get(key) === clock;
 	});
 	const token = randomBytes(32).toString('base64url');
-	const { mf, db } = await startBillingWorker(t, {
-		outbound: { handler },
-		plane: fakeStorage(ACCOUNTS, () => clock),
-		settings: {
-			BILLING_METER_EVENTS_ENABLED: 'true',
-			OPERATOR_TOKEN_SHA256: createHash('sha256').update(token).digest('hex')
+	return await withBillingWorker(
+		{
+			outbound: { handler },
+			plane: fakeStorage(ACCOUNTS, () => clock),
+			settings: {
+				BILLING_METER_EVENTS_ENABLED: 'true',
+				OPERATOR_TOKEN_SHA256: createHash('sha256').update(token).digest('hex')
+			},
+			fixtureClock: true
 		},
-		fixtureClock: true
-	});
-	const owner = `owner${'@'}example.com`;
-	await db.batch([
-		db
-			.prepare(
-				`INSERT INTO account_users
+		async ({ mf, db }) => {
+			const owner = `owner${'@'}example.com`;
+			await db.batch([
+				db
+					.prepare(
+						`INSERT INTO account_users
 				   (id, email, email_key, name, password_hash, email_verified_at, created_at, updated_at)
 				 VALUES ('usr_owner', ?1, ?1, 'Fixture', 'x', 1, 1, 1)`
-			)
-			.bind(owner),
-		...accountRows(db, ACCOUNTS, START),
-		db.prepare('UPDATE billing_accounts SET ever_billed = 1, payment_verified = 1'),
-		db.prepare(
-			`INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
+					)
+					.bind(owner),
+				...accountRows(db, ACCOUNTS, START),
+				db.prepare('UPDATE billing_accounts SET ever_billed = 1, payment_verified = 1'),
+				db.prepare(
+					`INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
 			 SELECT id, 'usr_owner', 'owner', 'active', 1 FROM api_workspaces`
-		)
-	]);
+				)
+			]);
 
-	const api = await mf.getWorker('api');
-	const run = async () => {
-		const { outcome } = await api.scheduled({
-			scheduledTime: new Date(clock * 1000),
-			cron: '* * * * *'
-		});
-		assert.equal(outcome, 'ok');
-	};
-	const send = async (event) => (await mf.dispatchFetch(WEBHOOK_URL, webhook(clock, event))).status;
-	const deliver = async (event) => assert.equal(await send(event), 204, event.id);
-	const summaries = [];
-	const steps = [
-		...cronRuns.map((at) => ({
-			at,
-			async take() {
-				if (repeats) await Promise.all([run(), run()]);
-				await run();
-			}
-		})),
-		...history.map(({ at, event }) => ({
-			at,
-			async take() {
-				// Of two deliveries at once, the account's lease refuses one, and Stripe sends it again.
-				if (repeats)
-					for (const status of await Promise.all([send(event), send(event)]))
-						assert.ok([204, 503].includes(status), `${event.id}: ${status}`);
-				await deliver(event);
-				if (repeats) await deliver({ ...event, id: `${event.id}_again` });
-			}
-		})),
-		...CHECKED.map((at) => ({
-			at,
-			async take() {
-				for (const { name, workspace } of ACCOUNTS) {
-					const response = await mf.dispatchFetch('http://console.invalid/billing/v1/state', {
-						headers: {
-							[FIXTURE_TIME]: String(clock * 1000),
-							Authorization: `Bearer ${assertion(workspace, 'usr_owner', clock * 1000)}`
+			const api = await mf.getWorker('api');
+			const run = async () => {
+				const { outcome } = await api.scheduled({
+					scheduledTime: new Date(clock * 1000),
+					cron: '* * * * *'
+				});
+				assert.equal(outcome, 'ok');
+			};
+			const send = async (event) =>
+				(await mf.dispatchFetch(WEBHOOK_URL, webhook(clock, event))).status;
+			const deliver = async (event) => assert.equal(await send(event), 204, event.id);
+			const summaries = [];
+			const steps = [
+				...cronRuns.map((at) => ({
+					at,
+					async take() {
+						if (repeats) await Promise.all([run(), run()]);
+						await run();
+					}
+				})),
+				...history.map(({ at, event }) => ({
+					at,
+					async take() {
+						// Of two deliveries at once, the account's lease refuses one, and Stripe sends it again.
+						if (repeats)
+							for (const status of await Promise.all([send(event), send(event)]))
+								assert.ok([204, 503].includes(status), `${event.id}: ${status}`);
+						await deliver(event);
+						if (repeats) await deliver({ ...event, id: `${event.id}_again` });
+					}
+				})),
+				...CHECKED.map((at) => ({
+					at,
+					async take() {
+						for (const { name, workspace } of ACCOUNTS) {
+							const response = await mf.dispatchFetch('http://console.invalid/billing/v1/state', {
+								headers: {
+									[FIXTURE_TIME]: String(clock * 1000),
+									Authorization: `Bearer ${assertion(workspace, 'usr_owner', clock * 1000)}`
+								}
+							});
+							const { capacity_status, usage: month } = await response.json();
+							assert.equal(response.status, 200, name);
+							summaries.push([name, at, capacity_status, month.stored_gb_month, month.requests]);
 						}
-					});
-					const { capacity_status, usage: month } = await response.json();
-					assert.equal(response.status, 200, name);
-					summaries.push([name, at, capacity_status, month.stored_gb_month, month.requests]);
-				}
+					}
+				}))
+			].sort((a, b) => a.at - b.at);
+			for (const { at, take } of steps) {
+				clock = at;
+				await take();
 			}
-		}))
-	].sort((a, b) => a.at - b.at);
-	for (const { at, take } of steps) {
-		clock = at;
-		await take();
-	}
 
-	const cycle = (at) => CYCLES.findIndex(([start, end]) => at >= start && at < end);
-	const bill = async () => {
-		const { results } = await db
-			.prepare(
-				`SELECT customer_id, start_at, meter, quantity, event_at, accepted_at IS NOT NULL AS accepted
+			const cycle = (at) => CYCLES.findIndex(([start, end]) => at >= start && at < end);
+			const bill = async () => {
+				const { results } = await db
+					.prepare(
+						`SELECT customer_id, start_at, meter, quantity, event_at, accepted_at IS NOT NULL AS accepted
 				 FROM billing_meter_reports LEFT JOIN billing_meter_delivery USING (identifier)`
-			)
-			.all();
-		return {
-			invoiced: sorted(
-				events.map(({ customer, meter, quantity, at }) => [customer, cycle(at), meter, quantity])
-			),
-			reports: sorted(
-				results.map(({ customer_id, start_at, meter, quantity, event_at, accepted }) => [
-					customer_id,
-					cycle(start_at),
-					cycle(event_at),
-					meter,
-					quantity,
-					accepted
-				])
-			)
-		};
-	};
-	const result = { ...(await bill()), summaries };
-	if (repeats) {
-		for (const { event } of history) await deliver(event);
-		clock += HOUR;
-		await run();
-		assert.deepEqual(await bill(), { invoiced: result.invoiced, reports: result.reports });
-	}
+					)
+					.all();
+				return {
+					invoiced: sorted(
+						events.map(({ customer, meter, quantity, at }) => [
+							customer,
+							cycle(at),
+							meter,
+							quantity
+						])
+					),
+					reports: sorted(
+						results.map(({ customer_id, start_at, meter, quantity, event_at, accepted }) => [
+							customer_id,
+							cycle(start_at),
+							cycle(event_at),
+							meter,
+							quantity,
+							accepted
+						])
+					)
+				};
+			};
+			const result = { ...(await bill()), summaries };
+			if (repeats) {
+				for (const { event } of history) await deliver(event);
+				clock += HOUR;
+				await run();
+				assert.deepEqual(await bill(), { invoiced: result.invoiced, reports: result.reports });
+			}
 
-	result.comparisons = [];
-	for (const { name, workspace } of ACCOUNTS.filter(({ stripe }) => stripe))
-		for (const [i, [start]] of CYCLES.entries()) {
-			const { status, json } = await compareWithStripe(api, token, workspace, start);
-			assert.equal(status, 200, name);
-			result.comparisons.push([name, i, json.storage?.outcome, json.download?.outcome]);
+			result.comparisons = [];
+			for (const { name, workspace } of ACCOUNTS.filter(({ stripe }) => stripe))
+				for (const [i, [start]] of CYCLES.entries()) {
+					const { status, json } = await compareWithStripe(api, token, workspace, start);
+					assert.equal(status, 200, name);
+					result.comparisons.push([name, i, json.storage?.outcome, json.download?.outcome]);
+				}
+			const errors = await mf.dispatchFetch(`http://console.invalid${FIXTURE_ERRORS}`);
+			result.errors = (await errors.json()).filter(({ at }) => at <= LAST_RUN);
+			assert.deepEqual(unexpected, []);
+			return result;
 		}
-	const errors = await mf.dispatchFetch(`http://console.invalid${FIXTURE_ERRORS}`);
-	result.errors = (await errors.json()).filter(({ at }) => at <= LAST_RUN);
-	assert.deepEqual(unexpected, []);
-	return result;
+	);
 }
 
 export function usageReplay(options) {
 	test('a replayed usage history gives the same bill and reports every gap', options, async (t) => {
 		const replays = [
-			['delivered once', true, await replay(t, false)],
-			['repeated, overlapping and with lost answers', false, await replay(t, true)]
+			['delivered once', true, await replay(false)],
+			['repeated, overlapping and with lost answers', false, await replay(true)]
 		];
 		const open = (message, at) =>
 			ACCOUNTS.filter(({ gap }) => gap?.[0] === message && at > gap[1] && at < gap[2]).length;

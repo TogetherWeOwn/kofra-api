@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { billingSettings } from '../../../../test/fixtures/billing.mjs';
-import { assertion, FIXTURE_TIME, startBillingWorker } from './checkout-guard.mjs';
+import { assertion, FIXTURE_TIME, withBillingWorker } from './checkout-guard.mjs';
 
 const MINUTE = 60;
 const HOUR = 60 * MINUTE;
@@ -254,380 +254,393 @@ const times = (n, run) => Promise.all(Array.from({ length: n }, (_, i) => run(i)
 export function checkoutRetries(options) {
 	test('overlapping and repeated purchases charge each account once', options, async (t) => {
 		const stripe = fakeStripe();
-		const { mf, db } = await startBillingWorker(t, {
-			outbound: { handler: (request) => stripe.handler(request) },
-			plane: storage,
-			fixtureClock: true
-		});
-		const statement = (sql, ...values) => db.prepare(sql).bind(...values);
-		const rows = async (sql, ...values) => (await statement(sql, ...values).all()).results;
-		let accounts = 0;
-		const open = async (...names) => {
-			await db.batch(
-				names.flatMap((name) => [
-					statement(
-						`INSERT INTO account_users
+		await withBillingWorker(
+			{
+				outbound: { handler: (request) => stripe.handler(request) },
+				plane: storage,
+				fixtureClock: true
+			},
+			async ({ mf, db }) => {
+				const statement = (sql, ...values) => db.prepare(sql).bind(...values);
+				const rows = async (sql, ...values) => (await statement(sql, ...values).all()).results;
+				let accounts = 0;
+				const open = async (...names) => {
+					await db.batch(
+						names.flatMap((name) => [
+							statement(
+								`INSERT INTO account_users
 						   (id, email, email_key, name, password_hash, email_verified_at, created_at, updated_at)
 						 VALUES (?1, ?2, ?2, 'Fixture', 'x', 1, 1, 1)`,
-						`usr_${name}`,
-						`${name}${'@'}example.com`
-					),
-					statement(
-						"INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES (?1, ?2, 'active', 1)",
-						`ws_${name}`,
-						`t_${(++accounts).toString(16).padStart(16, '0')}`
-					),
-					statement(
-						`INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
+								`usr_${name}`,
+								`${name}${'@'}example.com`
+							),
+							statement(
+								"INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES (?1, ?2, 'active', 1)",
+								`ws_${name}`,
+								`t_${(++accounts).toString(16).padStart(16, '0')}`
+							),
+							statement(
+								`INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
 						 VALUES (?1, ?2, 'owner', 'active', 1)`,
-						`ws_${name}`,
-						`usr_${name}`
-					)
-				])
-			);
-			return names;
-		};
-		const reset = () => {
-			stripe.clock += 2 * DAY;
-			stripe.fault = () => undefined;
-			stripe.before = async () => {};
-		};
-		const call = async (method, route, name, body) => {
-			const response = await mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
-				method,
-				headers: {
-					[FIXTURE_TIME]: String(stripe.clock * 1000),
-					Authorization: `Bearer ${assertion(`ws_${name}`, `usr_${name}`, stripe.clock * 1000)}`
-				},
-				body: body && JSON.stringify(body)
-			});
-			const text = await response.text();
-			return { status: response.status, json: text ? JSON.parse(text) : null };
-		};
-		const [reader] = await open('reader');
-		const { json: state } = await call('GET', 'state', reader);
-		const buy = (name) =>
-			call('POST', 'checkout', name, {
-				plan: state.preferred_plan,
-				auto_renew_consent: true,
-				terms_revision: state.terms.revision,
-				start_now: true,
-				tax_region: 'other'
-			});
-		const customers = (name) =>
-			stripe.customers.filter(({ workspace }) => workspace === `ws_${name}`);
-		const sessions = (name) =>
-			stripe.sessions.filter(({ client_reference_id }) => client_reference_id === `ws_${name}`);
-		const payable = (name) =>
-			sessions(name).filter((one) => one.status === 'open' && stripe.clock < one.expires_at);
-		const boughtOnce = async (name, answer) => {
-			assert.equal(answer.status, 200, `${name}: ${JSON.stringify(answer.json)}`);
-			assert.equal(customers(name).length, 1, `${name} has one Stripe customer`);
-			const [session, ...more] = payable(name);
-			assert.deepEqual(more, [], `${name} has one payable session`);
-			assert.deepEqual(answer.json, { url: session.url }, `${name} is sent to its own session`);
-			assert.deepEqual(
-				session.submitted,
-				[
-					['line_items[0][price]', PLAN_PRICE],
-					['line_items[0][quantity]', '1']
-				],
-				`${name} is charged for one plan`
-			);
-			const [account] = await rows(
-				`SELECT customer_id, attempt_id, lease_token,
+								`ws_${name}`,
+								`usr_${name}`
+							)
+						])
+					);
+					return names;
+				};
+				const reset = () => {
+					stripe.clock += 2 * DAY;
+					stripe.fault = () => undefined;
+					stripe.before = async () => {};
+				};
+				const call = async (method, route, name, body) => {
+					const response = await mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
+						method,
+						headers: {
+							[FIXTURE_TIME]: String(stripe.clock * 1000),
+							Authorization: `Bearer ${assertion(`ws_${name}`, `usr_${name}`, stripe.clock * 1000)}`
+						},
+						body: body && JSON.stringify(body)
+					});
+					const text = await response.text();
+					return { status: response.status, json: text ? JSON.parse(text) : null };
+				};
+				const [reader] = await open('reader');
+				const { json: state } = await call('GET', 'state', reader);
+				const buy = (name) =>
+					call('POST', 'checkout', name, {
+						plan: state.preferred_plan,
+						auto_renew_consent: true,
+						terms_revision: state.terms.revision,
+						start_now: true,
+						tax_region: 'other'
+					});
+				const customers = (name) =>
+					stripe.customers.filter(({ workspace }) => workspace === `ws_${name}`);
+				const sessions = (name) =>
+					stripe.sessions.filter(({ client_reference_id }) => client_reference_id === `ws_${name}`);
+				const payable = (name) =>
+					sessions(name).filter((one) => one.status === 'open' && stripe.clock < one.expires_at);
+				const boughtOnce = async (name, answer) => {
+					assert.equal(answer.status, 200, `${name}: ${JSON.stringify(answer.json)}`);
+					assert.equal(customers(name).length, 1, `${name} has one Stripe customer`);
+					const [session, ...more] = payable(name);
+					assert.deepEqual(more, [], `${name} has one payable session`);
+					assert.deepEqual(answer.json, { url: session.url }, `${name} is sent to its own session`);
+					assert.deepEqual(
+						session.submitted,
+						[
+							['line_items[0][price]', PLAN_PRICE],
+							['line_items[0][quantity]', '1']
+						],
+						`${name} is charged for one plan`
+					);
+					const [account] = await rows(
+						`SELECT customer_id, attempt_id, lease_token,
 				   (SELECT count(*) FROM billing_checkout_consent AS c
 				    WHERE c.workspace_id = a.workspace_id AND c.attempt_id = a.attempt_id) AS consents
 				 FROM billing_accounts AS a WHERE workspace_id = ?1`,
-				`ws_${name}`
-			);
-			assert.deepEqual(account, {
-				customer_id: customers(name)[0].id,
-				attempt_id: session.metadata.kofra_attempt,
-				lease_token: null,
-				consents: 1
-			});
-		};
-
-		await t.test('several accounts each send several requests at once', async () => {
-			const names = await open('one', 'two', 'three');
-			const answers = await times(12, async (i) => ({
-				name: names[i % names.length],
-				...(await buy(names[i % names.length]))
-			}));
-			for (const { name, status, json } of answers)
-				assert.ok(status === 200 || status === 503, `${name}: ${status} ${JSON.stringify(json)}`);
-			for (const name of names) {
-				const won = answers.filter((answer) => answer.name === name && answer.status === 200);
-				assert.ok(won.length > 0, `${name} got through`);
-				for (const answer of won) await boughtOnce(name, answer);
-				await boughtOnce(name, await buy(name));
-				assert.equal(sessions(name).length, 1);
-			}
-		});
-
-		await t.test('a purchase waiting on Stripe blocks its own account only', HELD, async () => {
-			reset();
-			const [slow, other] = await open('slow', 'other');
-			const reached = Promise.withResolvers();
-			const release = Promise.withResolvers();
-			stripe.before = async (call, body) => {
-				if (call !== 'POST /customers' || !body.includes('ws_slow')) return;
-				reached.resolve();
-				await release.promise;
-			};
-			const first = buy(slow);
-			await reached.promise;
-			const calls = stripe.posts.length;
-			for (const { status } of await times(4, () => buy(slow))) assert.equal(status, 503);
-			assert.equal(stripe.posts.length, calls, 'a refused request reaches no Stripe write');
-			await boughtOnce(other, await buy(other));
-			release.resolve();
-			await boughtOnce(slow, await first);
-			await boughtOnce(slow, await buy(slow));
-		});
-
-		await t.test(
-			'a request that outlives its reservation cannot finish a second one',
-			HELD,
-			async () => {
-				reset();
-				const [name] = await open('stalled');
-				const reached = Promise.withResolvers();
-				const release = Promise.withResolvers();
-				stripe.before = async (call) => {
-					if (call !== 'POST /checkout/sessions') return;
-					reached.resolve();
-					await release.promise;
-				};
-				const first = buy(name);
-				await reached.promise;
-				stripe.clock += 61;
-				assert.equal((await buy(name)).status, 503, 'Stripe is still working on the same key');
-				release.resolve();
-				assert.equal((await first).status, 503, 'the late answer no longer holds the reservation');
-				await boughtOnce(name, await buy(name));
-				assert.equal(sessions(name).length, 1);
-			}
-		);
-
-		// While Stripe may still hold an open session that cannot be found, no other one is made.
-		const delays = [
-			{ label: 'at once', delay: 0 },
-			{ label: 'after 30 minutes', delay: 30 * MINUTE, blocked: true },
-			{ label: 'after 2 hours', delay: 2 * HOUR }
-		];
-		const cases = ['POST /customers', 'POST /checkout/sessions'].flatMap((write) =>
-			['refused', 'lost'].flatMap((fault) => delays.map((one) => ({ write, fault, ...one })))
-		);
-		cases.push({
-			write: 'POST /customers',
-			fault: 'lost',
-			label: 'after a day',
-			delay: DAY + HOUR
-		});
-		for (const [i, { write, fault, label, delay, blocked }] of cases.entries())
-			await t.test(`retried ${label}: ${write} is ${fault}`, async () => {
-				reset();
-				const names = await open(`fault${i}a`, `fault${i}b`);
-				const failed = new Set();
-				stripe.fault = (call, body) => {
-					if (call !== write) return undefined;
-					failed.add(names.find((name) => body.includes(`ws_${name}`)));
-					return fault;
-				};
-				for (const { status } of await times(2, (n) => buy(names[n]))) assert.equal(status, 503);
-				assert.deepEqual([...failed].sort(), names, 'both accounts hit the failure');
-				const made = names.map((name) => sessions(name).length);
-				stripe.fault = () => undefined;
-				stripe.clock += delay;
-				await times(6, (n) => buy(names[n % 2]));
-				stripe.clock += MINUTE;
-				if (blocked && !made[0]) {
-					for (const name of names) assert.equal((await buy(name)).status, 409);
-					assert.deepEqual(
-						names.map((name) => sessions(name).length),
-						[0, 0]
+						`ws_${name}`
 					);
-					stripe.clock += HOUR;
-				}
-				for (const name of names) await boughtOnce(name, await buy(name));
-			});
+					assert.deepEqual(account, {
+						customer_id: customers(name)[0].id,
+						attempt_id: session.metadata.kofra_attempt,
+						lease_token: null,
+						consents: 1
+					});
+				};
 
-		let events = 0;
-		const event = (type, object) => ({
-			id: `evt_${++events}`,
-			created: stripe.clock,
-			livemode: false,
-			type,
-			data: { object }
-		});
-		const deliver = async (body) => {
-			const raw = JSON.stringify(body);
-			const tag = createHmac('sha256', billingSettings.STRIPE_WEBHOOK_SECRET)
-				.update(`${stripe.clock}.${raw}`)
-				.digest('hex');
-			const response = await mf.dispatchFetch('http://console.invalid/billing/v1/webhook', {
-				method: 'POST',
-				headers: {
-					[FIXTURE_TIME]: String(stripe.clock * 1000),
-					'Stripe-Signature': `t=${stripe.clock},v1=${tag}`
-				},
-				body: raw
-			});
-			await response.arrayBuffer();
-			return response.status;
-		};
-		// Stripe sends an event again until it is accepted, and may repeat one that was.
-		const deliverAll = async (bodies) => {
-			let waiting = bodies.flatMap((body) => [body, body, body]);
-			for (let round = 0; waiting.length; round++) {
-				assert.ok(round < 20, 'every event is accepted in the end');
-				const answers = await times(waiting.length, (i) => deliver(waiting[i]));
-				assert.ok(answers.every((status) => status === 204 || status === 503));
-				waiting = waiting.filter((_, i) => answers[i] !== 204);
-			}
-			for (const body of bodies) assert.equal(await deliver(body), 204);
-		};
-		const completed = (name) => {
-			const { session, subscription } = stripe.pay(customers(name)[0].id);
-			return {
-				name,
-				subscription,
-				events: [
-					event('checkout.session.completed', session),
-					event('invoice.paid', {
-						id: subscription.latest_invoice.id,
+				await t.test('several accounts each send several requests at once', async () => {
+					const names = await open('one', 'two', 'three');
+					const answers = await times(12, async (i) => ({
+						name: names[i % names.length],
+						...(await buy(names[i % names.length]))
+					}));
+					for (const { name, status, json } of answers)
+						assert.ok(
+							status === 200 || status === 503,
+							`${name}: ${status} ${JSON.stringify(json)}`
+						);
+					for (const name of names) {
+						const won = answers.filter((answer) => answer.name === name && answer.status === 200);
+						assert.ok(won.length > 0, `${name} got through`);
+						for (const answer of won) await boughtOnce(name, answer);
+						await boughtOnce(name, await buy(name));
+						assert.equal(sessions(name).length, 1);
+					}
+				});
+
+				await t.test('a purchase waiting on Stripe blocks its own account only', HELD, async () => {
+					reset();
+					const [slow, other] = await open('slow', 'other');
+					const reached = Promise.withResolvers();
+					const release = Promise.withResolvers();
+					stripe.before = async (call, body) => {
+						if (call !== 'POST /customers' || !body.includes('ws_slow')) return;
+						reached.resolve();
+						await release.promise;
+					};
+					const first = buy(slow);
+					await reached.promise;
+					const calls = stripe.posts.length;
+					for (const { status } of await times(4, () => buy(slow))) assert.equal(status, 503);
+					assert.equal(stripe.posts.length, calls, 'a refused request reaches no Stripe write');
+					await boughtOnce(other, await buy(other));
+					release.resolve();
+					await boughtOnce(slow, await first);
+					await boughtOnce(slow, await buy(slow));
+				});
+
+				await t.test(
+					'a request that outlives its reservation cannot finish a second one',
+					HELD,
+					async () => {
+						reset();
+						const [name] = await open('stalled');
+						const reached = Promise.withResolvers();
+						const release = Promise.withResolvers();
+						stripe.before = async (call) => {
+							if (call !== 'POST /checkout/sessions') return;
+							reached.resolve();
+							await release.promise;
+						};
+						const first = buy(name);
+						await reached.promise;
+						stripe.clock += 61;
+						assert.equal((await buy(name)).status, 503, 'Stripe is still working on the same key');
+						release.resolve();
+						assert.equal(
+							(await first).status,
+							503,
+							'the late answer no longer holds the reservation'
+						);
+						await boughtOnce(name, await buy(name));
+						assert.equal(sessions(name).length, 1);
+					}
+				);
+
+				// While Stripe may still hold an open session that cannot be found, no other one is made.
+				const delays = [
+					{ label: 'at once', delay: 0 },
+					{ label: 'after 30 minutes', delay: 30 * MINUTE, blocked: true },
+					{ label: 'after 2 hours', delay: 2 * HOUR }
+				];
+				const cases = ['POST /customers', 'POST /checkout/sessions'].flatMap((write) =>
+					['refused', 'lost'].flatMap((fault) => delays.map((one) => ({ write, fault, ...one })))
+				);
+				cases.push({
+					write: 'POST /customers',
+					fault: 'lost',
+					label: 'after a day',
+					delay: DAY + HOUR
+				});
+				for (const [i, { write, fault, label, delay, blocked }] of cases.entries())
+					await t.test(`retried ${label}: ${write} is ${fault}`, async () => {
+						reset();
+						const names = await open(`fault${i}a`, `fault${i}b`);
+						const failed = new Set();
+						stripe.fault = (call, body) => {
+							if (call !== write) return undefined;
+							failed.add(names.find((name) => body.includes(`ws_${name}`)));
+							return fault;
+						};
+						for (const { status } of await times(2, (n) => buy(names[n])))
+							assert.equal(status, 503);
+						assert.deepEqual([...failed].sort(), names, 'both accounts hit the failure');
+						const made = names.map((name) => sessions(name).length);
+						stripe.fault = () => undefined;
+						stripe.clock += delay;
+						await times(6, (n) => buy(names[n % 2]));
+						stripe.clock += MINUTE;
+						if (blocked && !made[0]) {
+							for (const name of names) assert.equal((await buy(name)).status, 409);
+							assert.deepEqual(
+								names.map((name) => sessions(name).length),
+								[0, 0]
+							);
+							stripe.clock += HOUR;
+						}
+						for (const name of names) await boughtOnce(name, await buy(name));
+					});
+
+				let events = 0;
+				const event = (type, object) => ({
+					id: `evt_${++events}`,
+					created: stripe.clock,
+					livemode: false,
+					type,
+					data: { object }
+				});
+				const deliver = async (body) => {
+					const raw = JSON.stringify(body);
+					const tag = createHmac('sha256', billingSettings.STRIPE_WEBHOOK_SECRET)
+						.update(`${stripe.clock}.${raw}`)
+						.digest('hex');
+					const response = await mf.dispatchFetch('http://console.invalid/billing/v1/webhook', {
+						method: 'POST',
+						headers: {
+							[FIXTURE_TIME]: String(stripe.clock * 1000),
+							'Stripe-Signature': `t=${stripe.clock},v1=${tag}`
+						},
+						body: raw
+					});
+					await response.arrayBuffer();
+					return response.status;
+				};
+				// Stripe sends an event again until it is accepted, and may repeat one that was.
+				const deliverAll = async (bodies) => {
+					let waiting = bodies.flatMap((body) => [body, body, body]);
+					for (let round = 0; waiting.length; round++) {
+						assert.ok(round < 20, 'every event is accepted in the end');
+						const answers = await times(waiting.length, (i) => deliver(waiting[i]));
+						assert.ok(answers.every((status) => status === 204 || status === 503));
+						waiting = waiting.filter((_, i) => answers[i] !== 204);
+					}
+					for (const body of bodies) assert.equal(await deliver(body), 204);
+				};
+				const completed = (name) => {
+					const { session, subscription } = stripe.pay(customers(name)[0].id);
+					return {
+						name,
+						subscription,
+						events: [
+							event('checkout.session.completed', session),
+							event('invoice.paid', {
+								id: subscription.latest_invoice.id,
+								customer: subscription.customer,
+								subscription: subscription.id
+							})
+						]
+					};
+				};
+				const billed = async (name) => {
+					const [account] = await rows(
+						`SELECT status, subscription_id, payment_failed_at, payment_verified, ever_billed
+				 FROM billing_accounts WHERE workspace_id = ?1`,
+						`ws_${name}`
+					);
+					const periods = await rows(
+						`SELECT subscription_id, start_at, end_at FROM billing_usage_periods WHERE workspace_id = ?1`,
+						`ws_${name}`
+					);
+					const notices = await rows(
+						'SELECT kind FROM billing_lifecycle_jobs WHERE workspace_id = ?1 ORDER BY kind',
+						`ws_${name}`
+					);
+					return { account, periods, notices: notices.map(({ kind }) => kind) };
+				};
+
+				await t.test(
+					'a payment that outlives its reservation meters downloads once',
+					HELD,
+					async () => {
+						reset();
+						const [name] = await open('overtaken');
+						await boughtOnce(name, await buy(name));
+						const { subscription, events: sent } = completed(name);
+						const reached = Promise.withResolvers();
+						const release = Promise.withResolvers();
+						let held = false;
+						stripe.before = async (call) => {
+							if (call !== 'POST /subscription_items' || held) return;
+							held = true;
+							reached.resolve();
+							await release.promise;
+						};
+						const first = deliver(sent[0]);
+						await reached.promise;
+						stripe.clock += 61;
+						await deliver(sent[0]);
+						release.resolve();
+						await first;
+						await deliverAll(sent);
+						assert.deepEqual(
+							subscription.items.data.map(({ price }) => price.id),
+							[PLAN_PRICE, OVERAGE_PRICE]
+						);
+						assert.equal((await billed(name)).account.status, 'active');
+					}
+				);
+
+				await t.test('payments and restored access are recorded once per account', async () => {
+					reset();
+					const names = await open('paid', 'neighbour');
+					const bought = await times(2, (i) => buy(names[i]));
+					for (const [i, name] of names.entries()) await boughtOnce(name, bought[i]);
+					const paid = names.map(completed);
+					await deliverAll(paid.flatMap((one) => one.events));
+					const active = (id) => ({
+						account: {
+							status: 'active',
+							subscription_id: id,
+							payment_failed_at: null,
+							payment_verified: 1,
+							ever_billed: 1
+						},
+						periods: [{ subscription_id: id, start_at: START, end_at: START + 31 * DAY }],
+						notices: ['renewal_reminder', 'subscription_confirmation']
+					});
+					for (const { name, subscription } of paid) {
+						assert.deepEqual(await billed(name), active(subscription.id));
+						assert.deepEqual(
+							subscription.items.data.map(({ price }) => price.id),
+							[PLAN_PRICE, OVERAGE_PRICE],
+							'downloads are metered by one item'
+						);
+						assert.equal((await buy(name)).status, 409, 'a paying account cannot buy again');
+						assert.equal(sessions(name).length, 1);
+					}
+
+					const [{ name, subscription }, neighbour] = paid;
+					const invoice = { ...subscription.latest_invoice, id: 'in_renewal' };
+					const signal = {
+						id: invoice.id,
 						customer: subscription.customer,
 						subscription: subscription.id
-					})
-				]
-			};
-		};
-		const billed = async (name) => {
-			const [account] = await rows(
-				`SELECT status, subscription_id, payment_failed_at, payment_verified, ever_billed
-				 FROM billing_accounts WHERE workspace_id = ?1`,
-				`ws_${name}`
-			);
-			const periods = await rows(
-				`SELECT subscription_id, start_at, end_at FROM billing_usage_periods WHERE workspace_id = ?1`,
-				`ws_${name}`
-			);
-			const notices = await rows(
-				'SELECT kind FROM billing_lifecycle_jobs WHERE workspace_id = ?1 ORDER BY kind',
-				`ws_${name}`
-			);
-			return { account, periods, notices: notices.map(({ kind }) => kind) };
-		};
+					};
+					stripe.clock += HOUR;
+					subscription.status = 'past_due';
+					subscription.latest_invoice = { ...invoice, status: 'open', amount_paid: 0 };
+					await deliverAll([event('invoice.payment_failed', signal)]);
+					const failed = await billed(name);
+					assert.equal(failed.account.status, 'past_due');
+					assert.equal(failed.account.payment_failed_at, stripe.clock);
 
-		await t.test(
-			'a payment that outlives its reservation meters downloads once',
-			HELD,
-			async () => {
-				reset();
-				const [name] = await open('overtaken');
-				await boughtOnce(name, await buy(name));
-				const { subscription, events: sent } = completed(name);
-				const reached = Promise.withResolvers();
-				const release = Promise.withResolvers();
-				let held = false;
-				stripe.before = async (call) => {
-					if (call !== 'POST /subscription_items' || held) return;
-					held = true;
-					reached.resolve();
-					await release.promise;
-				};
-				const first = deliver(sent[0]);
-				await reached.promise;
-				stripe.clock += 61;
-				await deliver(sent[0]);
-				release.resolve();
-				await first;
-				await deliverAll(sent);
-				assert.deepEqual(
-					subscription.items.data.map(({ price }) => price.id),
-					[PLAN_PRICE, OVERAGE_PRICE]
-				);
-				assert.equal((await billed(name)).account.status, 'active');
+					stripe.clock += HOUR;
+					subscription.status = 'active';
+					subscription.latest_invoice = invoice;
+					const posts = stripe.posts.length;
+					await deliverAll([
+						event('invoice.paid', signal),
+						event('customer.subscription.updated', { ...signal, id: subscription.id })
+					]);
+					assert.deepEqual(await billed(name), {
+						...active(subscription.id),
+						notices: ['payment_failed', 'renewal_reminder', 'subscription_confirmation']
+					});
+					assert.deepEqual(await billed(neighbour.name), active(neighbour.subscription.id));
+					assert.equal(stripe.posts.length, posts, 'restoring access sends no Stripe write');
+				});
+
+				await t.test('an account that paid cannot buy again before the webhook', async () => {
+					reset();
+					const [name] = await open('early');
+					await boughtOnce(name, await buy(name));
+					const { subscription, events: sent } = completed(name);
+					assert.equal((await buy(name)).status, 409);
+					assert.equal(sessions(name).length, 1);
+					await deliverAll(sent);
+					assert.equal((await billed(name)).account.subscription_id, subscription.id);
+					assert.equal(
+						stripe.subscriptions.filter(({ customer }) => customer === subscription.customer)
+							.length,
+						1
+					);
+				});
+
+				assert.deepEqual(stripe.unexpected, []);
 			}
 		);
-
-		await t.test('payments and restored access are recorded once per account', async () => {
-			reset();
-			const names = await open('paid', 'neighbour');
-			const bought = await times(2, (i) => buy(names[i]));
-			for (const [i, name] of names.entries()) await boughtOnce(name, bought[i]);
-			const paid = names.map(completed);
-			await deliverAll(paid.flatMap((one) => one.events));
-			const active = (id) => ({
-				account: {
-					status: 'active',
-					subscription_id: id,
-					payment_failed_at: null,
-					payment_verified: 1,
-					ever_billed: 1
-				},
-				periods: [{ subscription_id: id, start_at: START, end_at: START + 31 * DAY }],
-				notices: ['renewal_reminder', 'subscription_confirmation']
-			});
-			for (const { name, subscription } of paid) {
-				assert.deepEqual(await billed(name), active(subscription.id));
-				assert.deepEqual(
-					subscription.items.data.map(({ price }) => price.id),
-					[PLAN_PRICE, OVERAGE_PRICE],
-					'downloads are metered by one item'
-				);
-				assert.equal((await buy(name)).status, 409, 'a paying account cannot buy again');
-				assert.equal(sessions(name).length, 1);
-			}
-
-			const [{ name, subscription }, neighbour] = paid;
-			const invoice = { ...subscription.latest_invoice, id: 'in_renewal' };
-			const signal = {
-				id: invoice.id,
-				customer: subscription.customer,
-				subscription: subscription.id
-			};
-			stripe.clock += HOUR;
-			subscription.status = 'past_due';
-			subscription.latest_invoice = { ...invoice, status: 'open', amount_paid: 0 };
-			await deliverAll([event('invoice.payment_failed', signal)]);
-			const failed = await billed(name);
-			assert.equal(failed.account.status, 'past_due');
-			assert.equal(failed.account.payment_failed_at, stripe.clock);
-
-			stripe.clock += HOUR;
-			subscription.status = 'active';
-			subscription.latest_invoice = invoice;
-			const posts = stripe.posts.length;
-			await deliverAll([
-				event('invoice.paid', signal),
-				event('customer.subscription.updated', { ...signal, id: subscription.id })
-			]);
-			assert.deepEqual(await billed(name), {
-				...active(subscription.id),
-				notices: ['payment_failed', 'renewal_reminder', 'subscription_confirmation']
-			});
-			assert.deepEqual(await billed(neighbour.name), active(neighbour.subscription.id));
-			assert.equal(stripe.posts.length, posts, 'restoring access sends no Stripe write');
-		});
-
-		await t.test('an account that paid cannot buy again before the webhook', async () => {
-			reset();
-			const [name] = await open('early');
-			await boughtOnce(name, await buy(name));
-			const { subscription, events: sent } = completed(name);
-			assert.equal((await buy(name)).status, 409);
-			assert.equal(sessions(name).length, 1);
-			await deliverAll(sent);
-			assert.equal((await billed(name)).account.subscription_id, subscription.id);
-			assert.equal(
-				stripe.subscriptions.filter(({ customer }) => customer === subscription.customer).length,
-				1
-			);
-		});
-
-		assert.deepEqual(stripe.unexpected, []);
 	});
 }

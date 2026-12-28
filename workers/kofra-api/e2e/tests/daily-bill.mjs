@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { billingSettings } from '../../../../test/fixtures/billing.mjs';
 import { meterInvoiceReadback } from '../../../../tools/observability/meter-invoice-readback.mjs';
-import { FIXTURE_TIME, startBillingWorker } from './checkout-guard.mjs';
+import { FIXTURE_TIME, withBillingWorker } from './checkout-guard.mjs';
 
 const MINUTE = 60;
 const HOUR = 60 * MINUTE;
@@ -304,244 +304,251 @@ export function dailyBill(options) {
 		});
 
 		const token = randomBytes(32).toString('base64url');
-		const { mf, db } = await startBillingWorker(t, {
-			outbound: { handler },
-			plane: fakeStorage(ACCOUNTS, () => clock),
-			settings: {
-				BILLING_METER_EVENTS_ENABLED: 'true',
-				OPERATOR_TOKEN_SHA256: createHash('sha256').update(token).digest('hex')
+		await withBillingWorker(
+			{
+				outbound: { handler },
+				plane: fakeStorage(ACCOUNTS, () => clock),
+				settings: {
+					BILLING_METER_EVENTS_ENABLED: 'true',
+					OPERATOR_TOKEN_SHA256: createHash('sha256').update(token).digest('hex')
+				},
+				fixtureClock: true
 			},
-			fixtureClock: true
-		});
-		const statement = (sql, ...values) => db.prepare(sql).bind(...values);
-		await db.batch(accountRows(db, ACCOUNTS, START));
+			async ({ mf, db }) => {
+				const statement = (sql, ...values) => db.prepare(sql).bind(...values);
+				await db.batch(accountRows(db, ACCOUNTS, START));
 
-		const api = await mf.getWorker('api');
-		const run = async (at) => {
-			clock = at;
-			const { outcome } = await api.scheduled({
-				scheduledTime: new Date(at * 1000),
-				cron: '* * * * *'
-			});
-			assert.equal(outcome, 'ok');
-		};
-		const renew = async (at) => {
-			clock = at;
-			for (const { name } of ACCOUNTS) {
-				const response = await mf.dispatchFetch(
-					WEBHOOK_URL,
-					webhook(at, {
-						id: `evt_${name}_${at}`,
-						created: at,
-						type: 'customer.subscription.updated',
-						data: { object: { id: `sub_${name}`, customer: `cus_${name}` } }
-					})
-				);
-				assert.equal(response.status, 204, `${name}: ${await response.text()}`);
-			}
-		};
+				const api = await mf.getWorker('api');
+				const run = async (at) => {
+					clock = at;
+					const { outcome } = await api.scheduled({
+						scheduledTime: new Date(at * 1000),
+						cron: '* * * * *'
+					});
+					assert.equal(outcome, 'ok');
+				};
+				const renew = async (at) => {
+					clock = at;
+					for (const { name } of ACCOUNTS) {
+						const response = await mf.dispatchFetch(
+							WEBHOOK_URL,
+							webhook(at, {
+								id: `evt_${name}_${at}`,
+								created: at,
+								type: 'customer.subscription.updated',
+								data: { object: { id: `sub_${name}`, customer: `cus_${name}` } }
+							})
+						);
+						assert.equal(response.status, 204, `${name}: ${await response.text()}`);
+					}
+				};
 
-		await renew(START + MINUTE);
-		await run(FIRST_DAY + 14 * HOUR);
-		for (let day = FIRST_DAY + DAY; day <= CLOSING_DAYS[1] + 2 * DAY; day += DAY) {
-			const hours = CLOSING_DAYS.includes(day) ? 13 : 1;
-			for (let hour = 0; hour < hours; hour++) await run(day + hour * HOUR);
-			if (day === CLOSING_DAYS[0]) await renew(RENEWAL + MINUTE);
-		}
+				await renew(START + MINUTE);
+				await run(FIRST_DAY + 14 * HOUR);
+				for (let day = FIRST_DAY + DAY; day <= CLOSING_DAYS[1] + 2 * DAY; day += DAY) {
+					const hours = CLOSING_DAYS.includes(day) ? 13 : 1;
+					for (let hour = 0; hour < hours; hour++) await run(day + hour * HOUR);
+					if (day === CLOSING_DAYS[0]) await renew(RENEWAL + MINUTE);
+				}
 
-		await t.test('each day has the storage that was recorded that day', async () => {
-			const { results } = await db.prepare('SELECT * FROM billing_storage_daily').all();
-			const days = [];
-			for (let day = FIRST_DAY; day <= CLOSING_DAYS[1] + 2 * DAY; day += DAY) days.push(day);
-			assert.deepEqual(
-				sorted(results),
-				sorted(
-					ACCOUNTS.flatMap((account) =>
-						days.map((day) => ({
-							workspace_id: account.workspace,
-							day,
-							stored_bytes: account.usage(day).stored_bytes
+				await t.test('each day has the storage that was recorded that day', async () => {
+					const { results } = await db.prepare('SELECT * FROM billing_storage_daily').all();
+					const days = [];
+					for (let day = FIRST_DAY; day <= CLOSING_DAYS[1] + 2 * DAY; day += DAY) days.push(day);
+					assert.deepEqual(
+						sorted(results),
+						sorted(
+							ACCOUNTS.flatMap((account) =>
+								days.map((day) => ({
+									workspace_id: account.workspace,
+									day,
+									stored_bytes: account.usage(day).stored_bytes
+								}))
+							)
+						)
+					);
+				});
+
+				const billed = ACCOUNTS.flatMap(({ name, workspace, bill }) =>
+					bill.flatMap((lines, cycle) =>
+						Object.entries(lines).map(([meter, quantity]) => ({
+							name,
+							workspace,
+							cycle,
+							meter,
+							quantity
 						}))
 					)
-				)
-			);
-		});
-
-		const billed = ACCOUNTS.flatMap(({ name, workspace, bill }) =>
-			bill.flatMap((lines, cycle) =>
-				Object.entries(lines).map(([meter, quantity]) => ({
-					name,
-					workspace,
-					cycle,
-					meter,
-					quantity
-				}))
-			)
-		);
-		await t.test('the bill has each day once and charges nothing else', async () => {
-			assert.equal(loseNextAnswer, false, 'one answer was lost and its event sent again');
-			assert.deepEqual(
-				sorted(events),
-				sorted(
-					billed.map(({ name, cycle, meter, quantity }) => ({
-						customer: `cus_${name}`,
-						meter,
-						quantity,
-						at: REPORTED[cycle]
-					}))
-				)
-			);
-			const { results } = await db
-				.prepare('SELECT workspace_id, start_at, meter, quantity FROM billing_meter_reports')
-				.all();
-			assert.deepEqual(
-				sorted(results),
-				sorted(
-					billed.map(({ workspace, cycle, meter, quantity }) => ({
-						workspace_id: workspace,
-						start_at: CYCLES[cycle][0],
-						meter,
-						quantity
-					}))
-				)
-			);
-		});
-
-		const compare = (name, cycle) => {
-			const { workspace } = ACCOUNTS.find((one) => one.name === name);
-			return compareWithStripe(api, token, workspace, CYCLES[cycle][0]);
-		};
-		const readback = (name, cycle, period) => {
-			const [start, end] = CYCLES[cycle];
-			const customer = `cus_${name}`;
-			const id = `in_${name}${cycle}`;
-			const prices = { storage: STORAGE_PRICE, download: DOWNLOAD_PRICE };
-			const line = (meter) => ({
-				object: 'line_item',
-				invoice: id,
-				currency: 'usd',
-				pricing: {
-					type: 'price_details',
-					price_details: { price: prices[meter] },
-					unit_amount_decimal: UNIT_CENTS[meter]
-				},
-				parent: {
-					type: 'subscription_item_details',
-					subscription_item_details: { subscription: `sub_${name}`, proration: false }
-				},
-				period: { start, end },
-				quantity_decimal: String(total(customer, meter, start, end))
-			});
-			const invoice = {
-				object: 'invoice',
-				id,
-				livemode: false,
-				customer,
-				status: 'paid',
-				currency: 'usd',
-				billing_reason: 'subscription_cycle',
-				status_transitions: { finalized_at: end + HOUR },
-				parent: {
-					type: 'subscription_details',
-					subscription_details: { subscription: `sub_${name}` }
-				}
-			};
-			const input = {
-				invoice: id,
-				customer,
-				subscription: `sub_${name}`,
-				prices,
-				unitCents: UNIT_CENTS,
-				period
-			};
-			return meterInvoiceReadback(input, false, async (path) =>
-				path.endsWith('/lines')
-					? { object: 'list', has_more: false, data: Object.keys(METERS).map(line) }
-					: invoice
-			);
-		};
-		const outcomes = async (name, cycle) => {
-			const { status, json } = await compare(name, cycle);
-			assert.deepEqual([status, json.status], [200, 'compared'], JSON.stringify(json));
-			const { status: invoice } = await readback(name, cycle, json);
-			return [json.storage.outcome, json.download.outcome, invoice];
-		};
-
-		await t.test('every metered period matches Stripe and its invoice', async () => {
-			for (const { name, plan, bill } of ACCOUNTS)
-				for (const [cycle, { storage, download }] of bill.entries()) {
-					const { status, json } = await compare(name, cycle);
-					if (plan === PREPAID) {
-						assert.equal(status, 404, 'a prepaid period has no storage meter to compare');
-						continue;
-					}
-					assert.deepEqual([json.storage.report_mb, json.download.report_mb], [storage, download]);
-					assert.deepEqual(await outcomes(name, cycle), [
-						'summary_match',
-						'summary_match',
-						'invoice_match'
-					]);
-				}
-		});
-
-		const report = `kofra-${ACCOUNTS[0].workspace}-${START}-storage`;
-		const downloads = () =>
-			events.findIndex(
-				({ customer, meter, at }) =>
-					customer === 'cus_payg' && meter === 'download' && at === REPORTED[0]
-			);
-		const mismatches = [
-			{
-				name: 'an event Stripe never counted',
-				change: () => events.splice(downloads(), 1),
-				found: ['summary_match', 'quantity_mismatch', 'review_required']
-			},
-			{
-				name: 'an event Stripe counted twice',
-				change: () => events.push(events[downloads()]),
-				found: ['summary_match', 'quantity_mismatch', 'review_required']
-			},
-			{
-				name: 'usage inside the minute of the renewal',
-				change: () =>
-					events.push({ customer: 'cus_payg', meter: 'storage', quantity: 1, at: RENEWAL + 1 }),
-				found: ['boundary_usage', 'summary_match', 'review_required']
-			},
-			{
-				name: 'a delivery Stripe never confirmed',
-				change: () =>
-					statement(
-						'UPDATE billing_meter_delivery SET accepted_at = NULL WHERE identifier = ?1',
-						report
-					).run(),
-				found: ['delivery_unconfirmed', 'summary_match', 'review_required']
-			},
-			{
-				name: 'a missing report',
-				change: () =>
-					db.batch(
-						['billing_meter_delivery', 'billing_meter_reports'].map((table) =>
-							statement(`DELETE FROM ${table} WHERE identifier = ?1`, report)
+				);
+				await t.test('the bill has each day once and charges nothing else', async () => {
+					assert.equal(loseNextAnswer, false, 'one answer was lost and its event sent again');
+					assert.deepEqual(
+						sorted(events),
+						sorted(
+							billed.map(({ name, cycle, meter, quantity }) => ({
+								customer: `cus_${name}`,
+								meter,
+								quantity,
+								at: REPORTED[cycle]
+							}))
 						)
-					),
-				found: ['report_missing', 'summary_match', 'review_required']
+					);
+					const { results } = await db
+						.prepare('SELECT workspace_id, start_at, meter, quantity FROM billing_meter_reports')
+						.all();
+					assert.deepEqual(
+						sorted(results),
+						sorted(
+							billed.map(({ workspace, cycle, meter, quantity }) => ({
+								workspace_id: workspace,
+								start_at: CYCLES[cycle][0],
+								meter,
+								quantity
+							}))
+						)
+					);
+				});
+
+				const compare = (name, cycle) => {
+					const { workspace } = ACCOUNTS.find((one) => one.name === name);
+					return compareWithStripe(api, token, workspace, CYCLES[cycle][0]);
+				};
+				const readback = (name, cycle, period) => {
+					const [start, end] = CYCLES[cycle];
+					const customer = `cus_${name}`;
+					const id = `in_${name}${cycle}`;
+					const prices = { storage: STORAGE_PRICE, download: DOWNLOAD_PRICE };
+					const line = (meter) => ({
+						object: 'line_item',
+						invoice: id,
+						currency: 'usd',
+						pricing: {
+							type: 'price_details',
+							price_details: { price: prices[meter] },
+							unit_amount_decimal: UNIT_CENTS[meter]
+						},
+						parent: {
+							type: 'subscription_item_details',
+							subscription_item_details: { subscription: `sub_${name}`, proration: false }
+						},
+						period: { start, end },
+						quantity_decimal: String(total(customer, meter, start, end))
+					});
+					const invoice = {
+						object: 'invoice',
+						id,
+						livemode: false,
+						customer,
+						status: 'paid',
+						currency: 'usd',
+						billing_reason: 'subscription_cycle',
+						status_transitions: { finalized_at: end + HOUR },
+						parent: {
+							type: 'subscription_details',
+							subscription_details: { subscription: `sub_${name}` }
+						}
+					};
+					const input = {
+						invoice: id,
+						customer,
+						subscription: `sub_${name}`,
+						prices,
+						unitCents: UNIT_CENTS,
+						period
+					};
+					return meterInvoiceReadback(input, false, async (path) =>
+						path.endsWith('/lines')
+							? { object: 'list', has_more: false, data: Object.keys(METERS).map(line) }
+							: invoice
+					);
+				};
+				const outcomes = async (name, cycle) => {
+					const { status, json } = await compare(name, cycle);
+					assert.deepEqual([status, json.status], [200, 'compared'], JSON.stringify(json));
+					const { status: invoice } = await readback(name, cycle, json);
+					return [json.storage.outcome, json.download.outcome, invoice];
+				};
+
+				await t.test('every metered period matches Stripe and its invoice', async () => {
+					for (const { name, plan, bill } of ACCOUNTS)
+						for (const [cycle, { storage, download }] of bill.entries()) {
+							const { status, json } = await compare(name, cycle);
+							if (plan === PREPAID) {
+								assert.equal(status, 404, 'a prepaid period has no storage meter to compare');
+								continue;
+							}
+							assert.deepEqual(
+								[json.storage.report_mb, json.download.report_mb],
+								[storage, download]
+							);
+							assert.deepEqual(await outcomes(name, cycle), [
+								'summary_match',
+								'summary_match',
+								'invoice_match'
+							]);
+						}
+				});
+
+				const report = `kofra-${ACCOUNTS[0].workspace}-${START}-storage`;
+				const downloads = () =>
+					events.findIndex(
+						({ customer, meter, at }) =>
+							customer === 'cus_payg' && meter === 'download' && at === REPORTED[0]
+					);
+				const mismatches = [
+					{
+						name: 'an event Stripe never counted',
+						change: () => events.splice(downloads(), 1),
+						found: ['summary_match', 'quantity_mismatch', 'review_required']
+					},
+					{
+						name: 'an event Stripe counted twice',
+						change: () => events.push(events[downloads()]),
+						found: ['summary_match', 'quantity_mismatch', 'review_required']
+					},
+					{
+						name: 'usage inside the minute of the renewal',
+						change: () =>
+							events.push({ customer: 'cus_payg', meter: 'storage', quantity: 1, at: RENEWAL + 1 }),
+						found: ['boundary_usage', 'summary_match', 'review_required']
+					},
+					{
+						name: 'a delivery Stripe never confirmed',
+						change: () =>
+							statement(
+								'UPDATE billing_meter_delivery SET accepted_at = NULL WHERE identifier = ?1',
+								report
+							).run(),
+						found: ['delivery_unconfirmed', 'summary_match', 'review_required']
+					},
+					{
+						name: 'a missing report',
+						change: () =>
+							db.batch(
+								['billing_meter_delivery', 'billing_meter_reports'].map((table) =>
+									statement(`DELETE FROM ${table} WHERE identifier = ?1`, report)
+								)
+							),
+						found: ['report_missing', 'summary_match', 'review_required']
+					}
+				];
+				for (const { name, change, found } of mismatches)
+					await t.test(`flags ${name}`, async () => {
+						const before = [...events];
+						await change();
+						try {
+							assert.deepEqual(await outcomes('payg', 0), found);
+							assert.deepEqual(await outcomes('idle', 0), [
+								'summary_match',
+								'summary_match',
+								'invoice_match'
+							]);
+						} finally {
+							events.splice(0, events.length, ...before);
+						}
+					});
+				assert.deepEqual(unexpected, []);
 			}
-		];
-		for (const { name, change, found } of mismatches)
-			await t.test(`flags ${name}`, async () => {
-				const before = [...events];
-				await change();
-				try {
-					assert.deepEqual(await outcomes('payg', 0), found);
-					assert.deepEqual(await outcomes('idle', 0), [
-						'summary_match',
-						'summary_match',
-						'invoice_match'
-					]);
-				} finally {
-					events.splice(0, events.length, ...before);
-				}
-			});
-		assert.deepEqual(unexpected, []);
+		);
 	});
 }
