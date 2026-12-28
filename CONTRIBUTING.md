@@ -103,9 +103,10 @@ the open PR limit. The [feature PR limit](#vouched-features) still applies to th
 
 <a id="merging-deploys"></a>
 
-### A merge deploys production
+### A merge does not deploy production
 
-Every merge to `main` deploys production automatically. There is no staging step to wait for: label a
+A maintainer starts each production deploy by hand, from the head of `main`. A merged change goes out with the
+next one, so it has to be ready to ship when it merges. Label a
 same-repository PR `preview` to try its head on staging before merge. See
 [the deploy runbook](docs/operations/04_console_api_deploy.md).
 

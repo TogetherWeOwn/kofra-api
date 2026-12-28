@@ -106,10 +106,10 @@ impl<P: Ports> Api<P> {
         let revoke = self.canary_audit(canary, "tokens.revoke", &record.id);
         audit.begin(&create).await?;
         audit.begin(&revoke).await?;
-        let inserted = directory
-            .insert_token(&record)
-            .await
-            .is_ok_and(|r| r.is_none());
+        let inserted = matches!(
+            directory.insert_token(&record).await,
+            Ok(crate::ports::InsertToken::Created)
+        );
         let create_audited = audit
             .finish(
                 canary.workspace,

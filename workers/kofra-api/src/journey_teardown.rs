@@ -86,26 +86,24 @@ pub async fn handle(env: &Env, db: &Rc<D1Db>, method: &str, body: &[u8]) -> Resu
             Err(_) => return code(503, "service_unavailable", &request_id),
         }
     }
-    let audit = |outcome: &'static str, status: u16| AuditRow {
-        id: new_id("aud"),
+    let audit_id = new_id("aud");
+    let pending = AuditRow {
+        id: audit_id.clone(),
         workspace_id: AUDIT_WORKSPACE.to_owned(),
         operation: OPERATION,
         request_id: request_id.clone(),
         at_ms: WorkerEnv.now_ms(),
         target: Some(fixture.user_id.clone()),
-        outcome,
-        status: Some(status),
+        outcome: "pending",
+        status: Some(202),
         code: None,
     };
-    if kofra_store::fixture::record(&**db, &audit("pending", 202))
-        .await
-        .is_err()
-    {
+    if kofra_store::fixture::record(&**db, &pending).await.is_err() {
         return code(503, "service_unavailable", &request_id);
     }
     match crate::billing::teardown::journey(env, &**db, &workspaces).await {
         Ok(counts) => {
-            if kofra_store::fixture::record(&**db, &audit("succeeded", 200))
+            if kofra_store::fixture::finish_audit(&**db, &audit_id, "succeeded", 200, None)
                 .await
                 .is_err()
             {
@@ -114,27 +112,45 @@ pub async fn handle(env: &Env, db: &Rc<D1Db>, method: &str, body: &[u8]) -> Resu
             reply(200, &counts, &request_id)
         }
         Err(crate::billing::Fault::BadConfig(_)) => {
-            if kofra_store::fixture::record(&**db, &audit("refused", 409))
-                .await
-                .is_err()
+            if kofra_store::fixture::finish_audit(
+                &**db,
+                &audit_id,
+                "refused",
+                409,
+                Some("live_billing"),
+            )
+            .await
+            .is_err()
             {
                 worker::console_error!("operator: journey teardown audit not written");
             }
             code(409, "live_billing", &request_id)
         }
         Err(crate::billing::Fault::Conflict) => {
-            if kofra_store::fixture::record(&**db, &audit("refused", 409))
-                .await
-                .is_err()
+            if kofra_store::fixture::finish_audit(
+                &**db,
+                &audit_id,
+                "refused",
+                409,
+                Some("fixture_changed"),
+            )
+            .await
+            .is_err()
             {
                 worker::console_error!("operator: journey teardown audit not written");
             }
             code(409, "fixture_changed", &request_id)
         }
         Err(_) => {
-            if kofra_store::fixture::record(&**db, &audit("failed", 503))
-                .await
-                .is_err()
+            if kofra_store::fixture::finish_audit(
+                &**db,
+                &audit_id,
+                "failed",
+                503,
+                Some("service_unavailable"),
+            )
+            .await
+            .is_err()
             {
                 worker::console_error!("operator: journey teardown audit not written");
             }

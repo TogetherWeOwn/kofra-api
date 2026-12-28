@@ -18,14 +18,15 @@ pub(super) fn licensed_receipt(
         }
         invoice.has_collected_payment()
             && invoice.lines.as_ref().is_some_and(|lines| {
-                lines.data.iter().any(|line| {
-                    line.pricing
-                        .as_ref()
-                        .is_some_and(|pricing| pricing.price_details.price == base_price)
-                        && line.period.start == period_start
-                        && line.period.end == period_end
-                        && line.amount > 0
-                })
+                !lines.has_more
+                    && lines.data.iter().any(|line| {
+                        line.pricing
+                            .as_ref()
+                            .is_some_and(|pricing| pricing.price_details.price == base_price)
+                            && line.period.start == period_start
+                            && line.period.end == period_end
+                            && line.amount > 0
+                    })
             })
     })
 }
@@ -89,6 +90,8 @@ struct Tax {
 #[derive(Deserialize)]
 struct Lines {
     data: Vec<Line>,
+    #[serde(default)]
+    has_more: bool,
 }
 #[derive(Deserialize)]
 struct Line {
@@ -261,6 +264,10 @@ mod tests {
         let credit = invoice("price_base", 60_000, 60_000, 200, "credit_balance");
         assert!(!licensed_receipt(Some(&credit), "price_base", 100, 200));
         assert!(!licensed_receipt(None, "price_base", 100, 200));
+        let mut truncated = invoice_json("price_base", 60_000, 60_000, 200, "payment_intent");
+        truncated["lines"]["has_more"] = true.into();
+        let truncated: Invoice = serde_json::from_value(truncated).unwrap();
+        assert!(!licensed_receipt(Some(&truncated), "price_base", 100, 200));
     }
 
     #[test]
