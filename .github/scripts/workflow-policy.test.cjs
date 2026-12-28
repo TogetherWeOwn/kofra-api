@@ -112,17 +112,120 @@ const reachesProduction = (text) =>
     /production|\$\{\{/i.test(/^ {4}environment:(.*\n(?: {6}.*\n)*)/m.exec(block)?.[1] ?? ""),
   ) || /deploy(?:-[\w-]*| )production/i.test(text.replace(/^name:.*$|^ *#.*$|^ *echo "(?:[^"$`]|\$\{?\w)*"(?: >&2)?$/gm, ""));
 
-// These hold a production credential and run on a schedule. None of them publishes code.
-const scheduled = {
-  // Times one signup and API request, then erases its own fixtures.
-  "onboard-probe.yml": ["schedule", "workflow_dispatch"],
-};
-
 test("only a manual run starts a workflow that can reach production", () => {
   const reaching = workflows.filter(({ text }) => reachesProduction(text));
   assert.ok(reaching.some(({ file }) => file === "deploy-production.yml"), "deploy-production.yml is not recognized");
   for (const { file, text } of reaching) {
-    assert.deepEqual(startsOn(text), scheduled[file] ?? ["workflow_dispatch"], `${file} can reach production without a manual run`);
+    // Its schedule has one job without an environment, tested below.
+    const events = file === "onboard-probe.yml" ? ["schedule", "workflow_dispatch"] : ["workflow_dispatch"];
+    assert.deepEqual(startsOn(text), events, `${file} can reach production without a manual run`);
+  }
+});
+
+const productionTag = "refs/tags/production-20261228-180000";
+const ownIf = (block) =>
+  (/^ {4}if:(.*\n(?: {6,}.*\n)*)/m.exec(header(block))?.[1] ?? "true").replace(/^\s*[>|]-?\s*\n/, "").replace(/\$\{\{|\}\}/g, "").trim();
+const needed = (block) => {
+  const [, inline, list] = /^ {4}needs:(.*)\n((?: {6}- .*\n)*)/m.exec(header(block)) ?? [null, "", ""];
+  return `${inline}\n${list}`.match(/[\w-]+(?=[\s,\]]|$)/g)?.filter((name) => name !== "-") ?? [];
+};
+// A condition that reads a value this test doesn't vary fails the test instead of passing unseen.
+const strict = (context, values) =>
+  new Proxy(values, {
+    get(target, key) {
+      assert.ok(key in target, `Give this test values for ${context}.${String(key)}`);
+      return target[key];
+    },
+  });
+// Whether a job can start on `ref` for some event, attempt and result of the jobs it needs. A job that needs a skipped
+// one is skipped too, unless its own condition asks for the state of the run.
+function canStart(all, name, ref, inputs = {}, events = ["workflow_dispatch", "schedule", "push"]) {
+  const condition = ownIf(all[name]);
+  const needs = needed(all[name]);
+  const asks = /\b(?:always|cancelled|failure|success)\(\)/.test(condition);
+  if (!asks && !needs.every((need) => canStart(all, need, ref, inputs, events))) return false;
+  const evaluate = new Function("github", "inputs", "needs", "startsWith", "always", "cancelled", "failure", `return (${condition})`);
+  const [, type, refName] = /^refs\/(head|tag)s\/(.+)$/.exec(ref);
+  const known = { repository: "TogetherWeOwn/kofra-api", ref, ref_name: refName, ref_type: type === "head" ? "branch" : "tag" };
+  const runs = events.flatMap((event_name) =>
+    [1, 2].flatMap((run_attempt) => [true, false].map((ref_protected) => ({ ...known, event_name, run_attempt, ref_protected }))),
+  );
+  return runs.some((github) => ["success", "failure"].some((result) =>
+    evaluate(
+      strict("github", github),
+      strict("inputs", inputs),
+      Object.fromEntries(needs.map((need) => [need, { result, outputs: { pending: "true", attempt: 1 } }])),
+      (value, prefix) => value.startsWith(prefix),
+      () => true,
+      () => false,
+      () => result === "failure",
+    ),
+  ));
+}
+const environmentName = (block) => {
+  const [, inline, nested] = /^ {4}environment:(.*)\n((?: {6}.*\n)*)/m.exec(block) ?? [null, "", ""];
+  const value = `${inline}\n${nested}`;
+  return (/\bname["']?: *["']?(\$\{\{.*?\}\}[\w-]*|[\w-]+)/.exec(value)?.[1] ?? value).trim();
+};
+// An expression can be `production`.
+const productionJobs = (all) =>
+  all.flatMap(({ file, text }) =>
+    Object.entries(jobs(text))
+      .filter(([, block]) => /production|\$\{\{/i.test(environmentName(block)))
+      .map(([name]) => ({ file, name, all: jobs(text) })),
+  );
+
+test("a job gets a production environment only on a production- tag", () => {
+  for (const [environment, count] of [
+    [" production", 1],
+    ["\n      name: production", 1],
+    ["\n      name: 'production'", 1],
+    ['\n      "name": "production"', 1],
+    [" 'production'", 1],
+    [" {\n      name: production }", 1],
+    [" { name: production, deployment: false }", 1],
+    [" ${{ inputs.target }}", 1],
+    ["\n      url: https://example.com\n      name: ${{ inputs.target || 'production' }}", 1],
+    [" staging", 0],
+    ["\n      name: staging\n      url: ${{ steps.x.outputs.url }}", 0],
+  ]) {
+    const text = `on: workflow_dispatch\njobs:\n  new:\n    environment:${environment}\n    steps:\n      - run: true\n`;
+    const found = productionJobs([{ file: "new.yml", text }]);
+    assert.equal(found.length, count, environment);
+    for (const { all, name } of found) assert.equal(canStart(all, name, "refs/heads/main"), true, "a job without a condition passes");
+  }
+  const tagOr = (more) => ({ new: `    if: startsWith(github.ref, 'refs/tags/production-') || ${more}\n    steps:\n` });
+  for (const more of ["github.run_attempt > 1", "github.event_name == 'schedule'", "github.ref_name == 'main'", "!github.ref_protected"]) {
+    assert.equal(canStart(tagOr(more), "new", "refs/heads/main"), true, more);
+  }
+  assert.throws(() => canStart(tagOr("github.actor == 'x'"), "new", "refs/heads/main"), /values for github\.actor/);
+  const found = productionJobs(workflows);
+  assert.deepEqual(found.map(({ file, name }) => `${file} ${name}`).sort(), [
+    "deploy-production.yml deploy_production",
+    "onboard-probe.yml erase",
+    "onboard-probe.yml probe",
+    "onboard-probe.yml s3_cleanup",
+    "onboard-probe.yml s3_probe",
+  ]);
+  const checks = ["onboarding", "s3", "s3-cleanup"];
+  const production = checks.map((check) => ({ check, target: "production" }));
+  for (const { file, name, all } of found) {
+    assert.ok(production.some((input) => canStart(all, name, productionTag, input)), `${file} ${name} refuses the tag`);
+    for (const ref of ["refs/heads/main", "refs/heads/production-x", "refs/tags/main", "refs/tags/v2026.1228.0", "refs/tags/preproduction-1"]) {
+      for (const input of production) assert.equal(canStart(all, name, ref, input), false, `${file} ${name} gets production on ${ref}`);
+    }
+  }
+  const probe = jobs(workflow("onboard-probe.yml"));
+  for (const name of ["probe", "erase", "s3_probe", "s3_cleanup"]) {
+    const starts = (ref) => checks.some((check) => canStart(probe, name, ref, { check, target: "staging" }));
+    assert.equal(starts("refs/heads/main"), true, `${name} does not probe staging from main`);
+    assert.equal(starts(productionTag), false, `${name} probes staging from a tag`);
+  }
+  for (const target of ["production", "staging"]) {
+    for (const ref of ["refs/heads/main", productionTag]) {
+      const right = (target === "production") === (ref === productionTag);
+      assert.equal(canStart(probe, "wrong_ref", ref, { check: "s3", target }), !right, `${target} on ${ref}`);
+    }
   }
 });
 
@@ -143,9 +246,45 @@ test("the manual-run rule sees every way to name a production deploy", () => {
 test("no automatic workflow has a token that can start another workflow", () => {
   const starts = (text) => /actions["']?: *["']?write|write-all/.test(text) || !/^permissions:/m.test(text);
   // Closes issues without an answer; it needs the permission for its own saved state.
-  const allowed = ["stale-needs-more-info.yml"];
+  // The probe's schedule starts the same workflow on a production- tag, tested below.
+  const allowed = ["stale-needs-more-info.yml", "onboard-probe.yml"];
   const found = workflows.filter(({ file, text }) => starts(text) && startsOn(text).some((name) => name !== "workflow_dispatch") && !allowed.includes(file));
   assert.deepEqual(found.map(({ file }) => file), []);
+});
+
+test("the probe's schedule only starts a production probe on the newest production- tag", () => {
+  const all = jobs(workflow("onboard-probe.yml"));
+  const none = { check: undefined, target: undefined };
+  assert.deepEqual(Object.keys(all).filter((name) => canStart(all, name, "refs/heads/main", none, ["schedule"])), ["scheduled_start"]);
+  assert.equal(canStart(all, "scheduled_start", "refs/heads/main", none, ["workflow_dispatch", "push"]), false);
+  assert.deepEqual(Object.keys(all).filter((name) => /^ {6}\S+: write/m.test(header(all[name]))), ["scheduled_start"]);
+  const start = all.scheduled_start;
+  assert.match(start, /^ {4}permissions:\n {6}actions: write\n {6}contents: read\n {4}steps:/m);
+  assert.doesNotMatch(start, /^ {4}environment:|\bsecrets\b|\buses:/m);
+  const script = start.split(/^ {8}run: \|\n/m)[1].replace(/^ {10}/gm, "");
+  const bin = mkdtempSync(join(tmpdir(), "probe-start-"));
+  try {
+    const log = join(bin, "log");
+    writeFileSync(
+      join(bin, "gh"),
+      '#!/bin/bash\nif [[ $1 == api ]]; then [[ $REFS != fail ]] || exit 1; printf "%s\\n" $REFS; else echo "$*" >> "$LOG"; fi\n',
+      { mode: 0o755 },
+    );
+    for (const [refs, code, tag] of [
+      ["", 0],
+      ["refs/tags/production-20261228-180000 refs/tags/production-20270101-000000 refs/tags/production-20261231-235959", 0, "production-20270101-000000"],
+      ["refs/tags/production-20261228-180000 refs/tags/production-zzz refs/tags/production-99999999-999999x", 0, "production-20261228-180000"],
+      ["fail", 1],
+    ]) {
+      writeFileSync(log, "");
+      const env = { PATH: `${bin}:${process.env.PATH}`, LOG: log, REFS: refs, GH_REPO: "o/r" };
+      const { status } = spawnSync("bash", ["-e", "-c", script], { env });
+      assert.equal(status, code, refs);
+      assert.equal(readFileSync(log, "utf8"), tag ? `workflow run onboard-probe.yml --ref ${tag} -f check=onboarding -f target=production\n` : "", refs);
+    }
+  } finally {
+    rmSync(bin, { recursive: true });
+  }
 });
 
 test("the manual-run rule sees an automatic trigger in every form", () => {

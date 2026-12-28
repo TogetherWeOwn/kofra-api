@@ -205,10 +205,10 @@ new cutoff.
    migration is additive and applies with the next deploy to `main`, after a D1
    Time Travel snapshot. Check that the deploy succeeded before enabling collection.
 4. Set `COST_TELEMETRY_ENABLED=true` in the production environment and dispatch
-   `deploy-production.yml` from `main`. The deploy verifies
+   `deploy-production.yml` on a new [`production-*` tag](04_console_api_deploy.md) of `main`. The deploy verifies
    the migration and uploads the private scope and token with the enabled Worker
    version. Reconcile the first collection against provider totals.
 5. For rollback, set the environment variable to `false` and dispatch
-   `deploy-production.yml` again. Keep the telemetry
+   `deploy-production.yml` on a new tag again. Keep the telemetry
    tables. Verify that a private report caller receives 404 and that collection
    stops.
