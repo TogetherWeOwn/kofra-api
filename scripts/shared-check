@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Runs a check from TogetherWeOwn/mausbot-tools at the commit below. Copy to scripts/shared-check.
 #   scripts/shared-check python --staged
-set -euo pipefail
-pin=5a7131c8b20322210a5c79ee3bc9ffb885027c8d
+set -Eeuo pipefail
+pin=3a0fbdc8658da2db8cbae022e1e9124602e04334
 
 store="${RUNNER_TEMP:-${XDG_CACHE_HOME:-$HOME/.cache}}/shared-check"
+# Exit 1 is a finding. A check that cannot be fetched exits 2.
+trap 'exit 2' ERR
 if [[ ! -d "$store/$pin" ]]; then
   mkdir -p "$store"
   work=$(mktemp -d "$store/.$pin.XXXXXX")
@@ -16,4 +18,5 @@ if [[ ! -d "$store/$pin" ]]; then
   git -c advice.detachedHead=false checkout -q "$pin"
   mv -- "$work" "$store/$pin" 2>/dev/null || [[ -d "$store/$pin" ]]
 fi
+trap - ERR
 exec python3 -B "$store/$pin/checks/$1/check.py" "${@:2}"

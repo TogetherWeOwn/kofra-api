@@ -44,10 +44,11 @@ def _wrap(value: Any) -> JsonValue:
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> JsonObject:
-    data = dict(pairs)
-    if len(data) != len(pairs):
-        keys = [key for key, _ in pairs]
-        raise ValueError(f"duplicate JSON object key {next(k for k in keys if keys.count(k) > 1)!r}")
+    data: dict[str, object] = {}
+    for key, value in pairs:
+        if key in data:
+            raise ValueError(f"duplicate JSON object key {key!r}")
+        data[key] = value
     return JsonObject(data)
 
 
@@ -86,7 +87,7 @@ def _plain(value: object) -> object:
 
 
 def dump_json(value: object, *, indent: int | None = None, sort_keys: bool = False) -> str:
-    return json.dumps(value, indent=indent, sort_keys=sort_keys, default=_plain)
+    return json.dumps(value, indent=indent, sort_keys=sort_keys, default=_plain, allow_nan=False)
 
 
 def canonical_json(obj: JsonObject) -> str:
@@ -100,7 +101,10 @@ def expect_object(
         return value
     if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
         raise error(f"{label} must be a JSON object")
-    return JsonObject(value)
+    try:
+        return JsonObject(value)
+    except (ValueError, RecursionError) as exc:
+        raise error(f"{label} is not valid JSON: {exc}") from exc
 
 
 def expect_list(
@@ -108,7 +112,10 @@ def expect_list(
 ) -> list[JsonValue]:
     if not isinstance(value, list):
         raise error(f"{label} must be a JSON array")
-    return [_wrap(item) for item in value]
+    try:
+        return [_wrap(item) for item in value]
+    except (ValueError, RecursionError) as exc:
+        raise error(f"{label} is not valid JSON: {exc}") from exc
 
 
 def has_field(obj: JsonObject, key: str) -> bool:
