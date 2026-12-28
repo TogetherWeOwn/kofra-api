@@ -329,8 +329,6 @@ async fn reconcile(
     let Some((item, storage_meter)) = verify_items(&sub, &row, &plan)? else {
         return apply_status(lease, &sub, &row, "checkout_pending", None).await;
     };
-    let previous = row.text("status")?;
-    let _ = previous;
     let card = sub.default_payment_method.as_ref().is_some_and(|method| {
         method.kind == "card" && method.customer.as_deref() == Some(customer)
     });
