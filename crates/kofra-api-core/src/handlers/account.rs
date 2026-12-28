@@ -103,12 +103,12 @@ pub(super) async fn cancel_deletion<P: Ports>(ctx: &mut Ctx<'_, P>) -> Result<Re
     let ws = ctx.principal.workspace.id.clone();
     let dir = ctx.api.ports.directory();
     let t = tenant(ctx)?;
+    if t.deletion.is_some() {
+        let _ = dir.drop_deletion_request(&ws, ctx.now_ms).await;
+        return Err(Problem::new("deletion_not_cancellable"));
+    }
     if !dir.drop_deletion_request(&ws, ctx.now_ms).await? {
-        return Err(Problem::new(if t.deletion.is_some() {
-            "deletion_not_cancellable"
-        } else {
-            "deletion_not_requested"
-        }));
+        return Err(Problem::new("deletion_not_requested"));
     }
     let body = account_json(ctx, t).await?;
     Ok(Reply::json(200, body))
