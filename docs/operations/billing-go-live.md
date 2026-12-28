@@ -392,8 +392,8 @@ provisioning key stays outside the release environment.
    existing timeline test verifies job dates. The storage and email effects require
    an end-to-end staging run.
 4. Verify refunds, withdrawal, and renewal disclosures. The billing schema ships with
-   the ordinary deploy. Merge with billing off, pass the deploy's smoke checks, then turn
-   billing on by variable. A revert on `main` is the rollback.
+   the ordinary deploy. Deploy with billing off, pass the deploy's smoke checks, then turn
+   billing on by variable. A deployed revert is the rollback.
 
 ## Human inputs
 
