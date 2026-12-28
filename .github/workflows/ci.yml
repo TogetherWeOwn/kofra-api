@@ -321,11 +321,17 @@ jobs:
         if: ${{ github.event_name == 'pull_request' }}
         uses: ./.github/actions/setup-node-deps
 
-      - name: Check shipped migrations are unchanged and new ones rollback-safe
+      # Main can be ahead of production, so this only warns. The deploy asks production itself and stops.
+      - name: Warn about changed or rollback-unsafe migrations
         if: ${{ github.event_name == 'pull_request' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: node .github/scripts/check-migration-safety.cjs "$BASE_SHA" migrations/
+        run: |
+          found=0
+          node .github/scripts/check-migration-safety.cjs "$BASE_SHA" migrations/ > found.txt || found=$?
+          sed 's/^::error/::warning/' found.txt
+          # 1 is a finding. Anything else is a check that did not run.
+          ((found <= 1))
 
       - name: Check /v1 is additive
         if: ${{ github.event_name == 'pull_request' }}
