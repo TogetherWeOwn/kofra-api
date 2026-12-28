@@ -342,6 +342,9 @@ jobs:
   # Branch protection requires this job by its name, `Check`. It fails when any
   # other job fails, is cancelled, or is skipped without a reason, so splitting
   # or resharding jobs needs no ruleset change. Add every new job to `needs`.
+  # Only `deps` stays out: a new advisory can fail it without a change here.
+  # A pull request skips `worker_e2e`. On main it has to pass, because the
+  # release gate reads nothing but `Check`.
   # `always()` rather than `!cancelled()`: a skipped job reports success to
   # branch protection, so a cancelled run must still produce a failing check.
   check:
@@ -354,6 +357,7 @@ jobs:
         build,
         test,
         sdk,
+        worker_e2e,
         migrations,
       ]
     runs-on: ubuntu-24.04
@@ -361,6 +365,7 @@ jobs:
     steps:
       - name: Require every job to pass
         env:
+          EVENT_NAME: ${{ github.event_name }}
           RESULTS: ${{ toJSON(needs) }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
@@ -369,4 +374,5 @@ jobs:
             | all(to_entries[];
                 .value.result == "success"
                 or (.value.result == "skipped"
-                  and (($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false"))))' > /dev/null
+                  and if .key == "worker_e2e" then env.EVENT_NAME == "pull_request"
+                    else ($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false") end))' > /dev/null
