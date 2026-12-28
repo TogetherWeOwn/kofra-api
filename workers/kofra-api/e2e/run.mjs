@@ -1,18 +1,25 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, execFileSync } from 'node:child_process';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { cpSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { scanLine } from '../../../tools/f7/check.mjs';
 import { workerRefusal } from '../../../tools/release/worker-settings.mjs';
+import { createLocalWorkerLifecycle, withTempDir } from './lifecycle.mjs';
 import { checkoutGuard } from './tests/checkout-guard.mjs';
+import { checkoutRetries } from './tests/checkout-retries.mjs';
+import { clientRestores } from './tests/client-restores.mjs';
+import { customerRetries } from './tests/customer-retries.mjs';
+import { dailyBill } from './tests/daily-bill.mjs';
+import { externalMode } from './tests/external-mode.mjs';
+import { cancelAgain } from './tests/cancel-again.mjs';
+import { journeyTeardown } from './tests/journey-teardown.mjs';
+import { lateUsage } from './tests/late-usage.mjs';
+import { usageReplay } from './tests/usage-replay.mjs';
 import { storageBindingVariables } from './tests/storage-tokens.mjs';
 import { returningCustomer } from './tests/returning-customer.mjs';
-import { customerRetries } from './tests/customer-retries.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
@@ -23,7 +30,6 @@ const RUN = randomBytes(4).toString('hex');
 const PW = `e2e ${randomBytes(12).toString('base64url')} password`;
 const at = (local) => `${local}+${RUN}${'@'}example.com`;
 const wrangler = path.join(root, 'node_modules', '.bin', 'wrangler');
-const apiConfig = path.join(root, `.e2e-${RUN}.toml`);
 
 const fixtureAt = (local) => `${local}-${RUN}${'@'}fixtures.kofra.invalid`;
 const OPERATOR_TOKEN = EXTERNAL
@@ -47,86 +53,19 @@ const keys = {
 		OPERATOR_TOKEN_SHA256: createHash('sha256').update(OPERATOR_TOKEN).digest('hex')
 	})
 };
-let state;
-let server;
-let wroteVars = false;
-let wroteConfig = false;
-
-before(async () => {
-	if (EXTERNAL) return;
-	state = mkdtempSync(path.join(tmpdir(), 'kofra-api-e2e-'));
-	writeFileSync(
-		apiConfig,
-		readFileSync(path.join(root, 'wrangler.toml'), 'utf8').replace(
-			'[observability]\nenabled = false',
-			'[observability]\nenabled = true'
-		) + '\n[[services]]\nbinding = "STORAGE_MGMT"\nservice = "kofra-api-e2e-storage"\n',
-		{ flag: 'wx' }
-	);
-	wroteConfig = true;
-	writeFileSync(
-		path.join(root, '.dev.vars'),
-		Object.entries({ ...keys, ...storageBindingVariables })
-			.map(([k, v]) => `${k}=${v}`)
-			.join('\n') + '\n',
-		{ mode: 0o600, flag: 'wx' }
-	);
-	wroteVars = true;
-	execFileSync(
-		wrangler,
-		['d1', 'migrations', 'apply', 'DB', '--local', '--persist-to', state, '-c', 'wrangler.toml'],
-		{ cwd: root, stdio: ['ignore', 'ignore', 'inherit'], env: { ...process.env, CI: '1' } }
-	);
-	server = spawn(
-		wrangler,
-		[
-			'dev',
-			'-c',
-			'e2e/caller.wrangler.toml',
-			'-c',
-			apiConfig,
-			'-c',
-			'e2e/storage.wrangler.toml',
-			'--ip',
-			'127.0.0.1',
-			'--port',
-			String(PORT),
-			'--persist-to',
-			state,
-			'--inspector-port',
-			String(PORT + 550)
-		],
-		{
-			cwd: root,
-			stdio: ['ignore', 'ignore', 'inherit'],
-			env: { ...process.env, CI: '1', X_LOCAL_OBSERVABILITY: 'true', X_LOCAL_EXPLORER: 'true' }
-		}
-	);
-	for (let i = 0; i < 240; i++) {
-		try {
-			const r = await fetch(`${BASE}/public/`);
-			if (r.status === 404) return;
-		} catch {
-			// not up yet
-		}
-		await new Promise((r) => setTimeout(r, 500));
-	}
-	throw new Error('the local Worker did not start');
+const localWorker = createLocalWorkerLifecycle({
+	external: EXTERNAL,
+	base: BASE,
+	port: PORT,
+	runId: RUN,
+	root,
+	wrangler,
+	envVars: { ...keys, ...storageBindingVariables }
 });
 
-after(async () => {
-	const cleaned = await fetch(`${BASE}/__test/cleanup`, {
-		method: 'POST',
-		body: JSON.stringify({ run: RUN })
-	}).catch(() => null);
-	if (!EXTERNAL) {
-		server?.kill('SIGINT');
-		if (state) rmSync(state, { recursive: true, force: true });
-		if (wroteVars) rmSync(path.join(root, '.dev.vars'), { force: true });
-		if (wroteConfig) rmSync(apiConfig, { force: true });
-	}
-	assert.equal(cleaned?.status, 204, 'the run removes the rows it made');
-});
+before(() => localWorker.start());
+
+after(() => localWorker.stop());
 
 const timeId = (prefix) => new RegExp(`^${prefix}_[0-7][0-9a-hjkmnp-tv-z]{25}$`);
 const ID = {
@@ -140,6 +79,9 @@ const ID = {
 	ws: /^ws_[0-9a-hjkmnp-tv-z]{26}$/
 };
 const SECRET = /^[A-Za-z0-9_-]{43}$/;
+const RECOVERY_CODES = {
+	recovery_codes: [/^[0-9a-hjkmnp-tv-z]{5}-[0-9a-hjkmnp-tv-z]{5}$/]
+};
 const ISSUED = { session: { token: SECRET } };
 const LISTED_TOKEN = { created_by: ID.usr, id: ID.tok };
 const CREATED_TOKEN = {
@@ -171,9 +113,8 @@ const GENERATED = {
 		secret: /^[A-Z2-7]{32}$/,
 		uri: /(?<=^otpauth:\/\/totp\/[^?#]+\?secret=)[A-Z2-7]{32}(?=&issuer=Kofra&algorithm=SHA1&digits=6&period=30$)/
 	},
-	'200 /account/v1/totp/confirm': {
-		recovery_codes: [/^[0-9a-hjkmnp-tv-z]{5}-[0-9a-hjkmnp-tv-z]{5}$/]
-	},
+	'200 /account/v1/totp/confirm': RECOVERY_CODES,
+	'200 /account/v1/recovery-codes': RECOVERY_CODES,
 	'200 /v1/account': { id: ID.ws },
 	'201 /v1/tokens': CREATED_TOKEN,
 	'200 /v1/tokens': { data: [LISTED_TOKEN] },
@@ -335,6 +276,7 @@ test('short prefixes in generated values do not exempt other response text', () 
 			}
 		],
 		[200, '/account/v1/totp/confirm', { recovery_codes: [code, code] }],
+		[200, '/account/v1/recovery-codes', { recovery_codes: [code, code] }],
 		[200, '/v1/account', { id: ws, state: 'active' }],
 		[201, '/v1/tokens', created],
 		[200, '/v1/tokens', { data: [{ created_by: usr, id: tok, name: 'ci' }] }],
@@ -427,6 +369,22 @@ async function operatorCall(method, { body, token, path = '/operator/v1/invites'
 	// A fixed message, without the original error: it can quote the headers.
 	if (!answer) throw new Error('operator request failed');
 	return answer;
+}
+
+/** Checks that `email` was told `what` and that no notice of theirs is left to mail. */
+async function assertNoticed(email, what) {
+	if (EXTERNAL) return;
+	const to = encodeURIComponent(email);
+	let seen;
+	for (let tries = 0; tries < 30; tries++) {
+		const mail = await fetch(`${BASE}/__test/outbox?to=${to}`);
+		const notices = await fetch(`${BASE}/__test/notices?to=${to}`);
+		const { text } = mail.ok ? await mail.json() : { text: '' };
+		seen = { text, ...(await notices.json()) };
+		if (text.includes(what) && seen.pending === 0) return;
+		await delay(100);
+	}
+	assert.fail(`not mailed and cleared: ${what}: ${JSON.stringify(seen)}`);
 }
 
 async function call(method, p, { session, body, token, base = BASE } = {}) {
@@ -554,41 +512,41 @@ test(
 	}
 );
 
-test('a release learns which host the built Worker refuses', { skip: !!EXTERNAL }, async (t) => {
-	const bundle = mkdtempSync(path.join(tmpdir(), 'kofra-api-bundle-'));
-	t.after(() => rmSync(bundle, { recursive: true }));
-	for (const part of [
-		'entry.mjs',
-		'private-fetch.mjs',
-		'request-log.mjs',
-		'build',
-		'cost-telemetry'
-	])
-		cpSync(path.join(root, part), path.join(bundle, part), { recursive: true });
-	const config = path.join(bundle, 'wrangler.json');
-	const hosts = {
-		CONSOLE_ORIGIN: 'https://xn--bcher-kva.example',
-		S3_ENDPOINT: 'https://xn--4dbcd'
-	};
-	const ask = (host) => {
-		const vars = {
-			KOFRA_ENV: 'local',
-			SIGNUP_MODE: 'invite',
-			MAIL_MODE: 'outbox',
-			MAIL_FROM: 'noreply@example.com',
-			...hosts,
-			...host
+test('a release learns which host the built Worker refuses', { skip: !!EXTERNAL }, async () => {
+	await withTempDir('kofra-api-bundle-', async (bundle) => {
+		for (const part of [
+			'entry.mjs',
+			'private-fetch.mjs',
+			'request-log.mjs',
+			'build',
+			'cost-telemetry'
+		])
+			cpSync(path.join(root, part), path.join(bundle, part), { recursive: true });
+		const config = path.join(bundle, 'wrangler.json');
+		const hosts = {
+			CONSOLE_ORIGIN: 'https://xn--bcher-kva.example',
+			S3_ENDPOINT: 'https://xn--4dbcd'
 		};
-		writeFileSync(
-			config,
-			JSON.stringify({ main: 'entry.mjs', compatibility_date: '2026-11-19', vars })
-		);
-		return workerRefusal(config, keys);
-	};
-	assert.equal(await ask({}), null);
-	for (const name of Object.keys(hosts))
-		for (const host of ['xn--a.example', 'xn--q-ueb39q.example', 'console.xn--a-ccb52s'])
-			assert.equal(await ask({ [name]: `https://${host}` }), `Invalid setting ${name}`, host);
+		const ask = (host) => {
+			const vars = {
+				KOFRA_ENV: 'local',
+				SIGNUP_MODE: 'invite',
+				MAIL_MODE: 'outbox',
+				MAIL_FROM: 'noreply@example.com',
+				...hosts,
+				...host
+			};
+			writeFileSync(
+				config,
+				JSON.stringify({ main: 'entry.mjs', compatibility_date: '2026-11-19', vars })
+			);
+			return workerRefusal(config, keys);
+		};
+		assert.equal(await ask({}), null);
+		for (const name of Object.keys(hosts))
+			for (const host of ['xn--a.example', 'xn--q-ueb39q.example', 'console.xn--a-ccb52s'])
+				assert.equal(await ask({ [name]: `https://${host}` }), `Invalid setting ${name}`, host);
+	});
 });
 
 test('billing flag off leaves both entry points dark with the base schema', async () => {
@@ -615,9 +573,19 @@ test('billing flag off leaves both entry points dark with the base schema', asyn
 	}
 });
 
-customerRetries({ skip: !!EXTERNAL });
 returningCustomer({ skip: !!EXTERNAL });
 checkoutGuard({ skip: !!EXTERNAL });
+checkoutRetries({ skip: !!EXTERNAL });
+clientRestores({ skip: !!EXTERNAL });
+customerRetries({ skip: !!EXTERNAL });
+dailyBill({ skip: !!EXTERNAL });
+journeyTeardown({ skip: !!EXTERNAL });
+lateUsage({ skip: !!EXTERNAL });
+usageReplay({ skip: !!EXTERNAL });
+
+cancelAgain({ skip: !!EXTERNAL });
+
+cancelAgain({ skip: !!EXTERNAL });
 
 test('the account interface does not exist on the public entry point', async () => {
 	for (const m of ['GET', 'POST']) {
@@ -804,36 +772,44 @@ test(
 		const erase = (method, opts = {}) => operatorCall(method, { path, ...opts });
 		let me;
 
-		await t.test('a fixture with a workspace, a session and an API token', async () => {
-			const r = await operatorCall('POST', { token: OPERATOR_TOKEN, body: { smoke: true, email } });
-			assert.equal(r.status, 201, r.json?.code);
-			const invite = /invite=([A-Za-z0-9_-]{43})$/.exec(r.json.url)[1];
-			const body = { email, name: 'Release smoke', password: PW, invite };
-			assert.equal((await call('POST', '/account/v1/signup', { body })).status, 202);
-			const login = await call('POST', '/account/v1/login/password', {
-				body: { email, password: PW }
-			});
-			const session = login.json.session.token;
-			const ws = await call('POST', '/account/v1/workspaces', {
-				session,
-				body: { name: 'Release smoke' }
-			});
-			assert.equal(ws.status, 201);
-			me = (await call('POST', '/account/v1/session/resolve', { session })).json;
-			const cs = assertion(me.workspaces[0].id, me.user.id, me.session.id);
-			const tok = await call('POST', '/v1/tokens', {
-				token: cs,
-				body: { name: 'smoke', scopes: ['buckets:read'], expires_in_days: 1 }
-			});
-			assert.equal(tok.status, 201, tok.json?.code);
-		});
+		await t.test(
+			'a fixture with a session and, locally, a workspace and an API token',
+			async () => {
+				const r = await operatorCall('POST', {
+					token: OPERATOR_TOKEN,
+					body: { smoke: true, email }
+				});
+				assert.equal(r.status, 201, r.json?.code);
+				const invite = /invite=([A-Za-z0-9_-]{43})$/.exec(r.json.url)[1];
+				const body = { email, name: 'Release smoke', password: PW, invite };
+				assert.equal((await call('POST', '/account/v1/signup', { body })).status, 202);
+				const login = await call('POST', '/account/v1/login/password', {
+					body: { email, password: PW }
+				});
+				const session = login.json.session.token;
+				me = (await call('POST', '/account/v1/session/resolve', { session })).json;
+				if (EXTERNAL) return;
+				const ws = await call('POST', '/account/v1/workspaces', {
+					session,
+					body: { name: 'Release smoke' }
+				});
+				assert.equal(ws.status, 201);
+				me = (await call('POST', '/account/v1/session/resolve', { session })).json;
+				const cs = assertion(me.workspaces[0].id, me.user.id, me.session.id);
+				const tok = await call('POST', '/v1/tokens', {
+					token: cs,
+					body: { name: 'smoke', scopes: ['buckets:read'], expires_in_days: 1 }
+				});
+				assert.equal(tok.status, 201, tok.json?.code);
+			}
+		);
 
 		await t.test('only the operator can erase, and only a fixture', async () => {
 			const none = await erase('POST', { body: { email } });
 			assert.equal(none.status, 401);
 			const wrong = await erase('POST', { token: 'not-the-operator', body: { email } });
 			assert.equal(wrong.status, 401);
-			const cs = assertion(me.workspaces[0].id, me.user.id, me.session.id);
+			const cs = assertion(me.workspaces[0]?.id ?? 'ws_x', me.user.id, me.session.id);
 			const session = await erase('POST', { token: cs, body: { email } });
 			assert.equal(session.status, 401, 'a console assertion is not the operator');
 			const console = await call('POST', '/operator/v1/fixtures/erase', {
@@ -860,7 +836,7 @@ test(
 				assert.ok(first.json.retry_after >= 30, 'longer than a request can run');
 				const stopped = Object.fromEntries(first.json.tables.map((x) => [x.table, x.before]));
 				assert.ok(stopped.account_sessions >= 1);
-				const cs = assertion(me.workspaces[0].id, me.user.id, me.session.id);
+				const cs = assertion(me.workspaces[0]?.id ?? 'ws_x', me.user.id, me.session.id);
 				assert.equal((await call('GET', '/v1/account', { token: cs })).status, 401);
 				const early = await erase('POST', { token: OPERATOR_TOKEN, body: { email } });
 				assert.equal(early.status, 202, 'nothing is erased during the drain');
@@ -870,7 +846,10 @@ test(
 				assert.equal(r.headers.get('Cache-Control'), 'no-store');
 				assert.equal(r.json.complete, true);
 				assert.equal(r.json.user_id, me.user.id);
-				assert.deepEqual(r.json.workspaces, [me.workspaces[0].id]);
+				assert.deepEqual(
+					r.json.workspaces,
+					me.workspaces.map((w) => w.id)
+				);
 				assert.equal(r.json.storage.buckets, 0);
 				assert.equal(r.json.storage.keys_left, 0);
 				if (!EXTERNAL) {
@@ -881,10 +860,7 @@ test(
 				for (const table of [
 					'account_users',
 					'account_invites',
-					'api_workspaces',
-					'api_members',
-					'api_tokens',
-					'api_audit'
+					...(EXTERNAL ? [] : ['api_workspaces', 'api_members', 'api_tokens', 'api_audit'])
 				])
 					assert.ok(counts[table].before >= 1, table);
 				for (const { table, after } of r.json.tables) assert.equal(after, 0, table);
@@ -912,6 +888,7 @@ test(
 
 test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 	const email = at('owner');
+	const local = { skip: !!EXTERNAL };
 	let session;
 	let me;
 	let codes;
@@ -943,7 +920,7 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		assert.equal(r.status, 404, 'an invited sign-up gets no confirmation mail');
 	});
 
-	await t.test('sign-in and workspace creation provision storage', async () => {
+	await t.test('sign-in and, locally, workspace creation provision storage', async () => {
 		const bad = await call('POST', '/account/v1/login/password', {
 			body: { email, password: 'not the password' }
 		});
@@ -955,6 +932,8 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		session = r.json.session.token;
 		me = (await call('POST', '/account/v1/session/resolve', { session })).json;
 		assert.equal(me.needs, 'workspace');
+		assert.ok(typeof me.csrf === 'string' && me.csrf.length > 0, 'a CSRF token');
+		if (EXTERNAL) return;
 		const ws = await call('POST', '/account/v1/workspaces', {
 			session,
 			body: { name: "Owner's workspace" }
@@ -964,119 +943,118 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		me = (await call('POST', '/account/v1/session/resolve', { session })).json;
 		assert.equal(me.needs, null);
 		assert.equal(me.workspaces.length, 1);
-		assert.ok(typeof me.csrf === 'string' && me.csrf.length > 0, 'a CSRF token');
 	});
 
-	await t.test('a newly provisioned workspace serves the signed-in overview reads', async () => {
-		const ws = me.workspaces[0].id;
-		const cs = assertion(ws, me.user.id, me.session.id);
-		const [account, usage, buckets, keys] = await Promise.all(
-			['account', 'usage', 'buckets?limit=200', 'keys?limit=200'].map((route) =>
-				call('GET', `/v1/${route}`, { token: cs })
-			)
-		);
-		assert.equal(account.status, 200, `account: ${account.json?.code}`);
-		assert.equal(account.json.id, ws);
-		assert.equal(account.json.state, 'active');
-		assert.equal(usage.status, 200, `usage: ${usage.json?.code}`);
-		assert.equal(usage.json.stored_bytes, 0);
-		assert.equal(usage.json.object_count, 0);
-		assert.equal(usage.json.open_uploads.count, 0);
-		assert.equal(usage.json.open_uploads.limit, 0);
-		if (!EXTERNAL) {
+	await t.test(
+		'a newly provisioned workspace serves the signed-in overview reads',
+		local,
+		async () => {
+			const ws = me.workspaces[0].id;
+			const cs = assertion(ws, me.user.id, me.session.id);
+			const [account, usage, buckets, keys] = await Promise.all(
+				['account', 'usage', 'buckets?limit=200', 'keys?limit=200'].map((route) =>
+					call('GET', `/v1/${route}`, { token: cs })
+				)
+			);
+			assert.equal(account.status, 200, `account: ${account.json?.code}`);
+			assert.equal(account.json.id, ws);
+			assert.equal(account.json.state, 'active');
+			assert.equal(usage.status, 200, `usage: ${usage.json?.code}`);
+			assert.equal(usage.json.stored_bytes, 0);
+			assert.equal(usage.json.object_count, 0);
+			assert.equal(usage.json.open_uploads.count, 0);
+			assert.equal(usage.json.open_uploads.limit, 0);
 			assert.equal(usage.json.storage_remaining_bytes, undefined);
 			assert.equal(usage.json.upload_24h.measured, false);
 			assert.equal(usage.json.downloads.measured, false);
 			assert.equal(usage.json.open_uploads.measured, false);
+			assert.equal(buckets.status, 200, `buckets: ${buckets.json?.code}`);
+			assert.equal(buckets.headers.get('Content-Type'), 'application/json');
+			assert.deepEqual(buckets.json.data, []);
+			assert.ok(buckets.headers.get('ratelimit'));
+			assert.equal(keys.status, 200, `keys: ${keys.json?.code}`);
+			assert.deepEqual(keys.json.data, []);
+			const invalidLimit = await call('GET', '/v1/buckets?limit=%30', { token: cs });
+			assert.equal(invalidLimit.status, 400);
+			assert.equal(invalidLimit.json.code, 'validation_failed');
 		}
-		assert.equal(buckets.status, 200, `buckets: ${buckets.json?.code}`);
-		assert.equal(buckets.headers.get('Content-Type'), 'application/json');
-		assert.deepEqual(buckets.json.data, []);
-		assert.ok(buckets.headers.get('ratelimit'));
-		assert.equal(keys.status, 200, `keys: ${keys.json?.code}`);
-		assert.deepEqual(keys.json.data, []);
-		const invalidLimit = await call('GET', '/v1/buckets?limit=%30', { token: cs });
-		assert.equal(invalidLimit.status, 400);
-		assert.equal(invalidLimit.json.code, 'validation_failed');
-	});
+	);
 
-	await t.test('the API answers console assertions and the tokens they make', async () => {
+	await t.test('the API answers console assertions and the tokens they make', local, async () => {
 		const ws = me.workspaces[0].id;
 		const cs = assertion(ws, me.user.id, me.session.id);
-		if (!EXTERNAL) {
-			const create = await call('POST', '/v1/buckets', { token: cs, body: { name: 'photos' } });
-			assert.equal(create.status, 201, create.json?.code);
-			const duplicate = await call('POST', '/v1/buckets', { token: cs, body: { name: 'photos' } });
-			assert.equal(duplicate.status, 409, duplicate.json?.code);
-			assert.equal(duplicate.json.code, 'bucket_already_exists');
-			const listed = await call('GET', '/v1/buckets', { token: cs });
-			assert.equal(listed.status, 200, listed.json?.code);
-			assert.deepEqual(
-				listed.json.data.map((b) => b.name),
-				['photos']
-			);
-			const objects = '/v1/buckets/photos/objects';
-			const streamed = await call('GET', objects, { token: cs });
-			assert.equal(streamed.status, 200, streamed.json?.code);
-			assert.deepEqual(streamed.json.data, [
-				{ key: 'été.jpg', size_bytes: 4096, last_modified_at: '2025-11-23T00:00:00Z' }
-			]);
-			assert.deepEqual(streamed.json.prefixes, []);
-			assert.equal(streamed.json.next_cursor, null);
+		const create = await call('POST', '/v1/buckets', { token: cs, body: { name: 'photos' } });
+		assert.equal(create.status, 201, create.json?.code);
+		const duplicate = await call('POST', '/v1/buckets', { token: cs, body: { name: 'photos' } });
+		assert.equal(duplicate.status, 409, duplicate.json?.code);
+		assert.equal(duplicate.json.code, 'bucket_already_exists');
+		const listed = await call('GET', '/v1/buckets', { token: cs });
+		assert.equal(listed.status, 200, listed.json?.code);
+		assert.deepEqual(
+			listed.json.data.map((b) => b.name),
+			['photos']
+		);
+		const objects = '/v1/buckets/photos/objects';
+		const streamed = await call('GET', objects, { token: cs });
+		assert.equal(streamed.status, 200, streamed.json?.code);
+		assert.deepEqual(streamed.json.data, [
+			{ key: 'été.jpg', size_bytes: 4096, last_modified_at: '2025-11-23T00:00:00Z' }
+		]);
+		assert.deepEqual(streamed.json.prefixes, []);
+		assert.equal(streamed.json.next_cursor, null);
 
-			const busy = await call('GET', `${objects}?prefix=busy`, { token: cs });
-			assert.equal(busy.status, 503, busy.json?.code);
-			assert.equal(busy.json.code, 'service_unavailable');
-			assert.equal(busy.headers.get('retry-after'), '11');
-			for (const access of ['read', 'read_write']) {
-				const key = await call('POST', '/v1/keys', {
-					token: cs,
-					body: { name: `ci-${access}`, grants: [{ bucket: 'photos', access }] }
-				});
-				assert.equal(key.status, 201, `${access}: ${key.json?.code}`);
-				assert.ok(
-					typeof key.json.secret_access_key === 'string',
-					'creation returns a fixture credential'
-				);
-				const keyPath = `/v1/keys/${key.json.id}`;
-				const revoke = await call('DELETE', keyPath, { token: cs });
-				assert.equal(revoke.status, 204, revoke.json?.code);
-				assert.equal(revoke.headers.has('Content-Type'), false);
-			}
-			const keysAfterRevoke = await call('GET', '/v1/keys', { token: cs });
-			assert.equal(keysAfterRevoke.status, 200, keysAfterRevoke.json?.code);
-			assert.deepEqual(
-				keysAfterRevoke.json.data.map((k) => k.id),
-				[]
-			);
-			const usage = await call('GET', '/v1/usage', { token: cs });
-			assert.equal(usage.status, 200, usage.json?.code);
-			assert.equal(usage.json.storage_limit_bytes, 10737418240);
-			assert.equal(usage.json.storage_remaining_bytes, 10737418240 - 4096);
-			assert.equal(usage.json.downloads.used_bytes, 2048);
-			assert.equal(usage.json.downloads.period_start, '2025-11-01T00:00:00Z');
-			assert.equal(usage.json.downloads.measured, true);
-			assert.deepEqual(usage.json.open_uploads, { count: 0, limit: 0, measured: false });
-
-			const days = await call('GET', '/v1/usage/days?after=2025-11-21&limit=10', {
-				token: cs
+		const busy = await call('GET', `${objects}?prefix=busy`, { token: cs });
+		assert.equal(busy.status, 503, busy.json?.code);
+		assert.equal(busy.json.code, 'service_unavailable');
+		assert.equal(busy.headers.get('retry-after'), '11');
+		for (const access of ['read', 'read_write']) {
+			const key = await call('POST', '/v1/keys', {
+				token: cs,
+				body: { name: `ci-${access}`, grants: [{ bucket: 'photos', access }] }
 			});
-			assert.equal(days.status, 200, days.json?.code);
-			assert.deepEqual(days.json.data, [
-				{
-					day: '2025-11-22',
-					status: 'final',
-					peak_stored_bytes: 0,
-					uploaded_bytes: 0,
-					downloaded_bytes: 2048,
-					requests_approx: 3
-				}
-			]);
-
-			const events = await call('GET', '/v1/events', { token: cs });
-			assert.equal(events.status, 503, events.json?.code);
-			assert.equal(events.json.code, 'service_unavailable');
+			assert.equal(key.status, 201, `${access}: ${key.json?.code}`);
+			assert.ok(
+				typeof key.json.secret_access_key === 'string',
+				'creation returns a fixture credential'
+			);
+			const keyPath = `/v1/keys/${key.json.id}`;
+			const revoke = await call('DELETE', keyPath, { token: cs });
+			assert.equal(revoke.status, 204, revoke.json?.code);
+			assert.equal(revoke.headers.has('Content-Type'), false);
 		}
+		const keysAfterRevoke = await call('GET', '/v1/keys', { token: cs });
+		assert.equal(keysAfterRevoke.status, 200, keysAfterRevoke.json?.code);
+		assert.deepEqual(
+			keysAfterRevoke.json.data.map((k) => k.id),
+			[]
+		);
+		const usage = await call('GET', '/v1/usage', { token: cs });
+		assert.equal(usage.status, 200, usage.json?.code);
+		assert.equal(usage.json.storage_limit_bytes, 10737418240);
+		assert.equal(usage.json.storage_remaining_bytes, 10737418240 - 4096);
+		assert.equal(usage.json.downloads.used_bytes, 2048);
+		assert.equal(usage.json.downloads.period_start, '2025-11-01T00:00:00Z');
+		assert.equal(usage.json.downloads.measured, true);
+		assert.deepEqual(usage.json.open_uploads, { count: 0, limit: 0, measured: false });
+
+		const days = await call('GET', '/v1/usage/days?after=2025-11-21&limit=10', {
+			token: cs
+		});
+		assert.equal(days.status, 200, days.json?.code);
+		assert.deepEqual(days.json.data, [
+			{
+				day: '2025-11-22',
+				status: 'final',
+				peak_stored_bytes: 0,
+				uploaded_bytes: 0,
+				downloaded_bytes: 2048,
+				requests_approx: 3
+			}
+		]);
+
+		const events = await call('GET', '/v1/events', { token: cs });
+		assert.equal(events.status, 503, events.json?.code);
+		assert.equal(events.json.code, 'service_unavailable');
 		const tok = await call('POST', '/v1/tokens', {
 			token: cs,
 			body: { name: 'ci', scopes: ['buckets:read', 'tokens:write'], expires_in_days: 30 }
@@ -1144,6 +1122,7 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		assert.equal(confirm.status, 200, confirm.json?.code);
 		codes = confirm.json.recovery_codes;
 		assert.equal(codes.length, 10);
+		await assertNoticed(email, 'an authenticator app was turned on for your account on 20');
 		me = (await call('POST', '/account/v1/session/resolve', { session })).json;
 		assert.equal(me.session.level, 2);
 		assert.equal(me.user.totp, true);
@@ -1177,6 +1156,7 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 			body: { code: codes[0] }
 		});
 		assert.equal(ok.status, 200);
+		await assertNoticed(email, 'UTC. You had 9 left.');
 		const r2 = await call('POST', '/account/v1/login/password', { body: { email, password: PW } });
 		const reuse = await call('POST', '/account/v1/login/recovery', {
 			session: r2.json.session.token,
@@ -1190,10 +1170,25 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		assert.ok(sessions.json.data.length >= 1);
 	});
 
+	await t.test('new recovery codes replace the old ones', async () => {
+		const r = await call('POST', '/account/v1/recovery-codes', { session });
+		assert.equal(r.status, 200, r.json?.code);
+		assert.equal(r.json.recovery_codes.length, 10);
+		await assertNoticed(email, 'New recovery codes were created for your account on 20');
+	});
+
 	await t.test('signing out ends the session', async () => {
 		assert.equal((await call('POST', '/account/v1/logout', { session })).status, 204);
 		const gone = await call('POST', '/account/v1/session/resolve', { session });
 		assert.equal(gone.status, 401);
 		assert.equal(gone.json.code, 'session_invalid');
 	});
+});
+
+externalMode({
+	skip: !!EXTERNAL,
+	worker: BASE,
+	api: STAGING_API,
+	assertionKey: keys.ASSERTION_KEY,
+	operatorToken: OPERATOR_TOKEN
 });

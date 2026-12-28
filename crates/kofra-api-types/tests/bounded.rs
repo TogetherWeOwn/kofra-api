@@ -23,11 +23,31 @@ fn presign_lifetime_accepts_1_to_900() {
 #[test]
 fn presign_lifetime_rejects_0_and_more_than_900() {
     for v in [json!(0), json!(901), json!(u64::MAX), json!(-1), json!(1.5)] {
-        assert!(presign(Some(v.clone())).is_err(), "{v} was accepted");
+        let err = presign(Some(v.clone())).expect_err(&format!("{v} was accepted"));
+        assert_eq!(err.classify(), serde_json::error::Category::Data, "{v}");
+        if let Some(seconds) = v.as_u64() {
+            assert_eq!(
+                err.to_string(),
+                format!("{seconds} is out of range, expected 1 to 900"),
+                "{v} must fail the lifetime bounds check"
+            );
+        }
     }
-    assert!(PresignLifetime::new(0).is_err());
-    assert!(PresignLifetime::new(901).is_err());
-    assert!(PresignLifetime::new(65_536 + 600).is_err());
+    for seconds in [0, 901, 65_536 + 600] {
+        assert_eq!(
+            PresignLifetime::new(seconds).expect_err("out of bounds"),
+            kofra_api_types::bounded::OutOfBounds {
+                value: seconds,
+                min: 1,
+                max: 900,
+            }
+        );
+    }
+    for seconds in [1u16, 900] {
+        let req = presign(Some(json!(seconds))).expect("nearest allowed lifetime");
+        assert_eq!(req.expires_in_seconds.get(), seconds);
+        assert_eq!(PresignLifetime::new(seconds.into()).unwrap().get(), seconds);
+    }
 }
 
 #[test]
@@ -132,4 +152,25 @@ fn a_key_update_is_built_only_through_its_checks() {
     assert_eq!(u.name().map(|n| n.to_string()), Some("x".to_owned()));
     let v = serde_json::to_value(&u).expect("ser");
     assert_ne!(v, json!({}));
+}
+
+#[test]
+fn an_optional_request_field_may_be_left_out_and_is_never_null() {
+    fn check<T: serde::de::DeserializeOwned>(body: Value, optional: &[&str]) {
+        assert!(serde_json::from_value::<T>(body.clone()).is_ok(), "{body}");
+        for field in optional {
+            let mut null = body.clone();
+            null[field] = Value::Null;
+            assert!(serde_json::from_value::<T>(null).is_err(), "{field}: null");
+        }
+    }
+    check::<AccessKeyCreate>(json!({ "grants": grants(1) }), &["name"]);
+    check::<kofra_api_types::ApiTokenCreate>(
+        json!({ "name": "ci", "scopes": ["buckets:read"] }),
+        &["buckets", "allowed_ips", "expires_in_days"],
+    );
+    check::<kofra_api_types::PresignWriteRequest>(
+        json!({ "bucket": "photos", "op": "delete_objects" }),
+        &["key", "upload_id", "part_number"],
+    );
 }

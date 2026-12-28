@@ -5,8 +5,8 @@ import {
 	assertion,
 	checkoutUrl,
 	FIXTURE_TIME,
-	startBillingWorker,
-	stripe
+	stripe,
+	withBillingWorker
 } from './checkout-guard.mjs';
 
 const MINUTE = 60;
@@ -111,80 +111,88 @@ function fakeStripe() {
 	return remote;
 }
 
-async function buyer(t) {
+async function withBuyer(t, run) {
 	const remote = fakeStripe();
-	const { mf, db } = await startBillingWorker(t, { outbound: remote, fixtureClock: true });
-	const at = Date.now();
-	t.mock.timers.enable({ apis: ['Date'], now: at });
-	await db.batch([
-		db
-			.prepare(
-				`INSERT INTO account_users
-				   (id, email, email_key, name, password_hash, email_verified_at, created_at, updated_at)
-				 VALUES ('usr_buyer', ?1, ?1, 'Fixture', 'x', ?2, ?2, ?2)`
-			)
-			.bind(`buyer${'@'}example.com`, at),
-		db
-			.prepare(
-				`INSERT INTO api_workspaces (id, tenant_id, state, created_at)
-				 VALUES ('ws_buyer', ?1, 'active', ?2)`
-			)
-			.bind(`t_${'5'.repeat(16)}`, at),
-		db
-			.prepare(
-				`INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
-				 VALUES ('ws_buyer', 'usr_buyer', 'owner', 'active', ?1)`
-			)
-			.bind(at)
-	]);
-	const call = async (method, route, body) => {
-		const response = await mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
-			method,
-			headers: {
-				[FIXTURE_TIME]: String(Date.now()),
-				Authorization: `Bearer ${assertion('ws_buyer', 'usr_buyer')}`
-			},
-			body: body && JSON.stringify(body)
-		});
-		return { status: response.status, json: await response.json() };
-	};
-	const { json: state } = await call('GET', 'state');
-	const customers = () =>
-		remote.customers.filter(({ metadata }) => metadata.kofra_workspace === 'ws_buyer');
-	const checkout = async () =>
-		(
-			await call('POST', 'checkout', {
-				plan: state.preferred_plan,
-				auto_renew_consent: true,
-				terms_revision: state.terms.revision,
-				start_now: true,
-				tax_region: 'other'
-			})
-		).status;
-	return {
-		remote,
-		customers,
-		checkout,
-		// Moves the clock of both sides. Any request carries it into the Worker.
-		async wait(seconds) {
-			t.mock.timers.tick(seconds * 1000);
-			await call('GET', 'state');
-		},
-		async bought() {
-			assert.equal(await checkout(), 200, remote.calls.slice(-6).join('\n'));
-			await this.boughtOnce();
-		},
-		async boughtOnce() {
-			assert.equal(customers().length, 1, 'one customer for the workspace');
-			assert.equal(remote.sessions.length, 1, 'one checkout to pay');
-			const row = await db.prepare('SELECT customer_id, attempt_id FROM billing_accounts').first();
-			assert.deepEqual(row, {
-				customer_id: customers()[0].id,
-				attempt_id: remote.sessions[0].metadata.kofra_attempt
-			});
-			assert.equal(remote.sessions[0].customer, row.customer_id);
+	return await withBillingWorker({ outbound: remote, fixtureClock: true }, async ({ mf, db }) => {
+		const at = Date.now();
+		t.mock.timers.enable({ apis: ['Date'], now: at });
+		try {
+			await db.batch([
+				db
+					.prepare(
+						`INSERT INTO account_users
+						   (id, email, email_key, name, password_hash, email_verified_at, created_at, updated_at)
+						 VALUES ('usr_buyer', ?1, ?1, 'Fixture', 'x', ?2, ?2, ?2)`
+					)
+					.bind(`buyer${'@'}example.com`, at),
+				db
+					.prepare(
+						`INSERT INTO api_workspaces (id, tenant_id, state, created_at)
+						 VALUES ('ws_buyer', ?1, 'active', ?2)`
+					)
+					.bind(`t_${'5'.repeat(16)}`, at),
+				db
+					.prepare(
+						`INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
+						 VALUES ('ws_buyer', 'usr_buyer', 'owner', 'active', ?1)`
+					)
+					.bind(at)
+			]);
+			const call = async (method, route, body) => {
+				const response = await mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
+					method,
+					headers: {
+						[FIXTURE_TIME]: String(Date.now()),
+						Authorization: `Bearer ${assertion('ws_buyer', 'usr_buyer')}`
+					},
+					body: body && JSON.stringify(body)
+				});
+				return { status: response.status, json: await response.json() };
+			};
+			const { json: state } = await call('GET', 'state');
+			const customers = () =>
+				remote.customers.filter(({ metadata }) => metadata.kofra_workspace === 'ws_buyer');
+			const checkout = async () =>
+				(
+					await call('POST', 'checkout', {
+						plan: state.preferred_plan,
+						auto_renew_consent: true,
+						terms_revision: state.terms.revision,
+						start_now: true,
+						tax_region: 'other'
+					})
+				).status;
+			const person = {
+				remote,
+				customers,
+				checkout,
+				// Moves the clock of both sides. Any request carries it into the Worker.
+				async wait(seconds) {
+					t.mock.timers.tick(seconds * 1000);
+					await call('GET', 'state');
+				},
+				async bought() {
+					assert.equal(await checkout(), 200, remote.calls.slice(-6).join('\n'));
+					await this.boughtOnce();
+				},
+				async boughtOnce() {
+					assert.equal(customers().length, 1, 'one customer for the workspace');
+					assert.equal(remote.sessions.length, 1, 'one checkout to pay');
+					const row = await db
+						.prepare('SELECT customer_id, attempt_id FROM billing_accounts')
+						.first();
+					assert.deepEqual(row, {
+						customer_id: customers()[0].id,
+						attempt_id: remote.sessions[0].metadata.kofra_attempt
+					});
+					assert.equal(remote.sessions[0].customer, row.customer_id);
+				}
+			};
+			await run(person);
+		} finally {
+			t.mock.timers.reset();
 		}
-	};
+	});
 }
 
 export function customerRetries(options) {
@@ -196,111 +204,120 @@ export function customerRetries(options) {
 			['25 hours', 25 * HOUR]
 		])
 			for (const fault of ['failed', 'lost'])
-				await t.test(`opens ${label} after the request was ${fault}`, async (t) => {
-					const person = await buyer(t);
-					person.remote.faults.push(fault);
-					assert.equal(await person.checkout(), 503);
-					assert.equal(await person.checkout(), 503, 'Stripe repeats the error');
-					assert.equal(new Set(person.remote.tries).size, 1, 'an early retry keeps its key');
-					await person.wait(delay);
-					await person.bought();
-				});
+				await t.test(`opens ${label} after the request was ${fault}`, (t) =>
+					withBuyer(t, async (person) => {
+						person.remote.faults.push(fault);
+						assert.equal(await person.checkout(), 503);
+						assert.equal(await person.checkout(), 503, 'Stripe repeats the error');
+						assert.equal(new Set(person.remote.tries).size, 1, 'an early retry keeps its key');
+						await person.wait(delay);
+						await person.bought();
+					})
+				);
 
-		await t.test('opens after two failures', async (t) => {
-			const person = await buyer(t);
-			person.remote.faults.push('failed', 'failed');
-			assert.equal(await person.checkout(), 503);
-			await person.wait(10 * MINUTE);
-			assert.equal(await person.checkout(), 503);
-			await person.wait(10 * MINUTE);
-			await person.bought();
-		});
+		await t.test('opens after two failures', (t) =>
+			withBuyer(t, async (person) => {
+				person.remote.faults.push('failed', 'failed');
+				assert.equal(await person.checkout(), 503);
+				await person.wait(10 * MINUTE);
+				assert.equal(await person.checkout(), 503);
+				await person.wait(10 * MINUTE);
+				await person.bought();
+			})
+		);
 
-		await t.test('creates no customer just before the key changes', async (t) => {
-			const person = await buyer(t);
-			person.remote.faults.push('failed');
-			assert.equal(await person.checkout(), 503);
-			await person.wait(9 * MINUTE);
-			assert.equal(await person.checkout(), 503);
-			assert.equal(person.remote.tries.length, 1);
-			// The first request finishes at Stripe after all.
-			person.remote.add('ws_buyer');
-			await person.bought();
-			assert.equal(person.remote.tries.length, 1);
-		});
+		await t.test('creates no customer just before the key changes', (t) =>
+			withBuyer(t, async (person) => {
+				person.remote.faults.push('failed');
+				assert.equal(await person.checkout(), 503);
+				await person.wait(9 * MINUTE);
+				assert.equal(await person.checkout(), 503);
+				assert.equal(person.remote.tries.length, 1);
+				// The first request finishes at Stripe after all.
+				person.remote.add('ws_buyer');
+				await person.bought();
+				assert.equal(person.remote.tries.length, 1);
+			})
+		);
 
-		await t.test('finds the customer behind newer ones', async (t) => {
-			const person = await buyer(t);
-			person.remote.pageSize = 2;
-			person.remote.faults.push('lost');
-			assert.equal(await person.checkout(), 503);
-			for (let i = 0; i < 5; i++) person.remote.add();
-			await person.wait(10 * MINUTE);
-			await person.bought();
-		});
+		await t.test('finds the customer behind newer ones', (t) =>
+			withBuyer(t, async (person) => {
+				person.remote.pageSize = 2;
+				person.remote.faults.push('lost');
+				assert.equal(await person.checkout(), 503);
+				for (let i = 0; i < 5; i++) person.remote.add();
+				await person.wait(10 * MINUTE);
+				await person.bought();
+			})
+		);
 
-		await t.test('stays closed when not every recent customer can be checked', async (t) => {
-			const person = await buyer(t);
-			person.remote.pageSize = 1;
-			person.remote.faults.push('lost');
-			assert.equal(await person.checkout(), 503);
-			for (let i = 0; i < 10; i++) person.remote.add();
-			await person.wait(10 * MINUTE);
-			assert.equal(await person.checkout(), 503);
-			assert.equal(person.customers().length, 1);
-		});
+		await t.test('stays closed when not every recent customer can be checked', (t) =>
+			withBuyer(t, async (person) => {
+				person.remote.pageSize = 1;
+				person.remote.faults.push('lost');
+				assert.equal(await person.checkout(), 503);
+				for (let i = 0; i < 10; i++) person.remote.add();
+				await person.wait(10 * MINUTE);
+				assert.equal(await person.checkout(), 503);
+				assert.equal(person.customers().length, 1);
+			})
+		);
 
-		await t.test('finds a late customer that search does not show yet', async (t) => {
-			const person = await buyer(t);
-			person.remote.faults.push('failed', 'lost');
-			assert.equal(await person.checkout(), 503);
-			await person.wait(22.5 * HOUR);
-			assert.equal(await person.checkout(), 503);
-			person.remote.searchable = ({ created }) => created < now() - HOUR;
-			await person.wait(35 * MINUTE);
-			await person.bought();
-		});
+		await t.test('finds a late customer that search does not show yet', (t) =>
+			withBuyer(t, async (person) => {
+				person.remote.faults.push('failed', 'lost');
+				assert.equal(await person.checkout(), 503);
+				await person.wait(22.5 * HOUR);
+				assert.equal(await person.checkout(), 503);
+				person.remote.searchable = ({ created }) => created < now() - HOUR;
+				await person.wait(35 * MINUTE);
+				await person.bought();
+			})
+		);
 
-		await t.test('a slow scan makes no customer after another retry made one', async (t) => {
-			const person = await buyer(t);
-			person.remote.faults.push('failed');
-			assert.equal(await person.checkout(), 503);
-			for (let i = 0; i < 201; i++) person.remote.add();
-			await person.wait(17 * MINUTE + 50);
-			let pages = 0;
-			person.remote.beforePage = async () => {
-				if (++pages > 3) return;
-				await person.wait(45);
-				if (pages === 3) assert.equal(await person.checkout(), 200);
-			};
-			assert.equal(await person.checkout(), 503);
-			assert.equal(new Set(person.remote.tries).size, 2, 'the slow scan sends no request');
-			await person.boughtOnce();
-		});
+		await t.test('a slow scan makes no customer after another retry made one', (t) =>
+			withBuyer(t, async (person) => {
+				person.remote.faults.push('failed');
+				assert.equal(await person.checkout(), 503);
+				for (let i = 0; i < 201; i++) person.remote.add();
+				await person.wait(17 * MINUTE + 50);
+				let pages = 0;
+				person.remote.beforePage = async () => {
+					if (++pages > 3) return;
+					await person.wait(45);
+					if (pages === 3) assert.equal(await person.checkout(), 200);
+				};
+				assert.equal(await person.checkout(), 503);
+				assert.equal(new Set(person.remote.tries).size, 2, 'the slow scan sends no request');
+				await person.boughtOnce();
+			})
+		);
 
-		await t.test('a scan that ends after its window makes no customer', async (t) => {
-			const person = await buyer(t);
-			person.remote.faults.push('failed');
-			assert.equal(await person.checkout(), 503);
-			await person.wait(17 * MINUTE + 50);
-			person.remote.beforePage = () => person.wait(45);
-			assert.equal(await person.checkout(), 503);
-			assert.equal(person.remote.tries.length, 1);
-			person.remote.beforePage = async () => {};
-			await person.wait(2 * MINUTE);
-			await person.bought();
-		});
+		await t.test('a scan that ends after its window makes no customer', (t) =>
+			withBuyer(t, async (person) => {
+				person.remote.faults.push('failed');
+				assert.equal(await person.checkout(), 503);
+				await person.wait(17 * MINUTE + 50);
+				person.remote.beforePage = () => person.wait(45);
+				assert.equal(await person.checkout(), 503);
+				assert.equal(person.remote.tries.length, 1);
+				person.remote.beforePage = async () => {};
+				await person.wait(2 * MINUTE);
+				await person.bought();
+			})
+		);
 
-		await t.test('a scan that outlives its reservation makes no customer', async (t) => {
-			const person = await buyer(t);
-			person.remote.faults.push('failed');
-			assert.equal(await person.checkout(), 503);
-			await person.wait(10 * MINUTE);
-			person.remote.beforePage = () => person.wait(61);
-			assert.equal(await person.checkout(), 503);
-			assert.equal(person.remote.tries.length, 1);
-			person.remote.beforePage = async () => {};
-			await person.bought();
-		});
+		await t.test('a scan that outlives its reservation makes no customer', (t) =>
+			withBuyer(t, async (person) => {
+				person.remote.faults.push('failed');
+				assert.equal(await person.checkout(), 503);
+				await person.wait(10 * MINUTE);
+				person.remote.beforePage = () => person.wait(61);
+				assert.equal(await person.checkout(), 503);
+				assert.equal(person.remote.tries.length, 1);
+				person.remote.beforePage = async () => {};
+				await person.bought();
+			})
+		);
 	});
 }

@@ -100,6 +100,8 @@ async function main() {
 	const token = setting('CLOUDFLARE_API_TOKEN', /^[\x21-\x7e]+$/);
 	const dbName = setting('D1_DATABASE_NAME', workerName);
 	const dbId = setting('D1_DATABASE_ID', uuid);
+	// The next deploy asks Cloudflare for this mark (checks/live-base in mausbot-tools). A changed secret keeps only the variable.
+	const releaseSha = setting('GITHUB_SHA', /^[0-9a-f]{40}$/);
 	const consoleOrigin = originSetting('CONSOLE_ORIGIN');
 	const endpoint = originSetting('S3_ENDPOINT');
 	const apiHost = process.env.PUBLIC_API_HOST ?? '';
@@ -251,6 +253,7 @@ async function main() {
 		triggers: { crons: ['* * * * *'] },
 		vars: {
 			KOFRA_ENV: target,
+			RELEASE_SHA: releaseSha,
 			PUBLIC_API_HOST: apiHost,
 			TOKEN_CANARY_ENABLED: canary ? 'true' : 'false',
 			CONSOLE_ORIGIN: consoleOrigin,
@@ -309,6 +312,7 @@ async function main() {
 		],
 		vars: {
 			CONSOLE_DATA: 'live',
+			RELEASE_SHA: releaseSha,
 			CONSOLE_DOWNLOAD_LINKS: consoleDownloads ? 'true' : 'false',
 			SELF_SERVE: selfServe ? 'on' : 'off',
 			TURNSTILE_SITE_KEY: turnstile ? turnstile.siteKey : '',
@@ -503,7 +507,9 @@ async function main() {
 				'--x-provision=false',
 				'--message',
 				`release ${process.env.GITHUB_RUN_ID}`,
-				...(secrets ? ['--secrets-file', '/dev/stdin'] : [])
+				...(secrets ? ['--secrets-file', '/dev/stdin'] : []),
+				'--tag',
+				releaseSha
 			],
 			secrets
 		);
