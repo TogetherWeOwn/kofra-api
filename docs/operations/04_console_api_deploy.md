@@ -9,7 +9,12 @@ gh workflow run deploy-production.yml --ref main
 Nothing else starts `deploy-production.yml` (`Deploy production`). `build-bundle.yml` builds the API Worker and the
 [kofra-web](https://github.com/TogetherWeOwn/kofra-web) console (its `main`) into one archive, then a
 15-minute job in the `production` environment applies the pending D1 migrations, deploys both Workers
-and runs the checks of the deployed result. In that job `.github/scripts/release-gate.sh` runs before the job reads a secret and stops the run when `main` has moved on or its `Check` has not passed. Start a new run then; a rerun keeps the old commit. A deploy ships every merge since the live release, so `.github/scripts/live-release.sh` finds that release, every later commit whose deploy may have changed production and the versions that Cloudflare serves after a rollback by hand, and the same check runs against each before anything migrates. When it stops the deploy, revert the migration that drops or renames. Then deploy code that no longer uses the name, and merge a drop again after that. Replace a rename: add the new name, move the code, then drop the old one. This works only while no deploy can have applied the migration, and CI lets only a plain drop go that no later migration builds on. Anything else, a rename too, goes only together with all code and migrations merged since the live release. One that a deploy can have applied stays, and the code has to work without the name.
+and runs the checks of the deployed result. In that job `.github/scripts/release-gate.sh` runs before the job reads a secret and stops the run when `main` has moved on or its `Check` has not passed. Start a new run then; a rerun keeps the old commit. A deploy ships every merge since the live release, so `.github/scripts/live-base.cjs` then asks two questions. Cloudflare says which commit serves, also after a rollback by hand, and the database says which migrations it has. The pending migrations have to work with that code and with the new code. The deploy stops before it changes anything when they do not, when a pending `CREATE ... IF NOT EXISTS` would be skipped because the name is taken, or when production gives no clear answer.
+
+A merged migration that production does not have can still be changed or taken out in a pull request. One that production has stays as it is. To drop or rename, first deploy code that no longer uses the name. The check in CI compares with `main` and only warns.
+
+The deploy marks each version with its commit, as the variable `RELEASE_SHA` and as the version tag. A version that somebody uploaded by hand has no such mark. Roll back to a version from a deploy, then start again.
+
 A passing run sets the `deploy / production` commit status on the
 deployed commit. `tools/release/deploy.mjs` generates the deployed Worker configuration; the checked-in
 `workers/kofra-api/wrangler.toml` is for local development and tests only.
@@ -23,8 +28,8 @@ console errors after a deploy, and fix forward or revert.
 Every deploy snapshots D1 (Time Travel), applies all pending migrations, then deploys. The
 migrations in `migrations/` and its `pending/` directories all apply, in that order. Because the
 deploy cannot be taken back by redeploying the previous commit, a migration only expands the schema;
-the `Compatibility` job in `ci.yml` refuses one that does not, or that edits a migration that already
-shipped, and names the fix.
+the `Compatibility` job in `ci.yml` warns about one that does not and names the fix, and the deploy
+refuses it.
 
 ## Rollback
 
