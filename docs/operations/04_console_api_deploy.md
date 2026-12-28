@@ -9,7 +9,7 @@ gh workflow run deploy-production.yml --ref main
 Nothing else starts `deploy-production.yml` (`Deploy production`). `build-bundle.yml` builds the API Worker and the
 [kofra-web](https://github.com/TogetherWeOwn/kofra-web) console (its `main`) into one archive, then a
 15-minute job in the `production` environment applies the pending D1 migrations, deploys both Workers
-and runs the checks of the deployed result. In that job `.github/scripts/release-gate.sh` runs before the job reads a secret and stops the run when `main` has moved on or its `Check` has not passed. Start a new run then; a rerun keeps the old commit. A deploy ships every merge since the live release, so `.github/scripts/live-release.sh` finds that release and the same check runs against it before anything migrates. When it stops the deploy, revert the migration that drops or renames, deploy, and merge it again.
+and runs the checks of the deployed result. In that job `.github/scripts/release-gate.sh` runs before the job reads a secret and stops the run when `main` has moved on or its `Check` has not passed. Start a new run then; a rerun keeps the old commit. A deploy ships every merge since the live release, so `.github/scripts/live-release.sh` finds that release and every later commit whose deploy started, and the same check runs against each before anything migrates. When it stops the deploy, revert the migration that drops or renames, deploy, and merge it again.
 A passing run sets the `deploy / production` commit status on the
 deployed commit. `tools/release/deploy.mjs` generates the deployed Worker configuration; the checked-in
 `workers/kofra-api/wrangler.toml` is for local development and tests only.
