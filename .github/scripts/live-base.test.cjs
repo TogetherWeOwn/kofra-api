@@ -193,14 +193,45 @@ test("a migration that came back in another text is not certain either", async (
   assert.match(await deploy(), /0002_second\.sql had 2 versions/);
 });
 
-test("a create that production would skip stops the deploy", async (t) => {
+// 0003 is taken out, so the renamed table still has the index by_id, and production would skip the new one without a word.
+test("a create that production would skip stops the deploy, however it is written", async (t) => {
+  const { merge, deploy } = production(t);
+  const [dropped, unique] = ["migrations/0003_drop.sql", "migrations/0004_unique.sql"];
+  merge({ [second]: "CREATE TABLE old_logs(id TEXT); CREATE INDEX by_id ON old_logs(id); ALTER TABLE old_logs RENAME TO history;" });
+  const skipped = /0004_unique\.sql does not apply .*(creates nothing|by_id already exists)/;
+  for (const create of [
+    "CREATE UNIQUE INDEX by_id ON things(id);",
+    "CREATE UNIQUE INDEX IF NOT EXISTS by_id ON things(id);",
+    "CREATE UNIQUE INDEX IF /* allow; retry */ NOT EXISTS by_id ON things(id);",
+    "CREATE UNIQUE INDEX IF NOT -- it's fine; really\n EXISTS by_id ON things(id);",
+    "/* one; */ -- two;\n ; create/**/unique index if not/**/exists by_id ON things(id)",
+    "\uFEFFCREATE INDEX IF NOT/**/EXISTS by_id ON things(id);",
+    "-- one;\n CREATE INDEX IF NOT/**/EXISTS by_id ON things(id);",
+    "/* one;\n two */ CREATE INDEX IF NOT/**/EXISTS by_id ON things(id);",
+    "CREATE TABLE IF NOT/**/EXISTS history(other TEXT);",
+    "INSERT INTO things VALUES ('it''s; CREATE', '--'); CREATE INDEX IF NOT/**/EXISTS by_id ON things(id);",
+    "CREATE TRIGGER t AFTER INSERT ON things BEGIN SELECT 1; END; CREATE INDEX IF NOT/**/EXISTS by_id ON things(id);",
+  ]) {
+    merge({ [unique]: create });
+    assert.match(await deploy(), skipped, create);
+  }
+  merge({ [unique]: "CREATE UNIQUE INDEX IF /* allow retry */ NOT EXISTS by_id ON things(id);", [dropped]: "DROP TABLE history;" });
+  assert.equal(await deploy(), true, "with the drop the index is new");
+});
+
+test("text that only looks like a create is no create", async (t) => {
   const { merge, deploy } = production(t);
   merge({
-    [second]: "CREATE TABLE old_logs(id TEXT); CREATE INDEX by_id ON old_logs(id); ALTER TABLE old_logs RENAME TO history;",
-    "migrations/0004_unique.sql": "CREATE UNIQUE INDEX IF NOT EXISTS by_id ON things(id);",
+    [second]: `-- CREATE TABLE things(id TEXT);
+/* CREATE TABLE IF NOT EXISTS things(id TEXT); */
+INSERT INTO things VALUES ('CREATE TABLE IF NOT EXISTS things(id TEXT);', 'a -- b /* c');
+CREATE TABLE "if not exists; things"(id TEXT DEFAULT 'IF NOT EXISTS');
+CREATE TRIGGER copies AFTER INSERT ON things BEGIN
+  INSERT INTO "if not exists; things" VALUES (CASE WHEN NEW.id = ';' THEN 'END;' ELSE NEW.id END);
+END;
+UPDATE things SET rank = 'x' WHERE id = 'nobody';
+-- the end; without a line break`,
   });
-  assert.match(await deploy(), /0004_unique\.sql does not apply .*by_id already exists/);
-  merge({ "migrations/0003_drop.sql": "DROP TABLE history;" });
   assert.equal(await deploy(), true);
 });
 

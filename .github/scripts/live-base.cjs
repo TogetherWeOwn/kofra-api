@@ -85,22 +85,43 @@ function appliedText(folder, name, { path, blob }, stated) {
   throw new Error(`${path} had ${had.size} versions on main, and the database does not say which one it applied. Compare its schema and data with them, then state the right one with --applied ${path}=BLOB`);
 }
 
-// A pending CREATE ... IF NOT EXISTS is skipped in silence when the name is taken. SQLite says so once those words are gone.
+// Production skips a pending CREATE in silence when the name is taken and the statement allows it. So SQLite runs the pending
+// files one statement at a time, and each statement that starts with CREATE has to add something to the schema.
+const APPLY = String.raw`import json, re, sqlite3, sys
+START = re.compile(r"(?:[\s\ufeff]|--[^\n]*|/\*.*?\*/)*+create\b", re.I | re.S)
+database = sqlite3.connect(":memory:", isolation_level=None)
+
+def statements(sql):
+    start = 0
+    for semicolon in re.finditer(";", sql):
+        if sqlite3.complete_statement(sql[start:semicolon.end()]):
+            yield sql[start:semicolon.end()]
+            start = semicolon.end()
+    yield sql[start:]
+
+def size():
+    return database.execute("SELECT (SELECT count(*) FROM sqlite_schema) + (SELECT count(*) FROM sqlite_temp_schema)").fetchone()
+
+applied, pending = json.load(sys.stdin)
+path = "An applied migration"
+try:
+    for sql in applied:
+        database.executescript(sql)
+    for path, sql in pending:
+        for statement in statements(sql):
+            before = size()
+            database.execute(statement)
+            if START.match(statement) and size() == before:
+                raise ValueError("this creates nothing, because the name is taken: " + " ".join(statement.split())[:200])
+except (sqlite3.Error, sqlite3.Warning, ValueError) as problem:
+    sys.exit(f"{path} does not apply to the production schema: {problem}")`;
+
 function skippedCreates(applied, files) {
   const text = ({ blob }) => git(["cat-file", "blob", blob]);
   const pending = [...files].filter(([name]) => !applied.includes(name)).map(([, file]) => file);
-  const input = JSON.stringify([
-    applied.map((name) => ["", text(files.get(name))]),
-    pending.sort((a, b) => (a.path < b.path ? -1 : 1)).map((file) => [file.path, text(file).replace(/\bIF\s+NOT\s+EXISTS\b/gi, " ")]),
-  ]);
-  const apply = `import json, sqlite3, sys
-database = sqlite3.connect(":memory:")
-for path, sql in sum(json.load(sys.stdin), []):
-    try:
-        database.executescript(sql)
-    except sqlite3.Error as problem:
-        sys.exit(f"{path or 'An applied migration'} does not apply to the production schema: {problem}")`;
-  run("python3", ["-I", "-c", apply], { input });
+  pending.sort((a, b) => (a.path < b.path ? -1 : 1));
+  const input = JSON.stringify([applied.map((name) => text(files.get(name))), pending.map((file) => [file.path, text(file)])]);
+  run("python3", ["-I", "-c", APPLY], { input });
 }
 
 const commitTree = (tree, ...parents) =>
