@@ -1072,12 +1072,12 @@ impl Store for MemoryStore {
 
     async fn replace_recovery_codes(
         &self,
-        user_id: &str,
         hashes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        created: &SecurityEvent,
     ) -> PortResult<bool> {
+        let (user_id, now_ms) = (created.user_id.as_str(), created.at);
         self.race_credential_write(user_id, now_ms);
         self.race_session_write(user_id);
         self.check()?;
@@ -1093,6 +1093,9 @@ impl Store for MemoryStore {
         let mut codes = self.recovery.borrow_mut();
         codes.retain(|(u, _, _)| u != user_id);
         codes.extend(hashes.iter().map(|h| (user_id.to_owned(), *h, None)));
+        self.record(created, None, None);
+        // An outage here loses the answer of codes that were saved.
+        self.check()?;
         Ok(true)
     }
 
@@ -1161,6 +1164,8 @@ impl Store for MemoryStore {
         }
         self.workspaces.borrow_mut().push(workspace.clone());
         self.members.borrow_mut().push(owner.clone());
+        // An outage here loses the answer of a workspace that was saved.
+        self.check()?;
         Ok(crate::ports::InsertWorkspace::Created)
     }
 

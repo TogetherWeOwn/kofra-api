@@ -1,5 +1,6 @@
 import js from '@eslint/js';
 import globals from 'globals';
+import { e2eFixtureLifecyclePlugin } from './tools/lint/e2e-fixture-lifecycle.mjs';
 import { kofraPlugin } from './tools/lint/contracted-storage-units.mjs';
 
 export default [
@@ -16,6 +17,11 @@ export default [
 	js.configs.recommended,
 	{
 		languageOptions: { ecmaVersion: 'latest', sourceType: 'module', globals: { ...globals.node } }
+	},
+	{
+		files: ['workers/kofra-api/e2e/**/*.mjs'],
+		plugins: { kofra: e2eFixtureLifecyclePlugin },
+		rules: { 'kofra/e2e-fixture-lifecycle': 'error' }
 	},
 	{
 		files: ['workers/kofra-api/cost-telemetry/**/*.mjs'],

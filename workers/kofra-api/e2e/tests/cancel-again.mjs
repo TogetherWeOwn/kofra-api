@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes } from 'node:crypto';
-import { startBillingWorker } from './checkout-guard.mjs';
+import { withBillingWorker } from './checkout-guard.mjs';
 
 const DAY = 86_400;
 const now = () => Math.floor(Date.now() / 1000);
@@ -45,7 +45,7 @@ function fakeStripe(subscription) {
 	return stripe;
 }
 
-async function subscriber(t, { age = 60 } = {}) {
+async function withSubscriber({ age = 60 }, run) {
 	const contractStart = now() - age * DAY;
 	const start = contractStart + Math.floor(age / 365) * 365 * DAY;
 	const end = start + 365 * DAY;
@@ -60,104 +60,112 @@ async function subscriber(t, { age = 60 } = {}) {
 		}
 	};
 	const stripe = fakeStripe(subscription);
-	const { mf, db } = await startBillingWorker(t, {
-		outbound: stripe,
-		settings: { ASSERTION_KEY: assertionKey }
-	});
-	const at = Date.now();
-	await db.batch([
-		db
-			.prepare(
-				`INSERT INTO account_users
+	return await withBillingWorker(
+		{
+			outbound: stripe,
+			settings: { ASSERTION_KEY: assertionKey }
+		},
+		async ({ mf, db }) => {
+			const at = Date.now();
+			await db.batch([
+				db
+					.prepare(
+						`INSERT INTO account_users
 				   (id, email, email_key, name, password_hash, email_verified_at, created_at, updated_at)
 				 VALUES ('usr_owner', ?1, ?1, 'Fixture', 'x', ?2, ?2, ?2)`
-			)
-			.bind(`owner${'@'}example.com`, at),
-		db
-			.prepare(
-				`INSERT INTO api_workspaces (id, tenant_id, state, created_at)
+					)
+					.bind(`owner${'@'}example.com`, at),
+				db
+					.prepare(
+						`INSERT INTO api_workspaces (id, tenant_id, state, created_at)
 				 VALUES ('ws_owner', 't_1111111111111111', 'active', ?1)`
-			)
-			.bind(at),
-		db
-			.prepare(
-				`INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
+					)
+					.bind(at),
+				db
+					.prepare(
+						`INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
 				 VALUES ('ws_owner', 'usr_owner', 'owner', 'active', ?1)`
-			)
-			.bind(at),
-		db
-			.prepare(
-				`INSERT INTO billing_accounts
+					)
+					.bind(at),
+				db
+					.prepare(
+						`INSERT INTO billing_accounts
 				   (workspace_id, customer_id, subscription_id, status, plan, plan_snapshot, base_price_id,
 				    overage_price_id, ever_billed, payment_verified, contract_started_at, funded_through)
 				 VALUES ('ws_owner', 'cus_fixture', 'sub_fixture', 'active', ?1, ?2, 'price_base',
 				         'price_over', 1, 1, ?3, ?4)`
-			)
-			.bind(plan.id, JSON.stringify(plan), contractStart, end)
-	]);
-	const call = async (method, route) => {
-		const payload = Buffer.from(`v1|ws_owner|usr_owner|ses_fixture|${now() + 50}`).toString(
-			'base64url'
-		);
-		const tag = createHmac('sha256', Buffer.from(assertionKey, 'hex'))
-			.update(`kofra-console-assertion-v1\n${payload}`)
-			.digest('base64url');
-		return mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
-			method,
-			headers: { Authorization: `Bearer kofra_cs_${payload}.${tag}` }
-		});
-	};
-	const cancel = async () => (await call('POST', 'cancel')).status;
-	const withdraw = async () => (await call('POST', 'withdraw')).status;
-	const shown = async () => {
-		const response = await call('GET', 'state');
-		const body = await response.json();
-		assert.equal(response.status, 200, JSON.stringify(body));
-		return { pending: body.actions.pending, ends_at: body.actions.ends_at };
-	};
-	return { cancel, end, shown, stripe, subscription, withdraw };
+					)
+					.bind(plan.id, JSON.stringify(plan), contractStart, end)
+			]);
+			const call = async (method, route) => {
+				const payload = Buffer.from(`v1|ws_owner|usr_owner|ses_fixture|${now() + 50}`).toString(
+					'base64url'
+				);
+				const tag = createHmac('sha256', Buffer.from(assertionKey, 'hex'))
+					.update(`kofra-console-assertion-v1\n${payload}`)
+					.digest('base64url');
+				return mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
+					method,
+					headers: { Authorization: `Bearer kofra_cs_${payload}.${tag}` }
+				});
+			};
+			const cancel = async () => (await call('POST', 'cancel')).status;
+			const withdraw = async () => (await call('POST', 'withdraw')).status;
+			const shown = async () => {
+				const response = await call('GET', 'state');
+				const body = await response.json();
+				assert.equal(response.status, 200, JSON.stringify(body));
+				return { pending: body.actions.pending, ends_at: body.actions.ends_at };
+			};
+			return run({ cancel, end, shown, stripe, subscription, withdraw });
+		}
+	);
 }
 
 export function cancelAgain(options) {
 	test('a cancellation the customer is told about is set at Stripe', options, async (t) => {
-		await t.test('again after the plan was resumed', async (t) => {
-			const { cancel, end, subscription } = await subscriber(t);
-			assert.deepEqual([await cancel(), subscription.cancel_at], [200, end]);
-			subscription.cancel_at = null;
-			assert.deepEqual([await cancel(), subscription.cancel_at], [200, end]);
-		});
+		await t.test('again after the plan was resumed', () =>
+			withSubscriber({}, async ({ cancel, end, subscription }) => {
+				assert.deepEqual([await cancel(), subscription.cancel_at], [200, end]);
+				subscription.cancel_at = null;
+				assert.deepEqual([await cancel(), subscription.cancel_at], [200, end]);
+			})
+		);
 
-		await t.test('on a retry after Stripe answered with an error', async (t) => {
-			const { cancel, end, stripe, subscription } = await subscriber(t);
-			stripe.failing = true;
-			assert.deepEqual([await cancel(), subscription.cancel_at], [503, null]);
-			stripe.failing = false;
-			assert.deepEqual([await cancel(), subscription.cancel_at], [200, end]);
-		});
+		await t.test('on a retry after Stripe answered with an error', () =>
+			withSubscriber({}, async ({ cancel, end, stripe, subscription }) => {
+				stripe.failing = true;
+				assert.deepEqual([await cancel(), subscription.cancel_at], [503, null]);
+				stripe.failing = false;
+				assert.deepEqual([await cancel(), subscription.cancel_at], [200, end]);
+			})
+		);
 	});
 
 	test('billing shows a request as received only when it was', options, async (t) => {
 		for (const failure of ['failing', 'down'])
-			await t.test(`not a cancellation that failed at Stripe (${failure})`, async (t) => {
-				const { cancel, end, shown, stripe } = await subscriber(t);
-				stripe[failure] = true;
-				assert.equal(await cancel(), 503);
-				assert.deepEqual(await shown(), { pending: false, ends_at: null });
-				stripe[failure] = false;
-				assert.equal(await cancel(), 200);
-				assert.deepEqual(await shown(), { pending: true, ends_at: end });
-			});
+			await t.test(`not a cancellation that failed at Stripe (${failure})`, () =>
+				withSubscriber({}, async ({ cancel, end, shown, stripe }) => {
+					stripe[failure] = true;
+					assert.equal(await cancel(), 503);
+					assert.deepEqual(await shown(), { pending: false, ends_at: null });
+					stripe[failure] = false;
+					assert.equal(await cancel(), 200);
+					assert.deepEqual(await shown(), { pending: true, ends_at: end });
+				})
+			);
 
 		for (const [name, age, action] of [
 			['a withdrawal', 2, 'withdraw'],
 			['a cancellation in the refund window', 2, 'cancel'],
 			['a cancellation of a renewed annual plan', 400, 'cancel']
 		])
-			await t.test(`${name} waits for a person`, async (t) => {
-				const subject = await subscriber(t, { age });
-				assert.equal(await subject[action](), 200);
-				assert.equal(subject.subscription.cancel_at, null);
-				assert.deepEqual(await subject.shown(), { pending: true, ends_at: null });
-			});
+			await t.test(`${name} waits for a person`, () =>
+				withSubscriber({ age }, async (subject) => {
+					assert.equal(await subject[action](), 200);
+					assert.equal(subject.subscription.cancel_at, null);
+					assert.deepEqual(await subject.shown(), { pending: true, ends_at: null });
+				})
+			);
 	});
 }
