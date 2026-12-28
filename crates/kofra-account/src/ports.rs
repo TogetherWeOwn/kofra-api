@@ -211,11 +211,10 @@ pub trait Store {
 
     async fn replace_recovery_codes(
         &self,
-        user_id: &str,
         hashes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        created: &SecurityEvent,
     ) -> PortResult<bool>;
     async fn recovery_codes_left(&self, user_id: &str) -> PortResult<u32>;
 

@@ -77,6 +77,9 @@ const ID = {
 	ws: /^ws_[0-9a-hjkmnp-tv-z]{26}$/
 };
 const SECRET = /^[A-Za-z0-9_-]{43}$/;
+const RECOVERY_CODES = {
+	recovery_codes: [/^[0-9a-hjkmnp-tv-z]{5}-[0-9a-hjkmnp-tv-z]{5}$/]
+};
 const ISSUED = { session: { token: SECRET } };
 const LISTED_TOKEN = { created_by: ID.usr, id: ID.tok };
 const CREATED_TOKEN = {
@@ -108,9 +111,8 @@ const GENERATED = {
 		secret: /^[A-Z2-7]{32}$/,
 		uri: /(?<=^otpauth:\/\/totp\/[^?#]+\?secret=)[A-Z2-7]{32}(?=&issuer=Kofra&algorithm=SHA1&digits=6&period=30$)/
 	},
-	'200 /account/v1/totp/confirm': {
-		recovery_codes: [/^[0-9a-hjkmnp-tv-z]{5}-[0-9a-hjkmnp-tv-z]{5}$/]
-	},
+	'200 /account/v1/totp/confirm': RECOVERY_CODES,
+	'200 /account/v1/recovery-codes': RECOVERY_CODES,
 	'200 /v1/account': { id: ID.ws },
 	'201 /v1/tokens': CREATED_TOKEN,
 	'200 /v1/tokens': { data: [LISTED_TOKEN] },
@@ -272,6 +274,7 @@ test('short prefixes in generated values do not exempt other response text', () 
 			}
 		],
 		[200, '/account/v1/totp/confirm', { recovery_codes: [code, code] }],
+		[200, '/account/v1/recovery-codes', { recovery_codes: [code, code] }],
 		[200, '/v1/account', { id: ws, state: 'active' }],
 		[201, '/v1/tokens', created],
 		[200, '/v1/tokens', { data: [{ created_by: usr, id: tok, name: 'ci' }] }],
@@ -1161,6 +1164,13 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		assert.ok(log.json.data.some((e) => e.kind === 'recovery_code_used'));
 		const sessions = await call('GET', '/account/v1/sessions', { session });
 		assert.ok(sessions.json.data.length >= 1);
+	});
+
+	await t.test('new recovery codes replace the old ones', async () => {
+		const r = await call('POST', '/account/v1/recovery-codes', { session });
+		assert.equal(r.status, 200, r.json?.code);
+		assert.equal(r.json.recovery_codes.length, 10);
+		await assertNoticed(email, 'New recovery codes were created for your account on 20');
 	});
 
 	await t.test('signing out ends the session', async () => {
