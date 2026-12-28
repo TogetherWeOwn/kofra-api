@@ -402,6 +402,17 @@ async fn sample_at(db: &impl Db, storage: &StoragePlane, time: i64) -> BillingRe
     Ok(())
 }
 
+/// Only a webhook records the next period. Without one, that period's usage is
+/// never billed, so report it once Stripe has had two days to retry.
+async fn report_missing_periods(db: &impl Db, time: i64) -> BillingResult<()> {
+    let ended = vec![(time - 34 * DAY).into(), (time - 2 * DAY).into()];
+    let missing = db::run(db, include_str!("missing-period.sql"), ended).await?;
+    for _ in missing.rows {
+        worker::console_error!("cron: billing usage period is missing");
+    }
+    Ok(())
+}
+
 pub(super) async fn report(
     db: &impl Db,
     env: &Env,
@@ -410,6 +421,7 @@ pub(super) async fn report(
 ) -> BillingResult<()> {
     let stripe = stripe_config(env)?;
     let time = now();
+    report_missing_periods(db, time).await?;
     let rows = db::run(
         db,
         "SELECT w.tenant_id, p.* FROM billing_usage_periods AS p
@@ -1026,6 +1038,71 @@ mod tests {
             .unwrap(),
             (None, 0)
         );
+    }
+
+    #[test]
+    fn identical_daily_storage_bills_the_same_across_february_leap_year_and_december() {
+        let policy = super::super::tests::test_policy();
+        let payg = Plan::find(&policy, "storage-1m").unwrap();
+        let vault = Plan::find(&policy, "vault-12m").unwrap();
+        let daily_bytes: i64 = 300_000_000_000;
+        let downloads: u128 = 901_500_000_000;
+        let utc_midnight = |year, month| {
+            Date::from_calendar_date(year, month, 1)
+                .unwrap()
+                .with_time(Time::MIDNIGHT)
+                .assume_utc()
+                .unix_timestamp()
+        };
+        for (start, end, expected_days) in [
+            (
+                utc_midnight(2026, time::Month::February),
+                utc_midnight(2026, time::Month::March),
+                28_usize,
+            ),
+            (
+                utc_midnight(2028, time::Month::February),
+                utc_midnight(2028, time::Month::March),
+                29_usize,
+            ),
+            (
+                utc_midnight(2026, time::Month::December),
+                utc_midnight(2027, time::Month::January),
+                31_usize,
+            ),
+        ] {
+            let db = Fixed(vec![
+                Row(vec![("stored_bytes".into(), daily_bytes.into())]);
+                expected_days
+            ]);
+            let measured = pollster::block_on(measure(
+                &db,
+                "ws_a",
+                start,
+                end,
+                Traffic {
+                    requests: 100,
+                    downloads,
+                },
+            ))
+            .unwrap()
+            .unwrap();
+            assert_eq!(measured.days, expected_days as u128);
+            assert_eq!(measured.storage_mb, 300_000);
+            assert_eq!(measured.storage_mb / 1000, 300);
+            let fixed = Billable::Fixed {
+                downloads: measured.downloads,
+                days: measured.days,
+            };
+            assert_eq!(
+                quantities(&Billable::Metered(measured), payg.clone(), &policy).unwrap(),
+                (Some(300_000), 1500)
+            );
+            assert_eq!(
+                quantities(&fixed, vault.clone(), &policy).unwrap(),
+                (None, 0)
+            );
+        }
     }
 
     struct Fixed(Vec<Row>);

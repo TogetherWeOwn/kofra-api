@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -131,6 +133,61 @@ func TestKeyCreateConfirmationGuidance(t *testing.T) {
 	r := cli(t, env, "", "buckets", "delete", "backups", "--yes")
 	if r.code != exitAPI || !strings.Contains(r.stderr, "Do this in the console.") || strings.Contains(r.stderr, "Read and write") {
 		t.Errorf("bucket deletion: exit %d, stderr %q", r.code, r.stderr)
+	}
+}
+
+// The client retries a write whose answer was lost. The API then repeats its
+// first answer without the secret, which it never keeps.
+func TestALostSecretIsAnError(t *testing.T) {
+	const (
+		key    = `{"id":"AKVL000000000001","secret_access_key":%s}`
+		token  = `{"id":"tok_1","token":%s}`
+		create = `{}`
+	)
+	cases := []struct {
+		args         []string
+		answer, hint string
+	}{
+		{[]string{"keys", "create", "--body", create}, key, "kofra keys revoke AKVL000000000001 --yes"},
+		{[]string{"keys", "rotate", "AKVL000000000009"}, key, "kofra keys revoke AKVL000000000001 --yes"},
+		{[]string{"tokens", "create", "--body", create}, token, "kofra tokens revoke tok_1 --yes"},
+		{[]string{"tokens", "roll", "tok_9", "--yes"}, token, "kofra tokens roll tok_1 --yes"},
+	}
+	for _, c := range cases {
+		for _, lost := range []bool{true, false} {
+			var keys []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				keys = append(keys, r.Header.Get("Idempotency-Key"))
+				if lost && len(keys) == 1 {
+					panic(http.ErrAbortHandler)
+				}
+				secret := `"example-secret"`
+				if lost {
+					secret = "null"
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprintf(w, c.answer, secret)
+			}))
+			env := map[string]string{"KOFRA_API_TOKEN": "kofra_tok_test_1", "KOFRA_API_URL": srv.URL}
+			r := cli(t, env, "", append(c.args, "--json")...)
+			srv.Close()
+			if !strings.Contains(r.stdout, `"id"`) {
+				t.Errorf("%v: the answer is missing from stdout %q", c.args, r.stdout)
+			}
+			if !lost {
+				if r.code != exitOK || r.stderr != "" {
+					t.Errorf("%v with its secret: exit %d, stderr %q", c.args, r.code, r.stderr)
+				}
+				continue
+			}
+			if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
+				t.Errorf("%v: want one retry with the same Idempotency-Key, got %q", c.args, keys)
+			}
+			if r.code != exitAPI || !strings.Contains(r.stderr, "lost") || !strings.Contains(r.stderr, c.hint) {
+				t.Errorf("%v without its secret: exit %d, stderr %q; want exit 1 and %q", c.args, r.code, r.stderr, c.hint)
+			}
+		}
 	}
 }
 
@@ -369,5 +426,98 @@ func TestTextOutputEscapesControlCharacters(t *testing.T) {
 	}
 	if !strings.Contains(got, `a\x1b[2Jb\u009bc`) || !strings.Contains(got, `prefix: d\x0dx/`) {
 		t.Fatalf("escaped form missing: %q", got)
+	}
+}
+
+type usageDay struct{ day, peak, uploaded string }
+
+func (d usageDay) json() string {
+	flag := func(name, value string) string {
+		if value == "-" {
+			return ""
+		}
+		return `,"` + name + `":` + value
+	}
+	return `{"day":"` + d.day + `","downloaded_bytes":7,"peak_stored_bytes":0` + flag("peak_stored_bytes_measured", d.peak) +
+		`,"requests_approx":3,"status":"final","uploaded_bytes":0` + flag("uploaded_bytes_measured", d.uploaded) + `}`
+}
+
+func TestUsageDaysShowsMeasuredFlagsInAnyRowOrder(t *testing.T) {
+	const (
+		peakFlag     = "PEAK_STORED_BYTES_MEASURED"
+		uploadedFlag = "UPLOADED_BYTES_MEASURED"
+	)
+	cases := []struct {
+		name           string
+		peak, uploaded bool
+		days           []usageDay
+	}{
+		{"no day has a flag", false, false, []usageDay{{"2026-12-01", "-", "-"}, {"2026-12-02", "-", "-"}}},
+		{"every day has both flags", true, true, []usageDay{{"2026-12-01", "false", "true"}, {"2026-12-02", "true", "false"}}},
+		{"omitted, then false", true, true, []usageDay{{"2026-12-01", "-", "-"}, {"2026-12-02", "false", "false"}, {"2026-12-03", "false", "false"}}},
+		{"omitted, true and false", true, true, []usageDay{{"2026-12-01", "-", "-"}, {"2026-12-02", "true", "false"}, {"2026-12-03", "false", "true"}}},
+		{"each flag on its own day", true, true, []usageDay{{"2026-12-01", "false", "-"}, {"2026-12-02", "-", "-"}, {"2026-12-03", "-", "true"}}},
+		{"only the peak flag", true, false, []usageDay{{"2026-12-01", "-", "-"}, {"2026-12-02", "false", "-"}}},
+		{"only the uploaded flag", false, true, []usageDay{{"2026-12-01", "-", "-"}, {"2026-12-02", "-", "true"}}},
+	}
+	for _, c := range cases {
+		for _, order := range []string{"oldest first", "newest first"} {
+			t.Run(c.name+", "+order, func(t *testing.T) {
+				days := slices.Clone(c.days)
+				if order == "newest first" {
+					slices.Reverse(days)
+				}
+				row := func(day, down, peak, peakMeasured, requests, status, uploaded, uploadedMeasured string) string {
+					cells := []string{day, down, peak}
+					if c.peak {
+						cells = append(cells, peakMeasured)
+					}
+					cells = append(cells, requests, status, uploaded)
+					if c.uploaded {
+						cells = append(cells, uploadedMeasured)
+					}
+					return strings.Join(cells, " ")
+				}
+				want := []string{row("DAY", "DOWNLOADED_BYTES", "PEAK_STORED_BYTES", peakFlag, "REQUESTS_APPROX", "STATUS", "UPLOADED_BYTES", uploadedFlag)}
+				var rows []string
+				for _, d := range days {
+					rows = append(rows, d.json())
+					want = append(want, row(d.day, "7", "0", d.peak, "3", "final", "0", d.uploaded))
+				}
+				page := `{"data":[` + strings.Join(rows, ",") + `],"next_cursor":null}`
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, page)
+				}))
+				defer srv.Close()
+				env := map[string]string{"KOFRA_API_TOKEN": "kofra_tok_test_1", "KOFRA_API_URL": srv.URL}
+
+				r := cli(t, env, "", "usage", "days")
+				var got []string
+				for line := range strings.Lines(r.stdout) {
+					got = append(got, strings.Join(strings.Fields(line), " "))
+				}
+				if r.code != exitOK || !slices.Equal(got, want) {
+					t.Errorf("table: exit %d, stderr %q\n got %q\nwant %q", r.code, r.stderr, got, want)
+				}
+
+				r = cli(t, env, "", "usage", "days", "--json")
+				var compact bytes.Buffer
+				if err := json.Compact(&compact, []byte(r.stdout)); r.code != exitOK || err != nil || compact.String() != page {
+					t.Errorf("--json: exit %d, decode error %v\n got %s\nwant %s", r.code, err, compact.String(), page)
+				}
+			})
+		}
+	}
+}
+
+func TestTableLeavesOutNestedFields(t *testing.T) {
+	var out bytes.Buffer
+	body := []byte(`{"data":[{"id":"a","tags":["x"]},{"id":"b","note":"n","tags":null,"owner":{"id":"o"}}],"next_cursor":null}`)
+	if err := renderTo(&out, &invocation{cmd: &command{}}, body); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := out.String(), "ID  NOTE\na   -\nb   n\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
 	}
 }
