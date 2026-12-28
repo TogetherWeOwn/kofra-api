@@ -614,17 +614,32 @@ struct CustomerMetadata {
 /// later try needs a new key. The key changes every ten minutes. In the last two of them no
 /// customer is created: a request sent under the old key can finish, and `listed_customer`
 /// sees what it made before the next key is used.
+///
+/// Only a workspace's first attempt starts with the workspace's own key. A later attempt can
+/// begin while Stripe still repeats an error under that key.
 const CUSTOMER_KEY_SECONDS: i64 = 600;
 const CUSTOMER_CREATE_SECONDS: i64 = 480;
 
-fn customer_key(workspace: &str, attempt: &str, age: i64) -> Option<String> {
+fn customer_key(workspace: &str, attempt: &str, first: bool, age: i64) -> Option<String> {
     if age % CUSTOMER_KEY_SECONDS >= CUSTOMER_CREATE_SECONDS {
         return None;
     }
     Some(match age / CUSTOMER_KEY_SECONDS {
-        0 => format!("customer-{workspace}"),
+        0 if first => format!("customer-{workspace}"),
         window => format!("customer-{attempt}-{window}"),
     })
+}
+
+/// Every attempt saves its consent in the batch that creates it, and consents stay.
+async fn first_attempt(lease: &db::Lease<'_, impl Db>, attempt: &str) -> BillingResult<bool> {
+    let earlier = db::one(
+        lease.db,
+        "SELECT attempt_id FROM billing_checkout_consent
+         WHERE workspace_id = ?1 AND attempt_id <> ?2 LIMIT 1",
+        vec![lease.workspace.into(), attempt.into()],
+    )
+    .await?;
+    Ok(earlier.is_none())
 }
 
 /// Stripe's search can miss customers made in the last hour. Its list cannot, but it has no
@@ -723,8 +738,10 @@ async fn customer(
     }
     let started = row.i64("attempt_started_at")?;
     let attempt = row.text("attempt_id")?;
+    let first = first_attempt(lease, &attempt).await?;
     let age = || (now() - started).max(0);
-    let key = customer_key(lease.workspace, &attempt, age());
+    let key = || customer_key(lease.workspace, &attempt, first, age());
+    let chosen = key();
     let found = if age() < CUSTOMER_CREATE_SECONDS {
         None
     } else {
@@ -736,8 +753,8 @@ async fn customer(
             // The scan can take minutes. By now another try may have made the customer, on a
             // page that was already read, so only the key's own window may still create one.
             lease.ensure_held().await?;
-            let key = key
-                .filter(|key| customer_key(lease.workspace, &attempt, age()).as_ref() == Some(key))
+            let key = chosen
+                .filter(|chosen| key().as_ref() == Some(chosen))
                 .ok_or(Fault::Unavailable)?;
             stripe
                 .post(
@@ -1046,7 +1063,11 @@ mod tests {
 
     #[test]
     fn a_customer_key_changes_only_after_a_pause() {
-        let key = |age| customer_key("ws_fixture", "attempt", age);
+        let key = |age| customer_key("ws_fixture", "attempt", true, age);
+        let later = |age| customer_key("ws_fixture", "attempt", false, age);
+        assert_eq!(later(0).as_deref(), Some("customer-attempt-0"));
+        assert_eq!(later(480), None);
+        assert_eq!(later(600), key(600));
         assert_eq!(key(0).as_deref(), Some("customer-ws_fixture"));
         assert_eq!(key(479), key(0));
         for age in (480..600).chain(1080..1200) {

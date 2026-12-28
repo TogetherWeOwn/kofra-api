@@ -31,6 +31,7 @@ function fakeStripe() {
 		searchable: () => true,
 		pageSize: 100,
 		beforePage: async () => {},
+		refuse: () => false,
 		add(workspace) {
 			const customer = {
 				id: `cus_${remote.customers.length + 1}`,
@@ -44,6 +45,7 @@ function fakeStripe() {
 		async handler(request) {
 			const { origin, pathname, searchParams } = new URL(request.url);
 			const call = `${request.method} ${pathname}`;
+			if (remote.refuse(call)) return failure();
 			const known = /^\/v1\/(customers|checkout\/sessions)(\/|$)/.test(pathname);
 			if (origin !== 'https://api.stripe.com' || !known) return base.handler(request);
 			base.calls.push(`${request.method} ${origin}${pathname}`);
@@ -147,7 +149,8 @@ async function withBuyer(t, run) {
 					},
 					body: body && JSON.stringify(body)
 				});
-				return { status: response.status, json: await response.json() };
+				const text = await response.text();
+				return { status: response.status, json: text ? JSON.parse(text) : null };
 			};
 			const { json: state } = await call('GET', 'state');
 			const customers = () =>
@@ -201,6 +204,8 @@ export function customerRetries(options) {
 			['10 minutes', 10 * MINUTE],
 			['30 minutes', 30 * MINUTE],
 			['22.5 hours', 22.5 * HOUR],
+			['23 hours', 23 * HOUR],
+			['23 hours and 10 minutes', 23 * HOUR + 10 * MINUTE],
 			['25 hours', 25 * HOUR]
 		])
 			for (const fault of ['failed', 'lost'])
@@ -319,5 +324,87 @@ export function customerRetries(options) {
 				await person.bought();
 			})
 		);
+
+		const afterADay = (name, run) =>
+			t.test(`after 23 hours, ${name}`, (t) =>
+				withBuyer(t, async (person) => {
+					person.remote.faults.push('failed');
+					assert.equal(await person.checkout(), 503);
+					await person.wait(23 * HOUR + 10 * MINUTE);
+					await run(person);
+				})
+			);
+
+		await afterADay('a second failure is retried ten minutes later', async (person) => {
+			person.remote.faults.push('failed');
+			assert.equal(await person.checkout(), 503);
+			assert.equal(await person.checkout(), 503, 'Stripe repeats the error');
+			assert.equal(new Set(person.remote.tries).size, 2, 'an early retry keeps its key');
+			await person.wait(10 * MINUTE);
+			await person.bought();
+		});
+
+		await afterADay(
+			'an error before the new attempt does not bring the old key back',
+			async (person) => {
+				person.remote.refuse = (call) => call.startsWith('GET /v1/prices/');
+				assert.equal(await person.checkout(), 503);
+				person.remote.refuse = () => false;
+				await person.bought();
+			}
+		);
+
+		await afterADay('two customers for the workspace keep it closed', async (person) => {
+			person.remote.add('ws_buyer');
+			person.remote.add('ws_buyer');
+			assert.equal(await person.checkout(), 503);
+			assert.equal(person.remote.tries.length, 1);
+			assert.equal(person.remote.sessions.length, 0);
+		});
+
+		await afterADay('a list that cannot be read to its end keeps it closed', async (person) => {
+			person.remote.pageSize = 1;
+			for (let i = 0; i < 11; i++) person.remote.add();
+			assert.equal(await person.checkout(), 503);
+			assert.equal(person.remote.tries.length, 1);
+		});
+
+		await afterADay('a slow scan makes nothing after another retry bought', async (person) => {
+			let scans = 0;
+			person.remote.beforePage = async () => {
+				if (++scans > 1) return;
+				await person.wait(61);
+				assert.equal(await person.checkout(), 200);
+			};
+			assert.equal(await person.checkout(), 503);
+			assert.equal(person.remote.tries.length, 2);
+			await person.boughtOnce();
+		});
+
+		// Stripe may have made a session that is still payable, so no other one is made for an hour.
+		for (const [label, delays] of [
+			['10 minutes', [[10 * MINUTE, 200]]],
+			[
+				'61 minutes, and not from 25 minutes on',
+				[
+					[25 * MINUTE, 409],
+					[35 * MINUTE, 409],
+					[MINUTE, 200]
+				]
+			]
+		])
+			await t.test(`an interruption after saving the customer clears after ${label}`, (t) =>
+				withBuyer(t, async (person) => {
+					person.remote.refuse = (call) => call.startsWith('POST /v1/customers/');
+					assert.equal(await person.checkout(), 503);
+					person.remote.refuse = () => false;
+					for (const [delay, status] of delays) {
+						await person.wait(delay);
+						assert.equal(person.remote.sessions.length, 0);
+						assert.equal(await person.checkout(), status);
+					}
+					await person.boughtOnce();
+				})
+			);
 	});
 }
