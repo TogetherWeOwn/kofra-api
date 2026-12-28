@@ -253,14 +253,18 @@ fn a_missing_object_count_or_measurement_time_fails_but_zero_is_reported() {
 }
 
 #[test]
-fn a_plane_answer_without_a_limit_field_reports_no_limit_and_omits_remaining() {
-    let mut answer = plane_answer(11, None);
-    answer
-        .as_object_mut()
-        .unwrap()
-        .remove("storage_limit_bytes");
-    let body = usage_body(&from_plane(answer));
-    check_storage("plane, limit field missing", &body, 11, None, None);
+fn a_plane_answer_without_a_nullable_field_fails_instead_of_reporting_no_limit() {
+    for field in ["storage_limit_bytes", "upload_24h", "downloads"] {
+        let mut answer = plane_answer(11, None);
+        answer.as_object_mut().unwrap().remove(field);
+        let r = from_plane(answer);
+        assert_eq!(r.status, 500, "{field} is missing");
+        assert_eq!(
+            r.json_body()["code"],
+            "internal_error",
+            "{field} is missing"
+        );
+    }
 }
 
 /// A plane whose usage changes between reads, and that can fail the next one.

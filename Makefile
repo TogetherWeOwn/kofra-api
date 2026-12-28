@@ -58,3 +58,4 @@ staged:
 	bash scripts/lint-python.sh --staged
 	$(MAKE) fmt-check
 	cargo clippy --workspace --all-targets --locked -- -D warnings
+	cargo run --locked -q -p xtask -- check
