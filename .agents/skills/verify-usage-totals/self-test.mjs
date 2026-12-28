@@ -105,7 +105,7 @@ const SUITES = [
 				says: 'a_malformed_or_edited_price_is_not_a_usable_subscription'
 			},
 			{
-				name: 'failure_timestamp falls back to a paid latest_invoice created date',
+				name: 'failure_timestamp accepts an old invoice.payment_failed for a paid latest_invoice',
 				file: 'workers/kofra-api/src/billing/webhook.rs',
 				from: 'let unpaid = latest_invoice.filter(|invoice| invoice.status != "paid");',
 				to: 'let unpaid = latest_invoice;',
