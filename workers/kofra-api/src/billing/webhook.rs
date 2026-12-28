@@ -1546,10 +1546,7 @@ mod tests {
             stmt: &kofra_store::Stmt,
         ) -> Result<kofra_store::Done, kofra_store::DbError> {
             let mut state = self.0.borrow_mut();
-            if stmt
-                .sql
-                .starts_with("SELECT kind FROM billing_customer_actions")
-            {
+            if stmt.sql == super::super::actions::PENDING_ACTION_SQL {
                 let rows = state
                     .actions
                     .iter()

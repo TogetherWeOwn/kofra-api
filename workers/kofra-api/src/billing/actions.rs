@@ -6,6 +6,10 @@ use super::{BillingResult, Fault, Plan, db, now, policy::Policy, stripe, stripe_
 
 const DAY: i64 = 86_400;
 
+pub(super) const PENDING_ACTION_SQL: &str = "SELECT kind FROM billing_customer_actions
+    WHERE workspace_id = ?1 AND subscription_id = ?2
+      AND manual_review IS NOT 0 LIMIT 1";
+
 pub(super) async fn status(
     db: &impl Db,
     workspace: &str,
@@ -29,9 +33,7 @@ pub(super) async fn status(
     } else if let Some(subscription) = row.opt_text("subscription_id")? {
         db::one(
             db,
-            "SELECT kind FROM billing_customer_actions
-            WHERE workspace_id = ?1 AND subscription_id = ?2
-              AND manual_review IS NOT 0 LIMIT 1",
+            PENDING_ACTION_SQL,
             vec![workspace.into(), subscription.into()],
         )
         .await?
