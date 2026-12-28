@@ -414,12 +414,11 @@ fn access_key_pages_preserve_the_filtered_response_and_cursor() {
         ("photos", Some("Café")),
         ("photos", None),
     ] {
-        let response = h.call(
-            "POST",
-            "/v1/keys",
-            &owner,
-            Some(json!({ "name": name, "grants": [{ "bucket": bucket, "access": "read" }] })),
-        );
+        let mut body = json!({ "grants": [{ "bucket": bucket, "access": "read" }] });
+        if let Some(name) = name {
+            body["name"] = json!(name);
+        }
+        let response = h.call("POST", "/v1/keys", &owner, Some(body));
         assert_eq!(response.status, 201);
         let created = response.json_body();
         if bucket == "photos" {

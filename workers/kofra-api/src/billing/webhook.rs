@@ -444,11 +444,7 @@ fn failure_timestamp(
         return Some(event_created.min(clock));
     }
     if existing_failed_at.is_none() {
-        let fallback = unpaid
-            .and_then(|invoice| invoice.created)
-            .filter(|&created| created > 0)
-            .unwrap_or(clock);
-        return Some(fallback.min(clock));
+        return Some(clock);
     }
     None
 }
@@ -1038,9 +1034,8 @@ mod tests {
 
     #[test]
     fn failure_timestamp_survives_out_of_order_webhooks_and_clock_skew() {
-        let mut unpaid: Invoice =
+        let unpaid: Invoice =
             serde_json::from_value(receipt("price_base", "open", 0, 200)).unwrap();
-        unpaid.created = Some(990);
         assert_eq!(
             failure_timestamp(
                 "customer.subscription.updated",
@@ -1051,7 +1046,19 @@ mod tests {
                 None,
                 1_000,
             ),
-            Some(990)
+            Some(1_000)
+        );
+        assert_eq!(
+            failure_timestamp(
+                "invoice.payment_failed",
+                995,
+                Some("in_fixture"),
+                "past_due",
+                Some(&unpaid),
+                Some(1_000),
+                1_005,
+            ),
+            Some(995)
         );
         assert_eq!(
             failure_timestamp(
@@ -1104,14 +1111,14 @@ mod tests {
 
     #[test]
     fn failure_timestamp_ignores_paid_latest_invoice_created_at() {
-        let mut paid: Invoice =
+        let paid: Invoice =
             serde_json::from_value(receipt("price_base", "paid", 1000, 200)).unwrap();
-        paid.created = Some(1_763_546_400);
+        let old_failure = 1_763_546_400;
         let clock = 1_795_082_400;
         assert_eq!(
             failure_timestamp(
                 "customer.subscription.updated",
-                clock,
+                old_failure,
                 Some("sub_fixture"),
                 "past_due",
                 Some(&paid),
@@ -1123,7 +1130,7 @@ mod tests {
         assert_eq!(
             failure_timestamp(
                 "invoice.payment_failed",
-                clock,
+                old_failure,
                 Some("in_fixture"),
                 "past_due",
                 Some(&paid),
@@ -1131,6 +1138,18 @@ mod tests {
                 clock,
             ),
             Some(clock)
+        );
+        assert_eq!(
+            failure_timestamp(
+                "invoice.payment_failed",
+                old_failure,
+                Some("in_fixture"),
+                "past_due",
+                Some(&paid),
+                Some(clock),
+                clock,
+            ),
+            None
         );
     }
 

@@ -31,7 +31,7 @@ ingress). Refused on the public host. JSON in, JSON out. Times are RFC 3339 UTC.
 | `step_required` | 403 | the action needs a sign-in step in the last 10 minutes: send the user to `/confirm-identity` |
 | `signup_closed` | 403 | sign-up is closed |
 | `captcha_failed` | 400 | open sign-up without an invite: the Turnstile token is missing, used or not passed |
-| `invite_invalid` | 403 | the invite is unknown, used, expired or for another address |
+| `invite_invalid` | 403 | the invite is unknown, expired, for another address, or used and its address has no account. If that address has an account, the answer is `202`, as for any taken address. A smoke fixture's used invite is always refused |
 | `token_invalid` | 400 | an e-mail link token is unknown, used or expired |
 | `email_unverified` | 403 | the e-mail address must be confirmed first |
 | `already_enabled` | 409 | e.g. the authenticator app is already set up |
@@ -126,7 +126,7 @@ answers `401 passkey_invalid`.
 | Method and path | Session | Body | Answer |
 |---|---|---|---|
 | `POST /account/v1/passkeys/register/begin` | full, fresh step | none | `200 { challenge_id, options }` |
-| `POST /account/v1/passkeys/register/finish` | full, fresh step | `{ challenge_id, name, credential, password? }` (`password` required when this is the first second factor) | `201 { passkey, recovery_codes: string[] \| null }` (codes when this is the first second factor). Every added passkey raises the credential epoch: other devices are signed out, this one stays. |
+| `POST /account/v1/passkeys/register/finish` | full, fresh step | `{ challenge_id, name, credential, password? }` (`password` required when this is the first second factor) | `201 { passkey, recovery_codes: string[] \| null }` (a new set only when the user had no unused recovery code). Every added passkey raises the credential epoch: other devices are signed out, this one stays. |
 | `POST /account/v1/passkeys/login/begin` | none, or second step | none | `200 { challenge_id, options }` (with a second-step session, only that user's passkeys are allowed; `404 not_found` when that user has none) |
 | `POST /account/v1/passkeys/login/finish` | none, or second step | `{ challenge_id, credential }` | `200 SignInAnswer` with `state: "signed_in"` (two factors) |
 | `POST /account/v1/reauth/passkey/begin` | full | none | `200 { challenge_id, options }` |

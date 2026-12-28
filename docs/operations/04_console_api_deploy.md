@@ -1,28 +1,41 @@
 # Paired console and API deploy
 
-Every merge to `main` deploys production. `deploy-production.yml` (`Deploy production`) runs on each
-push to `main`: `build-bundle.yml` builds the API Worker and the
+A merge to `main` changes nothing in production. Start a deploy of the head of `main` once its `Check` is green:
+
+```sh
+gh workflow run deploy-production.yml --ref main
+```
+
+Nothing else starts `deploy-production.yml` (`Deploy production`). `build-bundle.yml` builds the API Worker and the
 [kofra-web](https://github.com/TogetherWeOwn/kofra-web) console (its `main`) into one archive, then a
 15-minute job in the `production` environment applies the pending D1 migrations, deploys both Workers
-and runs the checks of the deployed result. A passing run sets the `deploy / production` commit status on the
-merged commit. `tools/release/deploy.mjs` generates the deployed Worker configuration; the checked-in
+and runs the checks of the deployed result. In that job `.github/scripts/release-gate.sh` runs before the job reads a secret and stops the run when `main` has moved on or its `Check` has not passed. Start a new run then; a rerun keeps the old commit. A deploy ships every merge since the live release, so `.github/scripts/live-base.cjs` then asks two questions. Cloudflare says which commit serves, also after a rollback by hand, and the database says which migrations it has. The pending migrations have to work with that code and with the new code. The deploy stops before it changes anything when they do not, when a pending `CREATE ... IF NOT EXISTS` would be skipped because the name is taken, or when production gives no clear answer.
+
+A merged migration that production does not have can still be changed or taken out in a pull request. One that production has stays as it is. To drop or rename, first deploy code that no longer uses the name. The check in CI compares with `main` and only warns.
+
+The deploy marks each version with its commit, as the variable `RELEASE_SHA` and as the version tag. A version that somebody uploaded by hand has no such mark. Roll back to a version from a deploy, then start again.
+
+The database records the name of an applied migration, not its text. When a deploy stopped between its migrations and the upload, the serving code does not have that migration either. The check then accepts it only if `main` never had another text under that name. Otherwise it stops and names the file. Compare the production schema and data with each version of the file (`git log -p -- FILE`), then add `--applied FILE=BLOB` to the step in a pull request, with the blob from `git rev-parse COMMIT:FILE`. Never edit a migration after a deploy has started with it: add a new one.
+
+A passing run sets the `deploy / production` commit status on the
+deployed commit. `tools/release/deploy.mjs` generates the deployed Worker configuration; the checked-in
 `workers/kofra-api/wrangler.toml` is for local development and tests only.
 
-There is no staging run to promote, no commit to pin and no approval to wait for. A run for a newer
-merge queues behind the running one and is never cancelled. Watch the run and the API and console
-errors after a merge, and fix forward or revert.
+There is no staging run to promote, no commit to pin and no approval to wait for. A running deploy is
+never cancelled. One more run can wait, and a newer one replaces it. Watch the run and the API and
+console errors after a deploy, and fix forward or revert.
 
 ## Migrations
 
 Every deploy snapshots D1 (Time Travel), applies all pending migrations, then deploys. The
 migrations in `migrations/` and its `pending/` directories all apply, in that order. Because the
 deploy cannot be taken back by redeploying the previous commit, a migration only expands the schema;
-the `Compatibility` job in `ci.yml` refuses one that does not, or that edits a migration that already
-shipped, and names the fix.
+the `Compatibility` job in `ci.yml` warns about one that does not and names the fix, and the deploy
+refuses it.
 
 ## Rollback
 
-Revert the change on `main`; the revert deploys itself. Migrations stay applied, which is safe because
+Revert the change on `main`, then deploy it. Migrations stay applied, which is safe because
 they are additive. `workflow_dispatch` of `Deploy production` redeploys `main` after a variable or
 secret change. Its optional inputs are for one-off operations: `prepaid_catalog` (`provision` or
 `archive`, see [billing-go-live.md](billing-go-live.md)) and `smoke_recover` (the run and attempt of
@@ -44,7 +57,7 @@ and `CONSOLE_SMOKE_OPERATOR_TOKEN` to the bearer that matches `OPERATOR_TOKEN_SH
 The deploy mints a test invite, signs up through the console, creates a read-only workspace,
 loads the signed-in pages, and verifies a scoped API token before and after revocation.
 Cleanup runs even when a check fails and verifies the account and storage counts. A re-run also
-erases what its earlier attempts left. To retry the interrupted cleanup of another run, pass its
+erases what its earlier attempts left, as long as `main` has not moved on. To retry the interrupted cleanup of another run, pass its
 Actions run ID and attempt as `smoke_recover` on a manual `Deploy production` run. Both need the
 operator token of the attempt that left the account, because its address depends on the token. With
 another token, erase that account by its address with `workers/kofra-api/tools/fixture-erase.mjs`.
