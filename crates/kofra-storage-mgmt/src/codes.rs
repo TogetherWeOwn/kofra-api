@@ -1,7 +1,7 @@
 use kofra_api_core::ports::StorageError;
 use mgmt_types::codes::{ErrorBody, KofraMapping, TenancyMapping};
 
-use crate::transport::Response;
+use crate::{answer, transport::Response};
 
 pub const DEFAULT_RETRY_AFTER: u32 = 1;
 
@@ -26,7 +26,7 @@ pub fn retry_after(header: Option<&str>) -> u32 {
 }
 
 pub fn error_body(response: &Response) -> Option<ErrorBody> {
-    serde_json::from_slice::<ErrorBody>(&response.body).ok()
+    answer::read(&response.body).ok()
 }
 
 pub fn storage_error(response: &Response) -> Refusal {

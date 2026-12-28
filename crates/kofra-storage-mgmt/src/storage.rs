@@ -12,6 +12,7 @@ use mgmt_types::{
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
+    answer,
     codes::{MAX_RETRY_AFTER, Refusal, error_body, storage_error},
     shape,
     tokens::{Pass, Tokens},
@@ -81,8 +82,8 @@ fn refused<X>(response: &Response) -> Result<X, StorageError> {
     }
 }
 
-fn parse<X: DeserializeOwned>(response: &Response) -> Result<X, StorageError> {
-    serde_json::from_slice(&response.body).map_err(|_| UPSTREAM)
+fn parse<X: DeserializeOwned + Serialize>(response: &Response) -> Result<X, StorageError> {
+    answer::read(&response.body).map_err(|_| UPSTREAM)
 }
 
 fn page<A, B>(
@@ -152,7 +153,7 @@ impl<T: Transport, E: Env> MgmtStorage<T, E> {
         })
     }
 
-    async fn answer<X: DeserializeOwned>(&self, call: Call) -> Result<X, StorageError> {
+    async fn answer<X: DeserializeOwned + Serialize>(&self, call: Call) -> Result<X, StorageError> {
         let r = self.send(call).await?;
         if (200..300).contains(&r.status) {
             parse(&r)

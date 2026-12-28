@@ -456,17 +456,6 @@ impl<P: Ports> Accounts<P> {
         Ok(self.ports.store().equalise().await?)
     }
 
-    async fn same_work_as_a_new_account(&self, pw: &str, confirmed: bool) -> Result<()> {
-        let _ = self.hash_password(pw)?;
-        let store = self.ports.store();
-        store.equalise().await?;
-        if confirmed {
-            // A confirmed address is also logged.
-            store.equalise().await?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn new_session(
         &self,
         user: &UserRecord,
@@ -827,6 +816,7 @@ impl<P: Ports> Accounts<P> {
         let fixture = email::is_fixture(&email.key);
         let needs_invite = self.config.signup == SignupMode::Invite || fixture || invite.is_some();
         let mut invite_confirms = false;
+        let mut legacy_retry = false;
         let invite_hash = match (needs_invite, invite) {
             (true, None) => return Err(Code::InviteInvalid.into()),
             (true, Some(t)) => {
@@ -835,14 +825,18 @@ impl<P: Ports> Accounts<P> {
                 }
                 let h = crypto::token_hash(t);
                 let Some(found) = store.invite(&h).await?.filter(|i| {
-                    i.used_at.is_none()
-                        && i.expires_at > now
+                    i.expires_at > now
                         && i.email_key == email.key
-                        && (!fixture || i.id.starts_with(email::SMOKE_INVITE_PREFIX))
+                        && (!fixture
+                            || i.used_at.is_none() && i.id.starts_with(email::SMOKE_INVITE_PREFIX))
                 }) else {
                     return Err(Code::InviteInvalid.into());
                 };
+                if found.used_at.is_some() && store.user_by_email(&email.key).await?.is_none() {
+                    return Err(Code::InviteInvalid.into());
+                }
                 invite_confirms = fixture || found.id.starts_with(email::CONFIRMING_INVITE_PREFIX);
+                legacy_retry = found.used_at.is_some() && !invite_confirms;
                 Some(h)
             }
             _ => None,
@@ -902,11 +896,28 @@ impl<P: Ports> Accounts<P> {
             self.limit(OPEN_SIGNUP_COUNTER, self.config.open_signup_daily_cap, DAY)
                 .await?;
         }
+        let existing = store.user_by_email(&email.key).await?;
+        // A new address makes the same write, so the work does not reveal it.
+        let mail_counter = if self.config.signup == SignupMode::Invite && existing.is_none() {
+            "signup:new"
+        } else {
+            "signup:mail"
+        };
         let mail_allowed = self
-            .within(&format!("signup:mail:{}", email.key), 3, HOUR)
+            .within(&format!("{mail_counter}:{}", email.key), 3, HOUR)
             .await?;
-        if let Some(existing) = store.user_by_email(&email.key).await? {
-            self.same_work_as_a_new_account(pw, invite_confirms).await?;
+        if let Some(existing) = existing {
+            let _ = self.hash_password(pw)?;
+            if legacy_retry && existing.email_verified_at.is_none() && mail_allowed {
+                return self
+                    .send_link(&existing, Purpose::Verify, &existing.email, None)
+                    .await;
+            }
+            store.equalise().await?;
+            if invite_confirms {
+                // A confirmed address is also logged.
+                store.equalise().await?;
+            }
             if mail_allowed {
                 let url = format!("{}/sign-in", self.config.console_origin);
                 self.send(mail::already_registered(
