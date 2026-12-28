@@ -146,6 +146,9 @@ const ID = {
 	ws: /^ws_[0-9a-hjkmnp-tv-z]{26}$/
 };
 const SECRET = /^[A-Za-z0-9_-]{43}$/;
+const RECOVERY_CODES = {
+	recovery_codes: [/^[0-9a-hjkmnp-tv-z]{5}-[0-9a-hjkmnp-tv-z]{5}$/]
+};
 const ISSUED = { session: { token: SECRET } };
 const LISTED_TOKEN = { created_by: ID.usr, id: ID.tok };
 const CREATED_TOKEN = {
@@ -177,9 +180,8 @@ const GENERATED = {
 		secret: /^[A-Z2-7]{32}$/,
 		uri: /(?<=^otpauth:\/\/totp\/[^?#]+\?secret=)[A-Z2-7]{32}(?=&issuer=Kofra&algorithm=SHA1&digits=6&period=30$)/
 	},
-	'200 /account/v1/totp/confirm': {
-		recovery_codes: [/^[0-9a-hjkmnp-tv-z]{5}-[0-9a-hjkmnp-tv-z]{5}$/]
-	},
+	'200 /account/v1/totp/confirm': RECOVERY_CODES,
+	'200 /account/v1/recovery-codes': RECOVERY_CODES,
 	'200 /v1/account': { id: ID.ws },
 	'201 /v1/tokens': CREATED_TOKEN,
 	'200 /v1/tokens': { data: [LISTED_TOKEN] },
@@ -341,6 +343,7 @@ test('short prefixes in generated values do not exempt other response text', () 
 			}
 		],
 		[200, '/account/v1/totp/confirm', { recovery_codes: [code, code] }],
+		[200, '/account/v1/recovery-codes', { recovery_codes: [code, code] }],
 		[200, '/v1/account', { id: ws, state: 'active' }],
 		[201, '/v1/tokens', created],
 		[200, '/v1/tokens', { data: [{ created_by: usr, id: tok, name: 'ci' }] }],
