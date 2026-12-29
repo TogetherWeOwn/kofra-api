@@ -1006,6 +1006,7 @@ test('usage is sent while Stripe still meters the subscription, with or without 
 		['active', 1],
 		['past_due', 1],
 		['card_missing', 1],
+		['source_unverified', 1],
 		['checkout_pending', 0],
 		['unpaid', 0],
 		['suspended', 0],

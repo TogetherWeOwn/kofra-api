@@ -1029,18 +1029,37 @@ export function returningCustomer(options) {
 		await t.test('ignores a default that Stripe would not charge as a card', () =>
 			cardless(async ({ person, sub, account, card }) => {
 				const link = { ...card, type: 'link' };
-				for (const [name, own, source, fallback] of [
-					['another customer', null, null, { ...card, customer: 'cus_other' }],
-					['not a card', null, null, link],
-					['the subscription has its own method', link, null, card],
-					['the subscription has its own source', null, 'src_fixture', card]
+				for (const [name, own, fallback] of [
+					['another customer', null, { ...card, customer: 'cus_other' }],
+					['not a card', null, link],
+					['the subscription has its own method', link, card]
 				]) {
 					sub.default_payment_method = own;
-					sub.default_source = source;
 					account.default_method = fallback;
 					await person.deliver('customer.updated', account.id);
 					assert.deepEqual(await seen(person), withoutCard, name);
 				}
+			})
+		);
+
+		await t.test('does not say a card is missing while Stripe has a legacy source', () =>
+			cardless(async ({ person, sub, account, card }) => {
+				const legacy = { ...withoutCard, card_missing: false };
+				for (const [name, own, theirs, method] of [
+					["the subscription's source", 'card_fixture', null, null],
+					["the subscription's source comes before a new card", 'card_fixture', null, card],
+					["the customer's source", null, 'card_fixture', null]
+				]) {
+					sub.default_source = own;
+					Object.assign(account, { default_source: theirs, default_method: method });
+					await person.deliver('customer.updated', account.id);
+					assert.deepEqual(await seen(person), legacy, name);
+					assert.deepEqual(await person.checkout(), refused);
+					assert.equal(await person.act('cancel'), 409);
+				}
+				account.default_method = card;
+				await person.deliver('customer.updated', account.id);
+				assert.deepEqual(await seen(person), paid, 'a new card comes before the old source');
 			})
 		);
 

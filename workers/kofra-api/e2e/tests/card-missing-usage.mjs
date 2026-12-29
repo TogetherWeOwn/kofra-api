@@ -42,7 +42,13 @@ const CARD = { type: 'card', customer: CUSTOMER };
 // is ready to send at REPORTED, and its first period closes at RENEWAL.
 async function withMeteredMonth({ own = false } = {}, steps) {
 	let clock = START;
-	const stripe = { card: true, status: 'active', readsFail: false, loseAnswers: false };
+	const stripe = {
+		card: true,
+		source: null,
+		status: 'active',
+		readsFail: false,
+		loseAnswers: false
+	};
 	const method = (here) => (stripe.card && here ? CARD : null);
 	const { events, unexpected, handler } = fakeMeters(
 		() => ({
@@ -63,6 +69,7 @@ async function withMeteredMonth({ own = false } = {}, steps) {
 				return Response.json({
 					id: CUSTOMER,
 					livemode: false,
+					default_source: stripe.source,
 					invoice_settings: { default_payment_method: method(!own) }
 				});
 			const delivers = pathname === `/v1/subscriptions/${SUBSCRIPTION}` && !searchParams.size;
@@ -138,7 +145,7 @@ async function withMeteredMonth({ own = false } = {}, steps) {
 					const { capacity_status, card_missing } = await response.json();
 					assert.deepEqual(
 						{ capacity_status, card_missing },
-						{ capacity_status: card ? 'paid' : 'paused', card_missing: !card }
+						{ capacity_status: card ? 'paid' : 'paused', card_missing: !card && !stripe.source }
 					);
 				},
 				// What Stripe counted, and what Kofra knows that Stripe accepted.
@@ -219,6 +226,16 @@ export function cardMissingUsage(options) {
 				await cron(next);
 				await cron(next + HOUR);
 				await expectSent(next);
+			})
+		);
+
+		await t.test('a legacy source is left after the card is removed', () =>
+			withMeteredMonth({}, async ({ stripe, cron, setCard, expectSent }) => {
+				stripe.source = 'card_fixture';
+				await setCard(REPORTED - 30 * MINUTE, false);
+				await cron(REPORTED);
+				await cron(REPORTED + HOUR);
+				await expectSent(REPORTED);
 			})
 		);
 
