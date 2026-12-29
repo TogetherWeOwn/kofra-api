@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { checkReport } from '../tools/recovery/report.mjs';
 import { checkTransfers, checkUsage } from '../tools/recovery/transfers.mjs';
 
 const sample = JSON.parse(
@@ -223,9 +224,16 @@ test('matches the server counts of a workload with injected failures', async (t)
 	);
 	const faults = { 'object-1': ['cut'], 'object-2': ['refuse', 'alter'] };
 	const waitMs = 40;
-	const served = { requests: 0, downloaded_bytes: 0 };
+	const usage = {
+		restore: { requests: 0, downloaded_bytes: 0 },
+		customer: { requests: 0, downloaded_bytes: 0 },
+		total: { requests: 0, downloaded_bytes: 0 }
+	};
 	const server = createServer(async (request, response) => {
-		const key = request.url.slice(1);
+		const [, kind, key] = request.url.split('/');
+		const served = usage[kind];
+		usage.total.requests++;
+		response.setHeader('Cache-Control', 'no-store');
 		const body = Buffer.from(contents.get(key));
 		const fault = faults[key]?.shift();
 		served.requests++;
@@ -235,6 +243,7 @@ test('matches the server counts of a workload with injected failures', async (t)
 		response.writeHead(200, { 'content-length': body.length });
 		const sent = fault === 'cut' ? body.subarray(0, body.length / 2) : body;
 		served.downloaded_bytes += sent.length;
+		usage.total.downloaded_bytes += sent.length;
 		if (fault === 'cut') response.write(sent, () => request.socket.end());
 		else response.end(sent);
 	});
@@ -243,22 +252,32 @@ test('matches the server counts of a workload with injected failures', async (t)
 	t.after(() => server.close());
 	const origin = `http://127.0.0.1:${server.address().port}`;
 
-	const versions = Array.from(contents, ([key, body]) => ({
-		workspace: 'ws_example',
-		bucket: 'example',
-		key,
-		version_id: 'v1',
-		size: body.length,
-		sha256: sha256(body)
-	}));
+	const grants = sample.restored.grants.filter((grant) => grant.access === 'read_write');
+	const versions = Array.from(contents, ([key, body], i) => {
+		const { workspace, bucket } = grants[i % grants.length];
+		return {
+			workspace,
+			bucket,
+			key,
+			version_id: 'v1',
+			created_at: sample.cutoff,
+			delete_marker: false,
+			is_latest: true,
+			size: body.length,
+			sha256: sha256(body)
+		};
+	});
 	const attempts = [];
 	const restore = async ({ size, sha256: wanted, ...object }) => {
-		for (;;) {
-			const row = { ...object, started_ms: performance.now(), first_byte_ms: null, cached: false };
+		let start;
+		for (let attempt = 1; attempt <= 3; attempt++) {
+			const row = { ...object, started_ms: performance.now(), first_byte_ms: null };
+			start ??= row.started_ms;
 			const chunks = [];
 			let completed = false;
 			try {
-				const response = await fetch(`${origin}/${object.key}`);
+				const response = await fetch(`${origin}/restore/${object.key}`, { cache: 'no-store' });
+				row.cached = response.headers.get('Cache-Control') !== 'no-store';
 				for await (const chunk of response.body) {
 					row.first_byte_ms ??= performance.now();
 					chunks.push(chunk);
@@ -273,21 +292,64 @@ test('matches the server counts of a workload with injected failures', async (t)
 			row.completed = completed;
 			row.sha256 = completed ? sha256(body) : null;
 			attempts.push(row);
-			if (row.sha256 === wanted && body.length === size) return;
+			if (row.sha256 === wanted && body.length === size)
+				return {
+					version: { ...object, size: body.length, sha256: row.sha256 },
+					start,
+					latency: size ? row.first_byte_ms - row.started_ms : null,
+					retryMs: row.started_ms - start
+				};
 		}
+		assert.fail('restore exhausted its retry budget');
 	};
-	await Promise.all(versions.map(restore));
+	const [customer, restored] = await Promise.all([
+		fetch(`${origin}/customer/object-0`).then((response) => response.bytes()),
+		Promise.all(versions.map(restore))
+	]);
+	assert.deepEqual(customer, new Uint8Array(contents.get('object-0')));
 
-	const result = checkTransfers(versions, { attempts });
+	const latency = restored
+		.map((r) => r.latency)
+		.filter((ms) => ms !== null)
+		.sort((a, b) => a - b);
+	const duration = attempts.at(-1).ended_ms - restored[0].start;
+	const reported = {
+		restored_bytes: 900_000,
+		retry_attempts: 3,
+		retry_downloaded_bytes: 550_000,
+		duration_ms: Math.round(duration),
+		throughput_bytes_per_second: Math.round((900_000 * 1000) / duration),
+		first_byte_p50_ms: Math.round(latency[1]),
+		first_byte_p95_ms: Math.round(latency[2]),
+		retry_wait_ms: Math.round(restored[1].retryMs + restored[2].retryMs)
+	};
+	const inventory = (rows) => ({
+		taken_at: sample.cutoff,
+		versions: rows,
+		grants,
+		totals: { versions: rows.length, grants: grants.length }
+	});
+	const result = checkReport({
+		format: sample.format,
+		cutoff: sample.cutoff,
+		source: inventory(versions),
+		restored: inventory(restored.map((r) => r.version)),
+		isolation: sample.isolation,
+		transfers: { attempts, reported },
+		usage
+	});
+	assert.deepEqual(result.findings, []);
+	assert.equal(result.status, 'verified');
 	assert.deepEqual(result.objects, { expected: 4, verified: 4 });
-	assert.deepEqual(result.usage, served);
-	assert.equal(result.usage.requests, 7);
-	assert.equal(result.figures.restored_bytes, 900_000);
-	assert.equal(result.figures.retry_attempts, 3);
-	assert.equal(result.figures.retry_downloaded_bytes, 550_000);
+	assert.deepEqual(result.figures, reported);
+	assert.deepEqual(result.restore_usage, usage.restore);
+	assert.deepEqual(result.restore_usage, { requests: 7, downloaded_bytes: 1_450_000 });
+	assert.deepEqual(usage.customer, { requests: 1, downloaded_bytes: 200_000 });
 	// Node can fire a timer up to a millisecond early.
 	assert.ok(result.figures.first_byte_p50_ms >= waitMs - 1);
 	assert.ok(result.figures.retry_wait_ms >= 3 * (waitMs - 1));
 	assert.ok(result.figures.duration_ms >= 3 * (waitMs - 1));
-	assert.deepEqual(new Set(found(result)), new Set(['timings unknown figure_missing']));
+	const missing = checkTransfers(versions, { attempts });
+	assert.deepEqual(new Set(found(missing)), new Set(['timings unknown figure_missing']));
+	t.diagnostic(JSON.stringify({ figures: result.figures, restore_usage: result.restore_usage }));
 });
