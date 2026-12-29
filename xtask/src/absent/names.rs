@@ -8,65 +8,75 @@ pub(super) struct Names<'a> {
     pub(super) types: HashMap<String, &'a ItemType>,
     pub(super) functions: HashMap<String, &'a ItemFn>,
     readers: HashMap<String, Vec<usize>>,
+    pub(super) self_ty: Option<String>,
 }
 
 impl<'a> Names<'a> {
     pub(super) fn collect(&mut self, items: impl Iterator<Item = &'a Item>) {
+        self.collect_in("", items);
+    }
+
+    fn collect_in(&mut self, prefix: &str, items: impl Iterator<Item = &'a Item>) {
         let mut uses = Vec::new();
         for item in items {
-            self.declare("", item);
-            if let Item::Use(u) = item
-                && !super::test_only(&u.attrs)
-            {
-                uses.push(&u.tree);
+            match item {
+                Item::Type(t) if !super::test_only(&t.attrs) => {
+                    self.types.insert(format!("{prefix}{}", t.ident), t);
+                }
+                Item::Fn(f) if !super::test_only(&f.attrs) => {
+                    self.functions.insert(format!("{prefix}{}", f.sig.ident), f);
+                    self.reader(prefix, &f.sig);
+                }
+                Item::Impl(i) if !super::test_only(&i.attrs) => {
+                    if let syn::Type::Path(ty) = &*i.self_ty {
+                        let owner = format!("{prefix}{}::", self.path(&ty.path));
+                        for item in &i.items {
+                            if let syn::ImplItem::Fn(f) = item
+                                && !super::test_only(&f.attrs)
+                            {
+                                self.reader(&owner, &f.sig);
+                            }
+                        }
+                    }
+                }
+                Item::Mod(m) if !super::test_only(&m.attrs) => {
+                    if let Some((_, items)) = &m.content {
+                        self.collect_in(&format!("{prefix}{}::", m.ident), items.iter());
+                    }
+                }
+                Item::Use(u) if !super::test_only(&u.attrs) => uses.push(&u.tree),
+                _ => {}
             }
         }
         for tree in uses {
-            self.import(String::new(), tree);
+            self.import(prefix, String::new(), tree);
         }
     }
 
-    fn declare(&mut self, prefix: &str, item: &'a Item) {
-        match item {
-            Item::Type(t) if !super::test_only(&t.attrs) => {
-                self.types.insert(format!("{prefix}{}", t.ident), t);
-            }
-            Item::Fn(f) if !super::test_only(&f.attrs) => {
-                let name = format!("{prefix}{}", f.sig.ident);
-                self.functions.insert(name.clone(), f);
-                let inputs: Vec<_> = deserializer_inputs(&f.sig)
-                    .into_iter()
-                    .map(|(i, _)| i)
-                    .collect();
-                if !inputs.is_empty() {
-                    self.readers.insert(name, inputs);
-                }
-            }
-            Item::Mod(m) if !super::test_only(&m.attrs) => {
-                if let Some((_, items)) = &m.content {
-                    let prefix = format!("{prefix}{}::", m.ident);
-                    for item in items {
-                        self.declare(&prefix, item);
-                    }
-                }
-            }
-            _ => {}
+    fn reader(&mut self, prefix: &str, sig: &syn::Signature) {
+        let inputs: Vec<_> = deserializer_inputs(sig)
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
+        if !inputs.is_empty() {
+            self.readers
+                .insert(format!("{prefix}{}", sig.ident), inputs);
         }
     }
 
     pub(super) fn reader_inputs(&self, name: &str) -> Option<&[usize]> {
-        if name.rsplit("::").next() == Some("deserialize") {
-            return Some(&[0]);
-        }
-        self.readers.get(name).map(Vec::as_slice)
+        self.readers
+            .get(local(name))
+            .map(Vec::as_slice)
+            .or_else(|| (name.rsplit("::").next() == Some("deserialize")).then_some(&[0]))
     }
 
-    fn import(&mut self, prefix: String, tree: &UseTree) {
+    fn import(&mut self, module: &str, prefix: String, tree: &UseTree) {
         match tree {
-            UseTree::Path(p) => self.import(format!("{prefix}{}::", p.ident), &p.tree),
+            UseTree::Path(p) => self.import(module, format!("{prefix}{}::", p.ident), &p.tree),
             UseTree::Group(g) => {
                 for item in &g.items {
-                    self.import(prefix.clone(), item);
+                    self.import(module, prefix.clone(), item);
                 }
             }
             UseTree::Rename(r) => {
@@ -75,11 +85,13 @@ impl<'a> Names<'a> {
                 } else {
                     format!("{prefix}{}", r.ident)
                 };
-                self.imports.insert(r.rename.to_string(), path);
+                self.imports.insert(format!("{module}{}", r.rename), path);
             }
             UseTree::Name(n) => {
-                self.imports
-                    .insert(n.ident.to_string(), format!("{prefix}{}", n.ident));
+                self.imports.insert(
+                    format!("{module}{}", n.ident),
+                    format!("{prefix}{}", n.ident),
+                );
             }
             UseTree::Glob(_) => {
                 for name in self.types.keys().chain(self.functions.keys()) {
@@ -87,7 +99,7 @@ impl<'a> Names<'a> {
                         && !local.contains("::")
                     {
                         self.imports
-                            .entry(local.to_owned())
+                            .entry(format!("{module}{local}"))
                             .or_insert_with(|| name.clone());
                     }
                 }
@@ -96,14 +108,22 @@ impl<'a> Names<'a> {
     }
 
     pub(super) fn path(&self, path: &Path) -> String {
+        self.path_in("", path)
+    }
+
+    pub(super) fn path_in(&self, module: &str, path: &Path) -> String {
         let mut parts = path.segments.iter().map(|s| s.ident.to_string());
         let Some(mut name) = parts.next() else {
             return String::new();
         };
-        if path.leading_colon.is_none() {
+        if name == "Self"
+            && let Some(owner) = &self.self_ty
+        {
+            name.clone_from(owner);
+        } else if path.leading_colon.is_none() {
             for _ in 0..self.imports.len() {
                 let first = name.split("::").next().unwrap_or_default();
-                let Some(import) = self.imports.get(first) else {
+                let Some(import) = self.imports.get(&format!("{module}{first}")) else {
                     break;
                 };
                 let end = first.len();
@@ -114,8 +134,18 @@ impl<'a> Names<'a> {
             name.push_str("::");
             name.push_str(&part);
         }
+        let scoped = format!("{module}{}", name.trim_start_matches("self::"));
+        if !module.is_empty() && self.types.contains_key(&scoped) {
+            return scoped;
+        }
         name
     }
+}
+
+pub(super) fn local(name: &str) -> &str {
+    name.trim_start_matches("self::")
+        .trim_start_matches("super::")
+        .trim_start_matches("crate::")
 }
 
 pub(super) fn deserializer_inputs(sig: &syn::Signature) -> Vec<(usize, String)> {

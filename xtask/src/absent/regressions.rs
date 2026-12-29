@@ -373,3 +373,100 @@ fn typed_binding_can_shadow_the_byte_reader() {
         "validate::json_body",
     );
 }
+
+#[test]
+fn associated_reader_cannot_forward_a_value() {
+    refuses(
+        "impl Request {
+        fn read<'de, D: serde::Deserializer<'de>>(d: D) { serde_path_to_error::deserialize(d); }
+    }
+    fn run(v: serde_json::Value) { Request::read(v); }",
+        "validate::json_body",
+    );
+}
+
+#[test]
+fn module_qualified_reader_cannot_forward_a_value() {
+    refuses(
+        "fn read<'de, D: serde::Deserializer<'de>>(d: D) { serde_path_to_error::deserialize(d); }
+        fn run(v: serde_json::Value) { self::read(v); }",
+        "validate::json_body",
+    );
+}
+
+#[test]
+fn nullable_alias_reader_with_a_default() {
+    refuses(
+        r#"type Maybe = Option<u8>;
+        #[derive(Deserialize)] struct A {
+            #[serde(default, deserialize_with = "Maybe::deserialize")] x: Maybe
+        }"#,
+        "A.x",
+    );
+}
+
+#[test]
+fn inferred_nullable_reader_with_a_default() {
+    refuses(
+        r#"#[derive(Deserialize)] struct A {
+        #[serde(default, deserialize_with = "serde::Deserialize::deserialize")] x: Option<u8>
+    }"#,
+        "A.x",
+    );
+}
+
+#[test]
+fn alias_uses_its_defining_modules_imports() {
+    refuses(
+        "mod types {
+        use std::option::Option as Opt;
+        pub type Maybe = Opt<u8>;
+    }
+    #[derive(Deserialize)] struct A { x: types::Maybe }",
+        "A.x",
+    );
+}
+
+#[test]
+fn path_to_error_requires_evidence_of_a_byte_stream() {
+    refuses(
+        "fn read<D: Deserializer>(d: D) { serde_path_to_error::deserialize(d); }",
+        "cannot check",
+    );
+}
+
+#[test]
+fn generic_serde_readers_check_qualified_calls() {
+    for call in ["Request::parse", "self::parse", "crate::parse"] {
+        let source = format!(
+            "fn parse<D: Deserializer>(d: D) {{ T::deserialize(d); }}
+            impl Request {{ fn parse<D: Deserializer>(d: D) {{ T::deserialize(d); }} }}
+            fn run(value: Value) {{ {call}(value); }}"
+        );
+        refuses(&source, "validate::json_body");
+    }
+}
+
+#[test]
+fn qualified_readers_accept_a_known_byte_stream() {
+    let source = "fn read<D: Deserializer>(d: D) { T::deserialize(d); }
+        impl Request { fn read<D: Deserializer>(d: D) { T::deserialize(d); } }
+        fn run() {
+            let mut reader = serde_json::Deserializer::from_str(text);
+            self::read(&mut reader);
+            Request::read(&mut reader);
+        }";
+    let errors = check("a.rs", source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn self_qualified_reader_in_an_impl() {
+    refuses(
+        "impl Request {
+        fn read<D: Deserializer>(d: D) { T::deserialize(d); }
+        fn run(v: Value) { Self::read(v); }
+    }",
+        "validate::json_body",
+    );
+}

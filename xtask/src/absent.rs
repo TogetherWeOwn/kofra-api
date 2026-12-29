@@ -8,6 +8,7 @@
 //! resolve re-exports across files, expand macros or verify custom readers.
 
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -131,33 +132,37 @@ struct Found {
     errors: Vec<String>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Input {
+    Bytes,
+    Parameter,
+}
+
 struct Scan<'a, 'ast> {
     file: &'a str,
     found: &'a mut Found,
     names: Names<'ast>,
-    streams: Vec<String>,
+    streams: HashMap<String, Input>,
 }
 
 impl<'ast> Scan<'_, 'ast> {
-    fn is_stream(&self, expr: &syn::Expr) -> bool {
+    fn input(&self, expr: &syn::Expr) -> Option<Input> {
         match expr {
-            syn::Expr::Path(p) => self.streams.iter().any(|name| p.path.is_ident(name)),
-            syn::Expr::Reference(r) => self.is_stream(&r.expr),
+            syn::Expr::Path(p) => self.streams.get(&p.path.get_ident()?.to_string()).copied(),
+            syn::Expr::Reference(r) => self.input(&r.expr),
             syn::Expr::Call(c) => {
                 let syn::Expr::Path(p) = &*c.func else {
-                    return false;
+                    return None;
                 };
                 match self.names.path(&p.path).as_str() {
                     "serde_json::Deserializer::from_slice"
                     | "serde_json::Deserializer::from_str"
-                    | "serde_json::Deserializer::from_reader" => true,
-                    "serde_path_to_error::Deserializer::new" => {
-                        c.args.first().is_some_and(|a| self.is_stream(a))
-                    }
-                    _ => false,
+                    | "serde_json::Deserializer::from_reader" => Some(Input::Bytes),
+                    "serde_path_to_error::Deserializer::new" => self.input(c.args.first()?),
+                    _ => None,
                 }
             }
-            _ => false,
+            _ => None,
         }
     }
 
@@ -165,7 +170,7 @@ impl<'ast> Scan<'_, 'ast> {
         let outer = std::mem::take(&mut self.streams);
         self.visit_signature(sig);
         for (_, name) in names::deserializer_inputs(sig) {
-            self.streams.push(name);
+            self.streams.insert(name, Input::Parameter);
         }
         self.visit_block(block);
         self.streams = outer;
@@ -221,6 +226,15 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
         self.function(&item.sig, &item.block);
     }
 
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        let outer = self.names.self_ty.take();
+        if let syn::Type::Path(ty) = &*item.self_ty {
+            self.names.self_ty = Some(self.names.path(&ty.path));
+        }
+        visit::visit_item_impl(self, item);
+        self.names.self_ty = outer;
+    }
+
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
         if !test_only(&item.attrs) {
             self.function(&item.sig, &item.block);
@@ -228,24 +242,26 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
-        self.streams.retain(|n| pat.ident != n);
+        self.streams.remove(&pat.ident.to_string());
         visit::visit_pat_ident(self, pat);
     }
 
     fn visit_local(&mut self, local: &'ast syn::Local) {
-        let stream = local.init.as_ref().is_some_and(|i| self.is_stream(&i.expr));
+        let stream = local.init.as_ref().and_then(|i| self.input(&i.expr));
         visit::visit_local(self, local);
-        if stream && let syn::Pat::Ident(pat) = &local.pat {
-            self.streams.push(pat.ident.to_string());
+        if let Some(source) = stream
+            && let syn::Pat::Ident(pat) = &local.pat
+        {
+            self.streams.insert(pat.ident.to_string(), source);
         }
     }
 
     fn visit_block(&mut self, block: &'ast syn::Block) {
         let streams = self.streams.clone();
         let items = block.stmts.iter().filter_map(|s| match s {
-            syn::Stmt::Item(i @ (Item::Use(_) | Item::Type(_) | Item::Fn(_) | Item::Mod(_))) => {
-                Some(i)
-            }
+            syn::Stmt::Item(
+                i @ (Item::Use(_) | Item::Type(_) | Item::Fn(_) | Item::Mod(_) | Item::Impl(_)),
+            ) => Some(i),
             _ => None,
         });
         let outer = items.clone().next().map(|_| self.names.clone());
@@ -305,7 +321,8 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        if call.method == "deserialize" && !call.args.first().is_some_and(|arg| self.is_stream(arg))
+        if call.method == "deserialize"
+            && call.args.first().and_then(|arg| self.input(arg)).is_none()
         {
             self.found
                 .errors
@@ -318,9 +335,15 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
         if let syn::Expr::Path(p) = &*call.func {
             let name = self.names.path(&p.path);
             if let Some(inputs) = self.names.reader_inputs(&name)
-                && inputs
-                    .iter()
-                    .all(|&index| call.args.get(index).is_some_and(|arg| self.is_stream(arg)))
+                && inputs.iter().all(|&index| {
+                    match call.args.get(index).and_then(|arg| self.input(arg)) {
+                        Some(Input::Bytes) => true,
+                        Some(Input::Parameter) => {
+                            !name.ends_with("serde_path_to_error::deserialize")
+                        }
+                        None => false,
+                    }
+                })
             {
                 for arg in &call.args {
                     self.visit_expr(arg);
@@ -365,7 +388,7 @@ fn scan(file: &str, source: &str, found: &mut Found) -> Result<(), String> {
         file,
         found,
         names,
-        streams: Vec::new(),
+        streams: HashMap::new(),
     }
     .visit_file(&parsed);
     Ok(())

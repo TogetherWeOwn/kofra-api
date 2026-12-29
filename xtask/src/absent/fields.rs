@@ -5,7 +5,7 @@ use syn::{
     punctuated::Punctuated,
 };
 
-use super::Names;
+use super::{Names, names::local};
 
 pub(super) enum Reading {
     Other,
@@ -145,6 +145,7 @@ impl Names<'_> {
     fn optional(
         &self,
         ty: &Type,
+        module: &str,
         depth: usize,
         params: &HashMap<String, Option<bool>>,
     ) -> Option<bool> {
@@ -152,8 +153,8 @@ impl Names<'_> {
             return None;
         }
         let path = match ty {
-            Type::Paren(p) => return self.optional(&p.elem, depth, params),
-            Type::Group(g) => return self.optional(&g.elem, depth, params),
+            Type::Paren(p) => return self.optional(&p.elem, module, depth, params),
+            Type::Group(g) => return self.optional(&g.elem, module, depth, params),
             Type::Macro(_) => return None,
             Type::Path(p) => &p.path,
             _ => return Some(false),
@@ -163,7 +164,7 @@ impl Names<'_> {
         {
             return *result;
         }
-        let name = self.path(path);
+        let name = self.path_in(module, path);
         let mut arguments = match &path.segments.last()?.arguments {
             PathArguments::AngleBracketed(args) => Some(args.args.iter()),
             _ => None,
@@ -176,13 +177,10 @@ impl Names<'_> {
         });
         match name.rsplit("::").next()? {
             "Option" => Some(true),
-            "Box" => self.optional(arguments.next()?, depth, params),
+            "Box" => self.optional(arguments.next()?, module, depth, params),
             _ => {
-                let local = name
-                    .trim_start_matches("self::")
-                    .trim_start_matches("super::")
-                    .trim_start_matches("crate::");
-                let Some(alias) = self.types.get(local) else {
+                let name = local(&name);
+                let Some(alias) = self.types.get(name) else {
                     return Some(false);
                 };
                 let mut bindings = HashMap::new();
@@ -190,16 +188,19 @@ impl Names<'_> {
                     let actual = arguments.next().or(param.default.as_ref())?;
                     bindings.insert(
                         param.ident.to_string(),
-                        self.optional(actual, depth + 1, params),
+                        self.optional(actual, module, depth + 1, params),
                     );
                 }
-                self.optional(&alias.ty, depth + 1, &bindings)
+                let owner = name
+                    .strip_suffix(&alias.ident.to_string())
+                    .unwrap_or_default();
+                self.optional(&alias.ty, owner, depth + 1, &bindings)
             }
         }
     }
 
     pub(super) fn reading(&self, field: &Field, container_default: DefaultValue) -> Reading {
-        match self.optional(&field.ty, 0, &HashMap::new()) {
+        match self.optional(&field.ty, "", 0, &HashMap::new()) {
             Some(false) => return Reading::Other,
             None => return Reading::Unknown,
             Some(true) => {}
@@ -217,7 +218,11 @@ impl Names<'_> {
             let Some(path) = string_path(&pair.value) else {
                 return Reading::Unknown;
             };
-            if self.path(&path).ends_with("Option::deserialize") {
+            let reader = self.path(&path);
+            if let Some(owner) = reader.strip_suffix("::deserialize")
+                && (matches!(owner.rsplit("::").next(), Some("Option" | "Deserialize"))
+                    || self.types.contains_key(local(owner)))
+            {
                 let mut default = self.defaults(&field.attrs);
                 if default == DefaultValue::Absent {
                     default = container_default;
