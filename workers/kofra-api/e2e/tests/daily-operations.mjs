@@ -56,6 +56,19 @@ export function operationUsage(at) {
 
 export function checkOperations() {
 	assert.deepEqual(unmatched(lines), []);
+	for (const [day, downloads, uploads, requests] of [
+		[1, 4 * TB, 0, 1],
+		[27, 5 * TB, TB, 3],
+		[28, 5 * TB, 0, 2]
+	]) {
+		assert.deepEqual(operationUsage(Date.UTC(2027, 1, day) / 1000), {
+			stored_bytes: 2 * TB,
+			downloaded_bytes: downloads,
+			uploaded_bytes: uploads,
+			requests_approx: requests
+		});
+	}
+
 	const changed = structuredClone(operations);
 	changed[0][2] -= TB;
 	changed[4][1] = 'ListObjects';
