@@ -13,14 +13,14 @@ use std::{
 };
 
 use syn::{
-    Attribute, ExprCall, Field, Item,
+    ExprCall, Field, Item,
     visit::{self, Visit},
 };
 
 mod fields;
 mod names;
 
-use fields::Reading;
+use fields::{Reading, test_only};
 use names::Names;
 
 /// The code that reads request bodies and answers of the management plane.
@@ -38,6 +38,8 @@ const SAY_WHICH: &str = "say how a field is read: `#[serde(deserialize_with = \"
      `#[serde(default, deserialize_with = \"kofra_api_types::bounded::deserialize_present\")]` for one that may be left out and is never null";
 
 const FROM_BYTES: &str = "reads a parsed `Value`, which has already dropped a repeated field: read the type from the bytes, as `validate::json_body` does";
+
+const UNVERIFIED: &str = "cannot check whether this deserializer wraps a parsed Value. Read from bytes as validate::json_body does";
 
 const PLANE_ANSWER: &str =
     "reads a field the management plane left out as `None`: use `answer::read`";
@@ -109,18 +111,18 @@ const BARE: &[&str] = &[
     "workers/kofra-api/src/billing/webhook.rs Subscription.latest_invoice",
 ];
 
-/// An `Option` field that does not say how a missing value and a null are read.
-pub fn is_bare(field: &Field) -> bool {
-    matches!(Names::default().reading(field, false), Reading::Bare)
-}
-
-fn test_only(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|a| {
-        a.path().is_ident("test")
-            || (a.path().is_ident("cfg")
-                && a.parse_args::<syn::Path>()
-                    .is_ok_and(|p| p.is_ident("test")))
-    })
+pub fn needs_present_reader(field: &Field) -> Result<bool, String> {
+    if !matches!(
+        Names::default().reading(field, fields::DefaultValue::Absent),
+        Reading::Bare
+    ) {
+        return Ok(false);
+    }
+    if matches!(&field.ty, syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "Option"))
+    {
+        return Ok(true);
+    }
+    Err("deserialize_present requires Option as the outer field type".into())
 }
 
 #[derive(Default)]
@@ -161,40 +163,15 @@ impl<'ast> Scan<'_, 'ast> {
 
     fn function(&mut self, sig: &'ast syn::Signature, block: &'ast syn::Block) {
         let outer = std::mem::take(&mut self.streams);
-        let deserializer = |b: &syn::TypeParamBound| matches!(b, syn::TypeParamBound::Trait(t) if t.path.segments.last().is_some_and(|s| s.ident == "Deserializer"));
-        let mut types = Vec::new();
-        for param in sig.generics.type_params() {
-            if param.bounds.iter().any(deserializer) {
-                types.push(&param.ident);
-            }
-        }
-        if let Some(clause) = &sig.generics.where_clause {
-            for pred in &clause.predicates {
-                if let syn::WherePredicate::Type(t) = pred
-                    && let syn::Type::Path(ty) = &t.bounded_ty
-                    && let Some(id) = ty.path.get_ident()
-                    && sig.generics.type_params().any(|p| p.ident == *id)
-                    && t.bounds.iter().any(deserializer)
-                {
-                    types.push(id);
-                }
-            }
-        }
-        for arg in &sig.inputs {
-            if let syn::FnArg::Typed(arg) = arg
-                && let syn::Pat::Ident(pat) = &*arg.pat
-                && let syn::Type::Path(ty) = &*arg.ty
-                && types.iter().any(|t| ty.path.is_ident(*t))
-            {
-                self.streams.push(pat.ident.to_string());
-            }
-        }
         self.visit_signature(sig);
+        for (_, name) in names::deserializer_inputs(sig) {
+            self.streams.push(name);
+        }
         self.visit_block(block);
         self.streams = outer;
     }
 
-    fn fields(&mut self, owner: &str, fields: &syn::Fields, default: bool) {
+    fn fields(&mut self, owner: &str, fields: &syn::Fields, default: fields::DefaultValue) {
         for (index, field) in fields.iter().enumerate() {
             let name = field
                 .ident
@@ -208,7 +185,7 @@ impl<'ast> Scan<'_, 'ast> {
                     "{key}: default and Option::deserialize both give None. {SAY_WHICH}"
                 )),
                 Reading::Unknown => self.found.errors.push(format!(
-                    "{key}: cannot check this field's type or reader. Spell it out directly"
+                    "{key}: cannot check this field's type, default or reader. Spell it out directly"
                 )),
             }
         }
@@ -250,21 +227,25 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
         }
     }
 
+    fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
+        self.streams.retain(|n| pat.ident != n);
+        visit::visit_pat_ident(self, pat);
+    }
+
     fn visit_local(&mut self, local: &'ast syn::Local) {
+        let stream = local.init.as_ref().is_some_and(|i| self.is_stream(&i.expr));
         visit::visit_local(self, local);
-        if let syn::Pat::Ident(pat) = &local.pat {
-            let stream = local.init.as_ref().is_some_and(|i| self.is_stream(&i.expr));
-            self.streams.retain(|n| pat.ident != n);
-            if stream {
-                self.streams.push(pat.ident.to_string());
-            }
+        if stream && let syn::Pat::Ident(pat) = &local.pat {
+            self.streams.push(pat.ident.to_string());
         }
     }
 
     fn visit_block(&mut self, block: &'ast syn::Block) {
         let streams = self.streams.clone();
         let items = block.stmts.iter().filter_map(|s| match s {
-            syn::Stmt::Item(i @ (Item::Use(_) | Item::Type(_))) => Some(i),
+            syn::Stmt::Item(i @ (Item::Use(_) | Item::Type(_) | Item::Fn(_) | Item::Mod(_))) => {
+                Some(i)
+            }
             _ => None,
         });
         let outer = items.clone().next().map(|_| self.names.clone());
@@ -281,7 +262,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
             self.fields(
                 &item.ident.to_string(),
                 &item.fields,
-                fields::defaults(&item.attrs),
+                self.names.defaults(&item.attrs),
             );
         }
     }
@@ -292,7 +273,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
                 self.fields(
                     &format!("{}::{}", item.ident, variant.ident),
                     &variant.fields,
-                    false,
+                    fields::DefaultValue::Absent,
                 );
             }
         }
@@ -323,23 +304,29 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
         ));
     }
 
-    fn visit_expr_call(&mut self, call: &'ast ExprCall) {
-        if let syn::Expr::Path(p) = &*call.func
-            && p.path
-                .segments
-                .last()
-                .is_some_and(|s| s.ident == "deserialize")
-            && !self
-                .names
-                .path(&p.path)
-                .ends_with("serde_path_to_error::deserialize")
-            && let Some(arg) = call.args.first()
-            && self.is_stream(arg)
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if call.method == "deserialize" && !call.args.first().is_some_and(|arg| self.is_stream(arg))
         {
-            for arg in &call.args {
-                self.visit_expr(arg);
+            self.found
+                .errors
+                .push(format!("{}: `deserialize` {UNVERIFIED}", self.file));
+        }
+        visit::visit_expr_method_call(self, call);
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast ExprCall) {
+        if let syn::Expr::Path(p) = &*call.func {
+            let name = self.names.path(&p.path);
+            if let Some(inputs) = self.names.reader_inputs(&name)
+                && inputs
+                    .iter()
+                    .all(|&index| call.args.get(index).is_some_and(|arg| self.is_stream(arg)))
+            {
+                for arg in &call.args {
+                    self.visit_expr(arg);
+                }
+                return;
             }
-            return;
         }
         visit::visit_expr_call(self, call);
     }
@@ -349,10 +336,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
         let last = name.rsplit("::").next().unwrap_or_default();
         let why = match last {
             "from_value" => Some(FROM_BYTES),
-            "deserialize" if name.ends_with("serde_path_to_error::deserialize") => Some(FROM_BYTES),
-            "deserialize" => Some(
-                "cannot check whether this deserializer wraps a parsed Value. Read from bytes as validate::json_body does",
-            ),
+            _ if self.names.reader_inputs(&name).is_some() => Some(UNVERIFIED),
             "from_slice" | "from_str" | "from_reader"
                 if self.file.starts_with("kofra-storage-mgmt/")
                     && self.file != "kofra-storage-mgmt/src/answer.rs"

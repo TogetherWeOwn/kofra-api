@@ -230,3 +230,146 @@ fn reader_imported_through_a_module_alias() {
         "answer::read",
     );
 }
+
+#[test]
+fn generated_box_cannot_use_an_option_reader() {
+    let field: Field = syn::parse_quote!(x: Box<Option<u8>>);
+    assert!(needs_present_reader(&field).is_err());
+}
+
+#[test]
+fn generic_helper_called_on_a_value() {
+    refuses(
+        "fn parse<D: Deserializer>(d: D) { T::deserialize(d); }
+        fn f(value: Value) { parse(value); }",
+        "validate::json_body",
+    );
+}
+
+#[test]
+fn seed_called_on_a_value() {
+    refuses(
+        "fn f(value: Value) { seed.deserialize(value); }",
+        "validate::json_body",
+    );
+}
+
+#[test]
+fn path_to_error_accepts_bytes() {
+    let errors = check(
+        "a.rs",
+        "fn f() { let mut d = serde_json::Deserializer::from_slice(bytes);
+        serde_path_to_error::deserialize(&mut d); }",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn conditional_default() {
+    refuses(
+        r#"#[derive(Deserialize)] struct A {
+        #[cfg_attr(not(test), serde(default))]
+        #[serde(deserialize_with = "Option::deserialize")] x: Option<u8>
+    }"#,
+        "A.x",
+    );
+}
+
+#[test]
+fn explicit_default_supplies_some() {
+    let errors = check(
+        "a.rs",
+        r#"fn initial() -> Option<u8> { Some(3) }
+        #[derive(Deserialize)] struct A {
+        #[serde(default = "initial", deserialize_with = "Option::deserialize")] x: Option<u8>
+    }"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn substituted_alias() {
+    refuses(
+        "type Wrap<T> = Box<T>; #[derive(Deserialize)] struct A { x: Wrap<Option<u8>> }",
+        "A.x",
+    );
+}
+
+#[test]
+fn qualified_alias() {
+    refuses(
+        "mod types { pub type Maybe = Option<u8>; }
+        #[derive(Deserialize)] struct A { x: types::Maybe }",
+        "A.x",
+    );
+}
+
+#[test]
+fn glob_imported_alias() {
+    refuses(
+        "use types::*; mod types { pub type Maybe = Option<u8>; }
+        #[derive(Deserialize)] struct A { x: Maybe }",
+        "A.x",
+    );
+}
+
+#[test]
+fn composite_test_condition() {
+    let errors = check(
+        "a.rs",
+        r#"#[cfg(all(test, feature = "extended"))]
+        fn f() { serde_json::from_value(value); }"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn explicit_default_supplies_none() {
+    refuses(
+        r#"fn empty() -> Option<u8> { None }
+        #[derive(Deserialize)] struct A {
+        #[serde(default = "empty", deserialize_with = "Option::deserialize")] x: Option<u8>
+    }"#,
+        "both give None",
+    );
+}
+
+#[test]
+fn unknown_default_is_reported() {
+    refuses(
+        r#"#[derive(Deserialize)] struct A {
+        #[serde(default = "external::initial", deserialize_with = "Option::deserialize")] x: Option<u8>
+    }"#,
+        "cannot check",
+    );
+}
+
+#[test]
+fn generic_and_seed_callers_can_forward_byte_readers() {
+    let source = "fn parse<D: Deserializer>(d: D) { T::deserialize(d); }
+        fn body() {
+            let mut reader = serde_json::Deserializer::from_slice(bytes);
+            parse(&mut reader);
+            seed.deserialize(&mut reader);
+        }";
+    let errors = check("a.rs", source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn shadowed_stream_is_not_a_byte_reader() {
+    refuses(
+        "fn f() { let mut d = serde_json::Deserializer::from_slice(bytes);
+        let d = value; serde_path_to_error::deserialize(d); }",
+        "validate::json_body",
+    );
+}
+
+#[test]
+fn typed_binding_can_shadow_the_byte_reader() {
+    refuses(
+        "fn f() { let mut d = serde_json::Deserializer::from_slice(bytes);
+        let d: Value = value; serde_path_to_error::deserialize(d); }",
+        "validate::json_body",
+    );
+}
