@@ -2,9 +2,13 @@ use kofra_store::{Db, Row};
 use serde::Deserialize;
 use worker::Env;
 
-use super::{BillingResult, Fault, Plan, db, now, policy::Policy, stripe, stripe_config};
+use super::{BillingResult, Fault, Plan, db, ended, now, policy::Policy, stripe, stripe_config};
 
 const DAY: i64 = 86_400;
+
+pub(super) const PENDING_ACTION_SQL: &str = "SELECT kind FROM billing_customer_actions
+    WHERE workspace_id = ?1 AND subscription_id = ?2
+      AND manual_review IS NOT 0 LIMIT 1";
 
 pub(super) async fn status(
     db: &impl Db,
@@ -15,16 +19,18 @@ pub(super) async fn status(
     let Some(row) = account else {
         return Ok(serde_json::json!({"cancel": false, "withdraw": false, "pending": false}));
     };
-    let can_cancel = row.opt_text("subscription_id")?.is_some()
-        && !matches!(
-            row.text("status")?.as_str(),
-            "none" | "canceled" | "checkout_pending"
-        );
-    let pending = if let Some(subscription) = row.opt_text("subscription_id")? {
+    let status = row.text("status")?;
+    let can_cancel = row.opt_text("subscription_id")?.is_some() && cancelable(&status);
+    let ends_at = row
+        .opt_u64("cancellation_scheduled_at")?
+        .and_then(|at| i64::try_from(at).ok())
+        .filter(|&at| super::visible_end(&status, at, now()));
+    let pending = if ends_at.is_some() && !ended(&status) {
+        true
+    } else if let Some(subscription) = row.opt_text("subscription_id")? {
         db::one(
             db,
-            "SELECT kind FROM billing_customer_actions
-            WHERE workspace_id = ?1 AND subscription_id = ?2 LIMIT 1",
+            PENDING_ACTION_SQL,
             vec![workspace.into(), subscription.into()],
         )
         .await?
@@ -36,8 +42,12 @@ pub(super) async fn status(
         "cancel": can_cancel,
         "withdraw": can_cancel && can_withdraw(row, policy)?,
         "pending": pending,
-        "ends_at": row.opt_u64("cancellation_scheduled_at")?,
+        "ends_at": ends_at,
     }))
+}
+
+fn cancelable(status: &str) -> bool {
+    !ended(status) && !matches!(status, "none" | "checkout_pending")
 }
 
 fn can_withdraw(row: &Row, policy: &Policy) -> BillingResult<bool> {
@@ -83,23 +93,22 @@ pub(super) async fn request(
     let outcome = async {
         let row = db::account(db, workspace).await?.ok_or(Fault::NotFound)?;
         let subscription = row.opt_text("subscription_id")?.ok_or(Fault::Conflict)?;
-        if matches!(
-            row.text("status")?.as_str(),
-            "none" | "canceled" | "checkout_pending"
-        ) || (kind == "withdraw" && !can_withdraw(&row, policy)?)
+        if !cancelable(&row.text("status")?) || (kind == "withdraw" && !can_withdraw(&row, policy)?)
         {
             return Err(Fault::Conflict);
         }
-        if kind == "cancel"
+        let scheduled = if kind == "cancel"
             && !can_withdraw(&row, policy)?
             && row.opt_u64("contract_started_at")?.is_some()
         {
-            schedule_end(&lease, env, &row, &subscription).await?;
-        }
+            schedule_end(&lease, env, &row, &subscription).await?
+        } else {
+            false
+        };
         // Recorded last: `status` reports a recorded request as received, so one that failed at
         // Stripe must leave no record.
         lease
-            .record_customer_action(&subscription, owner, kind)
+            .record_customer_action(&subscription, owner, kind, !scheduled)
             .await?;
         Ok(serde_json::json!({"received": true}))
     }
@@ -136,7 +145,7 @@ async fn schedule_end(
     env: &Env,
     row: &Row,
     subscription: &str,
-) -> BillingResult<()> {
+) -> BillingResult<bool> {
     let stripe = stripe_config(env)?;
     let customer = row.text("customer_id")?;
     if !stripe::object_id(subscription, "sub_") || !stripe::object_id(&customer, "cus_") {
@@ -167,7 +176,7 @@ async fn schedule_end(
         now(),
     )?
     else {
-        return Ok(());
+        return Ok(false);
     };
     if current.cancel_at != Some(end) {
         let end_value = end.to_string();
@@ -186,12 +195,23 @@ async fn schedule_end(
     }
     lease
         .update("cancellation_scheduled_at = ?4", vec![end.into()])
-        .await
+        .await?;
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_standing_subscription_can_be_canceled() {
+        for status in ["active", "past_due", "unpaid", "suspended"] {
+            assert!(cancelable(status), "{status}");
+        }
+        for status in ["none", "checkout_pending", "canceled", "incomplete_expired"] {
+            assert!(!cancelable(status), "{status}");
+        }
+    }
 
     #[test]
     fn withdrawal_is_open_for_the_refund_window_from_the_contract_start() {

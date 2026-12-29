@@ -318,7 +318,19 @@ async fn checkout_locked(
         .await?
         .ok_or(Fault::Unavailable)?;
     if row.opt_text("subscription_id")?.is_some() {
-        return Err(Fault::Conflict);
+        if !first_payment_expired(&row)? {
+            return Err(Fault::Conflict);
+        }
+        let (set, args) = reset_checkout();
+        lease
+            .update(
+                &format!("{set}, subscription_id = NULL, billing_ended_at = NULL"),
+                args,
+            )
+            .await?;
+        row = db::account(lease.db, lease.workspace)
+            .await?
+            .ok_or(Fault::Unavailable)?;
     }
     if let Some(attempt) = row.opt_text("attempt_id")?
         && row.opt_text("customer_id")?.is_none()
@@ -500,6 +512,23 @@ async fn count_checkout(lease: &db::Lease<'_, impl Db>, env: &Env, session: &str
 pub(super) struct SessionList {
     pub data: Vec<Checkout>,
     pub has_more: bool,
+}
+
+impl SessionList {
+    pub(super) fn only_checkout_for(
+        self,
+        live: bool,
+        customer: &str,
+        workspace: &str,
+        subscription: &str,
+    ) -> Option<Checkout> {
+        let [session] = <[Checkout; 1]>::try_from(self.data).ok()?;
+        let attempt = session.metadata.kofra_attempt.as_deref()?;
+        let proven = !self.has_more
+            && session.subscription.as_deref() == Some(subscription)
+            && session.check(live, customer, workspace, attempt).is_ok();
+        proven.then_some(session)
+    }
 }
 
 async fn existing_checkout(stripe: &stripe::Stripe, row: &Row) -> BillingResult<Option<Checkout>> {
@@ -770,6 +799,15 @@ pub(super) async fn portal(
     Ok(json!({ "url": link.url }))
 }
 
+/// Stripe reported that the linked subscription's first payment expired. A `canceled`
+/// account never counts: its subscription may have run without this database seeing it.
+pub(super) fn first_payment_expired(row: &Row) -> BillingResult<bool> {
+    Ok(row.text("status")? == "incomplete_expired"
+        && row.i64("ever_billed")? == 0
+        && row.opt_u64("contract_started_at")?.is_none()
+        && row.opt_u64("payment_failed_at")?.is_none())
+}
+
 pub(super) fn reset_checkout() -> (&'static str, Vec<Value>) {
     (
         "plan = NULL, plan_snapshot = NULL, founder_group = NULL, base_price_id = NULL, overage_price_id = NULL, first_term_coupon_id = NULL,
@@ -794,6 +832,35 @@ mod tests {
     }
 
     #[test]
+    fn only_a_first_payment_that_expired_can_be_replaced() {
+        let replaceable =
+            |status: &str, billed: i64, contract: Option<i64>, failed: Option<i64>| {
+                first_payment_expired(&Row(vec![
+                    ("status".into(), status.into()),
+                    ("ever_billed".into(), billed.into()),
+                    ("contract_started_at".into(), contract.into()),
+                    ("payment_failed_at".into(), failed.into()),
+                ]))
+                .unwrap()
+            };
+        assert!(replaceable("incomplete_expired", 0, None, None));
+        assert!(!replaceable("incomplete_expired", 1, None, None));
+        assert!(!replaceable("incomplete_expired", 0, Some(1), None));
+        assert!(!replaceable("incomplete_expired", 0, None, Some(1)));
+        for status in [
+            "none",
+            "canceled",
+            "active",
+            "past_due",
+            "unpaid",
+            "checkout_pending",
+            "suspended",
+        ] {
+            assert!(!replaceable(status, 0, None, None), "{status}");
+        }
+    }
+
+    #[test]
     fn a_session_completes_only_the_persisted_attempt() {
         let check = |live, customer, workspace, attempt| {
             session("attempt_new").check(live, customer, workspace, attempt)
@@ -803,6 +870,35 @@ mod tests {
         assert!(check(false, "cus_other", "ws_fixture", "attempt_new").is_err());
         assert!(check(false, "cus_fixture", "ws_other", "attempt_new").is_err());
         assert!(check(true, "cus_fixture", "ws_fixture", "attempt_new").is_err());
+    }
+
+    #[test]
+    fn only_one_matching_session_is_the_checkout_that_made_a_subscription() {
+        let made_by = |data: Vec<Checkout>, has_more, live, customer, workspace, subscription| {
+            SessionList { data, has_more }
+                .only_checkout_for(live, customer, workspace, subscription)
+                .map(|checkout| checkout.id)
+        };
+        let old = || session("attempt_old");
+        let (cus, ws, sub) = ("cus_fixture", "ws_fixture", "sub_fixture");
+        assert_eq!(
+            made_by(vec![old()], false, false, cus, ws, sub).as_deref(),
+            Some("cs_test_fixture")
+        );
+        let mut unmarked = old();
+        unmarked.metadata.kofra_attempt = None;
+        for unproven in [
+            made_by(vec![], false, false, cus, ws, sub),
+            made_by(vec![old(), old()], false, false, cus, ws, sub),
+            made_by(vec![old()], true, false, cus, ws, sub),
+            made_by(vec![old()], false, true, cus, ws, sub),
+            made_by(vec![old()], false, false, "cus_other", ws, sub),
+            made_by(vec![old()], false, false, cus, "ws_other", sub),
+            made_by(vec![old()], false, false, cus, ws, "sub_other"),
+            made_by(vec![unmarked], false, false, cus, ws, sub),
+        ] {
+            assert_eq!(unproven, None);
+        }
     }
 
     #[test]

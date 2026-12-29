@@ -6,7 +6,7 @@ use std::ops::Range;
 use worker::Env;
 
 use super::{
-    BillingResult, Fault, Plan, db, now,
+    BillingResult, Fault, Plan, db, ended, now,
     policy::{Policy, Terms},
     sessions, stripe, stripe_config,
 };
@@ -128,14 +128,32 @@ pub(super) async fn handle(
     }
     if let Some(row) = db::one(
         database,
-        "SELECT workspace_id FROM billing_accounts WHERE customer_id = ?1",
+        "SELECT workspace_id, subscription_id, attempt_id FROM billing_accounts WHERE customer_id = ?1",
         vec![customer.into()],
     )
     .await?
     {
         let workspace = row.text("workspace_id")?;
+        // Asked before the lease is taken, so that a sale never waits for the answer.
+        let expired = match &signal {
+            Signal::Subscription(id) if awaits_link(&row)? => Some(
+                expired_checkout(&stripe, id, customer, &workspace)
+                    .await?
+                    .ok_or(Fault::Unavailable)?,
+            ),
+            _ => None,
+        };
         let lease = db::Lease::acquire(database, &workspace).await?;
-        let outcome = reconcile(&lease, &stripe, customer, signal, policy, &event).await;
+        let outcome = reconcile(
+            &lease,
+            &stripe,
+            customer,
+            signal,
+            expired.as_ref(),
+            policy,
+            &event,
+        )
+        .await;
         let paid = match &outcome {
             Ok(()) if super::self_serve(env) => lease.mark_paid_counted().await,
             _ => Ok(None),
@@ -161,11 +179,20 @@ pub(super) async fn handle(
     Ok(None)
 }
 
+fn awaits_link(row: &Row) -> BillingResult<bool> {
+    Ok(row.opt_text("subscription_id")?.is_none() && row.opt_text("attempt_id")?.is_some())
+}
+
+/// `expired` is the checkout that made the signal's subscription, if Stripe showed that its
+/// first payment expired. The account may have moved on since, so the leased row decides.
+/// Stripe lets a session's metadata be edited but not its ID, so both must differ from the
+/// open checkout.
 async fn reconcile(
     lease: &db::Lease<'_, impl Db>,
     stripe: &stripe::Stripe,
     customer: &str,
     signal: Signal<'_>,
+    expired: Option<&sessions::Checkout>,
     policy: &Policy,
     event: &Event,
 ) -> BillingResult<()> {
@@ -177,7 +204,13 @@ async fn reconcile(
     let attempt = row.opt_text("attempt_id")?;
     let subscription_id = match signal {
         Signal::Subscription(id) if linked_sub.as_deref() == Some(id) => id.to_owned(),
-        Signal::Subscription(_) if linked_sub.is_none() && attempt.is_some() => {
+        Signal::Subscription(_) if awaits_link(&row)? => {
+            let superseded = expired.zip(linked_checkout).is_some_and(|(made_by, open)| {
+                made_by.id != open && made_by.metadata.kofra_attempt != attempt
+            });
+            if superseded && row.opt_text("customer_id")?.as_deref() == Some(customer) {
+                return Ok(());
+            }
             return Err(Fault::Unavailable);
         }
         Signal::Subscription(_) => return Ok(()),
@@ -224,13 +257,13 @@ async fn reconcile(
         }
     };
     let plan = Plan::from_row(&row)?;
-    let overage = row.text("overage_price_id")?;
     let sub = get_subscription(stripe, &subscription_id, customer).await?;
     if sub.status != "active" {
         let status = match sub.status.as_str() {
             "past_due" => "past_due",
             "unpaid" => "unpaid",
-            "canceled" | "incomplete_expired" => "canceled",
+            "canceled" => "canceled",
+            "incomplete_expired" => "incomplete_expired",
             "incomplete" => "checkout_pending",
             _ => "suspended",
         };
@@ -274,29 +307,28 @@ async fn reconcile(
     let base_price = row.text("base_price_id")?;
     let paid_until = licensed_payment(&sub, &row, &plan, &base_price)?;
     let attach = checked.is_none() && plan.interval() == "year" && paid_until > now();
-    if attach {
-        let _: Value = stripe
-            .post(
-                "/subscription_items",
-                &[
-                    ("subscription", &subscription_id),
-                    ("price", &overage),
-                    ("proration_behavior", "none"),
-                ],
-                Some(&format!("annual-overage-{subscription_id}")),
-            )
-            .await?;
-    }
     let sub = if attach {
-        get_subscription(stripe, &subscription_id, customer).await?
+        attach_overage(lease, stripe, &row, &plan, &subscription_id, customer).await?
     } else {
         sub
     };
-    let Some((item, storage_meter)) = verify_items(&sub, &row, &plan)? else {
-        return apply_status(lease, &sub, &row, "checkout_pending", None).await;
+    reconcile_active(lease, &sub, &row, &plan, paid_until, policy).await
+}
+
+async fn reconcile_active(
+    lease: &db::Lease<'_, impl Db>,
+    sub: &Subscription,
+    row: &Row,
+    plan: &Plan,
+    paid_until: i64,
+    policy: &Policy,
+) -> BillingResult<()> {
+    let customer = sub.customer.as_str();
+    let subscription_id = sub.id.as_str();
+    let base_price = row.text("base_price_id")?;
+    let Some((item, storage_meter)) = verify_items(sub, row, plan)? else {
+        return apply_status(lease, sub, row, "checkout_pending", None).await;
     };
-    let previous = row.text("status")?;
-    let _ = previous;
     let card = sub.default_payment_method.as_ref().is_some_and(|method| {
         method.kind == "card" && method.customer.as_deref() == Some(customer)
     });
@@ -308,7 +340,7 @@ async fn reconcile(
             card
         };
     if !eligible {
-        return apply_status(lease, &sub, &row, "checkout_pending", None).await;
+        return apply_status(lease, sub, row, "checkout_pending", None).await;
     }
     let paid = row.i64("payment_verified")? == 1
         || sub
@@ -328,15 +360,7 @@ async fn reconcile(
             ],
         )
         .await?;
-    record_period(
-        lease,
-        item,
-        storage_meter,
-        customer,
-        &subscription_id,
-        &plan,
-    )
-    .await?;
+    record_period(lease, item, storage_meter, customer, subscription_id, plan).await?;
     let base = sub
         .items
         .data
@@ -348,14 +372,14 @@ async fn reconcile(
         .date();
     queue_confirmation_if_first_activation(
         lease,
-        &row,
-        &subscription_id,
-        &plan,
+        row,
+        subscription_id,
+        plan,
         sub.start_date,
         renewal,
     )
     .await?;
-    if plan.interval() == "year" && should_queue_renewal_reminder(&sub) {
+    if plan.interval() == "year" && should_queue_renewal_reminder(sub) {
         let remind = base.current_period_end - policy.renewal_reminder_days * 86_400;
         if remind > item.current_period_start
             && let Some(cents) = base.price.unit_amount
@@ -366,11 +390,11 @@ async fn reconcile(
                 plan.label,
             );
             lease
-                .queue_notice(&subscription_id, "renewal_reminder", remind, &message)
+                .queue_notice(subscription_id, "renewal_reminder", remind, &message)
                 .await?;
         }
     }
-    apply_status(lease, &sub, &row, "active", None).await
+    apply_status(lease, sub, row, "active", None).await
 }
 
 fn licensed_payment(
@@ -534,7 +558,7 @@ async fn apply_status(
         .as_ref()
         .is_some_and(Invoice::has_collected_payment);
     let billed = actually_paid || row.i64("ever_billed")? == 1;
-    let failed = if matches!(status, "past_due" | "unpaid" | "canceled") {
+    let failed = if ended(status) || matches!(status, "past_due" | "unpaid") {
         let old = row
             .opt_u64("payment_failed_at")?
             .and_then(|at| i64::try_from(at).ok());
@@ -545,7 +569,7 @@ async fn apply_status(
     } else {
         kofra_store::Value::Null
     };
-    let ended = if status == "canceled" {
+    let ended_at = if ended(status) {
         row.get("billing_ended_at")?
             .clone()
             .or_timestamp(sub.ended_at.unwrap_or(clock).min(clock))
@@ -554,16 +578,17 @@ async fn apply_status(
     };
     let start = recorded_contract_start(status, sub.start_date, clock)
         .map_or(kofra_store::Value::Null, kofra_store::Value::from);
-    let cancel_scheduled =
-        scheduled_cancellation(sub).map_or(kofra_store::Value::Null, kofra_store::Value::from);
-    let next = lifecycle_due(billed, &failed, &ended, clock);
+    let cancel_scheduled = scheduled_cancellation(sub)
+        .filter(|&at| super::visible_end(status, at, clock))
+        .map_or(kofra_store::Value::Null, kofra_store::Value::from);
+    let next = lifecycle_due(billed, &failed, &ended_at, clock);
     lease.update(
         "status = ?4, ever_billed = ?5, payment_failed_at = ?6, billing_ended_at = ?7, next_lifecycle_at = ?8,
          contract_started_at = coalesce(contract_started_at, ?9),
          cancellation_scheduled_at = ?10,
-         founding_state = CASE WHEN founding_state = 1 AND ?4 = 'active' AND ?5 = 1 THEN 2 WHEN founding_state = 1 AND ?4 = 'canceled' THEN 0 ELSE founding_state END,
-         founder_group = CASE WHEN founding_state = 1 AND ?4 = 'canceled' THEN NULL ELSE founder_group END",
-        vec![status.into(), i64::from(billed).into(), failed, ended, next, start, cancel_scheduled],
+         founding_state = CASE WHEN founding_state = 1 AND ?4 = 'active' AND ?5 = 1 THEN 2 WHEN founding_state = 1 AND ?4 IN ('canceled', 'incomplete_expired') THEN 0 ELSE founding_state END,
+         founder_group = CASE WHEN founding_state = 1 AND ?4 IN ('canceled', 'incomplete_expired') THEN NULL ELSE founder_group END",
+        vec![status.into(), i64::from(billed).into(), failed, ended_at, next, start, cancel_scheduled],
     ).await
 }
 
@@ -652,6 +677,23 @@ impl ItemPrice {
     }
 }
 
+/// The checkout that made `id`, if Stripe shows that its first payment expired.
+/// Without that proof the subscription may belong to the open checkout, so Stripe must retry.
+async fn expired_checkout(
+    stripe: &stripe::Stripe,
+    id: &str,
+    customer: &str,
+    workspace: &str,
+) -> BillingResult<Option<sessions::Checkout>> {
+    if get_subscription(stripe, id, customer).await?.status != "incomplete_expired" {
+        return Ok(None);
+    }
+    let sessions: sessions::SessionList = stripe
+        .get(&format!("/checkout/sessions?subscription={id}&limit=2"))
+        .await?;
+    Ok(sessions.only_checkout_for(stripe.live, customer, workspace, id))
+}
+
 async fn get_subscription(
     stripe: &stripe::Stripe,
     id: &str,
@@ -725,6 +767,47 @@ pub(super) async fn meter_window(
             answer?.meter_window(id, customer, stripe.live, meter)
         }
         futures_util::future::Either::Right(_) => Err(Fault::Unavailable),
+    }
+}
+
+/// Adds the download price to a paid annual plan. The key changes only once Stripe says that the
+/// request under it has ended without adding the price. Until then a new key could add it twice.
+async fn attach_overage(
+    lease: &db::Lease<'_, impl Db>,
+    stripe: &stripe::Stripe,
+    row: &Row,
+    plan: &Plan,
+    subscription: &str,
+    customer: &str,
+) -> BillingResult<Subscription> {
+    let overage = row.text("overage_price_id")?;
+    let fields = [
+        ("subscription", subscription),
+        ("price", overage.as_str()),
+        ("proration_behavior", "none"),
+    ];
+    let failures = row.i64("overage_failures")?;
+    for failures in [failures, failures + 1] {
+        let key = overage_key(subscription, failures);
+        let answer = stripe
+            .post_keyed("/subscription_items", &fields, &key)
+            .await?;
+        let sub = get_subscription(stripe, subscription, customer).await?;
+        if matches!(answer, stripe::Keyed::Done) || verify_items(&sub, row, plan)?.is_some() {
+            return Ok(sub);
+        }
+        lease
+            .update("overage_failures = ?4", vec![(failures + 1).into()])
+            .await?;
+    }
+    Err(Fault::Unavailable)
+}
+
+fn overage_key(subscription: &str, failures: i64) -> String {
+    if failures == 0 {
+        format!("annual-overage-{subscription}")
+    } else {
+        format!("annual-overage-{subscription}-{failures}")
     }
 }
 
@@ -871,6 +954,15 @@ mod tests {
     }
 
     #[test]
+    fn an_overage_request_gets_a_new_key_only_after_a_failure() {
+        assert_eq!(overage_key("sub_fixture", 0), "annual-overage-sub_fixture");
+        assert_eq!(
+            overage_key("sub_fixture", 1),
+            "annual-overage-sub_fixture-1"
+        );
+    }
+
+    #[test]
     fn unpaid_coverage_never_extends_the_stored_period() {
         let policy = super::super::tests::test_policy();
         let vault = Plan::find(&policy, "vault-12m").unwrap();
@@ -929,32 +1021,60 @@ mod tests {
             }
         }
 
+        let session = |id: &str, attempt: &str| -> sessions::Checkout {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "livemode": false, "status": "complete",
+                "customer": "cus_fixture", "subscription": "sub_fixture",
+                "client_reference_id": "ws_1", "metadata": {"kofra_attempt": attempt},
+                "url": null
+            }))
+            .unwrap()
+        };
         let stripe = stripe::Stripe::offline(false);
         let policy = super::super::tests::test_policy();
         let event = Event::parse(KEY, &sign(INVOICE, CLOCK), INVOICE, false, CLOCK).unwrap();
-        let handled = |subscription: Option<&str>, attempt: Option<&str>| {
+        let handled = |subscription: Option<&str>, attempt: Option<&str>, expired: Option<&_>| {
             let text = |value: Option<&str>| value.map_or(kofra_store::Value::Null, Into::into);
             let db = Account(vec![
                 ("subscription_id".into(), text(subscription)),
-                ("checkout_id".into(), kofra_store::Value::Null),
+                ("checkout_id".into(), "cs_test_open".into()),
                 ("attempt_id".into(), text(attempt)),
+                ("customer_id".into(), "cus_fixture".into()),
             ]);
             pollster::block_on(reconcile(
                 &db::Lease::held(&db, "ws_1"),
                 &stripe,
                 "cus_fixture",
                 Signal::Subscription("sub_fixture"),
+                expired,
                 &policy,
                 &event,
             ))
         };
         assert!(matches!(
-            handled(None, Some("att_1")),
+            handled(None, Some("att_1"), None),
             Err(Fault::Unavailable)
         ));
-        assert!(handled(None, None).is_ok(), "no checkout to wait for");
+        for (id, made_by) in [
+            ("cs_test_open", "att_1"),
+            ("cs_test_open", "att_0"),
+            ("cs_test_old", "att_1"),
+        ] {
+            assert!(
+                matches!(
+                    handled(None, Some("att_1"), Some(&session(id, made_by))),
+                    Err(Fault::Unavailable)
+                ),
+                "the open checkout may have made it: {id} {made_by}"
+            );
+        }
         assert!(
-            handled(Some("sub_other"), Some("att_1")).is_ok(),
+            handled(None, Some("att_1"), Some(&session("cs_test_old", "att_0"))).is_ok(),
+            "an earlier checkout made it, and it expired"
+        );
+        assert!(handled(None, None, None).is_ok(), "no checkout to wait for");
+        assert!(
+            handled(Some("sub_other"), Some("att_1"), None).is_ok(),
             "another subscription is linked"
         );
     }
@@ -1491,5 +1611,287 @@ mod tests {
         pollster::block_on(apply_status(&lease, &sub, &row, "past_due", new_failed)).unwrap();
         // Param 5 (SQL ?6) is payment_failed_at; it stays at the original 1_795_000_000.
         assert_eq!(db.0.borrow()[5], kofra_store::Value::Int(1_795_000_000));
+    }
+
+    #[derive(Clone)]
+    struct ActionRecord {
+        kind: String,
+        requested_at: i64,
+        manual_review: Option<i64>,
+    }
+
+    struct ActionState {
+        contract_started_at: Option<i64>,
+        cancellation_scheduled_at: Option<i64>,
+        actions: Vec<ActionRecord>,
+    }
+
+    struct ActionDb(std::cell::RefCell<ActionState>);
+
+    impl ActionDb {
+        fn account_row(&self) -> Row {
+            let state = self.0.borrow();
+            Row(vec![
+                ("status".into(), "active".into()),
+                ("attempt_id".into(), kofra_store::Value::Null),
+                ("subscription_id".into(), "sub_fixture".into()),
+                ("base_price_id".into(), "price_base".into()),
+                ("overage_price_id".into(), "price_over".into()),
+                ("ever_billed".into(), 1i64.into()),
+                ("payment_verified".into(), 1i64.into()),
+                (
+                    "contract_started_at".into(),
+                    state.contract_started_at.into(),
+                ),
+                (
+                    "cancellation_scheduled_at".into(),
+                    state.cancellation_scheduled_at.into(),
+                ),
+            ])
+        }
+    }
+
+    impl Db for ActionDb {
+        async fn run(
+            &self,
+            stmt: &kofra_store::Stmt,
+        ) -> Result<kofra_store::Done, kofra_store::DbError> {
+            let mut state = self.0.borrow_mut();
+            if stmt.sql == super::super::actions::PENDING_ACTION_SQL {
+                let rows = state
+                    .actions
+                    .iter()
+                    .find(|action| action.manual_review != Some(0))
+                    .map(|action| Row(vec![("kind".into(), action.kind.as_str().into())]))
+                    .into_iter()
+                    .collect();
+                return Ok(kofra_store::Done { rows, changes: 0 });
+            }
+            if stmt
+                .sql
+                .starts_with("UPDATE billing_customer_actions SET manual_review = 0")
+            {
+                let refund_end = match stmt.params.get(4) {
+                    Some(&kofra_store::Value::Int(at)) => at,
+                    _ => return Err(kofra_store::DbError::Other),
+                };
+                let mut changes = 0;
+                for action in &mut state.actions {
+                    if action.kind == "cancel"
+                        && action.manual_review.is_none()
+                        && action.requested_at > refund_end
+                    {
+                        action.manual_review = Some(0);
+                        changes += 1;
+                    }
+                }
+                return Ok(kofra_store::Done {
+                    rows: Vec::new(),
+                    changes,
+                });
+            }
+            if stmt
+                .sql
+                .contains("contract_started_at = coalesce(contract_started_at, ?9)")
+            {
+                if state.contract_started_at.is_none()
+                    && let Some(&kofra_store::Value::Int(start)) = stmt.params.get(8)
+                {
+                    state.contract_started_at = Some(start);
+                }
+                state.cancellation_scheduled_at = match stmt.params.get(9) {
+                    Some(&kofra_store::Value::Int(at)) => Some(at),
+                    _ => None,
+                };
+            }
+            Ok(kofra_store::Done {
+                rows: Vec::new(),
+                changes: 1,
+            })
+        }
+
+        async fn batch(
+            &self,
+            _: &[kofra_store::Stmt],
+        ) -> Result<Vec<kofra_store::Done>, kofra_store::DbError> {
+            Err(kofra_store::DbError::Other)
+        }
+    }
+
+    fn active_subscription(start: i64, period_end: i64, cancel_at: Option<i64>) -> Subscription {
+        let day = 86_400;
+        let clock = now();
+        serde_json::from_value(serde_json::json!({
+            "id": "sub_fixture",
+            "customer": "cus_fixture",
+            "livemode": false,
+            "status": "active",
+            "collection_method": "charge_automatically",
+            "start_date": start,
+            "cancel_at": cancel_at,
+            "cancel_at_period_end": false,
+            "items": {
+                "data": [
+                    {
+                        "price": {"id": "price_base", "unit_amount": 60_000, "recurring": {"meter": null}},
+                        "quantity": 1,
+                        "current_period_start": start,
+                        "current_period_end": period_end
+                    },
+                    {
+                        "price": {"id": "price_over", "unit_amount": null, "recurring": {"meter": "mtr_download"}},
+                        "quantity": null,
+                        "current_period_start": clock - day,
+                        "current_period_end": clock + 27 * day
+                    }
+                ],
+                "has_more": false
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn legacy_unclassified_cancel_stays_pending_when_refund_window_shrinks() {
+        let day = 86_400;
+        let start = now() - 20 * day;
+        let period_end = start + 365 * day;
+        let mut policy = super::super::tests::test_policy();
+        policy.refund_window_days = 7;
+        let plan = Plan::find(&policy, "vault-12m").unwrap();
+        let db = ActionDb(std::cell::RefCell::new(ActionState {
+            contract_started_at: Some(start),
+            cancellation_scheduled_at: None,
+            actions: vec![ActionRecord {
+                kind: "cancel".into(),
+                requested_at: start + 10 * day,
+                manual_review: None,
+            }],
+        }));
+        let sub = active_subscription(start, period_end, None);
+        let row = db.account_row();
+        pollster::block_on(reconcile_active(
+            &db::Lease::for_test(&db, "ws_fixture"),
+            &sub,
+            &row,
+            &plan,
+            period_end,
+            &policy,
+        ))
+        .unwrap();
+        let after = pollster::block_on(super::super::actions::status(
+            &db,
+            "ws_fixture",
+            Some(&db.account_row()),
+            &policy,
+        ))
+        .unwrap();
+        assert_eq!(
+            after["pending"], true,
+            "legacy cancel accepted under a wider refund window must stay pending"
+        );
+    }
+
+    #[test]
+    fn legacy_unclassified_cancel_stays_pending_when_contract_start_arrives_later() {
+        let day = 86_400;
+        let start = now() - 20 * day;
+        let period_end = start + 365 * day;
+        let policy = super::super::tests::test_policy();
+        let plan = Plan::find(&policy, "vault-12m").unwrap();
+        let db = ActionDb(std::cell::RefCell::new(ActionState {
+            contract_started_at: None,
+            cancellation_scheduled_at: None,
+            actions: vec![ActionRecord {
+                kind: "cancel".into(),
+                requested_at: start + 19 * day,
+                manual_review: None,
+            }],
+        }));
+        let sub = active_subscription(start, period_end, None);
+        for step in 0..2 {
+            let row = db.account_row();
+            pollster::block_on(reconcile_active(
+                &db::Lease::for_test(&db, "ws_fixture"),
+                &sub,
+                &row,
+                &plan,
+                period_end,
+                &policy,
+            ))
+            .unwrap();
+            let after = pollster::block_on(super::super::actions::status(
+                &db,
+                "ws_fixture",
+                Some(&db.account_row()),
+                &policy,
+            ))
+            .unwrap();
+            assert_eq!(
+                after["pending"], true,
+                "legacy cancel accepted without contract_started_at must stay pending after webhook {step}"
+            );
+        }
+        assert_eq!(db.0.borrow().contract_started_at, Some(start));
+    }
+
+    #[test]
+    fn active_reconciliation_recovers_interrupted_writes_and_clears_resumed_automatic_cancel() {
+        let day = 86_400;
+        let start = now() - 20 * day;
+        let period_end = start + 365 * day;
+        let policy = super::super::tests::test_policy();
+        let plan = Plan::find(&policy, "vault-12m").unwrap();
+        let db = ActionDb(std::cell::RefCell::new(ActionState {
+            contract_started_at: Some(start),
+            cancellation_scheduled_at: None,
+            actions: Vec::new(),
+        }));
+        let scheduled = active_subscription(start, period_end, Some(period_end));
+        let row = db.account_row();
+        pollster::block_on(reconcile_active(
+            &db::Lease::for_test(&db, "ws_fixture"),
+            &scheduled,
+            &row,
+            &plan,
+            period_end,
+            &policy,
+        ))
+        .unwrap();
+        let recovered = pollster::block_on(super::super::actions::status(
+            &db,
+            "ws_fixture",
+            Some(&db.account_row()),
+            &policy,
+        ))
+        .unwrap();
+        assert_eq!(recovered["pending"], true);
+        assert_eq!(recovered["ends_at"], period_end);
+
+        db.0.borrow_mut().actions.push(ActionRecord {
+            kind: "cancel".into(),
+            requested_at: start + 19 * day,
+            manual_review: Some(0),
+        });
+        let active = active_subscription(start, period_end, None);
+        let row = db.account_row();
+        pollster::block_on(reconcile_active(
+            &db::Lease::for_test(&db, "ws_fixture"),
+            &active,
+            &row,
+            &plan,
+            period_end,
+            &policy,
+        ))
+        .unwrap();
+        let resumed = pollster::block_on(super::super::actions::status(
+            &db,
+            "ws_fixture",
+            Some(&db.account_row()),
+            &policy,
+        ))
+        .unwrap();
+        assert_eq!(resumed["pending"], false);
+        assert!(resumed["ends_at"].is_null());
     }
 }

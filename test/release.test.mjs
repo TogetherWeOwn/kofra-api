@@ -509,7 +509,11 @@ test('production snapshots an empty database before migrating and deploys privat
 	assert.equal(api.vars.TOKEN_CANARY_ENABLED, 'false');
 	assert.equal(console.workers_dev, false);
 	assert.equal(console.preview_urls, false);
-	assert.deepEqual(api.observability, { enabled: false, redact_query_string: true });
+	assert.deepEqual(api.observability, {
+		enabled: false,
+		redact_query_string: true,
+		issues: { enabled: true }
+	});
 	assert.deepEqual(console.observability, { enabled: false, redact_query_string: true });
 	assert.deepEqual(api.analytics_engine_datasets, [
 		{ binding: 'WORKER_ERRORS', dataset: 'kofra_api_errors_production' },
@@ -584,6 +588,7 @@ test('release binds isolated outbound requests and keeps API traces off by defau
 		assert.deepEqual(api.observability, {
 			enabled: true,
 			redact_query_string: true,
+			...(target === 'production' && { issues: { enabled: true } }),
 			logs: { enabled: true, invocation_logs: false, head_sampling_rate: 1 },
 			traces: { enabled: false }
 		});

@@ -1,6 +1,6 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { cpSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -18,6 +18,8 @@ import { journeyTeardown } from './tests/journey-teardown.mjs';
 import { lateUsage } from './tests/late-usage.mjs';
 import { usageReplay } from './tests/usage-replay.mjs';
 import { storageBindingVariables } from './tests/storage-tokens.mjs';
+import { pendingActions } from './tests/pending.mjs';
+import { returningCustomer } from './tests/returning-customer.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
@@ -385,10 +387,11 @@ async function assertNoticed(email, what) {
 	assert.fail(`not mailed and cleared: ${what}: ${JSON.stringify(seen)}`);
 }
 
-async function call(method, p, { session, body, token, base = BASE } = {}) {
+async function call(method, p, { session, body, token, key, base = BASE } = {}) {
 	const headers = { 'Kofra-Client-IP': '203.0.113.9', 'Kofra-User-Agent': 'e2e' };
 	if (session) headers['Kofra-Session'] = session;
 	if (token) headers.Authorization = `Bearer ${token}`;
+	if (key) headers['Idempotency-Key'] = key;
 	if (body !== undefined) headers['Content-Type'] = 'application/json';
 	const r = await fetch(`${base}${p}`, {
 		redirect: 'error',
@@ -571,6 +574,8 @@ test('billing flag off leaves both entry points dark with the base schema', asyn
 	}
 });
 
+pendingActions({ skip: !!EXTERNAL });
+returningCustomer({ skip: !!EXTERNAL });
 checkoutGuard({ skip: !!EXTERNAL });
 checkoutRetries({ skip: !!EXTERNAL });
 clientRestores({ skip: !!EXTERNAL });
@@ -578,8 +583,6 @@ dailyBill({ skip: !!EXTERNAL });
 journeyTeardown({ skip: !!EXTERNAL });
 lateUsage({ skip: !!EXTERNAL });
 usageReplay({ skip: !!EXTERNAL });
-
-cancelAgain({ skip: !!EXTERNAL });
 
 cancelAgain({ skip: !!EXTERNAL });
 
@@ -930,12 +933,13 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 		assert.equal(me.needs, 'workspace');
 		assert.ok(typeof me.csrf === 'string' && me.csrf.length > 0, 'a CSRF token');
 		if (EXTERNAL) return;
-		const ws = await call('POST', '/account/v1/workspaces', {
-			session,
-			body: { name: "Owner's workspace" }
-		});
+		const form = { session, key: randomUUID(), body: { name: "Owner's workspace" } };
+		const ws = await call('POST', '/account/v1/workspaces', form);
 		assert.equal(ws.status, 201);
 		assert.equal(ws.json.state, 'active');
+		const again = await call('POST', '/account/v1/workspaces', form);
+		assert.equal(again.status, 201);
+		assert.deepEqual(again.json, ws.json, 'the same form finds its workspace');
 		me = (await call('POST', '/account/v1/session/resolve', { session })).json;
 		assert.equal(me.needs, null);
 		assert.equal(me.workspaces.length, 1);
