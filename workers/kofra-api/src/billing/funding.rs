@@ -332,6 +332,6 @@ mod tests {
             })
         };
         assert!(reports_paid("active") && reports_paid("past_due"));
-        assert!(!reports_paid("card_missing"));
+        assert!(!reports_paid("card_missing") && !reports_paid("source_unverified"));
     }
 }

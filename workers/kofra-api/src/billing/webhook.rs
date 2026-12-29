@@ -330,7 +330,9 @@ async fn reconcile(
         && sub.default_payment_method.is_none()
         && sub.default_source.is_none()
     {
-        sub.default_payment_method = customer_default(stripe, customer).await?;
+        let customer = get_customer(stripe, customer).await?;
+        sub.default_payment_method = customer.invoice_settings.default_payment_method;
+        sub.default_source = customer.default_source;
     }
     reconcile_active(lease, &sub, &row, &plan, paid_until, policy).await
 }
@@ -423,7 +425,16 @@ fn pending_status(
     let card = sub.default_payment_method.as_ref().is_some_and(|method| {
         method.kind == "card" && method.customer.as_deref() == Some(customer)
     });
-    (!card).then_some("card_missing")
+    if card {
+        return None;
+    }
+    // Stripe may charge an older source, but nothing here proves that it can.
+    let source = sub.default_payment_method.is_none() && sub.default_source.is_some();
+    Some(if source {
+        "source_unverified"
+    } else {
+        "card_missing"
+    })
 }
 
 fn licensed_payment(
@@ -742,6 +753,7 @@ async fn get_subscription(
 struct Customer {
     id: String,
     livemode: bool,
+    default_source: Option<Value>,
     invoice_settings: CustomerInvoiceSettings,
 }
 
@@ -750,10 +762,7 @@ struct CustomerInvoiceSettings {
     default_payment_method: Option<PaymentMethod>,
 }
 
-async fn customer_default(
-    stripe: &stripe::Stripe,
-    id: &str,
-) -> BillingResult<Option<PaymentMethod>> {
+async fn get_customer(stripe: &stripe::Stripe, id: &str) -> BillingResult<Customer> {
     let customer: Customer = stripe
         .get(&format!(
             "/customers/{id}?expand%5B%5D=invoice_settings.default_payment_method"
@@ -762,7 +771,7 @@ async fn customer_default(
     if customer.id != id || customer.livemode != stripe.live {
         return Err(Fault::Unavailable);
     }
-    Ok(customer.invoice_settings.default_payment_method)
+    Ok(customer)
 }
 
 #[derive(Deserialize)]
@@ -1235,6 +1244,13 @@ mod tests {
                 sub.default_payment_method.as_mut().unwrap().customer = Some("cus_other".into());
             }),
             missing
+        );
+        assert_eq!(
+            status(&metered, |sub| {
+                sub.default_payment_method = None;
+                sub.default_source = Some("card_fixture".into());
+            }),
+            Some("source_unverified")
         );
         assert_eq!(
             status(&metered, |sub| {

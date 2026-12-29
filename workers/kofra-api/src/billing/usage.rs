@@ -512,7 +512,7 @@ async fn deliver_pending(
     clock: impl Fn() -> i64,
 ) -> BillingResult<()> {
     let time = clock();
-    // Stripe keeps metering a subscription without a card, so only its storage access stops.
+    // Stripe keeps metering a subscription without a usable card, so only its storage access stops.
     let pending = db::run(db,
         "SELECT r.*, p.subscription_id,
            CASE r.meter WHEN 'download' THEN p.download_meter_id
@@ -535,7 +535,7 @@ async fn deliver_pending(
               SELECT q.start_at FROM billing_usage_periods AS q
                WHERE q.workspace_id = r.workspace_id AND q.subscription_id = p.subscription_id
                  AND q.start_at > ?3)) AS current_end,
-           a.subscription_id = p.subscription_id AND a.status IN ('active', 'past_due', 'card_missing') AS live
+           a.subscription_id = p.subscription_id AND a.status IN ('active', 'past_due', 'card_missing', 'source_unverified') AS live
          FROM billing_meter_reports AS r
          JOIN billing_usage_periods AS p ON p.workspace_id = r.workspace_id AND p.start_at = r.start_at
          JOIN billing_accounts AS a ON a.workspace_id = r.workspace_id

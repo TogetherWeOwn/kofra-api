@@ -47,7 +47,11 @@ pub(super) async fn status(
 }
 
 fn cancelable(status: &str) -> bool {
-    !ended(status) && !matches!(status, "none" | "checkout_pending" | "card_missing")
+    !ended(status)
+        && !matches!(
+            status,
+            "none" | "checkout_pending" | "card_missing" | "source_unverified"
+        )
 }
 
 fn can_withdraw(row: &Row, policy: &Policy) -> BillingResult<bool> {
@@ -212,6 +216,7 @@ mod tests {
             "none",
             "checkout_pending",
             "card_missing",
+            "source_unverified",
             "canceled",
             "incomplete_expired",
         ] {

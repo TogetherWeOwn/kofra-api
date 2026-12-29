@@ -191,7 +191,7 @@ fn visible_end(status: &str, at: i64, clock: i64) -> bool {
 /// The console knows one ended status, and reads a missing card from its own field.
 fn public_status(status: &str) -> &str {
     match status {
-        "card_missing" => "checkout_pending",
+        "card_missing" | "source_unverified" => "checkout_pending",
         status if ended(status) => "canceled",
         status => status,
     }
