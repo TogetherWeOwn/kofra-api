@@ -1,6 +1,14 @@
 export default {
 	async fetch(request, env) {
 		const url = new URL(request.url);
+		if (url.pathname === '/__test/ready' && request.method === 'GET') {
+			if (!env.KOFRA_E2E_READY_TOKEN) return new Response('not configured', { status: 404 });
+			const probe = await env.PUBLIC.fetch(new Request(new URL('/', url), { method: 'GET' }));
+			return Response.json({
+				ready_token: env.KOFRA_E2E_READY_TOKEN,
+				public_status: probe.status
+			});
+		}
 		if (url.pathname === '/__test/outbox') {
 			const row = await env.DB.prepare(
 				'SELECT text_body FROM account_mail_outbox WHERE to_addr = ?1 ORDER BY id DESC LIMIT 1'
@@ -8,6 +16,16 @@ export default {
 				.bind(url.searchParams.get('to') ?? '')
 				.first();
 			return row ? Response.json({ text: row.text_body }) : new Response('none', { status: 404 });
+		}
+		if (url.pathname === '/__test/notices') {
+			const row = await env.DB.prepare(
+				`SELECT count(*) AS pending FROM account_event_notices n
+				 JOIN account_security_events e ON e.id = n.event_id
+				 JOIN account_users u ON u.id = e.user_id WHERE u.email_key = ?1`
+			)
+				.bind(url.searchParams.get('to') ?? '')
+				.first();
+			return Response.json(row);
 		}
 		if (url.pathname === '/__test/audit') {
 			const row = await env.DB.prepare(

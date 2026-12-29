@@ -70,6 +70,14 @@ matching Stripe mode. Through the protected release gate, update only `statement
 on the existing product to the value shown by `--plan`. Rerun verification with the original
 receipt. Keep the existing product, price and subscription IDs.
 
+An endpoint provisioned before `customer.updated` was added to the event list fails
+verification with `Stripe object does not match Kofra webhook`. In the matching Stripe mode,
+add `customer.updated` to the events of the existing endpoint. Keep its URL, API version and
+signing secret. Rerun verification with the original receipt. Until the event is added, a
+customer who adds a card in the Portal gets storage back only at the next subscription or
+invoice event. A Worker that does not know the event acknowledges and ignores it, so add it
+before or after the deployment.
+
 For any approved first-term discount, provision the product and price first.
 Create the coupon with the catalog's `coupon_id`, a duration of `once`, and
 eligibility limited to the exact product shown in the plan. Set the USD amount
@@ -230,9 +238,13 @@ normally hours before the period ends.
   Checkout. Later periods cover the UTC days from the day they start up to, but not including, the day they end. On renewal the next period bills that day, so each day is billed once. When a subscription ends, its last partial day is not billed.
 - Nothing is sent in the last five minutes of a period. A late event is dated when
   it is sent and billed on the subscription's next invoice.
-- Before sending, the Worker reads the metered subscription item from Stripe.
-  If the candidate timestamp falls outside the current Stripe period, or the
-  read fails, the event stays pending within the existing retry window.
+- Before sending, the Worker records the attempt and reads the metered
+  subscription item from Stripe. If the stored timestamp is older than Stripe's
+  current period (even before D1 records the close), or after the recorded
+  period close, `plan_delivery` re-dates the candidate timestamp to the send
+  time. If the Stripe read fails, or the candidate timestamp after re-dating
+  still falls outside Stripe's current period, the event stays pending within
+  the 23-hour retry window.
 - An event for an ended or replaced subscription is logged and left for
   reconciliation.
 - When Stripe identifies a retry as a duplicate of the same meter event,
@@ -336,7 +348,7 @@ in the Stripe Dashboard. Write access includes the reads on that resource.
 
 | Runtime resource             | Access                                  | Calls                                                                                                              |
 | ---------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| Customers                    | Write                                   | Search, create, and update the invoice footer on `/customers`                                                      |
+| Customers                    | Write                                   | Search, create, and update the invoice footer on `/customers`, and read the default payment method                 |
 | Checkout Sessions            | Write                                   | List, retrieve, and create `/checkout/sessions`                                                                    |
 | Prices                       | Read                                    | Retrieve `/prices/{id}` and check its amount, recurrence and tax behavior                                          |
 | Coupons                      | Read, if a first-term coupon is offered | Retrieve `/coupons/{id}` with the eligible products expanded                                                       |
@@ -392,8 +404,8 @@ provisioning key stays outside the release environment.
    existing timeline test verifies job dates. The storage and email effects require
    an end-to-end staging run.
 4. Verify refunds, withdrawal, and renewal disclosures. The billing schema ships with
-   the ordinary deploy. Merge with billing off, pass the deploy's smoke checks, then turn
-   billing on by variable. A revert on `main` is the rollback.
+   the ordinary deploy. Deploy with billing off, pass the deploy's smoke checks, then turn
+   billing on by variable. A deployed revert is the rollback.
 
 ## Human inputs
 

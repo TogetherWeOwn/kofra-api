@@ -179,6 +179,15 @@ fn ended(status: &str) -> bool {
     matches!(status, "canceled" | "incomplete_expired")
 }
 
+// A paid cancellation can retain a future end date. Expired checkouts have no paid term.
+fn visible_end(status: &str, at: i64, clock: i64) -> bool {
+    match status {
+        "incomplete_expired" => false,
+        "canceled" => at > clock,
+        _ => true,
+    }
+}
+
 /// The console knows one ended status, and reads a missing card from its own field.
 fn public_status(status: &str) -> &str {
     match status {

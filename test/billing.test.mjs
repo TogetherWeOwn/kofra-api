@@ -424,7 +424,7 @@ test('every billing write is fenced to the lease, and only for the linked subscr
 			'mtr_b',
 			'{}'
 		]),
-		action: statement('INSERT INTO billing_customer_actions', ['sub_one', 'usr_x', 'cancel']),
+		action: statement('INSERT INTO billing_customer_actions', ['sub_one', 'usr_x', 'cancel', 0]),
 		job: statement(
 			'INSERT OR IGNORE INTO billing_lifecycle_jobs (workspace_id, subscription_id, kind, due_at)',
 			['sub_one', 'end_subscription', 10]
@@ -437,7 +437,7 @@ test('every billing write is fenced to the lease, and only for the linked subscr
 	}
 	for (const name of ['action', 'job', 'notice']) {
 		const args = {
-			action: ['sub_other', 'usr_x', 'cancel'],
+			action: ['sub_other', 'usr_x', 'cancel', 0],
 			job: ['sub_other', 'end_subscription', 10],
 			notice: ['sub_other', 'notice', 10, 'Fixture notice']
 		}[name];
@@ -454,6 +454,37 @@ test('every billing write is fenced to the lease, and only for the linked subscr
 	);
 	assert.equal(writes.action('lease', 50).changes, 1, 'a repeated instruction is accepted');
 	assert.equal(db.prepare('SELECT count(*) AS n FROM billing_customer_actions').get().n, 1);
+});
+
+test('legacy cancellations stay pending and automatic writes never downgrade them', () => {
+	const db = database();
+	db.exec(`UPDATE billing_accounts SET lease_token = 'lease', lease_until = 2000000,
+		subscription_id = 'sub_one', status = 'active', contract_started_at = 1
+		WHERE workspace_id = 'ws_one'`);
+	const pending = db.prepare(rustSql('actions.rs', 'SELECT kind FROM billing_customer_actions'));
+	const record = db.prepare(rustSql('db.rs', 'INSERT INTO billing_customer_actions'));
+	db.prepare(
+		`INSERT INTO billing_customer_actions (workspace_id, subscription_id, owner_id, kind, requested_at)
+		 VALUES ('ws_one', 'sub_one', 'usr_x', 'cancel', 864001)`
+	).run();
+	assert.equal(pending.get('ws_one', 'sub_one')?.kind, 'cancel', 'legacy row stays pending');
+	assert.equal(record.run('ws_one', 'lease', 864002, 'sub_one', 'usr_x', 'cancel', 0).changes, 1);
+	assert.equal(pending.get('ws_one', 'sub_one')?.kind, 'cancel', 'auto write preserves NULL');
+	assert.equal(record.run('ws_one', 'lease', 864003, 'sub_one', 'usr_x', 'cancel', 1).changes, 1);
+	assert.equal(pending.get('ws_one', 'sub_one')?.kind, 'cancel', 'manual write stays pending');
+	db.exec("DELETE FROM billing_customer_actions WHERE workspace_id = 'ws_one'");
+	assert.equal(record.run('ws_one', 'lease', 864004, 'sub_one', 'usr_x', 'cancel', 0).changes, 1);
+	assert.equal(pending.get('ws_one', 'sub_one'), undefined, 'auto row clears without end date');
+	db.prepare(
+		`INSERT INTO billing_customer_actions (workspace_id, subscription_id, owner_id, kind, requested_at)
+		 VALUES ('ws_one', 'sub_one', 'usr_x', 'cancel', 864005)
+		 ON CONFLICT(workspace_id, subscription_id, kind) DO UPDATE SET kind = excluded.kind`
+	).run();
+	const row = db
+		.prepare("SELECT manual_review FROM billing_customer_actions WHERE workspace_id = 'ws_one'")
+		.get();
+	assert.equal(row.manual_review, null);
+	assert.equal(pending.get('ws_one', 'sub_one')?.kind, 'cancel', 'rollback retry stays pending');
 });
 
 test('a closed workspace gets no billing account or lease, and lifecycle work needs a paid invoice', () => {
@@ -501,7 +532,7 @@ test('journey teardown closes and clears workspaces only if every fixture and le
 			VALUES ('${ws}', 0, 86400, 'cus', 'sub_x', 'storage', '{}', 'mtr');
 			INSERT INTO billing_meter_reports VALUES ('mr_${ws}', '${ws}', 0, 'download', 'e', 1, 1, 'cus');
 			INSERT INTO billing_meter_delivery VALUES ('mr_${ws}', 1, 1, NULL);
-			INSERT INTO billing_customer_actions VALUES ('${ws}', 'sub_x', 'usr_j', 'cancel', 1);
+			INSERT INTO billing_customer_actions (workspace_id, subscription_id, owner_id, kind, requested_at) VALUES ('${ws}', 'sub_x', 'usr_j', 'cancel', 1);
 		`);
 	db.exec(`
 		INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES ('ws_three', 'tenant_three', 'active', 1);
@@ -856,6 +887,57 @@ test('a retired window cannot be retried or reported by a stale cron run', () =>
 	assert.equal(due.all(midnight + day, midnight - 33 * day, midnight + 2 * day).length, 0);
 	const guard = db.prepare(`SELECT 1 WHERE ${reporterQuery('const CAN_ENQUEUE', '";')}`);
 	assert.equal(guard.get({ 2: 'ws_one', 3: start, 9: midnight - day, 10: midnight }), undefined);
+});
+
+test('a subscription without its next billing period is reported until the gap ages out', () => {
+	const db = database();
+	const sql = readFileSync('workers/kofra-api/src/billing/missing-period.sql', 'utf8');
+	const day = 86400;
+	const start = 20_000 * day + 3600;
+	const end = start + 30 * day;
+	const missing = (now) =>
+		db
+			.prepare(sql)
+			.all(now - 34 * day, now - 2 * day)
+			.map((row) => ({ ...row }));
+	const gap = [{ workspace_id: 'ws_one', end_at: end }];
+	const account = db.prepare(
+		`UPDATE billing_accounts SET subscription_id = ?, status = ? WHERE workspace_id = 'ws_one'`
+	);
+	const period = db.prepare(
+		`INSERT INTO billing_usage_periods (workspace_id, start_at, end_at, customer_id, subscription_id, plan, plan_snapshot, download_meter_id)
+		 VALUES ('ws_one', ?, ?, 'cus_fixture', 'sub_a', 'payg', '{}', 'mtr')`
+	);
+	const recorded = (from, to) => {
+		db.exec('SAVEPOINT gap');
+		period.run(from, to);
+		const rows = missing(end + 2 * day);
+		db.exec('ROLLBACK TO gap');
+		return rows;
+	};
+	account.run('sub_a', 'active');
+	period.run(start, end);
+
+	assert.deepEqual(missing(end + 2 * day - 1), [], 'Stripe can still retry');
+	assert.deepEqual(missing(end + 2 * day), gap);
+	assert.deepEqual(missing(end + 34 * day - 1), gap);
+	assert.deepEqual(missing(end + 34 * day), []);
+	assert.deepEqual(recorded(end, end + 31 * day), [], 'renewed');
+	assert.deepEqual(recorded(end - day, end + 30 * day), [], 'reset before the renewal');
+	assert.deepEqual(recorded(end + 31 * day, end + 61 * day), gap, 'only a later renewal arrived');
+	for (const [subscription, status, found] of [
+		['sub_a', 'past_due', gap],
+		['sub_a', 'suspended', gap],
+		['sub_a', 'canceled', []],
+		['sub_a', 'incomplete_expired', []],
+		['sub_b', 'active', []]
+	]) {
+		account.run(subscription, status);
+		assert.deepEqual(missing(end + 2 * day), found, `${subscription} ${status}`);
+	}
+	const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(0, 1);
+	assert.ok(plan.some(({ detail }) => detail.includes('billing_usage_periods_close (end_at>')));
+	assert.ok(!plan.some(({ detail }) => detail.startsWith('SCAN')));
 });
 
 test('a duplicate meter event leaves the queue without confirming delivery', () => {

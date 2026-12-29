@@ -1,8 +1,8 @@
 # Stripe metering rollout report
 
 During rollout, run the report after the hourly billing job to see whether it
-logged preparation failures, missing daily usage, failed delivery attempts, or
-events left for reconciliation. The broader `billingJobFailures` count also
+logged preparation failures, missing daily usage, missing billing periods, failed
+delivery attempts, or events left for reconciliation. The broader `billingJobFailures` count also
 includes failures in the scheduled job's lifecycle, notice, and sampling work.
 
 Use the API Worker's script name and a UTC window of up to 24 hours within the
@@ -28,6 +28,16 @@ invoice line items using the [billing go-live runbook](billing-go-live.md#compar
 Review delivery failures even when `leftForReconciliation` is zero. Delivery
 retries stop after 23 hours without a separate log entry.
 The log counts alone give no evidence of delivery or of the amounts invoiced.
+
+`missingPeriods` counts subscriptions with no billing period recorded two days after
+the last one ended. Only a Stripe webhook records a period, and usage in an
+unrecorded period is never billed. Run
+[`missing-period.sql`](../../workers/kofra-api/src/billing/missing-period.sql) in the
+billing database with `?1` set to 34 days ago and `?2` to two days ago, both in Unix
+seconds, to find the workspaces. Then resend the subscription's latest
+`customer.subscription.updated` event from Stripe before the current period ends. A
+webhook records only the period that is current when it arrives, so an earlier missed
+period can't be recovered this way.
 
 ## Verify the finalized PAYG invoice
 

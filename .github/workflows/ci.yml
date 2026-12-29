@@ -31,6 +31,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 2
+          persist-credentials: false
           sparse-checkout: |
             /.github/scripts/ci-changes.cjs
             /.github/actions/ci-changes/
@@ -47,6 +48,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          # The Python check compares the recorded debt with the main branch.
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Reject repository-owned PR assets
         run: |
@@ -56,8 +61,16 @@ jobs:
             exit 1
           fi
 
+      - name: Lint workflows
+        run: bash scripts/lint-workflows.sh
+
       - name: Test workflow scripts
         run: node --test .github/scripts/*.test.cjs
+
+      - name: Check Python
+        run: |
+          scripts/shared-check python --tree HEAD
+          PYTHONPATH=.github/scripts python3 -B -m unittest discover -s .github/scripts/tests
 
       - name: Setup Rust
         uses: ./.github/actions/setup-ci-deps
@@ -98,6 +111,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Setup Rust
         uses: ./.github/actions/setup-ci-deps
@@ -121,6 +136,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Setup Rust
         uses: ./.github/actions/setup-ci-deps
@@ -143,6 +160,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Setup Node
         uses: ./.github/actions/setup-node-deps
@@ -302,11 +321,17 @@ jobs:
         if: ${{ github.event_name == 'pull_request' }}
         uses: ./.github/actions/setup-node-deps
 
-      - name: Check shipped migrations are unchanged and new ones rollback-safe
+      # Main can be ahead of production, so this only warns. The deploy asks production itself and stops.
+      - name: Warn about changed or rollback-unsafe migrations
         if: ${{ github.event_name == 'pull_request' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: node .github/scripts/check-migration-safety.cjs "$BASE_SHA" migrations/
+        run: |
+          found=0
+          node .github/scripts/check-migration-safety.cjs "$BASE_SHA" migrations/ > found.txt || found=$?
+          sed 's/^::error/::warning/' found.txt
+          # A crash exits with 1 too, but only a finished check ends with its verdict.
+          ((found == 0)) || [[ $found == 1 && $(tail -n 1 found.txt) == "Migrations are not safe to deploy." ]]
 
       - name: Check /v1 is additive
         if: ${{ github.event_name == 'pull_request' }}
@@ -317,6 +342,9 @@ jobs:
   # Branch protection requires this job by its name, `Check`. It fails when any
   # other job fails, is cancelled, or is skipped without a reason, so splitting
   # or resharding jobs needs no ruleset change. Add every new job to `needs`.
+  # Only `deps` stays out: a new advisory can fail it without a change here.
+  # A pull request skips `worker_e2e`. On main it has to pass, because the
+  # release gate reads nothing but `Check`.
   # `always()` rather than `!cancelled()`: a skipped job reports success to
   # branch protection, so a cancelled run must still produce a failing check.
   check:
@@ -329,6 +357,7 @@ jobs:
         build,
         test,
         sdk,
+        worker_e2e,
         migrations,
       ]
     runs-on: ubuntu-24.04
@@ -336,6 +365,7 @@ jobs:
     steps:
       - name: Require every job to pass
         env:
+          EVENT_NAME: ${{ github.event_name }}
           RESULTS: ${{ toJSON(needs) }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
@@ -344,4 +374,5 @@ jobs:
             | all(to_entries[];
                 .value.result == "success"
                 or (.value.result == "skipped"
-                  and (($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false"))))' > /dev/null
+                  and if .key == "worker_e2e" then env.EVENT_NAME == "pull_request"
+                    else ($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false") end))' > /dev/null

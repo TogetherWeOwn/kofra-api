@@ -66,7 +66,13 @@ function scrubIngressSpan(ctx, method, route = 'unrouted') {
 async function forwardHttp({ ctx, env }, request, entry, dispatch, route = 'unrouted') {
 	const rootSpan = scrubIngressSpan(ctx, request.method, route);
 	try {
-		const { response, operation } = await dispatch();
+		const answer = dispatch();
+		// Workers cancels the request when its client hangs up. Without this, a
+		// revoke stops halfway and its Idempotency-Key stays claimed. A POST can
+		// create a secret. If it finished unseen, the retry would get a 201 without
+		// that secret, and clients in use take it for success.
+		if (request.method !== 'POST') ctx.waitUntil(answer.catch(() => {}));
+		const { response, operation } = await answer;
 		rootSpan?.setAttribute('http.route', operation);
 		return response;
 	} catch {
@@ -166,6 +172,8 @@ export class Console extends WorkerEntrypoint {
 	}
 }
 
+// Answers null when there is no such account. A failed lookup throws, so a
+// caller can refuse for now instead of treating the account as gone.
 export class CredentialEpoch extends WorkerEntrypoint {
 	async credentialEpoch(sub) {
 		if (typeof sub !== 'string' || sub.length !== 30 || !/^usr_[0-9a-hjkmnp-tv-z]{26}$/.test(sub))
@@ -178,7 +186,7 @@ export class CredentialEpoch extends WorkerEntrypoint {
 			return Number.isSafeInteger(epoch) && epoch >= 0 ? epoch : null;
 		} catch {
 			countError(this.env.WORKER_ERRORS, 'credential_epoch', 'credential_epoch', 'thrown', 500);
-			return null;
+			throw new Error('Credential epoch lookup failed');
 		}
 	}
 }
