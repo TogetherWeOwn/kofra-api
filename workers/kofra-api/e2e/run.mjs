@@ -18,6 +18,7 @@ import { journeyTeardown } from './tests/journey-teardown.mjs';
 import { lateUsage } from './tests/late-usage.mjs';
 import { usageReplay } from './tests/usage-replay.mjs';
 import { storageBindingVariables } from './tests/storage-tokens.mjs';
+import { pendingActions } from './tests/pending.mjs';
 import { returningCustomer } from './tests/returning-customer.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -573,6 +574,7 @@ test('billing flag off leaves both entry points dark with the base schema', asyn
 	}
 });
 
+pendingActions({ skip: !!EXTERNAL });
 returningCustomer({ skip: !!EXTERNAL });
 checkoutGuard({ skip: !!EXTERNAL });
 checkoutRetries({ skip: !!EXTERNAL });
@@ -581,8 +583,6 @@ dailyBill({ skip: !!EXTERNAL });
 journeyTeardown({ skip: !!EXTERNAL });
 lateUsage({ skip: !!EXTERNAL });
 usageReplay({ skip: !!EXTERNAL });
-
-cancelAgain({ skip: !!EXTERNAL });
 
 cancelAgain({ skip: !!EXTERNAL });
 
