@@ -4,6 +4,7 @@ import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { billingSettings } from '../../../../test/fixtures/billing.mjs';
 import { meterInvoiceReadback } from '../../../../tools/observability/meter-invoice-readback.mjs';
 import { FIXTURE_TIME, withBillingWorker } from './checkout-guard.mjs';
+import { checkOperations, operationUsage } from './daily-operations.mjs';
 
 const MINUTE = 60;
 const HOUR = 60 * MINUTE;
@@ -93,6 +94,16 @@ const ACCOUNTS = [
 		plan: PREPAID,
 		usage,
 		bill: [{ download: 166_931_626 }, { download: 243_813_027 }]
+	},
+	{
+		name: 'operations',
+		plan: PAYG,
+		usage: operationUsage,
+		// 9 TB then 5 TB downloaded, with 4 TB included in each cycle.
+		bill: [
+			{ storage: 2_000_000, download: 5_000_000 },
+			{ storage: 2_000_000, download: 1_000_000 }
+		]
 	}
 ].map(withIds);
 
@@ -288,6 +299,7 @@ export async function compareWithStripe(api, token, workspace, start) {
 
 export function dailyBill(options) {
 	test('two months of daily usage match the bill', options, async (t) => {
+		await t.test('reports unmatched requests and bytes by UTC day and operation', checkOperations);
 		let clock = START;
 		let loseNextAnswer = true;
 
