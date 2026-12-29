@@ -188,13 +188,9 @@ fn visible_end(status: &str, at: i64, clock: i64) -> bool {
     }
 }
 
-/// The console knows one ended status, and reads a missing card from its own field.
+/// The console knows one ended status.
 fn public_status(status: &str) -> &str {
-    match status {
-        "card_missing" => "checkout_pending",
-        status if ended(status) => "canceled",
-        status => status,
-    }
+    if ended(status) { "canceled" } else { status }
 }
 
 fn nonce() -> String {
@@ -491,7 +487,6 @@ async fn state(
         "status": public_status(&status),
         "plan": active_plan.map(|plan| plan.label),
         "capacity_status": capacity_status,
-        "card_missing": status == "card_missing",
         "checkout": ready && can_start_checkout,
         "checkout_unavailable": !ready,
         "portal": configured && customer.is_some(),

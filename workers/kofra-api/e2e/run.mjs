@@ -8,7 +8,6 @@ import { fileURLToPath } from 'node:url';
 import { scanLine } from '../../../tools/f7/check.mjs';
 import { workerRefusal } from '../../../tools/release/worker-settings.mjs';
 import { createLocalWorkerLifecycle, withTempDir } from './lifecycle.mjs';
-import { cardMissingUsage } from './tests/card-missing-usage.mjs';
 import { checkoutGuard } from './tests/checkout-guard.mjs';
 import { checkoutRetries } from './tests/checkout-retries.mjs';
 import { clientRestores } from './tests/client-restores.mjs';
@@ -583,7 +582,6 @@ clientRestores({ skip: !!EXTERNAL });
 dailyBill({ skip: !!EXTERNAL });
 journeyTeardown({ skip: !!EXTERNAL });
 lateUsage({ skip: !!EXTERNAL });
-cardMissingUsage({ skip: !!EXTERNAL });
 usageReplay({ skip: !!EXTERNAL });
 
 cancelAgain({ skip: !!EXTERNAL });

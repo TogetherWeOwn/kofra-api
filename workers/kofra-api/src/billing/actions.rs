@@ -47,7 +47,7 @@ pub(super) async fn status(
 }
 
 fn cancelable(status: &str) -> bool {
-    !ended(status) && !matches!(status, "none" | "checkout_pending" | "card_missing")
+    !ended(status) && !matches!(status, "none" | "checkout_pending")
 }
 
 fn can_withdraw(row: &Row, policy: &Policy) -> BillingResult<bool> {
@@ -208,13 +208,7 @@ mod tests {
         for status in ["active", "past_due", "unpaid", "suspended"] {
             assert!(cancelable(status), "{status}");
         }
-        for status in [
-            "none",
-            "checkout_pending",
-            "card_missing",
-            "canceled",
-            "incomplete_expired",
-        ] {
+        for status in ["none", "checkout_pending", "canceled", "incomplete_expired"] {
             assert!(!cancelable(status), "{status}");
         }
     }

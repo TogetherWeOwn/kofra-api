@@ -270,14 +270,15 @@ async function main() {
 			...(spendAlertLimit && { SPEND_ALERT_USD: spendAlertLimit }),
 			...billing.api
 		},
-		observability: observabilityEnabled
-			? {
-					enabled: true,
-					redact_query_string: true,
-					logs: { enabled: true, invocation_logs: false, head_sampling_rate: 1 },
-					traces: apiTracesEnabled ? { enabled: true, head_sampling_rate: 1 } : { enabled: false }
-				}
-			: observabilityOff
+		observability: {
+			enabled: observabilityEnabled,
+			redact_query_string: true,
+			...(production && { issues: { enabled: true } }),
+			...(observabilityEnabled && {
+				logs: { enabled: true, invocation_logs: false, head_sampling_rate: 1 },
+				traces: apiTracesEnabled ? { enabled: true, head_sampling_rate: 1 } : { enabled: false }
+			})
+		}
 	});
 	const console = JSON.parse(
 		readFileSync(resolve('release-bundle/console/worker/wrangler.json'), 'utf8')

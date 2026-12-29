@@ -989,40 +989,6 @@ test('a duplicate meter event leaves the queue without confirming delivery', () 
 	assert.equal(pending.all(0, cutoff, now).length, 0);
 });
 
-test('usage is sent while Stripe still meters the subscription, with or without a card', () => {
-	const db = database();
-	const pending = db.prepare(reporterQuery('let pending = db::run('));
-	db.exec(`
-		INSERT INTO billing_usage_periods
-		  (workspace_id, start_at, end_at, customer_id, subscription_id, plan, plan_snapshot, download_meter_id)
-		VALUES ('ws_one', 100, 200, 'cus_fixture', 'sub_a', 'payg', '{}', 'mtr');
-		INSERT INTO billing_meter_reports VALUES
-		  ('kofra-download', 'ws_one', 100, 'download', 'e', 10, 150, 'cus_fixture');
-	`);
-	const account = db.prepare(
-		"UPDATE billing_accounts SET status = ?, subscription_id = ? WHERE workspace_id = 'ws_one'"
-	);
-	const statuses = [
-		['active', 1],
-		['past_due', 1],
-		['card_missing', 1],
-		['checkout_pending', 0],
-		['unpaid', 0],
-		['suspended', 0],
-		['canceled', 0],
-		['incomplete_expired', 0]
-	];
-	for (const [status, live] of statuses)
-		for (const [subscription, expected] of [
-			['sub_a', live],
-			['sub_other', 0]
-		]) {
-			assert.equal(account.run(status, subscription).changes, 1);
-			const [report] = pending.all(0, 0, 160);
-			assert.equal(report.live, expected, `${status} ${subscription}`);
-		}
-});
-
 test('retrying a failed payment notice enqueue uses the stored timestamp without duplicates', () => {
 	const db = database();
 	const queue = db.prepare(

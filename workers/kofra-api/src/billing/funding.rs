@@ -134,15 +134,10 @@ pub(super) fn capacity_status(
         let paid = account
             .opt_u64("funded_through")?
             .and_then(|value| i64::try_from(value).ok());
-        let renewing = account.opt_u64("cancellation_scheduled_at")?.is_none()
-            && paid.is_some_and(|end| renewal_open(end, policy.dunning_retry_days, clock));
-        return Ok(
-            if paid.is_some_and(|end| end > clock || retrying || renewing) {
-                "paid"
-            } else {
-                "awaiting_payment"
-            },
-        );
+        let renewing = paid.is_some_and(|end| renewal_open(end, policy.dunning_retry_days, clock))
+            && account.opt_u64("cancellation_scheduled_at")?.is_none();
+        let covered = renewing || paid.is_some_and(|end| end > clock || retrying);
+        return Ok(if covered { "paid" } else { "awaiting_payment" });
     }
     Ok(if account.i64("payment_verified")? == 1 {
         "paid"
@@ -172,11 +167,10 @@ pub(super) fn write_allowed(
     )? == "paid")
 }
 
-/// Stripe collects a renewal an hour or more after the paid term ended, and keeps the
-/// subscription active until the card is refused. Until then the plan runs on, for no longer
-/// than it does after a refusal.
-pub(super) fn renewal_open(paid_until: i64, retry_days: i64, clock: i64) -> bool {
-    paid_until > 0 && clock < paid_until + retry_days * 86_400
+/// Stripe starts the next term before collecting its invoice. Bound that gap by the
+/// same retry period as a refused payment, without extending the paid term.
+pub(super) fn renewal_open(paid_until: i64, days: i64, clock: i64) -> bool {
+    paid_until > 0 && paid_until <= clock && clock - paid_until < days * 86_400
 }
 
 fn within_retry(status: &str, failed: Option<i64>, days: i64, clock: i64) -> bool {
@@ -350,25 +344,5 @@ mod tests {
             capacity_status(Some(&account(1)), Some(&plan), &policy, 10).unwrap(),
             "paid"
         );
-    }
-
-    #[test]
-    fn a_missing_card_is_never_reported_with_paid_capacity() {
-        let policy = super::super::tests::test_policy();
-        let clock = 100 * 86_400;
-        let reports_paid = |status: &str| {
-            Plan::choices(&policy).iter().any(|plan| {
-                let account = Row(vec![
-                    ("status".into(), status.into()),
-                    ("payment_failed_at".into(), (clock - 1).into()),
-                    ("funded_through".into(), (clock + 1).into()),
-                    ("cancellation_scheduled_at".into(), kofra_store::Value::Null),
-                    ("payment_verified".into(), 1_i64.into()),
-                ]);
-                capacity_status(Some(&account), Some(plan), &policy, clock).unwrap() == "paid"
-            })
-        };
-        assert!(reports_paid("active") && reports_paid("past_due"));
-        assert!(!reports_paid("card_missing"));
     }
 }
