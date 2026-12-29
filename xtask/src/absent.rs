@@ -3,6 +3,9 @@
 //! serde turns a missing field and an explicit null into the same `None`
 //! unless an `Option` field says how it is read, and a parsed `Value` keeps
 //! only the last of two equal fields.
+//!
+//! This is a source check. It follows local names within a file. It cannot
+//! resolve re-exports across files, expand macros or verify custom readers.
 
 use std::{
     fs,
@@ -14,13 +17,21 @@ use syn::{
     visit::{self, Visit},
 };
 
+mod fields;
+mod names;
+
+use fields::Reading;
+use names::Names;
+
 /// The code that reads request bodies and answers of the management plane.
 /// `mgmt-types` is a pinned copy; `kofra-storage-mgmt::answer` reads its types.
-const SCANNED: [&str; 4] = [
+const SCANNED: [&str; 6] = [
     "crates/kofra-account/src",
     "crates/kofra-api-core/src",
     "crates/kofra-api-types/src",
     "crates/kofra-storage-mgmt/src",
+    "crates/kofra-store/src",
+    "workers/kofra-api/src",
 ];
 
 const SAY_WHICH: &str = "say how a field is read: `#[serde(deserialize_with = \"Option::deserialize\")]` for a field that is always sent and may be null, \
@@ -51,98 +62,334 @@ const BARE: &[&str] = &[
     "kofra-account/src/passkeys.rs AuthenticationCredential.client_extension_results",
     "kofra-account/src/passkeys.rs RegistrationCredential.authenticator_attachment",
     "kofra-account/src/passkeys.rs RegistrationCredential.client_extension_results",
+    // #330
+    "workers/kofra-api/src/operator.rs MintBody.email",
+    "workers/kofra-api/src/operator.rs MintBody.ttl_minutes",
+    // #331
+    "workers/kofra-api/src/turnstile.rs Answer.action",
+    "workers/kofra-api/src/turnstile.rs Answer.hostname",
+    // #332
+    "workers/kofra-api/src/billing/catalog.rs Plan.capacity_tb",
+    "workers/kofra-api/src/billing/catalog.rs Plan.first_term",
+    "workers/kofra-api/src/billing/catalog.rs Plan.founders_cap",
+    "workers/kofra-api/src/billing/catalog.rs Plan.minimum_monthly_cents",
+    "workers/kofra-api/src/billing/catalog.rs Product.capacity_tb",
+    "workers/kofra-api/src/billing/catalog.rs Product.founders_cap",
+    "workers/kofra-api/src/billing/catalog.rs Product.founders_discount_pct",
+    "workers/kofra-api/src/billing/catalog.rs Product.minimum_monthly_cents",
+    "workers/kofra-api/src/billing/catalog.rs Term.first_term",
+    // #333
+    "workers/kofra-api/src/billing/actions.rs RemoteSubscription.cancel_at",
+    "workers/kofra-api/src/billing/funding.rs Invoice.lines",
+    "workers/kofra-api/src/billing/funding.rs Invoice.payments",
+    "workers/kofra-api/src/billing/funding.rs Invoice.total_taxes",
+    "workers/kofra-api/src/billing/funding.rs Line.pricing",
+    "workers/kofra-api/src/billing/funding.rs Payment.amount_paid",
+    "workers/kofra-api/src/billing/sessions.rs Checkout.client_reference_id",
+    "workers/kofra-api/src/billing/sessions.rs Checkout.subscription",
+    "workers/kofra-api/src/billing/sessions.rs Checkout.url",
+    "workers/kofra-api/src/billing/sessions.rs CheckoutMetadata.kofra_attempt",
+    "workers/kofra-api/src/billing/sessions.rs Coupon.amount_off",
+    "workers/kofra-api/src/billing/sessions.rs Coupon.applies_to",
+    "workers/kofra-api/src/billing/sessions.rs Coupon.currency",
+    "workers/kofra-api/src/billing/sessions.rs Coupon.percent_off",
+    "workers/kofra-api/src/billing/sessions.rs InvoiceSettings.footer",
+    "workers/kofra-api/src/billing/sessions.rs Price.transform_quantity",
+    "workers/kofra-api/src/billing/sessions.rs Price.unit_amount",
+    "workers/kofra-api/src/billing/sessions.rs Price.unit_amount_decimal",
+    "workers/kofra-api/src/billing/sessions.rs Recurring.meter",
+    "workers/kofra-api/src/billing/webhook.rs Item.quantity",
+    "workers/kofra-api/src/billing/webhook.rs ItemPrice.unit_amount",
+    "workers/kofra-api/src/billing/webhook.rs ItemRecurrence.meter",
+    "workers/kofra-api/src/billing/webhook.rs MeterSubscription.cancel_at",
+    "workers/kofra-api/src/billing/webhook.rs PaymentMethod.customer",
+    "workers/kofra-api/src/billing/webhook.rs Subscription.cancel_at",
+    "workers/kofra-api/src/billing/webhook.rs Subscription.default_payment_method",
+    "workers/kofra-api/src/billing/webhook.rs Subscription.ended_at",
+    "workers/kofra-api/src/billing/webhook.rs Subscription.latest_invoice",
 ];
 
 /// An `Option` field that does not say how a missing value and a null are read.
 pub fn is_bare(field: &Field) -> bool {
-    let syn::Type::Path(ty) = &field.ty else {
-        return false;
-    };
-    ty.path.segments.last().is_some_and(|s| s.ident == "Option")
-        && !field.attrs.iter().any(|a| says(a, "deserialize_with"))
+    matches!(Names::default().reading(field, false), Reading::Bare)
 }
 
-fn says(attr: &Attribute, word: &str) -> bool {
-    matches!(&attr.meta, syn::Meta::List(list) if list.tokens.to_string().contains(word))
-}
-
-fn attributes(item: &Item) -> &[Attribute] {
-    match item {
-        Item::Fn(i) => &i.attrs,
-        Item::Impl(i) => &i.attrs,
-        Item::Mod(i) => &i.attrs,
-        _ => &[],
-    }
+fn test_only(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        a.path().is_ident("test")
+            || (a.path().is_ident("cfg")
+                && a.parse_args::<syn::Path>()
+                    .is_ok_and(|p| p.is_ident("test")))
+    })
 }
 
 #[derive(Default)]
 struct Found {
-    file: String,
     bare: Vec<String>,
-    calls: Vec<String>,
+    errors: Vec<String>,
 }
 
-impl<'ast> Visit<'ast> for Found {
+struct Scan<'a, 'ast> {
+    file: &'a str,
+    found: &'a mut Found,
+    names: Names<'ast>,
+    streams: Vec<String>,
+}
+
+impl<'ast> Scan<'_, 'ast> {
+    fn is_stream(&self, expr: &syn::Expr) -> bool {
+        match expr {
+            syn::Expr::Path(p) => self.streams.iter().any(|name| p.path.is_ident(name)),
+            syn::Expr::Reference(r) => self.is_stream(&r.expr),
+            syn::Expr::Call(c) => {
+                let syn::Expr::Path(p) = &*c.func else {
+                    return false;
+                };
+                match self.names.path(&p.path).as_str() {
+                    "serde_json::Deserializer::from_slice"
+                    | "serde_json::Deserializer::from_str"
+                    | "serde_json::Deserializer::from_reader" => true,
+                    "serde_path_to_error::Deserializer::new" => {
+                        c.args.first().is_some_and(|a| self.is_stream(a))
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn function(&mut self, sig: &'ast syn::Signature, block: &'ast syn::Block) {
+        let outer = std::mem::take(&mut self.streams);
+        let deserializer = |b: &syn::TypeParamBound| matches!(b, syn::TypeParamBound::Trait(t) if t.path.segments.last().is_some_and(|s| s.ident == "Deserializer"));
+        let mut types = Vec::new();
+        for param in sig.generics.type_params() {
+            if param.bounds.iter().any(deserializer) {
+                types.push(&param.ident);
+            }
+        }
+        if let Some(clause) = &sig.generics.where_clause {
+            for pred in &clause.predicates {
+                if let syn::WherePredicate::Type(t) = pred
+                    && let syn::Type::Path(ty) = &t.bounded_ty
+                    && let Some(id) = ty.path.get_ident()
+                    && sig.generics.type_params().any(|p| p.ident == *id)
+                    && t.bounds.iter().any(deserializer)
+                {
+                    types.push(id);
+                }
+            }
+        }
+        for arg in &sig.inputs {
+            if let syn::FnArg::Typed(arg) = arg
+                && let syn::Pat::Ident(pat) = &*arg.pat
+                && let syn::Type::Path(ty) = &*arg.ty
+                && types.iter().any(|t| ty.path.is_ident(*t))
+            {
+                self.streams.push(pat.ident.to_string());
+            }
+        }
+        self.visit_signature(sig);
+        self.visit_block(block);
+        self.streams = outer;
+    }
+
+    fn fields(&mut self, owner: &str, fields: &syn::Fields, default: bool) {
+        for (index, field) in fields.iter().enumerate() {
+            let name = field
+                .ident
+                .as_ref()
+                .map_or_else(|| index.to_string(), ToString::to_string);
+            let key = format!("{} {owner}.{name}", self.file);
+            match self.names.reading(field, default) {
+                Reading::Other | Reading::Explicit => {}
+                Reading::Bare => self.found.bare.push(key),
+                Reading::DefaultNullable => self.found.errors.push(format!(
+                    "{key}: default and Option::deserialize both give None. {SAY_WHICH}"
+                )),
+                Reading::Unknown => self.found.errors.push(format!(
+                    "{key}: cannot check this field's type or reader. Spell it out directly"
+                )),
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     fn visit_item(&mut self, item: &'ast Item) {
-        let test = |a: &Attribute| a.path().is_ident("cfg") && says(a, "test");
-        if !attributes(item).iter().any(test) {
+        let attrs = match item {
+            Item::Fn(i) => &i.attrs,
+            Item::Impl(i) => &i.attrs,
+            Item::Mod(i) => &i.attrs,
+            Item::Struct(i) => &i.attrs,
+            Item::Enum(i) => &i.attrs,
+            Item::Macro(i) => &i.attrs,
+            _ => return visit::visit_item(self, item),
+        };
+        if !test_only(attrs) {
             visit::visit_item(self, item);
         }
     }
 
-    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
-        let read = |a: &Attribute| a.path().is_ident("derive") && says(a, "Deserialize");
-        if !item.attrs.iter().any(read) {
-            return;
-        }
-        for field in item.fields.iter().filter(|f| is_bare(f)) {
-            let name = field.ident.as_ref().map(ToString::to_string);
-            self.bare.push(format!(
-                "{} {}.{}",
-                self.file,
-                item.ident,
-                name.unwrap_or_default()
-            ));
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if let Some((_, items)) = &item.content {
+            let outer = self.names.clone();
+            self.names.collect(items.iter());
+            visit::visit_item_mod(self, item);
+            self.names = outer;
         }
     }
 
-    fn visit_expr_call(&mut self, call: &'ast ExprCall) {
-        if let syn::Expr::Path(path) = &*call.func {
-            let names: Vec<String> = path
-                .path
-                .segments
-                .iter()
-                .map(|s| s.ident.to_string())
-                .collect();
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            let why = match names.as_slice() {
-                [.., "from_value"] | [.., "serde_path_to_error", "deserialize"] => Some(FROM_BYTES),
-                ["serde_json", "from_slice" | "from_str"]
-                    if self.file.starts_with("kofra-storage-mgmt/")
-                        && !self.file.ends_with("/answer.rs") =>
-                {
-                    Some(PLANE_ANSWER)
-                }
-                _ => None,
-            };
-            if let Some(why) = why {
-                self.calls
-                    .push(format!("{}: `{}` {why}", self.file, names.join("::")));
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        self.function(&item.sig, &item.block);
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        if !test_only(&item.attrs) {
+            self.function(&item.sig, &item.block);
+        }
+    }
+
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        visit::visit_local(self, local);
+        if let syn::Pat::Ident(pat) = &local.pat {
+            let stream = local.init.as_ref().is_some_and(|i| self.is_stream(&i.expr));
+            self.streams.retain(|n| pat.ident != n);
+            if stream {
+                self.streams.push(pat.ident.to_string());
             }
         }
+    }
+
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        let streams = self.streams.clone();
+        let items = block.stmts.iter().filter_map(|s| match s {
+            syn::Stmt::Item(i @ (Item::Use(_) | Item::Type(_))) => Some(i),
+            _ => None,
+        });
+        let outer = items.clone().next().map(|_| self.names.clone());
+        self.names.collect(items);
+        visit::visit_block(self, block);
+        if let Some(names) = outer {
+            self.names = names;
+        }
+        self.streams = streams;
+    }
+
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        if fields::reads(&item.attrs, &self.names) {
+            self.fields(
+                &item.ident.to_string(),
+                &item.fields,
+                fields::defaults(&item.attrs),
+            );
+        }
+    }
+
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        if fields::reads(&item.attrs, &self.names) {
+            for variant in &item.variants {
+                self.fields(
+                    &format!("{}::{}", item.ident, variant.ident),
+                    &variant.fields,
+                    false,
+                );
+            }
+        }
+        visit::visit_item_enum(self, item);
+    }
+
+    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+        let name = self.names.path(&item.mac.path);
+        if let Some(ident) = &item.ident {
+            let tokens = item.mac.tokens.to_string();
+            if !tokens.contains("struct") && !tokens.contains("enum") {
+                return;
+            }
+            if self.file == "kofra-api-types/src/bounded.rs"
+                && ident == "distinct_list"
+                && !tokens.contains("Option")
+            {
+                return;
+            }
+        } else if name == "thread_local"
+            || (self.file == "kofra-api-types/src/bounded.rs" && name == "distinct_list")
+        {
+            return;
+        }
+        self.found.errors.push(format!(
+            "{}: cannot check fields generated by `{name}!`. Define deserialized types directly",
+            self.file
+        ));
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast ExprCall) {
+        if let syn::Expr::Path(p) = &*call.func
+            && p.path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "deserialize")
+            && !self
+                .names
+                .path(&p.path)
+                .ends_with("serde_path_to_error::deserialize")
+            && let Some(arg) = call.args.first()
+            && self.is_stream(arg)
+        {
+            for arg in &call.args {
+                self.visit_expr(arg);
+            }
+            return;
+        }
         visit::visit_expr_call(self, call);
+    }
+
+    fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
+        let name = self.names.path(&expr.path);
+        let last = name.rsplit("::").next().unwrap_or_default();
+        let why = match last {
+            "from_value" => Some(FROM_BYTES),
+            "deserialize" if name.ends_with("serde_path_to_error::deserialize") => Some(FROM_BYTES),
+            "deserialize" => Some(
+                "cannot check whether this deserializer wraps a parsed Value. Read from bytes as validate::json_body does",
+            ),
+            "from_slice" | "from_str" | "from_reader"
+                if self.file.starts_with("kofra-storage-mgmt/")
+                    && self.file != "kofra-storage-mgmt/src/answer.rs"
+                    && (name.starts_with("serde_json::")
+                        || name == last
+                        || name.starts_with("Deserializer::")) =>
+            {
+                Some(PLANE_ANSWER)
+            }
+            _ => None,
+        };
+        if let Some(why) = why {
+            self.found
+                .errors
+                .push(format!("{}: `{name}` {why}", self.file));
+        }
+        visit::visit_expr_path(self, expr);
     }
 }
 
 fn scan(file: &str, source: &str, found: &mut Found) -> Result<(), String> {
     let parsed = syn::parse_file(source).map_err(|e| format!("{file}: {e}"))?;
-    file.clone_into(&mut found.file);
-    found.visit_file(&parsed);
+    let mut names = Names::default();
+    names.collect(parsed.items.iter());
+    Scan {
+        file,
+        found,
+        names,
+        streams: Vec::new(),
+    }
+    .visit_file(&parsed);
     Ok(())
 }
 
 fn judge(found: Found, listed: &[&str]) -> Vec<String> {
-    let mut out = found.calls.clone();
+    let mut out = found.errors;
+    let before = out.len();
     for field in &found.bare {
         if !listed.contains(&field.as_str()) {
             out.push(format!(
@@ -150,7 +397,7 @@ fn judge(found: Found, listed: &[&str]) -> Vec<String> {
             ));
         }
     }
-    if out.len() > found.calls.len() {
+    if out.len() > before {
         out.push(SAY_WHICH.to_owned());
     }
     for old in listed {
@@ -185,7 +432,8 @@ pub fn problems(root: &Path) -> Result<Vec<String>, String> {
     let mut found = Found::default();
     for path in files {
         let source = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let name = path.strip_prefix(root.join("crates")).unwrap_or(&path);
+        let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
+        let name = relative.strip_prefix("crates").unwrap_or(relative);
         scan(&name.to_string_lossy(), &source, &mut found)?;
     }
     Ok(judge(found, BARE))

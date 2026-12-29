@@ -168,3 +168,65 @@ fn worker_sources() {
 fn store_sources() {
     scans("crates/kofra-store/src");
 }
+
+#[test]
+fn list_macro_has_no_optional_field() {
+    let source = "macro_rules! distinct_list {
+        ($name:ident) => {
+            #[derive(Serialize)] struct $name(Vec<u8>);
+            impl Deserialize for $name {}
+        }
+    }
+    distinct_list!(Items);";
+    assert!(check("kofra-api-types/src/bounded.rs", source).is_empty());
+}
+
+#[test]
+fn generic_and_byte_deserializers_keep_the_input_stream() {
+    let source = "fn read<D: Deserializer>(d: D) { T::deserialize(d); }
+        fn body() {
+            let mut d = serde_json::Deserializer::from_slice(bytes);
+            T::deserialize(serde_path_to_error::Deserializer::new(&mut d, track));
+        }";
+    let errors = check("a.rs", source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn local_aliases_stay_in_scope() {
+    let source = "fn f() { use serde_json::from_slice as read; read(b); }
+        fn g() { read(b); }";
+    let errors = check("kofra-storage-mgmt/src/storage.rs", source);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+#[test]
+fn text_in_an_unrelated_attribute_does_not_supply_a_reader() {
+    refuses(
+        r#"#[derive(Deserialize)] struct A {
+        #[serde(rename = "deserialize_with")] x: Option<u8>
+    }"#,
+        "A.x",
+    );
+}
+
+#[test]
+fn conditional_production_code_and_qualified_nullable_reader() {
+    refuses(
+        r#"#[cfg(any(test, feature = "client"))] mod client {
+        #[derive(Deserialize)] struct A {
+            #[serde(default)]
+            #[serde(deserialize_with = "::std::option::Option::deserialize")] x: Option<u8>
+        }
+    }"#,
+        "A.x",
+    );
+}
+
+#[test]
+fn reader_imported_through_a_module_alias() {
+    refuses(
+        "use serde_json as json; use json::from_slice as read; fn f() { read(b); }",
+        "answer::read",
+    );
+}
