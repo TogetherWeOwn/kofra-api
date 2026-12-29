@@ -257,7 +257,6 @@ async fn reconcile(
         }
     };
     let plan = Plan::from_row(&row)?;
-    let overage = row.text("overage_price_id")?;
     let sub = get_subscription(stripe, &subscription_id, customer).await?;
     if sub.status != "active" {
         let status = match sub.status.as_str() {
@@ -308,21 +307,8 @@ async fn reconcile(
     let base_price = row.text("base_price_id")?;
     let paid_until = licensed_payment(&sub, &row, &plan, &base_price)?;
     let attach = checked.is_none() && plan.interval() == "year" && paid_until > now();
-    if attach {
-        let _: Value = stripe
-            .post(
-                "/subscription_items",
-                &[
-                    ("subscription", &subscription_id),
-                    ("price", &overage),
-                    ("proration_behavior", "none"),
-                ],
-                Some(&format!("annual-overage-{subscription_id}")),
-            )
-            .await?;
-    }
     let sub = if attach {
-        get_subscription(stripe, &subscription_id, customer).await?
+        attach_overage(lease, stripe, &row, &plan, &subscription_id, customer).await?
     } else {
         sub
     };
@@ -784,6 +770,47 @@ pub(super) async fn meter_window(
     }
 }
 
+/// Adds the download price to a paid annual plan. The key changes only once Stripe says that the
+/// request under it has ended without adding the price. Until then a new key could add it twice.
+async fn attach_overage(
+    lease: &db::Lease<'_, impl Db>,
+    stripe: &stripe::Stripe,
+    row: &Row,
+    plan: &Plan,
+    subscription: &str,
+    customer: &str,
+) -> BillingResult<Subscription> {
+    let overage = row.text("overage_price_id")?;
+    let fields = [
+        ("subscription", subscription),
+        ("price", overage.as_str()),
+        ("proration_behavior", "none"),
+    ];
+    let failures = row.i64("overage_failures")?;
+    for failures in [failures, failures + 1] {
+        let key = overage_key(subscription, failures);
+        let answer = stripe
+            .post_keyed("/subscription_items", &fields, &key)
+            .await?;
+        let sub = get_subscription(stripe, subscription, customer).await?;
+        if matches!(answer, stripe::Keyed::Done) || verify_items(&sub, row, plan)?.is_some() {
+            return Ok(sub);
+        }
+        lease
+            .update("overage_failures = ?4", vec![(failures + 1).into()])
+            .await?;
+    }
+    Err(Fault::Unavailable)
+}
+
+fn overage_key(subscription: &str, failures: i64) -> String {
+    if failures == 0 {
+        format!("annual-overage-{subscription}")
+    } else {
+        format!("annual-overage-{subscription}-{failures}")
+    }
+}
+
 fn verify_items<'a>(
     sub: &'a Subscription,
     row: &Row,
@@ -924,6 +951,15 @@ mod tests {
         assert_eq!(lifecycle_due(true, &Null, &Int(10), 50), Int(50));
         assert_eq!(lifecycle_due(true, &Null, &Null, 50), Null);
         assert_eq!(lifecycle_due(false, &Int(10), &Int(10), 50), Null);
+    }
+
+    #[test]
+    fn an_overage_request_gets_a_new_key_only_after_a_failure() {
+        assert_eq!(overage_key("sub_fixture", 0), "annual-overage-sub_fixture");
+        assert_eq!(
+            overage_key("sub_fixture", 1),
+            "annual-overage-sub_fixture-1"
+        );
     }
 
     #[test]

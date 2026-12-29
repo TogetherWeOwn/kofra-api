@@ -228,8 +228,10 @@ function fakeStripe() {
 		const known = key && keys.get(key);
 		if (known && stripe.clock < known.at + DAY) {
 			if (known.body !== body) stripe.unexpected.push(`${key} was reused for other fields`);
+			const headers = { 'Idempotent-Replayed': 'true' };
+			if (known.failed) return new Response(null, { status: 500, headers });
 			return known.answer
-				? Response.json(known.answer)
+				? Response.json(known.answer, { headers })
 				: Response.json({ error: { type: 'idempotency_error' } }, { status: 409 });
 		}
 		const record = { at: stripe.clock, body };
@@ -237,6 +239,10 @@ function fakeStripe() {
 		const fault = stripe.fault(call, body);
 		if (fault === 'refused') {
 			keys.delete(key);
+			return new Response(null, { status: 500 });
+		}
+		if (fault === 'failed') {
+			record.failed = true;
 			return new Response(null, { status: 500 });
 		}
 		await stripe.before(call, body);
@@ -531,37 +537,79 @@ export function checkoutRetries(options) {
 					return { account, periods, notices: notices.map(({ kind }) => kind) };
 				};
 
-				await t.test(
-					'a payment that outlives its reservation meters downloads once',
-					HELD,
-					async () => {
+				// The event arrives again while the request for the download price still runs.
+				const overlap = async (body, wait) => {
+					const reached = Promise.withResolvers();
+					const release = Promise.withResolvers();
+					let held = false;
+					stripe.before = async (call) => {
+						if (call !== 'POST /subscription_items' || held) return;
+						held = true;
+						reached.resolve();
+						await release.promise;
+					};
+					const first = deliver(body);
+					await reached.promise;
+					stripe.clock += wait;
+					await deliver(body);
+					release.resolve();
+					await first;
+				};
+				const metersOnce = async ({ name, subscription, events: sent }) => {
+					await deliverAll(sent);
+					assert.deepEqual(
+						subscription.items.data.map(({ price }) => price.id),
+						[PLAN_PRICE, OVERAGE_PRICE]
+					);
+					const { status, capacity_status } = (await call('GET', 'state', name)).json;
+					assert.deepEqual([status, capacity_status], ['active', 'paid']);
+				};
+
+				for (const [name, wait, title] of [
+					['overtaken', 61, 'a payment that outlives its reservation meters downloads once'],
+					[
+						'overtaken_late',
+						23 * HOUR,
+						'a payment that stays unanswered for hours meters downloads once'
+					]
+				])
+					await t.test(title, HELD, async () => {
 						reset();
-						const [name] = await open('overtaken');
+						await open(name);
 						await boughtOnce(name, await buy(name));
-						const { subscription, events: sent } = completed(name);
-						const reached = Promise.withResolvers();
-						const release = Promise.withResolvers();
-						let held = false;
-						stripe.before = async (call) => {
-							if (call !== 'POST /subscription_items' || held) return;
-							held = true;
-							reached.resolve();
-							await release.promise;
-						};
-						const first = deliver(sent[0]);
-						await reached.promise;
-						stripe.clock += 61;
-						await deliver(sent[0]);
-						release.resolve();
-						await first;
-						await deliverAll(sent);
-						assert.deepEqual(
-							subscription.items.data.map(({ price }) => price.id),
-							[PLAN_PRICE, OVERAGE_PRICE]
-						);
-						assert.equal((await billed(name)).account.status, 'active');
+						const paid = completed(name);
+						await overlap(paid.events[0], wait);
+						await metersOnce(paid);
+					});
+
+				const failedOnce = async (name) => {
+					reset();
+					await open(name);
+					await boughtOnce(name, await buy(name));
+					const paid = completed(name);
+					let calls = 0;
+					stripe.fault = (call) =>
+						call === 'POST /subscription_items' && !calls++ ? 'failed' : undefined;
+					assert.equal(await deliver(paid.events[0]), 503);
+					return paid;
+				};
+
+				await t.test(
+					'a paid plan opens after Stripe failed once to meter its downloads',
+					async () => {
+						const paid = await failedOnce('unmetered');
+						assert.equal(await deliver(paid.events[0]), 204);
+						await metersOnce(paid);
 					}
 				);
+
+				await t.test('a slow request after a failed one meters downloads once', HELD, async () => {
+					const paid = await failedOnce('unmetered_slow');
+					// Stripe drops the first key while the second request runs.
+					stripe.clock += DAY - MINUTE;
+					await overlap(paid.events[0], 2 * MINUTE);
+					await metersOnce(paid);
+				});
 
 				await t.test('payments and restored access are recorded once per account', async () => {
 					reset();
