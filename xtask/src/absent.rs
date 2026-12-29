@@ -240,3 +240,6 @@ mod tests {
         assert!(judged("kofra-api-core/src/problem.rs", source, &[]).is_empty());
     }
 }
+
+#[cfg(test)]
+mod regressions;
