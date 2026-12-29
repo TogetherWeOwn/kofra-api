@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { billingSettings } from '../../../../test/fixtures/billing.mjs';
 import {
 	assertion,
+	billingVariables,
 	checkoutUrl,
+	FIXTURE_ERRORS,
 	FIXTURE_TIME,
 	stripe,
 	withBillingWorker
@@ -45,7 +47,7 @@ function fakeStripe() {
 		async handler(request) {
 			const { origin, pathname, searchParams } = new URL(request.url);
 			const call = `${request.method} ${pathname}`;
-			if (remote.refuse(call)) return failure();
+			if (await remote.refuse(call)) return failure();
 			const known = /^\/v1\/(customers|checkout\/sessions)(\/|$)/.test(pathname);
 			if (origin !== 'https://api.stripe.com' || !known) return base.handler(request);
 			base.calls.push(`${request.method} ${origin}${pathname}`);
@@ -113,39 +115,42 @@ function fakeStripe() {
 	return remote;
 }
 
-async function withBuyer(t, run) {
+async function withBuyer(t, run, settings) {
 	const remote = fakeStripe();
-	return await withBillingWorker({ outbound: remote, fixtureClock: true }, async ({ mf, db }) => {
+	const options = { outbound: remote, fixtureClock: true, settings };
+	return await withBillingWorker(options, async ({ mf, db }) => {
 		const at = Date.now();
 		t.mock.timers.enable({ apis: ['Date'], now: at });
 		try {
-			await db.batch([
-				db
-					.prepare(
-						`INSERT INTO account_users
-						   (id, email, email_key, name, password_hash, email_verified_at, created_at, updated_at)
-						 VALUES ('usr_buyer', ?1, ?1, 'Fixture', 'x', ?2, ?2, ?2)`
-					)
-					.bind(`buyer${'@'}example.com`, at),
-				db
-					.prepare(
-						`INSERT INTO api_workspaces (id, tenant_id, state, created_at)
-						 VALUES ('ws_buyer', ?1, 'active', ?2)`
-					)
-					.bind(`t_${'5'.repeat(16)}`, at),
-				db
-					.prepare(
-						`INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
-						 VALUES ('ws_buyer', 'usr_buyer', 'owner', 'active', ?1)`
-					)
-					.bind(at)
-			]);
-			const call = async (method, route, body) => {
+			await db.batch(
+				['buyer', 'rival'].flatMap((name, i) => [
+					db
+						.prepare(
+							`INSERT INTO account_users
+							   (id, email, email_key, name, password_hash, email_verified_at, created_at, updated_at)
+							 VALUES (?1, ?2, ?2, 'Fixture', 'x', ?3, ?3, ?3)`
+						)
+						.bind(`usr_${name}`, `${name}${'@'}example.com`, at),
+					db
+						.prepare(
+							`INSERT INTO api_workspaces (id, tenant_id, state, created_at)
+							 VALUES (?1, ?2, 'active', ?3)`
+						)
+						.bind(`ws_${name}`, `t_${String(5 + i).repeat(16)}`, at),
+					db
+						.prepare(
+							`INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
+							 VALUES (?1, ?2, 'owner', 'active', ?3)`
+						)
+						.bind(`ws_${name}`, `usr_${name}`, at)
+				])
+			);
+			const call = async (method, route, body, name = 'buyer') => {
 				const response = await mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
 					method,
 					headers: {
 						[FIXTURE_TIME]: String(Date.now()),
-						Authorization: `Bearer ${assertion('ws_buyer', 'usr_buyer')}`
+						Authorization: `Bearer ${assertion(`ws_${name}`, `usr_${name}`)}`
 					},
 					body: body && JSON.stringify(body)
 				});
@@ -155,20 +160,28 @@ async function withBuyer(t, run) {
 			const { json: state } = await call('GET', 'state');
 			const customers = () =>
 				remote.customers.filter(({ metadata }) => metadata.kofra_workspace === 'ws_buyer');
-			const checkout = async () =>
-				(
-					await call('POST', 'checkout', {
-						plan: state.preferred_plan,
-						auto_renew_consent: true,
-						terms_revision: state.terms.revision,
-						start_now: true,
-						tax_region: 'other'
-					})
-				).status;
+			const checkout = async (name) => {
+				const choice = {
+					plan: state.preferred_plan,
+					auto_renew_consent: true,
+					terms_revision: state.terms.revision,
+					start_now: true,
+					tax_region: 'other'
+				};
+				return (await call('POST', 'checkout', choice, name)).status;
+			};
 			const person = {
 				remote,
 				customers,
 				checkout,
+				async logged(line) {
+					const response = await mf.dispatchFetch(`http://console.invalid${FIXTURE_ERRORS}`);
+					const errors = await response.json();
+					assert.deepEqual(
+						errors.map(({ message }) => message),
+						[line]
+					);
+				},
 				// Moves the clock of both sides. Any request carries it into the Worker.
 				async wait(seconds) {
 					t.mock.timers.tick(seconds * 1000);
@@ -182,7 +195,9 @@ async function withBuyer(t, run) {
 					assert.equal(customers().length, 1, 'one customer for the workspace');
 					assert.equal(remote.sessions.length, 1, 'one checkout to pay');
 					const row = await db
-						.prepare('SELECT customer_id, attempt_id FROM billing_accounts')
+						.prepare(
+							"SELECT customer_id, attempt_id FROM billing_accounts WHERE workspace_id = 'ws_buyer'"
+						)
 						.first();
 					assert.deepEqual(row, {
 						customer_id: customers()[0].id,
@@ -197,6 +212,9 @@ async function withBuyer(t, run) {
 		}
 	});
 }
+
+const DUPLICATES = 'billing: checkout stopped; a workspace has more than one Stripe customer';
+const TOO_MANY = 'billing: checkout stopped; too many recent Stripe customers to check';
 
 export function customerRetries(options) {
 	test('checkout after Stripe failed to create the customer', options, async (t) => {
@@ -265,8 +283,49 @@ export function customerRetries(options) {
 				await person.wait(10 * MINUTE);
 				assert.equal(await person.checkout(), 503);
 				assert.equal(person.customers().length, 1);
+				await person.logged(TOO_MANY);
 			})
 		);
+
+		await t.test('stays closed when the list shows two customers for the workspace', (t) =>
+			withBuyer(t, async (person) => {
+				person.remote.faults.push('lost');
+				assert.equal(await person.checkout(), 503);
+				person.remote.add('ws_buyer');
+				await person.wait(10 * MINUTE);
+				assert.equal(await person.checkout(), 503);
+				assert.equal(person.remote.tries.length, 1);
+				await person.logged(DUPLICATES);
+			})
+		);
+
+		for (const [label, delay] of [
+			['30 minutes', 30 * MINUTE],
+			['23 hours', 23 * HOUR]
+		])
+			await t.test(`keeps the last Founders place for a retry after ${label}`, (t) => {
+				const policy = JSON.parse(billingVariables().KOFRA_BILLING_POLICY);
+				policy.PLANS[0].FOUNDERS_LIMIT = 1;
+				const run = async (person) => {
+					person.remote.faults.push('failed');
+					assert.equal(await person.checkout(), 503);
+					await person.wait(delay);
+					// Another workspace asks for the place while the new attempt begins, which then fails.
+					const rival = [];
+					let asked = false;
+					person.remote.refuse = async (call) => {
+						if (asked || !call.startsWith('GET /v1/prices/')) return false;
+						asked = true;
+						rival.push(await person.checkout('rival'));
+						return true;
+					};
+					assert.equal(await person.checkout(), 503);
+					rival.push(await person.checkout('rival'));
+					assert.deepEqual(rival, [409, 409], 'the only place is held');
+					await person.bought();
+				};
+				return withBuyer(t, run, { KOFRA_BILLING_POLICY: JSON.stringify(policy) });
+			});
 
 		await t.test('finds a late customer that search does not show yet', (t) =>
 			withBuyer(t, async (person) => {
@@ -360,6 +419,7 @@ export function customerRetries(options) {
 			assert.equal(await person.checkout(), 503);
 			assert.equal(person.remote.tries.length, 1);
 			assert.equal(person.remote.sessions.length, 0);
+			await person.logged(DUPLICATES);
 		});
 
 		await afterADay('a list that cannot be read to its end keeps it closed', async (person) => {
@@ -367,6 +427,7 @@ export function customerRetries(options) {
 			for (let i = 0; i < 11; i++) person.remote.add();
 			assert.equal(await person.checkout(), 503);
 			assert.equal(person.remote.tries.length, 1);
+			await person.logged(TOO_MANY);
 		});
 
 		await afterADay('a slow scan makes nothing after another retry bought', async (person) => {

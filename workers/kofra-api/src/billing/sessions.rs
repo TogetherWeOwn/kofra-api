@@ -340,9 +340,16 @@ async fn checkout_locked(
             require_consent(lease.db, &attempt, selection).await?;
         }
         recover_customer(lease, stripe, &row).await?;
-        // This attempt never had a customer, so it cannot have an open Checkout session.
-        let (set, args) = reset_checkout();
-        lease.update(set, args).await?;
+        // This attempt never had a customer, so it cannot have an open Checkout session. Its
+        // Founders place stays held, so no other workspace can take it before the next attempt.
+        lease
+            .update(
+                "plan = NULL, plan_snapshot = NULL, base_price_id = NULL, overage_price_id = NULL,
+                 first_term_coupon_id = NULL, attempt_id = NULL, attempt_started_at = NULL,
+                 status = 'none'",
+                vec![],
+            )
+            .await?;
         row = db::account(lease.db, lease.workspace)
             .await?
             .ok_or(Fault::Unavailable)?;
@@ -642,6 +649,9 @@ async fn first_attempt(lease: &db::Lease<'_, impl Db>, attempt: &str) -> Billing
     Ok(earlier.is_none())
 }
 
+const DUPLICATE_CUSTOMERS: &str =
+    "billing: checkout stopped; a workspace has more than one Stripe customer";
+
 /// Stripe's search can miss customers made in the last hour. Its list cannot, but it has no
 /// workspace filter, so this reads every customer created since then.
 async fn listed_customer(
@@ -668,6 +678,7 @@ async fn listed_customer(
             if listed.metadata.kofra_workspace.as_deref() == Some(workspace)
                 && found.replace(listed.customer).is_some()
             {
+                worker::console_error!("{DUPLICATE_CUSTOMERS}");
                 return Err(Fault::Unavailable);
             }
         }
@@ -675,6 +686,7 @@ async fn listed_customer(
             return Ok(found);
         }
     }
+    worker::console_error!("billing: checkout stopped; too many recent Stripe customers to check");
     Err(Fault::Unavailable)
 }
 
@@ -712,6 +724,7 @@ async fn recover_customer(
     );
     let search: CustomerSearch = stripe.get(&query).await?;
     if search.has_more || search.data.len() > 1 {
+        worker::console_error!("{DUPLICATE_CUSTOMERS}");
         return Err(Fault::Unavailable);
     }
     let found = match search.data.into_iter().next() {
@@ -750,7 +763,7 @@ async fn customer(
     let customer = match found {
         Some(found) => found,
         None => {
-            // The scan can take minutes. By now another try may have made the customer, on a
+            // The scan takes time. By now another try may have made the customer, on a
             // page that was already read, so only the key's own window may still create one.
             lease.ensure_held().await?;
             let key = chosen
