@@ -249,8 +249,12 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     fn visit_local(&mut self, local: &'ast syn::Local) {
         let stream = local.init.as_ref().and_then(|i| self.input(&i.expr));
         visit::visit_local(self, local);
+        let binding = match &local.pat {
+            syn::Pat::Type(typed) => &*typed.pat,
+            pat => pat,
+        };
         if let Some(source) = stream
-            && let syn::Pat::Ident(pat) = &local.pat
+            && let syn::Pat::Ident(pat) = binding
         {
             self.streams.insert(pat.ident.to_string(), source);
         }
@@ -363,7 +367,12 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
             "from_slice" | "from_str" | "from_reader"
                 if self.file.starts_with("kofra-storage-mgmt/")
                     && self.file != "kofra-storage-mgmt/src/answer.rs"
-                    && (name.starts_with("serde_json::")
+                    && (expr
+                        .path
+                        .segments
+                        .first()
+                        .is_some_and(|s| s.ident == "serde_json")
+                        || name.split("::").any(|segment| segment == "serde_json")
                         || name == last
                         || name.starts_with("Deserializer::")) =>
             {

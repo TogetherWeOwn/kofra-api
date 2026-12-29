@@ -5,7 +5,7 @@ use syn::{
     punctuated::Punctuated,
 };
 
-use super::{Names, names::local};
+use super::Names;
 
 pub(super) enum Reading {
     Other,
@@ -179,8 +179,7 @@ impl Names<'_> {
             "Option" => Some(true),
             "Box" => self.optional(arguments.next()?, module, depth, params),
             _ => {
-                let name = local(&name);
-                let Some(alias) = self.types.get(name) else {
+                let Some(alias) = self.types.get(&name) else {
                     return Some(false);
                 };
                 let mut bindings = HashMap::new();
@@ -209,19 +208,20 @@ impl Names<'_> {
             let Meta::NameValue(pair) = attr else {
                 continue;
             };
-            if pair.path.is_ident("with") {
-                return Reading::Explicit;
-            }
-            if !pair.path.is_ident("deserialize_with") {
+            let module = pair.path.is_ident("with");
+            if !module && !pair.path.is_ident("deserialize_with") {
                 continue;
             }
-            let Some(path) = string_path(&pair.value) else {
+            let Some(mut path) = string_path(&pair.value) else {
                 return Reading::Unknown;
             };
+            if module {
+                path.segments.push(syn::parse_quote!(deserialize));
+            }
             let reader = self.path(&path);
             if let Some(owner) = reader.strip_suffix("::deserialize")
                 && (matches!(owner.rsplit("::").next(), Some("Option" | "Deserialize"))
-                    || self.types.contains_key(local(owner)))
+                    || self.types.contains_key(owner))
             {
                 let mut default = self.defaults(&field.attrs);
                 if default == DefaultValue::Absent {

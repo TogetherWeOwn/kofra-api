@@ -470,3 +470,135 @@ fn self_qualified_reader_in_an_impl() {
         "validate::json_body",
     );
 }
+
+#[test]
+fn option_module_with_default_reads_missing_and_null_alike() {
+    refuses(
+        r#"#[derive(Deserialize)] struct A {
+            #[serde(default, with = "Option")] x: Option<u8>
+        }"#,
+        "both give None",
+    );
+}
+
+#[test]
+fn crate_reexport_still_reads_a_plane_answer() {
+    refuses(
+        "use crate::serde_json; fn read(b: &[u8]) { serde_json::from_slice::<A>(b); }",
+        "answer::read",
+    );
+}
+
+#[test]
+fn grouped_self_import_keeps_the_local_reader() {
+    refuses(
+        "use serde_json::{self, Value};
+        fn read<'de, D: serde::Deserializer<'de>>(d: D) { T::deserialize(d); }
+        fn run(v: Value) { self::read(v); }",
+        "validate::json_body",
+    );
+}
+
+#[test]
+fn grouped_self_import_keeps_the_local_type_alias() {
+    refuses(
+        "use serde_json::{self, Value};
+        type Maybe = Option<Value>;
+        #[derive(Deserialize)] struct A { x: self::Maybe }",
+        "A.x",
+    );
+}
+
+#[test]
+fn module_and_function_readers_with_distinct_missing_values_are_allowed() {
+    let source = r#"use serde_json::{self, Value};
+        type Maybe = Option<Value>;
+        #[derive(Deserialize)] struct A {
+            #[serde(with = "Option")] required: self::Maybe,
+            #[serde(default, with = "present")] optional: Option<u8>,
+            #[serde(deserialize_with = "Option::deserialize")] nullable: Option<u8>
+        }"#;
+    let errors = check("a.rs", source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn plane_answer_module_can_read_the_reexport() {
+    let errors = check(
+        "kofra-storage-mgmt/src/answer.rs",
+        "use crate::serde_json; fn read(b: &[u8]) { serde_json::from_slice::<A>(b); }",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn typed_byte_reader_with_a_grouped_import() {
+    let errors = check(
+        "a.rs",
+        "use serde_json::{self, Value};
+        fn read<'de, D: serde::Deserializer<'de>>(d: D) { T::deserialize(d); }
+        fn run(b: &[u8]) {
+            let mut reader: serde_json::Deserializer<_> = serde_json::Deserializer::from_slice(b);
+            self::read(&mut reader);
+            serde_path_to_error::deserialize::<_, Value>(&mut reader);
+        }",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn impl_deserializer_helper_called_with_bytes() {
+    let errors = check(
+        "a.rs",
+        "fn read<'de>(d: impl serde::Deserializer<'de>) { T::deserialize(d); }
+        fn run(b: &[u8]) {
+            let mut reader = serde_json::Deserializer::from_slice(b);
+            read(&mut reader);
+        }",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn impl_deserializer_helper_called_with_value() {
+    refuses(
+        "fn read<'de>(d: impl serde::Deserializer<'de>) { T::deserialize(d); }
+        fn run(v: Value) { self::read(v); }",
+        "validate::json_body",
+    );
+}
+
+#[test]
+fn nested_reexport_cannot_hide_a_plane_reader() {
+    refuses(
+        "use crate::exports::serde_json; fn f() { serde_json::from_str(text); }",
+        "answer::read",
+    );
+}
+
+#[test]
+fn qualified_imported_plane_reader() {
+    refuses(
+        "use crate::serde_json::{self as json, Value}; fn f() { self::json::from_slice(b); }",
+        "answer::read",
+    );
+}
+
+#[test]
+fn impl_deserializer_method_cannot_forward_a_value() {
+    refuses(
+        "impl Read {
+        fn decode<'de>(&self, d: impl serde::Deserializer<'de>) { T::deserialize(d); }
+    }
+    fn run(r: Read, v: Value) { r.decode(v); }",
+        "validate::json_body",
+    );
+}
+
+#[test]
+fn crate_rename_preserves_the_original_reader_name() {
+    refuses(
+        "use crate::json as serde_json; fn f() { serde_json::from_slice(b); }",
+        "answer::read",
+    );
+}
