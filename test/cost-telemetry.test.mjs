@@ -342,11 +342,15 @@ test('late analytics responses cannot overwrite a newer collection or affect ano
 	const resume = Promise.withResolvers();
 	const answer = cloudflare(env);
 	const late = collect(now, env, async (url, init) => {
-		started.resolve();
+		started.resolve(true);
 		await resume.promise;
 		return answer(url, init);
 	});
-	await Promise.race([started.promise, late]);
+	assert.equal(
+		await Promise.race([started.promise, late.then(() => false)]),
+		true,
+		'collection finished before starting the delayed request'
+	);
 	clock++;
 	await Promise.all([
 		collect(
@@ -574,6 +578,7 @@ test('scheduled collection preserves the 15 second bridge timeout without caller
 	const { sql, env } = setup(t);
 	const error = t.mock.method(console, 'error', () => {});
 	const timers = [];
+	const pendingTimeouts = new Set();
 	const urls = [];
 	const bridgeEnv = {
 		API_VERSION: { id: 'fixture-version' },
@@ -595,6 +600,7 @@ test('scheduled collection preserves the 15 second bridge timeout without caller
 										timeout(ms) {
 											const controller = new AbortController();
 											timers.push(ms);
+											pendingTimeouts.add(controller.signal);
 											setImmediate(() =>
 												controller.abort(new DOMException('synthetic timeout', 'TimeoutError'))
 											);
@@ -603,8 +609,12 @@ test('scheduled collection preserves the 15 second bridge timeout without caller
 									},
 									fetch: (outbound, { signal }) => {
 										urls.push(new URL(outbound.url).pathname);
+										if (!pendingTimeouts.has(signal)) throw new Error('missing bridge timeout');
 										return new Promise((_, reject) =>
-											signal.addEventListener('abort', () => reject(signal.reason))
+											signal.addEventListener('abort', () => {
+												pendingTimeouts.delete(signal);
+												reject(signal.reason);
+											})
 										);
 									},
 									WorkerEntrypoint: class {
@@ -625,6 +635,7 @@ test('scheduled collection preserves the 15 second bridge timeout without caller
 	});
 	const sources = [...Object.keys(datasets), 'downloads', 'streamedDownloads'];
 	assert.equal(timers.length, 39);
+	assert.equal(pendingTimeouts.size, 0, 'fetch must observe every bridge timeout');
 	assert.ok(timers.every((ms) => ms === 15_000));
 	assert.equal(urls.filter((path) => path === '/client/v4/graphql').length, 33);
 	assert.equal(
