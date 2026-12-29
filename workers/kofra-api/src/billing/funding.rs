@@ -362,6 +362,7 @@ mod tests {
                     ("status".into(), status.into()),
                     ("payment_failed_at".into(), (clock - 1).into()),
                     ("funded_through".into(), (clock + 1).into()),
+                    ("cancellation_scheduled_at".into(), kofra_store::Value::Null),
                     ("payment_verified".into(), 1_i64.into()),
                 ]);
                 capacity_status(Some(&account), Some(plan), &policy, clock).unwrap() == "paid"
