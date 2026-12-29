@@ -211,7 +211,7 @@ test("a job gets a production environment only on a production- tag", () => {
   const production = checks.map((check) => ({ check, target: "production" }));
   for (const { file, name, all } of found) {
     assert.ok(production.some((input) => canStart(all, name, productionTag, input)), `${file} ${name} refuses the tag`);
-    for (const ref of ["refs/heads/main", "refs/heads/production-x", "refs/tags/main", "refs/tags/v2026.1228.0", "refs/tags/preproduction-1"]) {
+    for (const ref of ["refs/heads/main", "refs/heads/production-x", "refs/tags/main", "refs/tags/v2026.1228.0", "refs/tags/preproduction-1", "refs/tags/production", "refs/tags/productionTest"]) {
       for (const input of production) assert.equal(canStart(all, name, ref, input), false, `${file} ${name} gets production on ${ref}`);
     }
   }
