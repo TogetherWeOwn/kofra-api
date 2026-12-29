@@ -1,7 +1,8 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { cpSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -63,7 +64,16 @@ const localWorker = createLocalWorkerLifecycle({
 	envVars: { ...keys, ...storageBindingVariables }
 });
 
-before(() => localWorker.start());
+before(() => {
+	if (!EXTERNAL && !existsSync(path.join(root, 'build/index.js'))) {
+		execFileSync('./build.sh', {
+			cwd: root,
+			env: { ...process.env, CARGO_NET_OFFLINE: 'true' },
+			stdio: 'inherit'
+		});
+	}
+	return localWorker.start();
+});
 
 after(() => localWorker.stop());
 
