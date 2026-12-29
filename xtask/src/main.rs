@@ -376,7 +376,12 @@ fn gen_types(spec: &Value) -> Result<String, String> {
     // field the contract lets a caller leave out, and never lets be null.
     for item in &mut file.items {
         let syn::Item::Struct(s) = item else { continue };
-        for field in s.fields.iter_mut().filter(|f| absent::is_bare(f)) {
+        for field in &mut s.fields {
+            if !absent::needs_present_reader(field)
+                .map_err(|e| format!("generated type {}: {e}", s.ident))?
+            {
+                continue;
+            }
             field.attrs.push(syn::parse_quote! {
                 #[serde(default, deserialize_with = "crate::bounded::deserialize_present")]
             });
