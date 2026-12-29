@@ -3,7 +3,7 @@ use serde::Deserialize;
 use serde_json::json;
 use worker::Env;
 
-use super::{BillingResult, Fault, db, stripe_config};
+use super::{BillingResult, Fault, db, ended, stripe_config};
 
 const GUARD: &str = include_str!("journey-teardown-guard.sql");
 
@@ -44,10 +44,6 @@ const ONLY_JOURNEY: &str = "EXISTS (SELECT 1 FROM api_members WHERE workspace_id
      AND NOT EXISTS (SELECT 1 FROM api_members AS m WHERE m.workspace_id = ?1 \
        AND NOT EXISTS (SELECT 1 FROM account_users AS u \
          WHERE u.id = m.user_id AND u.email_key LIKE ?2))";
-
-fn ended(status: &str) -> bool {
-    matches!(status, "canceled" | "incomplete_expired")
-}
 
 async fn end_subscription(stripe: &super::stripe::TestMode<'_>, sub: &str) -> BillingResult<bool> {
     if !super::stripe::object_id(sub, "sub_") {
@@ -141,12 +137,12 @@ pub(crate) async fn journey(
     let mut cleanup = Vec::new();
 
     let mut result = async {
-        let mut ended = 0;
+        let config = stripe_config(env)?;
+        let stripe = config.test_mode()?;
+        let mut billed = Vec::new();
         for workspace in workspaces {
             let mut token = Value::Null;
             if db::account(database, workspace).await?.is_some() {
-                let config = stripe_config(env)?;
-                let stripe = config.test_mode()?;
                 let lease = db::Lease::acquire(database, workspace).await?;
                 token = lease.token().into();
                 leases.push(lease);
@@ -165,14 +161,27 @@ pub(crate) async fn journey(
                 )
                 .await?
                 .ok_or(Fault::Conflict)?;
-                ended += clear_stripe(&stripe, workspace, &row).await?;
+                billed.push((workspace, row));
                 cleanup.extend(deletes().map(|sql| Stmt::new(sql, vec![workspace.into()])));
+            } else {
+                db::one(
+                    database,
+                    &format!("SELECT 1 AS ok FROM api_workspaces WHERE id = ?1 AND {ONLY_JOURNEY}"),
+                    vec![workspace.into(), (&pattern).into()],
+                )
+                .await?
+                .ok_or(Fault::Conflict)?;
             }
             guards.push((workspace, token));
             close.push(Stmt::new(
                 "UPDATE api_workspaces SET state = 'closed' WHERE id = ?1",
                 vec![workspace.into()],
             ));
+        }
+
+        let mut ended = 0;
+        for (workspace, row) in billed {
+            ended += clear_stripe(&stripe, workspace, &row).await?;
         }
 
         let now = super::now();

@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+	copyFileSync,
+	mkdtempSync,
+	readFileSync,
+	readdirSync,
+	rmSync,
+	writeFileSync
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +15,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import { ESLint, Linter } from 'eslint';
+import { contractedStorageUnitsRule } from '../tools/lint/contracted-storage-units.mjs';
+import { approvedCatalog } from '../tools/release/billing.mjs';
+import { costPolicy, validateMargins } from '../tools/release/pricing.mjs';
 import {
 	datasets,
 	measure,
@@ -17,6 +28,14 @@ import {
 } from '../workers/kofra-api/cost-telemetry/analytics.mjs';
 import { collect, serveCostReport } from '../workers/kofra-api/cost-telemetry/runtime.mjs';
 import { privateFetch } from '../workers/kofra-api/private-fetch.mjs';
+import {
+	logicalStorageFromPortfolioSnapshot,
+	managedStorageFromDailySamples
+} from '../workers/kofra-api/cost-telemetry/storage-units.mjs';
+import {
+	prorateCalendarMonthFixedUsd,
+	storageUnitRates
+} from '../workers/kofra-api/cost-telemetry/unit-costs.mjs';
 
 const fixtures = JSON.parse(
 	readFileSync(new URL('./fixtures/cost-telemetry/cloudflare-day.json', import.meta.url))
@@ -89,6 +108,9 @@ function setup(t) {
 function abortedBodyResponse() {
 	return new Response(
 		new ReadableStream({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode('{"data":'));
+			},
 			pull(controller) {
 				controller.error(new DOMException('synthetic-body-secret timeout', 'TimeoutError'));
 			}
@@ -98,44 +120,44 @@ function abortedBodyResponse() {
 }
 
 function cloudflare(env, outcome = () => null) {
+	const { accountId } = JSON.parse(env.COST_TELEMETRY_SCOPE);
 	return async (url, options) => {
+		assert.equal(options.method, 'POST');
 		assert.equal(options.redirect, 'manual');
 		assert.equal(options.signal, undefined);
 		assert.equal(options.headers.Authorization, 'Bearer ' + env.COST_TELEMETRY_ANALYTICS_TOKEN);
 		if (url.endsWith('/analytics_engine/sql')) {
+			assert.equal(options.headers['Content-Type'], 'text/plain');
 			assert.equal(
 				url,
-				`https://api.cloudflare.com/client/v4/accounts/${scope.accountId}/analytics_engine/sql`
+				`https://api.cloudflare.com/client/v4/accounts/${accountId}/analytics_engine/sql`
 			);
 			const day = /timestamp >= toDateTime\('(\d{4}-\d{2}-\d{2}) /.exec(options.body)[1];
-			if (options.body.includes("index1 = 'get.body.v1'")) {
+			const streamed = options.body.includes("index1 = 'get.body.v1'");
+			if (streamed) {
 				assert.match(options.body, /SUM\(_sample_interval \* double1\)/);
 				assert.doesNotMatch(options.body, /double4|double5/);
-				const result = outcome('streamedDownloads', day);
-				if (result === 'request') throw new Error('Private outbound request failed');
-				if (result === 'mid_body_abort') return abortedBodyResponse();
-				if (result === 'empty')
-					return Response.json({ data: [{ points: '0', bytes: null }], rows: 1 });
-				if (result === 'zero') return Response.json({ data: [{ points: '1', bytes: 0 }], rows: 1 });
-				if (result) return new Response(null, { status: 503 });
-				return Response.json(fixtures.streamedDownloads);
+			} else {
+				assert.match(options.body, /SUM\(_sample_interval \* double5 \* double4\)/);
+				assert.match(
+					options.body,
+					/AND blob1 = 'req' AND blob2 = 'GET' AND blob3 = '2xx' AND blob4 = 's3'/
+				);
 			}
-			assert.match(options.body, /SUM\(_sample_interval \* double5 \* double4\)/);
-			assert.match(
-				options.body,
-				/AND blob1 = 'req' AND blob2 = 'GET' AND blob3 = '2xx' AND blob4 = 's3'/
-			);
-			const result = outcome('downloads', day);
+			const key = streamed ? 'streamedDownloads' : 'downloads';
+			const result = outcome(key, day);
 			if (result === 'request') throw new Error('Private outbound request failed');
 			if (result === 'mid_body_abort') return abortedBodyResponse();
 			if (result === 'empty')
 				return Response.json({ data: [{ points: '0', bytes: null }], rows: 1 });
+			if (result === 'zero') return Response.json({ data: [{ points: '1', bytes: 0 }], rows: 1 });
 			if (result) return new Response(null, { status: 503 });
-			return Response.json(fixtures.downloads);
+			return Response.json(fixtures[key]);
 		}
 		assert.equal(url, 'https://api.cloudflare.com/client/v4/graphql');
+		assert.equal(options.headers['Content-Type'], 'application/json');
 		const { query, variables } = JSON.parse(options.body);
-		assert.equal(variables.account, scope.accountId);
+		assert.equal(variables.account, accountId);
 		const key = Object.keys(datasets).find((name) => query.includes(datasets[name].name + '('));
 		assert.ok(key, query);
 		const result = outcome(key, variables.day);
@@ -309,6 +331,43 @@ test('retries missing days without duplicating totals or erasing previous snapsh
 	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 39);
 });
 
+test('late analytics responses cannot overwrite a newer collection or affect another account', async (t) => {
+	const { env } = setup(t);
+	const other = setup(t).env;
+	other.COST_TELEMETRY_SCOPE = JSON.stringify({ ...scope, accountId: tag('b') });
+	other.COST_TELEMETRY_ANALYTICS_TOKEN = 'another-synthetic-fixture-token';
+	let clock = now;
+	t.mock.method(Date, 'now', () => clock);
+	const started = Promise.withResolvers();
+	const resume = Promise.withResolvers();
+	const answer = cloudflare(env);
+	const late = collect(now, env, async (url, init) => {
+		started.resolve();
+		await resume.promise;
+		return answer(url, init);
+	});
+	await Promise.race([started.promise, late]);
+	clock++;
+	await Promise.all([
+		collect(
+			now,
+			env,
+			cloudflare(env, (key) => (['queues', 'downloads'].includes(key) ? 'empty' : null))
+		),
+		collect(now, other, cloudflare(other))
+	]);
+	resume.resolve();
+	await late;
+	const report = async (account) =>
+		(await serveCostReport(new Request(reportPath + '?day=' + second), account, now)).json();
+	const newer = await report(env);
+	const separate = await report(other);
+	assert.equal(newer.lines.queueOperations.projectQuantity, 0);
+	assert.equal(newer.downloads.sampledResponseGb, 0);
+	assert.ok(separate.lines.queueOperations.projectQuantity > 0);
+	assert.ok(separate.downloads.sampledResponseGb > 0);
+});
+
 test('the collector reaches both analytics interfaces through the private bridge', async (t) => {
 	// Node cannot tell which requests survive the Worker Loader RPC; workerd can.
 	const worker = createRequire(new URL('../workers/kofra-api/package.json', import.meta.url));
@@ -370,8 +429,12 @@ test('the collector reaches both analytics interfaces through the private bridge
 						handler: async (request) => {
 							outbound.push(new URL(request.url).hostname);
 							return answer(request.url, {
+								method: request.method,
 								redirect: 'manual',
-								headers: { Authorization: request.headers.get('Authorization') },
+								headers: {
+									Authorization: request.headers.get('Authorization'),
+									'Content-Type': request.headers.get('Content-Type')
+								},
 								body: await request.text()
 							});
 						}
@@ -601,7 +664,6 @@ test('cost analytics bridge type contract rejects AbortSignal statically', () =>
 		);
 		const probePath = join(scratch, 'negative-signal.mjs');
 		const probeConfigPath = join(scratch, 'tsconfig.json');
-		const baseConfig = JSON.parse(readFileSync(configPath, 'utf8'));
 		writeFileSync(
 			probePath,
 			`/** @typedef {import(${JSON.stringify(analyticsPath)}).BridgeRequestInit} BridgeRequestInit */\n` +
@@ -614,10 +676,7 @@ test('cost analytics bridge type contract rejects AbortSignal statically', () =>
 				`\tsignal: AbortSignal.timeout(15_000)\n` +
 				`};\n`
 		);
-		writeFileSync(
-			probeConfigPath,
-			JSON.stringify({ compilerOptions: baseConfig.compilerOptions, files: [probePath] })
-		);
+		writeFileSync(probeConfigPath, JSON.stringify({ extends: configPath, files: [probePath] }));
 		const negative = spawnSync(process.execPath, [tsc, '-p', probeConfigPath], {
 			encoding: 'utf8'
 		});
@@ -626,6 +685,63 @@ test('cost analytics bridge type contract rejects AbortSignal statically', () =>
 	} finally {
 		rmSync(scratch, { recursive: true, force: true });
 	}
+});
+
+test('the collector refuses a caller signal before invoking the bridge', async (t) => {
+	// Inject the original defect upstream of the runtime check without changing the Worker.
+	const dir = mkdtempSync(join(tmpdir(), 'kofra-bridge-init-'));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const source = new URL('../workers/kofra-api/cost-telemetry/', import.meta.url);
+	for (const file of readdirSync(source)) {
+		if (file.endsWith('.mjs') || file === 'prices.json')
+			copyFileSync(new URL(file, source), join(dir, file));
+	}
+	const path = join(dir, 'analytics.mjs');
+	const analytics = readFileSync(path, 'utf8');
+	const unsafe = analytics.replace(
+		'fetcher(url, init)',
+		'fetcher(url, { ...init, signal: new AbortController().signal })'
+	);
+	assert.notEqual(unsafe, analytics);
+	writeFileSync(path, unsafe);
+	const { collect } = await import(pathToFileURL(join(dir, 'runtime.mjs')));
+	const { env } = setup(t);
+	const error = t.mock.method(console, 'error', () => {});
+	const bridge = t.mock.fn();
+	const sources = [...Object.keys(datasets), 'downloads', 'streamedDownloads'];
+	await collect(now, env, bridge);
+	assert.equal(bridge.mock.callCount(), 0);
+	assert.deepEqual(
+		error.mock.calls.map(({ arguments: line }) => line).toSorted(),
+		sources
+			.flatMap((key) => Array(3).fill(['cost telemetry: dataset unavailable', key, 'request']))
+			.toSorted()
+	);
+});
+
+test('lint rejects caller signals up to entry and limits direct calls in the collector', async () => {
+	const eslint = new ESLint();
+	const forbidden = async (file, source) => {
+		const [result] = await eslint.lintText(source, { filePath: 'workers/kofra-api/' + file });
+		return result.messages.some(({ ruleId }) => ruleId === 'no-restricted-syntax');
+	};
+	for (const file of ['entry.mjs', 'cost-telemetry/analytics.mjs', 'cost-telemetry/runtime.mjs']) {
+		for (const code of [
+			'AbortSignal.timeout(15000)',
+			'new AbortController()',
+			'({ signal: undefined })',
+			'({ "signal": null })'
+		]) {
+			assert.ok(await forbidden(file, code), file + ' allowed ' + code);
+		}
+		for (const code of ['fetch(url)', 'globalThis.fetch(url)', 'fetcher(url, init)']) {
+			assert.equal(await forbidden(file, code), file !== 'entry.mjs', file + ' ' + code);
+		}
+	}
+	assert.equal(
+		await forbidden('private-fetch.mjs', 'fetch(url, { signal: AbortSignal.timeout(15000) })'),
+		false
+	);
 });
 
 test('the deployed spend-alert off setting skips the report during the daily refresh', async (t) => {
@@ -953,19 +1069,69 @@ test('reports covered management costs with API cron included once', async (t) =
 
 test('uses 30 days for both R2 storage and its logical storage denominator', async (t) => {
 	const { sql, env } = setup(t);
-	for (const month of ['2026-02', '2026-12']) {
+	sql.exec(
+		"INSERT INTO api_workspaces (id, tenant_id, state, created_at) VALUES ('ws_fixture', 't_fixture', 'active', 0)"
+	);
+	const months = [
+		{ month: '2026-02', calDays: 28, nextFirst: '2026-03-01' },
+		{ month: '2028-02', calDays: 29, nextFirst: '2028-03-01' },
+		{ month: '2026-11', calDays: 30, nextFirst: '2026-12-01' },
+		{ month: '2026-12', calDays: 31, nextFirst: '2027-01-01' }
+	];
+	const normalizedByDataset = Object.fromEntries(
+		Object.entries(datasets).map(([key, ds]) => [
+			key,
+			normalize(fixtures[key], ds, parseScope(JSON.stringify(scope)))
+		])
+	);
+	const upsertAnalytics = sql.prepare(
+		'INSERT OR REPLACE INTO cost_analytics_days (day, dataset, observed_at, row_count, usage) VALUES (?, ?, ?, ?, ?)'
+	);
+	const upsertCoverage = sql.prepare(
+		'INSERT OR REPLACE INTO cost_workspace_coverage VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+	);
+	const upsertWorkspaceDay = sql.prepare(
+		'INSERT OR REPLACE INTO cost_workspace_days VALUES (?, ?, ?, ?)'
+	);
+	const catalog = approvedCatalog(
+		readFileSync(new URL('./fixtures/pricing/example-catalog.json', import.meta.url), 'utf8')
+	);
+	const baseMarginCosts = {
+		COST_INGEST_PER_TB_USD: 0.2,
+		COST_DOWNLOAD_PER_GB_USD: 0.00001,
+		COST_WORKER_GET_PER_GB_USD: 0,
+		COST_STRIPE_FEE_PCT: 0,
+		COST_STRIPE_FEE_PER_PAYMENT_USD: 0
+	};
+
+	for (const { month, calDays, nextFirst } of months) {
 		const reportTime = Date.parse(`${month}-03T02:15:00Z`);
 		await collect(reportTime, env, cloudflare(env));
 		for (const day of [`${month}-01`, `${month}-02`]) {
-			sql
-				.prepare('INSERT INTO cost_workspace_coverage VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-				.run(day, 'ws_fixture', 0, 1, 1, 300e9, 1, 1);
+			upsertCoverage.run(day, 'ws_fixture', 0, 1, 1, 300e9, 1, 1);
+			upsertWorkspaceDay.run(day, 'ws_fixture', reportTime, 150e9);
 		}
+
 		env.COST_TELEMETRY_SCOPE = JSON.stringify(scope);
-		const sampled = await (await serveCostReport(new Request(reportPath), env, reportTime)).json();
+		const sampled = await (
+			await serveCostReport(new Request(`${reportPath}?workspace=ws_fixture`), env, reportTime)
+		).json();
 		assert.equal(sampled.storageRates.basis.logicalTbMonths, 0.02);
+		assert.ok(Math.abs(sampled.storageRates.variableR2UsdPerTbMonth.hotCache - 1.5) < 1e-9);
+		assert.ok(Math.abs(sampled.storageRates.variableR2UsdPerTbMonth.safety - 30) < 1e-9);
 		assert.ok(Math.abs(sampled.storageRates.variableR2UsdPerTbMonth.total - 31.5) < 1e-9);
-		assert.equal(sampled.listUsd.planetScale, 48 / (month === '2026-02' ? 28 : 31));
+		assert.equal(sampled.workspace.observedGbMonths, 10);
+		assert.ok(Math.abs(sampled.workspace.r2StorageAllocationUsd - 0.315) < 1e-9);
+		assert.equal(sampled.listUsd.workersBase, 10 / calDays);
+		assert.equal(sampled.listUsd.planetScale, 48 / calDays);
+		assert.equal(sampled.listUsd.storageBackend, 12 / calDays);
+
+		const singleDay = await (
+			await serveCostReport(new Request(`${reportPath}?day=${month}-02`), env, reportTime)
+		).json();
+		assert.equal(singleDay.storageRates.basis.logicalTbMonths, 0.01);
+		assert.ok(Math.abs(singleDay.storageRates.variableR2UsdPerTbMonth.total - 31.5) < 1e-9);
+		assert.equal(singleDay.listUsd.planetScale, 24 / calDays);
 
 		env.COST_TELEMETRY_SCOPE = JSON.stringify({
 			...scope,
@@ -975,7 +1141,195 @@ test('uses 30 days for both R2 storage and its logical storage denominator', asy
 		const snapshot = await (await serveCostReport(new Request(reportPath), env, reportTime)).json();
 		assert.equal(snapshot.storageRates.basis.logicalTbMonths, 4 / 30);
 		assert.ok(Math.abs(snapshot.storageRates.variableR2UsdPerTbMonth.total - 4.725) < 1e-9);
+
+		const fullNow = Date.parse(`${nextFirst}T02:15:00Z`);
+		for (let d = 1; d <= calDays; d++) {
+			const day = `${month}-${String(d).padStart(2, '0')}`;
+			for (const [key, usage] of Object.entries(normalizedByDataset)) {
+				upsertAnalytics.run(day, key, fullNow, usage.rowCount, JSON.stringify(usage));
+			}
+			upsertCoverage.run(day, 'ws_fixture', 0, 1, 1, 300e9, 1, 1);
+			upsertWorkspaceDay.run(day, 'ws_fixture', fullNow, 150e9);
+		}
+		env.COST_TELEMETRY_SCOPE = JSON.stringify(scope);
+		const fullSampled = await (
+			await serveCostReport(
+				new Request(`${reportPath}?month=${month}&workspace=ws_fixture`),
+				env,
+				fullNow
+			)
+		).json();
+		assert.ok(
+			Math.abs(fullSampled.storageRates.basis.logicalTbMonths - (0.3 * calDays) / 30) < 1e-12
+		);
+		assert.ok(Math.abs(fullSampled.storageRates.variableR2UsdPerTbMonth.total - 31.5) < 1e-9);
+		assert.ok(
+			Math.abs(
+				fullSampled.unitCosts.storageUsdPerManagedGbMonth -
+					sampled.unitCosts.storageUsdPerManagedGbMonth
+			) < 1e-9
+		);
+		assert.equal(fullSampled.listUsd.workersBase, 5);
+		assert.equal(fullSampled.listUsd.planetScale, 24);
+		assert.equal(fullSampled.listUsd.storageBackend, 6);
+
+		env.COST_TELEMETRY_SCOPE = JSON.stringify({
+			...scope,
+			managedStorageCoversScope: false,
+			portfolioStorage: { storedTb: 2, observedOn: `${month}-15` }
+		});
+		const fullSnapshot = await (
+			await serveCostReport(new Request(`${reportPath}?month=${month}`), env, fullNow)
+		).json();
+		assert.ok(
+			Math.abs(fullSnapshot.storageRates.basis.logicalTbMonths - (2 * calDays) / 30) < 1e-12
+		);
+		assert.ok(Math.abs(fullSnapshot.storageRates.variableR2UsdPerTbMonth.total - 4.725) < 1e-9);
+
+		const scaledVarCost = fullSnapshot.storageRates.variableR2UsdPerTbMonth.total / 3;
+		assert.doesNotThrow(() =>
+			validateMargins(
+				catalog,
+				costPolicy({ ...baseMarginCosts, COST_VAR_PER_TB_MONTH_USD: scaledVarCost })
+			)
+		);
 	}
+});
+
+test('storageUnitRates rejects unbranded numbers and forged storage objects', () => {
+	const variable = { hotCache: 0.03, safety: 0.6 };
+	const fromSamples = managedStorageFromDailySamples([
+		{ stored_bytes: 300e9 },
+		{ stored_bytes: 300e9 }
+	]);
+	const fromSnapshot = logicalStorageFromPortfolioSnapshot(2, 2);
+	for (const bad of [
+		0.02,
+		4 / 28,
+		0,
+		{ tbMonths: 0.02 },
+		{ [Symbol('Contracted30DayStorageTbMonths')]: true, tbMonths: 0.02 },
+		{ ...fromSamples, tbMonths: (fromSamples.gbMonths * 30) / 28 / 1000 },
+		Object.assign({}, fromSnapshot, { tbMonths: 4 / 28 }),
+		Object.create(fromSamples, { tbMonths: { value: 4 / 28 } }),
+		new Proxy(fromSamples, {
+			get(target, prop, receiver) {
+				return prop === 'tbMonths' ? 4 / 28 : Reflect.get(target, prop, receiver);
+			}
+		})
+	]) {
+		assert.throws(
+			() => storageUnitRates(bad, variable, 6, 24),
+			(err) => err instanceof TypeError && err.message.includes('storage-units.mjs')
+		);
+	}
+	assert.throws(
+		() => new fromSamples.constructor(Symbol('fake'), 4 / 28),
+		(err) => err instanceof TypeError && err.message.includes('storage-units.mjs')
+	);
+	assert.equal(storageUnitRates(null, variable, 6, 24).variableR2UsdPerTbMonth.total, null);
+	assert.ok(
+		Math.abs(storageUnitRates(fromSamples, variable, 6, 24).variableR2UsdPerTbMonth.total - 31.5) <
+			1e-9
+	);
+	assert.ok(
+		Math.abs(
+			storageUnitRates(fromSnapshot, variable, 6, 24).variableR2UsdPerTbMonth.total - 4.725
+		) < 1e-9
+	);
+
+	assert.throws(
+		() =>
+			prorateCalendarMonthFixedUsd({
+				calendarMonthDays: 27,
+				dayCount: 1,
+				planetScaleUsdPerMonth: 24,
+				storageBackendUsdPerMonth: 6
+			}),
+		RangeError
+	);
+	assert.throws(
+		() =>
+			prorateCalendarMonthFixedUsd({
+				calendarMonthDays: 28,
+				dayCount: 29,
+				planetScaleUsdPerMonth: 24,
+				storageBackendUsdPerMonth: 6
+			}),
+		RangeError
+	);
+});
+
+test('lint rule rejects calendar month length and raw 30-day storage arithmetic', () => {
+	const linter = new Linter({ configType: 'flat' });
+	const lint = (code, filename) =>
+		linter.verify(
+			code,
+			[
+				{
+					files: ['**/*.mjs'],
+					languageOptions: { ecmaVersion: 'latest', sourceType: 'module' },
+					plugins: { kofra: { rules: { 'contracted-storage-units': contractedStorageUnitsRule } } },
+					rules: { 'kofra/contracted-storage-units': 'error' }
+				}
+			],
+			filename
+		);
+
+	for (const [filename, code, expected] of [
+		[
+			'workers/kofra-api/cost-telemetry/report.mjs',
+			'const logicalTbMonths = (managedGbMonths * 30) / monthDays / 1000;',
+			/storage-units\.mjs|unit-costs\.mjs/
+		],
+		[
+			'workers/kofra-api/cost-telemetry/report.mjs',
+			'const logicalTbMonths = (portfolio.storedTb * days.length) / monthDays;',
+			/storage-units\.mjs|unit-costs\.mjs/
+		],
+		[
+			'workers/kofra-api/cost-telemetry/analytics.mjs',
+			'const GB_MONTH = 30e9; const x = max.payloadSize / GB_MONTH;',
+			/storage-units\.mjs/
+		],
+		[
+			'workers/kofra-api/cost-telemetry/runtime.mjs',
+			'buildReport({ month, bounds, monthDays: 28 });',
+			/prorateCalendarMonthFixedUsd/
+		],
+		[
+			'workers/kofra-api/cost-telemetry/report.mjs',
+			'storageUnitRates(managedGbMonths / 1000, variableStorageUsd, 6, 24);',
+			/storage-units\.mjs/
+		],
+		[
+			'workers/kofra-api/cost-telemetry/storage-units.mjs',
+			'const next = new Date(0); next.setUTCMonth(1);',
+			/calendar month length/
+		]
+	]) {
+		const messages = lint(code, filename);
+		assert.ok(messages.length > 0, `expected lint error for ${filename}: ${code}`);
+		assert.ok(
+			messages.some((item) => expected.test(item.message)),
+			`${filename}: ${messages.map((item) => item.message).join('; ')}`
+		);
+	}
+
+	assert.deepEqual(
+		lint(
+			'const allocation = (r2Usd * workspaceGbMonths) / managedGbMonths;',
+			'workers/kofra-api/cost-telemetry/report.mjs'
+		),
+		[]
+	);
+	assert.deepEqual(
+		lint(
+			'const GB_MONTH = 30e9; export const x = (bytes) => bytes / GB_MONTH;',
+			'workers/kofra-api/cost-telemetry/storage-units.mjs'
+		),
+		[]
+	);
 });
 
 test('period infrastructure costs distinguish an unknown backend fee from zero', async (t) => {

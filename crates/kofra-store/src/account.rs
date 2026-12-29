@@ -3,13 +3,15 @@ use std::cell::Cell;
 use hmac::{Hmac, Mac};
 use kofra_account::{
     model::{
-        ChallengePurpose, ChallengeRecord, EmailToken, EventKind, FactorCode, InviteRecord,
-        MemberRecord, PasskeyRecord, PasskeyUse, Purpose, Role, SecurityEvent, SessionRecord,
-        Stage, TotpRecord, UserRecord, WorkspaceRecord, WorkspaceState,
+        ChallengePurpose, ChallengeRecord, EmailToken, EventKind, EventNotice, FactorAdded,
+        FactorCode, InviteRecord, MemberRecord, PasskeyRecord, PasskeyUse, Purpose, Role,
+        SecurityEvent, SessionRecord, Stage, TotpRecord, UserRecord, WorkspaceRecord,
+        WorkspaceState,
     },
     ports::{
-        DeletePasskey, EVENT_RETENTION_MS, InsertPasskey, InsertUser, NOTICE_RETRY_MS, PortError,
-        PortResult, RemovalNotice, ResetPassword, StepUp, Store, Throttle, UserSecuritySummary,
+        DeletePasskey, DeleteSession, EVENT_RETENTION_MS, InsertPasskey, InsertUser,
+        InsertWorkspace, NOTICE_RETRY_MS, PortError, PortResult, RemovalNotice, RenamePasskey,
+        ResetPassword, StepUp, Store, Throttle, UserSecuritySummary,
     },
     service::{PROVISION_RETRY_MAX_MS, PROVISION_RETRY_MS, retry_batch},
 };
@@ -214,6 +216,20 @@ fn removal_notice(r: &Row) -> Result<RemovalNotice, DbError> {
     })
 }
 
+fn event_notice(r: &Row) -> Result<EventNotice, DbError> {
+    Ok(EventNotice {
+        event_id: r.text("event_id")?,
+        kind: event_kind(r)?,
+        at: r.u64("at")?,
+        to: match r.opt_text("to_addr")? {
+            Some(to) => to,
+            None => r.text("email")?,
+        },
+        name: r.text("name")?,
+        detail: r.opt_text("detail")?,
+    })
+}
+
 fn event(r: &Row) -> Result<SecurityEvent, DbError> {
     Ok(SecurityEvent {
         id: r.text("id")?,
@@ -300,8 +316,8 @@ fn live_link(purpose: Purpose) -> String {
 fn code_sql(code: &FactorCode) -> (&'static str, &'static str) {
     match code {
         FactorCode::Totp { .. } => (
-            "EXISTS (SELECT 1 FROM account_totp_credentials WHERE user_id = ?1 AND last_step < ?5)",
-            "UPDATE account_totp_credentials SET last_step = ?5 WHERE user_id = ?1 AND last_step < ?5",
+            "EXISTS (SELECT 1 FROM account_totp_credentials WHERE user_id = ?1 AND enabled = 1 AND last_step < ?5)",
+            "UPDATE account_totp_credentials SET last_step = ?5 WHERE user_id = ?1 AND enabled = 1 AND last_step < ?5",
         ),
         FactorCode::Recovery { .. } => (
             "EXISTS (SELECT 1 FROM account_recovery_codes \
@@ -400,14 +416,68 @@ fn saved_first_codes(done: &[Done], codes: &[[u8; 32]]) -> bool {
     !codes.is_empty() && insert.is_some_and(|d| d.changes == codes.len() as u64)
 }
 
-/// Saves a user's first recovery codes in the batch that adds a second factor,
-/// after the batch marked the keep session. An unused code keeps the old set.
+/// Stores `event` in the batch of its change, if `saved` holds there. `own` are
+/// the batch's own parameters, of which ?1 is the user.
+fn log_change(mut own: Vec<Value>, saved: &str, event: &SecurityEvent) -> Stmt {
+    let [id, kind, at, ip, country, agent] = std::array::from_fn(|i| own.len() + 1 + i);
+    own.extend(params![
+        &event.id,
+        event.kind.as_str(),
+        event.at,
+        event.ip.as_deref(),
+        event.country.as_deref(),
+        &event.user_agent
+    ]);
+    Stmt::new(
+        format!(
+            "INSERT INTO account_security_events (id, user_id, kind, at, ip, country, user_agent) \
+             SELECT ?{id}, ?1, ?{kind}, ?{at}, ?{ip}, ?{country}, ?{agent} WHERE {saved}"
+        ),
+        own,
+    )
+}
+
+/// Stores `event` as `log_change` does, and its pending notice to `to` or else
+/// to the user's address. The notice of a used recovery code tells how many are
+/// left after this batch spent it, any other tells `detail`.
+fn record(
+    own: Vec<Value>,
+    saved: &str,
+    event: &SecurityEvent,
+    to: Option<&str>,
+    detail: Option<&str>,
+) -> [Stmt; 2] {
+    let first = own.len() + 1;
+    let told = if event.kind == EventKind::RecoveryCodeUsed {
+        "(SELECT CAST(count(*) AS TEXT) FROM account_recovery_codes \
+         WHERE user_id = ?1 AND used_at IS NULL)"
+            .to_owned()
+    } else {
+        format!("?{}", first + 2)
+    };
+    let mut notice = own.clone();
+    notice.extend(params![&event.id, to, detail]);
+    [
+        log_change(own, saved, event),
+        Stmt::new(
+            format!(
+                "INSERT INTO account_event_notices (event_id, to_addr, detail) \
+                 SELECT ?{first}, ?{}, {told} WHERE {saved}",
+                first + 1
+            ),
+            notice,
+        ),
+    ]
+}
+
+/// Saves a user's first recovery codes, and `created` with them, in the batch
+/// that adds a second factor, after the batch marked the keep session. An unused
+/// code keeps the old set.
 fn save_first_codes(
-    user_id: &str,
     expected_epoch: u64,
     keep: &str,
-    now_ms: u64,
     hashes: &[[u8; 32]],
+    created: &SecurityEvent,
 ) -> Vec<Stmt> {
     if hashes.is_empty() {
         return Vec::new();
@@ -416,9 +486,11 @@ fn save_first_codes(
         "{KEEP_MOVED} AND {USER_AT_E} AND NOT EXISTS (SELECT 1 FROM account_recovery_codes \
          WHERE user_id = ?1 AND used_at IS NULL)"
     );
-    let mut p = params![user_id, expected_epoch, keep, now_ms];
+    let own = params![&created.user_id, expected_epoch, keep, created.at];
+    let mut p = own.clone();
     p.extend(hashes.iter().map(Value::from));
     vec![
+        log_change(own, &allowed, created),
         Stmt::new(
             format!("DELETE FROM account_recovery_codes WHERE user_id = ?1 AND {allowed}"),
             p.clone(),
@@ -501,12 +573,13 @@ impl<D: Db> SqlStore<D> {
     }
 
     /// Saves `to`, in place of session `from` or as a new one, stores `receipt`
-    /// and spends `spend`, in one transaction.
+    /// and spends `spend`, which `used` records, in one transaction.
     async fn save_step(
         &self,
         from: Option<&SessionRecord>,
         to: &SessionRecord,
         spend: Spend<'_>,
+        used: Option<&SecurityEvent>,
         receipt: &ChallengeRecord,
     ) -> PortResult<StepUp> {
         let Spend {
@@ -533,28 +606,29 @@ impl<D: Db> SqlStore<D> {
         all.extend(more);
         let allowed = "EXISTS (SELECT 1 FROM account_challenges WHERE id = ?6)";
         let (still_there, session) = match from {
-            Some(_) => (KEEP_AT_E, replace_session(own, to, allowed)),
-            None => (USER_AT_E, add_session(own, to, allowed)),
+            Some(_) => (KEEP_AT_E, replace_session(own.clone(), to, allowed)),
+            None => (USER_AT_E, add_session(own.clone(), to, allowed)),
         };
-        let done = self
-            .batch(&[
-                Stmt::new(
-                    format!(
-                        "INSERT INTO account_challenges \
-                         (id, purpose, user_id, challenge, created_at, expires_at) \
-                         SELECT ?6, ?7, ?1, ?8, ?4, ?9 \
-                         WHERE {USER_AT_E} AND {still_there} AND {unspent}"
-                    ),
-                    all.clone(),
+        let saved = format!("{USER_AT_E} AND {allowed}");
+        let mut stmts = vec![
+            Stmt::new(
+                format!(
+                    "INSERT INTO account_challenges \
+                     (id, purpose, user_id, challenge, created_at, expires_at) \
+                     SELECT ?6, ?7, ?1, ?8, ?4, ?9 \
+                     WHERE {USER_AT_E} AND {still_there} AND {unspent}"
                 ),
-                session,
-                Stmt::new(
-                    format!("{write} AND {USER_AT_E} AND {allowed}"),
-                    all.clone(),
-                ),
-                Stmt::new(format!("SELECT {unspent} AS unspent"), all),
-            ])
-            .await?;
+                all.clone(),
+            ),
+            session,
+            Stmt::new(format!("{write} AND {saved}"), all.clone()),
+        ];
+        stmts.extend(
+            used.into_iter()
+                .flat_map(|used| record(own.clone(), &saved, used, None, None)),
+        );
+        stmts.push(Stmt::new(format!("SELECT {unspent} AS unspent"), all));
+        let done = self.batch(&stmts).await?;
         if done.first().is_some_and(|d| d.changes == 1) {
             return Ok(StepUp::Done);
         }
@@ -564,6 +638,41 @@ impl<D: Db> SqlStore<D> {
         } else {
             StepUp::CodeRefused
         })
+    }
+
+    /// Claims the due notices of `table` and reads their `columns`, event and
+    /// user.
+    async fn claim(
+        &self,
+        table: &str,
+        columns: &str,
+        only: Option<&str>,
+        now_ms: u64,
+        limit: usize,
+    ) -> PortResult<Done> {
+        let of_event = "FROM account_security_events e JOIN account_users u ON u.id = e.user_id \
+             WHERE e.id = event_id";
+        self.run(
+            &format!(
+                "UPDATE {table} SET last_try_at = ?1 WHERE event_id IN (\
+                         SELECT n.event_id FROM {table} n \
+                         JOIN account_security_events e ON e.id = n.event_id \
+                         WHERE n.last_try_at + max(?2, n.last_try_at - e.at) <= ?1 \
+                         AND e.at >= ?5 AND (?4 IS NULL OR n.event_id = ?4) \
+                         ORDER BY n.last_try_at LIMIT ?3) \
+                     RETURNING event_id, {columns}, (SELECT e.kind {of_event}) AS kind, \
+                         (SELECT e.at {of_event}) AS at, \
+                         (SELECT u.email {of_event}) AS email, (SELECT u.name {of_event}) AS name"
+            ),
+            params![
+                now_ms,
+                NOTICE_RETRY_MS,
+                u64::try_from(limit).unwrap_or(u64::MAX),
+                only,
+                now_ms.saturating_sub(EVENT_RETENTION_MS)
+            ],
+        )
+        .await
     }
 
     pub async fn insert_invite(&self, invite: &InviteRecord) -> PortResult<()> {
@@ -652,6 +761,12 @@ impl<D: Db> Store for SqlStore<D> {
                 params![hash, now_ms, &u.id, &u.password_hash],
             ));
         }
+        stmts.push(Stmt::new(
+            "UPDATE account_invites SET used_at = ?2 \
+             WHERE email_key = ?1 AND used_at IS NULL \
+             AND EXISTS (SELECT 1 FROM account_users WHERE id = ?3 AND password_hash = ?4)",
+            params![&u.email_key, now_ms, &u.id, &u.password_hash],
+        ));
         if let Some(link) = link {
             let mut p = token_values(link);
             p.push((&u.password_hash).into());
@@ -681,13 +796,24 @@ impl<D: Db> Store for SqlStore<D> {
         })
     }
 
-    async fn set_name(&self, user_id: &str, name: &str, now_ms: u64) -> PortResult<()> {
-        self.run(
-            "UPDATE account_users SET name = ?2, updated_at = ?3 WHERE id = ?1",
-            params![user_id, name, now_ms],
-        )
-        .await
-        .map(drop)
+    async fn set_name(
+        &self,
+        user_id: &str,
+        name: &str,
+        expected_epoch: u64,
+        keep: &str,
+        now_ms: u64,
+    ) -> PortResult<bool> {
+        let d = self
+            .run(
+                &format!(
+                    "UPDATE account_users SET name = ?4, updated_at = ?5 \
+                     WHERE id = ?1 AND epoch = ?2 AND {KEEP_AT_E}"
+                ),
+                params![user_id, expected_epoch, keep, name, now_ms],
+            )
+            .await?;
+        Ok(d.changes == 1)
     }
 
     async fn change_password(
@@ -695,18 +821,19 @@ impl<D: Db> Store for SqlStore<D> {
         from: &SessionRecord,
         to: &SessionRecord,
         hash: &str,
-        now_ms: u64,
+        changed: &SecurityEvent,
     ) -> PortResult<bool> {
         let p = || {
             params![
                 &from.user_id,
                 from.epoch,
                 &from.id,
-                now_ms,
+                changed.at,
                 None::<u64>,
                 hash
             ]
         };
+        let [log, notice] = record(p(), PASSWORD_SET, changed, None, None);
         let done = self
             .batch(&[
                 Stmt::new(
@@ -731,6 +858,8 @@ impl<D: Db> Store for SqlStore<D> {
                     ),
                     p(),
                 ),
+                log,
+                notice,
             ])
             .await?;
         Ok(done.first().is_some_and(|d| d.changes == 1))
@@ -740,15 +869,16 @@ impl<D: Db> Store for SqlStore<D> {
         &self,
         link: &EmailToken,
         code: Option<&FactorCode>,
+        used: Option<&SecurityEvent>,
         hash: &str,
-        now_ms: u64,
+        reset: &SecurityEvent,
     ) -> PortResult<ResetPassword> {
         let p = || {
             params![
                 &link.user_id,
                 link.epoch,
                 &link.token_hash,
-                now_ms,
+                reset.at,
                 code.map(code_value),
                 hash
             ]
@@ -773,6 +903,11 @@ impl<D: Db> Store for SqlStore<D> {
             ),
         ];
         stmts.extend(spend.map(|s| Stmt::new(format!("{s} AND {PASSWORD_SET}"), p())));
+        stmts.extend(
+            used.into_iter()
+                .chain([reset])
+                .flat_map(|event| record(p(), PASSWORD_SET, event, None, None)),
+        );
         stmts.push(Stmt::new(
             format!(
                 "UPDATE account_email_tokens SET used_at = ?4 \
@@ -869,21 +1004,27 @@ impl<D: Db> Store for SqlStore<D> {
     async fn change_email(
         &self,
         link: &EmailToken,
+        old: &str,
         display: &str,
         key: &str,
-        now_ms: u64,
+        changed: &SecurityEvent,
     ) -> PortResult<bool> {
         let p = || {
             params![
                 &link.user_id,
                 link.epoch,
                 &link.token_hash,
-                now_ms,
+                changed.at,
                 key,
                 display
             ]
         };
         let live = live_link(Purpose::EmailChange);
+        let saved = format!(
+            "{live} AND EXISTS (SELECT 1 FROM account_users \
+                                WHERE id = ?1 AND epoch = ?2 AND email_key = ?5)"
+        );
+        let [log, notice] = record(p(), &saved, changed, Some(old), Some(display));
         let done = self
             .batch(&[
                 Stmt::new(
@@ -896,12 +1037,12 @@ impl<D: Db> Store for SqlStore<D> {
                     ),
                     p(),
                 ),
+                log,
+                notice,
                 Stmt::new(
                     format!(
                         "UPDATE account_email_tokens SET used_at = ?4 \
-                         WHERE user_id = ?1 AND used_at IS NULL AND {live} \
-                         AND EXISTS (SELECT 1 FROM account_users \
-                                     WHERE id = ?1 AND epoch = ?2 AND email_key = ?5)"
+                         WHERE user_id = ?1 AND used_at IS NULL AND {saved}"
                     ),
                     p(),
                 ),
@@ -910,30 +1051,32 @@ impl<D: Db> Store for SqlStore<D> {
         Ok(done.first().is_some_and(|d| d.changes == 1))
     }
 
-    async fn insert_session(&self, s: &SessionRecord) -> PortResult<()> {
-        self.run(
-            &format!(
-                "INSERT INTO account_sessions ({SESSION_COLS}) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
-            ),
-            params![
-                &s.id,
-                &s.user_id,
-                s.epoch,
-                &s.token_hash,
-                s.stage.as_str(),
-                s.level,
-                s.step_at,
-                s.created_at,
-                s.last_seen_at,
-                s.expires_at,
-                s.ip.as_deref(),
-                s.country.as_deref(),
-                &s.user_agent
-            ],
-        )
-        .await
-        .map(drop)
+    async fn insert_session(&self, s: &SessionRecord) -> PortResult<bool> {
+        let d = self
+            .run(
+                &format!(
+                    "INSERT INTO account_sessions ({SESSION_COLS}) \
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13 \
+                     WHERE EXISTS (SELECT 1 FROM account_users WHERE id = ?2 AND epoch = ?3)"
+                ),
+                params![
+                    &s.id,
+                    &s.user_id,
+                    s.epoch,
+                    &s.token_hash,
+                    s.stage.as_str(),
+                    s.level,
+                    s.step_at,
+                    s.created_at,
+                    s.last_seen_at,
+                    s.expires_at,
+                    s.ip.as_deref(),
+                    s.country.as_deref(),
+                    &s.user_agent
+                ],
+            )
+            .await?;
+        Ok(d.changes == 1)
     }
 
     async fn session_by_hash(&self, hash: &[u8; 32]) -> PortResult<Option<SessionRecord>> {
@@ -950,7 +1093,9 @@ impl<D: Db> Store for SqlStore<D> {
         let d = self
             .run(
                 "UPDATE account_sessions SET last_seen_at = max(last_seen_at, ?3), step_at = ?4, \
-                 level = ?5 WHERE id = ?1 AND epoch = ?2",
+                 level = ?5 WHERE id = ?1 AND epoch = ?2 \
+                 AND EXISTS (SELECT 1 FROM account_users \
+                             WHERE id = account_sessions.user_id AND epoch = ?2)",
                 params![&s.id, s.epoch, s.last_seen_at, s.step_at, s.level],
             )
             .await?;
@@ -962,6 +1107,7 @@ impl<D: Db> Store for SqlStore<D> {
         from: &SessionRecord,
         to: &SessionRecord,
         code: &FactorCode,
+        used: Option<&SecurityEvent>,
         receipt: &ChallengeRecord,
     ) -> PortResult<StepUp> {
         let (unspent, write) = code_sql(code);
@@ -971,7 +1117,7 @@ impl<D: Db> Store for SqlStore<D> {
             unspent,
             write,
         };
-        self.save_step(Some(from), to, spend, receipt).await
+        self.save_step(Some(from), to, spend, used, receipt).await
     }
 
     async fn step_up_with_passkey(
@@ -989,38 +1135,122 @@ impl<D: Db> Store for SqlStore<D> {
             write: "UPDATE account_passkeys SET sign_count = ?11, backed_up = ?12, \
                     last_used_at = ?4 WHERE user_id = ?1 AND id = ?5 AND sign_count = ?10",
         };
-        self.save_step(from, to, spend, receipt).await
+        self.save_step(from, to, spend, None, receipt).await
     }
 
     async fn touch_session(&self, id: &str, epoch: u64, last_seen_at: u64) -> PortResult<bool> {
         let d = self
             .run(
                 "UPDATE account_sessions SET last_seen_at = max(last_seen_at, ?3) \
-                 WHERE id = ?1 AND epoch = ?2",
+                 WHERE id = ?1 AND epoch = ?2 \
+                 AND EXISTS (SELECT 1 FROM account_users \
+                             WHERE id = account_sessions.user_id AND epoch = ?2)",
                 params![id, epoch, last_seen_at],
             )
             .await?;
         Ok(d.changes == 1)
     }
 
-    async fn delete_session(&self, user_id: &str, id: &str) -> PortResult<bool> {
+    async fn check_session(
+        &self,
+        user_id: &str,
+        keep: &str,
+        expected_epoch: u64,
+    ) -> PortResult<bool> {
         let d = self
             .run(
-                "DELETE FROM account_sessions WHERE user_id = ?1 AND id = ?2",
-                params![user_id, id],
+                &format!(
+                    "SELECT 1 AS ok FROM account_users WHERE id = ?1 AND epoch = ?2 AND {KEEP_AT_E}"
+                ),
+                params![user_id, expected_epoch, keep],
             )
             .await?;
-        Ok(d.changes == 1)
+        Ok(!d.rows.is_empty())
     }
 
-    async fn delete_sessions(&self, user_id: &str, keep: Option<&str>) -> PortResult<u32> {
-        let d = self
-            .run(
-                "DELETE FROM account_sessions WHERE user_id = ?1 AND (?2 IS NULL OR id <> ?2)",
-                params![user_id, keep],
-            )
+    async fn delete_session(
+        &self,
+        user_id: &str,
+        id: &str,
+        caller: Option<(&str, u64)>,
+    ) -> PortResult<DeleteSession> {
+        let Some((keep, expected_epoch)) = caller else {
+            let d = self
+                .run(
+                    "DELETE FROM account_sessions WHERE user_id = ?1 AND id = ?2",
+                    params![user_id, id],
+                )
+                .await?;
+            return Ok(if d.changes == 1 {
+                DeleteSession::Deleted
+            } else {
+                DeleteSession::NotFound
+            });
+        };
+        let done = self
+            .batch(&[
+                Stmt::new(
+                    format!(
+                        "DELETE FROM account_sessions WHERE user_id = ?1 AND id = ?4 \
+                         AND {USER_AT_E} AND {KEEP_AT_E}"
+                    ),
+                    params![user_id, expected_epoch, keep, id],
+                ),
+                Stmt::new(
+                    format!(
+                        "SELECT 1 AS ok FROM account_users WHERE id = ?1 AND epoch = ?2 AND {KEEP_AT_E}"
+                    ),
+                    params![user_id, expected_epoch, keep],
+                ),
+            ])
             .await?;
-        Ok(u32::try_from(d.changes).unwrap_or(u32::MAX))
+        if done.first().is_some_and(|d| d.changes == 1) {
+            return Ok(DeleteSession::Deleted);
+        }
+        Ok(if last(&done)?.rows.is_empty() {
+            DeleteSession::Stale
+        } else {
+            DeleteSession::NotFound
+        })
+    }
+
+    async fn delete_sessions(
+        &self,
+        user_id: &str,
+        keep: Option<&str>,
+        expected_epoch: Option<u64>,
+    ) -> PortResult<Option<u32>> {
+        let (Some(keep_id), Some(epoch)) = (keep, expected_epoch) else {
+            let d = self
+                .run(
+                    "DELETE FROM account_sessions WHERE user_id = ?1 AND (?2 IS NULL OR id <> ?2)",
+                    params![user_id, keep],
+                )
+                .await?;
+            return Ok(Some(u32::try_from(d.changes).unwrap_or(u32::MAX)));
+        };
+        let done = self
+            .batch(&[
+                Stmt::new(
+                    format!(
+                        "DELETE FROM account_sessions WHERE user_id = ?1 AND id <> ?3 \
+                         AND {USER_AT_E} AND {KEEP_AT_E}"
+                    ),
+                    params![user_id, epoch, keep_id],
+                ),
+                Stmt::new(
+                    format!(
+                        "SELECT 1 AS ok FROM account_users WHERE id = ?1 AND epoch = ?2 AND {KEEP_AT_E}"
+                    ),
+                    params![user_id, epoch, keep_id],
+                ),
+            ])
+            .await?;
+        if last(&done)?.rows.is_empty() {
+            return Ok(None);
+        }
+        let changes = done.first().map_or(0, |d| d.changes);
+        Ok(Some(u32::try_from(changes).unwrap_or(u32::MAX)))
     }
 
     async fn sessions(&self, user_id: &str, now_ms: u64) -> PortResult<Vec<SessionRecord>> {
@@ -1036,16 +1266,38 @@ impl<D: Db> Store for SqlStore<D> {
         all(&d, session)
     }
 
-    async fn insert_email_token(&self, t: &EmailToken) -> PortResult<()> {
-        self.run(
-            &format!(
-                "INSERT INTO account_email_tokens ({TOKEN_COLS}) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
-            ),
-            token_values(t),
-        )
-        .await
-        .map(drop)
+    async fn insert_email_token(
+        &self,
+        t: &EmailToken,
+        session: Option<(&str, u64)>,
+    ) -> PortResult<bool> {
+        let mut p = token_values(t);
+        let d = if let Some((keep, expected_epoch)) = session {
+            p.push(keep.into());
+            p.push(expected_epoch.into());
+            self.run(
+                &format!(
+                    "INSERT INTO account_email_tokens ({TOKEN_COLS}) \
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 \
+                     WHERE EXISTS (SELECT 1 FROM account_users WHERE id = ?3 AND epoch = ?10) \
+                       AND EXISTS (SELECT 1 FROM account_sessions \
+                                   WHERE id = ?9 AND user_id = ?3 AND epoch = ?10)"
+                ),
+                p,
+            )
+            .await?
+        } else {
+            self.run(
+                &format!(
+                    "INSERT INTO account_email_tokens ({TOKEN_COLS}) \
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 \
+                     WHERE EXISTS (SELECT 1 FROM account_users WHERE id = ?3 AND epoch = ?5)"
+                ),
+                p,
+            )
+            .await?
+        };
+        Ok(d.changes == 1)
     }
 
     async fn email_token(
@@ -1118,18 +1370,26 @@ impl<D: Db> Store for SqlStore<D> {
         one(&d, totp)
     }
 
-    async fn begin_totp(&self, record: &TotpRecord, expected_epoch: u64) -> PortResult<bool> {
+    async fn begin_totp(
+        &self,
+        record: &TotpRecord,
+        expected_epoch: u64,
+        keep: &str,
+    ) -> PortResult<bool> {
         let d = self
             .run(
-                "INSERT INTO account_totp_credentials (user_id, sealed, enabled, last_step, created_at) \
-                 SELECT ?1, ?3, 0, 0, ?4 FROM account_users \
-                 WHERE account_users.id = ?1 AND account_users.epoch = ?2 \
-                 ON CONFLICT (user_id) DO UPDATE SET sealed = excluded.sealed, enabled = 0, \
-                 last_step = 0, created_at = excluded.created_at \
-                 WHERE account_totp_credentials.enabled = 0",
+                &format!(
+                    "INSERT INTO account_totp_credentials (user_id, sealed, enabled, last_step, created_at) \
+                     SELECT ?1, ?4, 0, 0, ?5 FROM account_users \
+                     WHERE account_users.id = ?1 AND account_users.epoch = ?2 AND {KEEP_AT_E} \
+                     ON CONFLICT (user_id) DO UPDATE SET sealed = excluded.sealed, enabled = 0, \
+                     last_step = 0, created_at = excluded.created_at \
+                     WHERE account_totp_credentials.enabled = 0"
+                ),
                 params![
                     &record.user_id,
                     expected_epoch,
+                    keep,
                     record.sealed.as_slice(),
                     record.created_at
                 ],
@@ -1145,19 +1405,19 @@ impl<D: Db> Store for SqlStore<D> {
         first_codes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        added: &FactorAdded,
     ) -> PortResult<Option<(u64, bool)>> {
-        let user_id = pending.user_id.as_str();
         let p = || {
             params![
-                user_id,
+                &pending.user_id,
                 expected_epoch,
                 keep,
-                now_ms,
+                added.factor.at,
                 pending.sealed.as_slice(),
                 step
             ]
         };
+        let marked = format!("{KEEP_MOVED} AND {USER_AT_E}");
         let is_pending = "EXISTS (SELECT 1 FROM account_totp_credentials \
                           WHERE user_id = ?1 AND enabled = 0 AND sealed = ?5)";
         let mut stmts = vec![
@@ -1172,18 +1432,17 @@ impl<D: Db> Store for SqlStore<D> {
             Stmt::new(
                 format!(
                     "UPDATE account_totp_credentials SET enabled = 1, last_step = ?6 \
-                     WHERE user_id = ?1 AND enabled = 0 AND sealed = ?5 \
-                     AND {KEEP_MOVED} AND {USER_AT_E}"
+                     WHERE user_id = ?1 AND enabled = 0 AND sealed = ?5 AND {marked}"
                 ),
                 p(),
             ),
         ];
+        stmts.extend(record(p(), &marked, &added.factor, None, None));
         stmts.extend(save_first_codes(
-            user_id,
             expected_epoch,
             keep,
-            now_ms,
             first_codes,
+            &added.codes,
         ));
         stmts.extend([
             Stmt::new(
@@ -1217,14 +1476,15 @@ impl<D: Db> Store for SqlStore<D> {
                     format!(
                         "UPDATE account_sessions SET epoch = -(?2 + 1) \
                          WHERE id = ?3 AND user_id = ?1 AND epoch = ?2 AND {USER_AT_E} \
-                         AND EXISTS (SELECT 1 FROM account_totp_credentials WHERE user_id = ?1)"
+                         AND EXISTS (SELECT 1 FROM account_totp_credentials \
+                                     WHERE user_id = ?1 AND enabled = 1)"
                     ),
                     p(),
                 ),
                 Stmt::new(
                     format!(
                         "DELETE FROM account_totp_credentials \
-                         WHERE user_id = ?1 AND {KEEP_MOVED} AND {USER_AT_E}"
+                         WHERE user_id = ?1 AND enabled = 1 AND {KEEP_MOVED} AND {USER_AT_E}"
                     ),
                     p(),
                 ),
@@ -1265,31 +1525,32 @@ impl<D: Db> Store for SqlStore<D> {
 
     async fn replace_recovery_codes(
         &self,
-        user_id: &str,
         hashes: &[[u8; 32]],
         expected_epoch: u64,
-        now_ms: u64,
+        keep: &str,
+        created: &SecurityEvent,
     ) -> PortResult<bool> {
+        let own = params![&created.user_id, expected_epoch, keep, created.at];
+        let current = format!("{USER_AT_E} AND {KEEP_AT_E}");
         let mut stmts = vec![Stmt::new(
-            format!("DELETE FROM account_recovery_codes WHERE user_id = ?1 AND {USER_AT_E}"),
-            params![user_id, expected_epoch],
+            format!("DELETE FROM account_recovery_codes WHERE user_id = ?1 AND {current}"),
+            own.clone(),
         )];
         if !hashes.is_empty() {
-            let mut p = params![user_id, expected_epoch, now_ms];
+            let mut p = own.clone();
             p.extend(hashes.iter().map(Value::from));
             stmts.push(Stmt::new(
                 format!(
                     "INSERT INTO account_recovery_codes (user_id, code_hash, created_at) \
-                     SELECT ?1, v.column1, ?3 FROM (VALUES {}) AS v WHERE {USER_AT_E}",
-                    value_rows(4, hashes.len())
+                     SELECT ?1, v.column1, ?4 FROM (VALUES {}) AS v \
+                     WHERE {current}",
+                    value_rows(5, hashes.len())
                 ),
                 p,
             ));
         }
-        stmts.push(Stmt::new(
-            "SELECT 1 AS ok FROM account_users WHERE id = ?1 AND epoch = ?2",
-            params![user_id, expected_epoch],
-        ));
+        stmts.extend(record(own.clone(), &current, created, None, None));
+        stmts.push(Stmt::new(format!("SELECT 1 AS ok WHERE {current}"), own));
         let done = self.batch(&stmts).await?;
         Ok(!last(&done)?.rows.is_empty())
     }
@@ -1362,25 +1623,40 @@ impl<D: Db> Store for SqlStore<D> {
         w: &WorkspaceRecord,
         owner: &MemberRecord,
         max_owned: u32,
-    ) -> PortResult<bool> {
+        session: Option<(&str, u64)>,
+    ) -> PortResult<InsertWorkspace> {
+        if owner.workspace_id != w.id {
+            return Err(PortError::Internal);
+        }
         let fresh = "EXISTS (SELECT 1 FROM api_workspaces WHERE id = ?1) \
                      AND NOT EXISTS (SELECT 1 FROM api_members WHERE workspace_id = ?1)";
-        let mut stmts = vec![Stmt::new(
+        let mut insert_params = params![
+            &w.id,
+            &w.name,
+            w.tenant_id.as_deref(),
+            w.state.as_str(),
+            w.created_at,
+            &owner.user_id,
+            max_owned
+        ];
+        let mut insert_sql = String::from(
             "INSERT INTO api_workspaces (id, name, tenant_id, state, created_at) \
              SELECT ?1, ?2, ?3, ?4, ?5 WHERE (SELECT count(*) FROM api_members m \
              JOIN api_workspaces x ON x.id = m.workspace_id WHERE m.user_id = ?6 \
              AND m.role = 'owner' AND m.status = 'active' AND x.state <> 'closed') < ?7 \
-             AND EXISTS (SELECT 1 FROM account_users WHERE id = ?6)",
-            params![
-                &w.id,
-                &w.name,
-                w.tenant_id.as_deref(),
-                w.state.as_str(),
-                w.created_at,
-                &owner.user_id,
-                max_owned
-            ],
-        )];
+             AND EXISTS (SELECT 1 FROM account_users WHERE id = ?6",
+        );
+        if let Some((keep, expected_epoch)) = session {
+            insert_params.push(keep.into());
+            insert_params.push(expected_epoch.into());
+            insert_sql.push_str(
+                " AND epoch = ?9) AND EXISTS (SELECT 1 FROM account_sessions \
+                  WHERE id = ?8 AND user_id = ?6 AND epoch = ?9)",
+            );
+        } else {
+            insert_sql.push(')');
+        }
+        let mut stmts = vec![Stmt::new(insert_sql, insert_params)];
         if let Some(at) = w.provision_tried_at {
             stmts.push(Stmt::new(
                 format!(
@@ -1403,11 +1679,22 @@ impl<D: Db> Store for SqlStore<D> {
                 owner.created_at
             ],
         ));
-        if owner.workspace_id != w.id {
-            return Err(PortError::Internal);
+        if let Some((keep, expected_epoch)) = session {
+            stmts.push(Stmt::new(
+                format!(
+                    "SELECT 1 AS ok FROM account_users WHERE id = ?1 AND epoch = ?2 AND {KEEP_AT_E}"
+                ),
+                params![&owner.user_id, expected_epoch, keep],
+            ));
         }
         let done = self.batch(&stmts).await?;
-        Ok(done.first().is_some_and(|d| d.changes == 1))
+        if done.first().is_some_and(|d| d.changes == 1) {
+            return Ok(InsertWorkspace::Created);
+        }
+        if session.is_some() && last(&done)?.rows.is_empty() {
+            return Ok(InsertWorkspace::Stale);
+        }
+        Ok(InsertWorkspace::LimitReached)
     }
 
     async fn claim_provisioning(&self, workspace_id: &str, now_ms: u64) -> PortResult<bool> {
@@ -1519,6 +1806,16 @@ impl<D: Db> Store for SqlStore<D> {
         .map(drop)
     }
 
+    async fn has_event(&self, id: &str) -> PortResult<bool> {
+        let d = self
+            .run(
+                "SELECT 1 AS found FROM account_security_events WHERE id = ?1",
+                params![id],
+            )
+            .await?;
+        Ok(!d.rows.is_empty())
+    }
+
     async fn events(&self, user_id: &str, limit: usize) -> PortResult<Vec<SecurityEvent>> {
         let d = self
             .run(
@@ -1536,38 +1833,41 @@ impl<D: Db> Store for SqlStore<D> {
         now_ms: u64,
         limit: usize,
     ) -> PortResult<Vec<RemovalNotice>> {
-        let of_event = "FROM account_security_events e JOIN account_users u ON u.id = e.user_id \
-             WHERE e.id = event_id";
         let d = self
-            .run(
-                &format!(
-                    "UPDATE account_notices SET last_try_at = ?1 WHERE event_id IN (\
-                         SELECT n.event_id FROM account_notices n \
-                         JOIN account_security_events e ON e.id = n.event_id \
-                         WHERE n.last_try_at + max(?2, n.last_try_at - e.at) <= ?1 \
-                         AND e.at >= ?5 AND (?4 IS NULL OR n.event_id = ?4) \
-                         ORDER BY n.last_try_at LIMIT ?3) \
-                     RETURNING event_id, last_factor, (SELECT e.kind {of_event}) AS kind, \
-                         (SELECT e.at {of_event}) AS at, \
-                         (SELECT u.email {of_event}) AS email, (SELECT u.name {of_event}) AS name"
-                ),
-                params![
-                    now_ms,
-                    NOTICE_RETRY_MS,
-                    u64::try_from(limit).unwrap_or(u64::MAX),
-                    only,
-                    now_ms.saturating_sub(EVENT_RETENTION_MS)
-                ],
-            )
+            .claim("account_notices", "last_factor", only, now_ms, limit)
             .await?;
         all(&d, removal_notice)
     }
 
+    async fn claim_event_notices(
+        &self,
+        only: Option<&str>,
+        now_ms: u64,
+        limit: usize,
+    ) -> PortResult<Vec<EventNotice>> {
+        let d = self
+            .claim(
+                "account_event_notices",
+                "to_addr, detail",
+                only,
+                now_ms,
+                limit,
+            )
+            .await?;
+        all(&d, event_notice)
+    }
+
     async fn finish_notice(&self, event_id: &str) -> PortResult<()> {
-        self.run(
-            "DELETE FROM account_notices WHERE event_id = ?1",
-            params![event_id],
-        )
+        self.batch(&[
+            Stmt::new(
+                "DELETE FROM account_notices WHERE event_id = ?1",
+                params![event_id],
+            ),
+            Stmt::new(
+                "DELETE FROM account_event_notices WHERE event_id = ?1",
+                params![event_id],
+            ),
+        ])
         .await
         .map(drop)
     }
@@ -1578,9 +1878,9 @@ impl<D: Db> Store for SqlStore<D> {
         first_codes: &[[u8; 32]],
         expected_epoch: u64,
         keep: &str,
-        now_ms: u64,
+        added: &FactorAdded,
     ) -> PortResult<InsertPasskey> {
-        let p = || params![&pk.user_id, expected_epoch, keep, now_ms, &pk.id];
+        let p = || params![&pk.user_id, expected_epoch, keep, added.factor.at, &pk.id];
         let inserted = "EXISTS (SELECT 1 FROM account_passkeys WHERE id = ?5)";
         let mut stmts = vec![
             Stmt::new(
@@ -1615,12 +1915,18 @@ impl<D: Db> Store for SqlStore<D> {
                 p(),
             ),
         ];
+        stmts.extend(record(
+            p(),
+            &format!("{KEEP_MOVED} AND {USER_AT_E}"),
+            &added.factor,
+            None,
+            Some(&pk.name),
+        ));
         stmts.extend(save_first_codes(
-            &pk.user_id,
             expected_epoch,
             keep,
-            now_ms,
             first_codes,
+            &added.codes,
         ));
         stmts.extend([
             Stmt::new(
@@ -1675,14 +1981,39 @@ impl<D: Db> Store for SqlStore<D> {
         all(&d, passkey)
     }
 
-    async fn rename_passkey(&self, user_id: &str, id: &str, name: &str) -> PortResult<bool> {
-        let d = self
-            .run(
-                "UPDATE account_passkeys SET name = ?3 WHERE user_id = ?1 AND id = ?2",
-                params![user_id, id, name],
-            )
+    async fn rename_passkey(
+        &self,
+        user_id: &str,
+        id: &str,
+        name: &str,
+        expected_epoch: u64,
+        keep: &str,
+    ) -> PortResult<RenamePasskey> {
+        let done = self
+            .batch(&[
+                Stmt::new(
+                    format!(
+                        "UPDATE account_passkeys SET name = ?5 \
+                         WHERE user_id = ?1 AND id = ?4 AND {USER_AT_E} AND {KEEP_AT_E}"
+                    ),
+                    params![user_id, expected_epoch, keep, id, name],
+                ),
+                Stmt::new(
+                    format!(
+                        "SELECT 1 AS ok FROM account_users WHERE id = ?1 AND epoch = ?2 AND {KEEP_AT_E}"
+                    ),
+                    params![user_id, expected_epoch, keep],
+                ),
+            ])
             .await?;
-        Ok(d.changes == 1)
+        if done.first().is_some_and(|d| d.changes == 1) {
+            return Ok(RenamePasskey::Renamed);
+        }
+        Ok(if last(&done)?.rows.is_empty() {
+            RenamePasskey::Stale
+        } else {
+            RenamePasskey::NotFound
+        })
     }
 
     async fn delete_passkey(
@@ -1762,21 +2093,50 @@ impl<D: Db> Store for SqlStore<D> {
         })
     }
 
-    async fn insert_challenge(&self, c: &ChallengeRecord) -> PortResult<()> {
-        self.run(
-            "INSERT INTO account_challenges (id, purpose, user_id, challenge, created_at, expires_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                &c.id,
-                c.purpose.as_str(),
-                c.user_id.as_deref(),
-                &c.challenge,
-                c.created_at,
-                c.expires_at
-            ],
-        )
-        .await
-        .map(drop)
+    async fn insert_challenge(
+        &self,
+        c: &ChallengeRecord,
+        session: Option<(&str, u64)>,
+    ) -> PortResult<bool> {
+        let Some((keep, expected_epoch)) = session else {
+            self.run(
+                "INSERT INTO account_challenges (id, purpose, user_id, challenge, created_at, expires_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    &c.id,
+                    c.purpose.as_str(),
+                    c.user_id.as_deref(),
+                    &c.challenge,
+                    c.created_at,
+                    c.expires_at
+                ],
+            )
+            .await?;
+            return Ok(true);
+        };
+        let Some(user_id) = c.user_id.as_deref() else {
+            return Ok(false);
+        };
+        let d = self
+            .run(
+                "INSERT INTO account_challenges (id, purpose, user_id, challenge, created_at, expires_at) \
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6 \
+                 WHERE EXISTS (SELECT 1 FROM account_users WHERE id = ?3 AND epoch = ?8) \
+                   AND EXISTS (SELECT 1 FROM account_sessions \
+                               WHERE id = ?7 AND user_id = ?3 AND epoch = ?8)",
+                params![
+                    &c.id,
+                    c.purpose.as_str(),
+                    user_id,
+                    &c.challenge,
+                    c.created_at,
+                    c.expires_at,
+                    keep,
+                    expected_epoch
+                ],
+            )
+            .await?;
+        Ok(d.changes == 1)
     }
 
     async fn delete_expired_challenges(&self, now_ms: u64) -> PortResult<()> {

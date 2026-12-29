@@ -1,6 +1,7 @@
 import { datasets, measure, measureDownloads, parseScope } from './analytics.mjs';
 import { buildReport } from './report.mjs';
 import { emailSpendAlert } from './spend-alert.mjs';
+import { prorateCalendarMonthFixedUsd } from './unit-costs.mjs';
 
 const DAY_MS = 86_400_000;
 const UPSERT = `INSERT INTO cost_analytics_days (day, dataset, observed_at, row_count, usage)
@@ -27,7 +28,7 @@ export const enabled = (env) => env.COST_TELEMETRY_ENABLED === 'true';
  * @param {BridgeRequestInit} init
  */
 function assertBridgeSafeInit(init) {
-	if (init && 'signal' in init && /** @type {{ signal?: unknown }} */ (init).signal !== undefined) {
+	if (init.signal !== undefined) {
 		throw new TypeError('analytics bridge request cannot carry AbortSignal');
 	}
 }
@@ -48,7 +49,7 @@ async function collectSource(db, scope, token, day, observedAt, key, fetcher) {
 	const answered = async (url, init) => {
 		assertBridgeSafeInit(init);
 		const response = await fetcher(url, init);
-		stage = response.ok ? STAGE.rejected : /** @type {FailureStage} */ (`http_${response.status}`);
+		stage = response.ok ? STAGE.rejected : `http_${response.status}`;
 		return response;
 	};
 	try {
@@ -195,6 +196,7 @@ export async function serveCostReport(request, env, now = Date.now()) {
 
 	try {
 		const scope = parseScope(env.COST_TELEMETRY_SCOPE);
+		/** @type {[string, string]} */
 		const bounds = [utcDay(start), utcDay(end)];
 		const db = env.DB;
 		const statements = [
@@ -219,12 +221,18 @@ export async function serveCostReport(request, env, now = Date.now()) {
 			);
 		}
 		const [analytics, coverage, tenant] = await db.batch(statements);
+		const fixedPlanUsd = prorateCalendarMonthFixedUsd({
+			calendarMonthDays: (next.getTime() - monthStart) / DAY_MS,
+			dayCount: (end - start) / DAY_MS,
+			planetScaleUsdPerMonth: scope.planetScaleUsdPerMonth,
+			storageBackendUsdPerMonth: scope.storageBackendUsdPerMonth
+		});
 		return response(
 			200,
 			buildReport({
 				month,
 				bounds,
-				monthDays: (next.getTime() - monthStart) / DAY_MS,
+				fixedPlanUsd,
 				monthly: day === null,
 				scope,
 				rows: analytics.results,

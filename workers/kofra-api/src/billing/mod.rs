@@ -54,6 +54,8 @@ impl From<DbError> for Fault {
     }
 }
 
+pub(super) const MAX_PERIOD_DAYS: i64 = 32;
+
 const STATE: &str = "/billing/v1/state";
 const CHECKOUT: &str = "/billing/v1/checkout";
 const PORTAL: &str = "/billing/v1/portal";
@@ -147,7 +149,7 @@ fn checkout_allowed(env: &Env, workspace: &str) -> bool {
 }
 
 fn production_checkout_allowed(allowed: Option<&str>, workspace: &str) -> bool {
-    allowed.is_some_and(|ids| ids.split(',').any(|id| id == workspace))
+    allowed.is_some_and(|ids| ids.split(',').any(|id| id.trim() == workspace))
 }
 
 fn plan_available(plan: &Plan, live: bool, storage_limit_bytes: Option<i64>) -> bool {
@@ -171,6 +173,24 @@ fn now() -> i64 {
         return 1_795_082_400;
     }
     i64::try_from(WorkerEnv.now_ms() / 1000).unwrap_or(i64::MAX)
+}
+
+fn ended(status: &str) -> bool {
+    matches!(status, "canceled" | "incomplete_expired")
+}
+
+// A paid cancellation can retain a future end date. Expired checkouts have no paid term.
+fn visible_end(status: &str, at: i64, clock: i64) -> bool {
+    match status {
+        "incomplete_expired" => false,
+        "canceled" => at > clock,
+        _ => true,
+    }
+}
+
+/// The console knows one ended status.
+fn public_status(status: &str) -> &str {
+    if ended(status) { "canceled" } else { status }
 }
 
 fn nonce() -> String {
@@ -435,8 +455,14 @@ async fn state(
     } else {
         Vec::new()
     };
-    let can_start_checkout =
-        configured && !options.is_empty() && matches!(status.as_str(), "none" | "checkout_pending");
+    let can_start_checkout = configured
+        && !options.is_empty()
+        && (matches!(status.as_str(), "none" | "checkout_pending")
+            || account
+                .as_ref()
+                .map(sessions::first_payment_expired)
+                .transpose()?
+                .unwrap_or(false));
     let (usage_ready, measured) =
         usage::overview(db, storage, workspace, tenant, current.as_ref()).await?;
     let ready = usage_ready
@@ -458,7 +484,7 @@ async fn state(
         funding::capacity_status(account.as_ref(), active_plan.as_ref(), policy, now())?;
     let actions = actions::status(db, workspace, account.as_ref(), policy).await?;
     Ok(json!({
-        "status": status,
+        "status": public_status(&status),
         "plan": active_plan.map(|plan| plan.label),
         "capacity_status": capacity_status,
         "checkout": ready && can_start_checkout,
@@ -610,16 +636,23 @@ pub(super) async fn scheduled(env: &Env, db: &D1Db, settings: &Settings) -> Bill
     let Some(storage) = crate::storage_plane(settings, env) else {
         return Err(Fault::Unavailable);
     };
-    lifecycle::schedule_due(db, &policy).await?;
-    notices::deliver(db, env, settings).await?;
-    if matches!(settings.storage, StorageSetting::Stub) {
-        return Ok(());
+    let mut first_err = None;
+    let mut record = |result: BillingResult<()>| {
+        if let Err(err) = result
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    };
+    record(lifecycle::schedule_due(db, &policy).await);
+    record(notices::deliver(db, env, settings).await);
+    if !matches!(settings.storage, StorageSetting::Stub) {
+        record(usage::sample(db, &storage).await);
+        if variable(env, "BILLING_METER_EVENTS_ENABLED").as_deref() == Some("true") {
+            record(usage::report(db, env, &storage, &policy).await);
+        }
     }
-    usage::sample(db, &storage).await?;
-    if variable(env, "BILLING_METER_EVENTS_ENABLED").as_deref() == Some("true") {
-        usage::report(db, env, &storage, &policy).await?;
-    }
-    Ok(())
+    first_err.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -632,6 +665,10 @@ mod tests {
         assert!(production_checkout_allowed(
             Some("ws_first,ws_second"),
             "ws_first"
+        ));
+        assert!(production_checkout_allowed(
+            Some("ws_first, ws_second"),
+            "ws_second"
         ));
         assert!(!production_checkout_allowed(
             Some("ws_first,ws_second"),

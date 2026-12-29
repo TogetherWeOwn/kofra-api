@@ -17,6 +17,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+const ENTRY = 'workers/kofra-api/entry.mjs';
 const ANALYTICS = 'workers/kofra-api/cost-telemetry/analytics.mjs';
 const RUNTIME = 'workers/kofra-api/cost-telemetry/runtime.mjs';
 const PRIVATE_FETCH = 'workers/kofra-api/private-fetch.mjs';
@@ -25,15 +26,29 @@ const REQUIRED_FILES = [
 	'eslint.config.js',
 	'package.json',
 	'sdk/typescript/package.json',
+	'tools/lint/contracted-storage-units.mjs',
+	'tools/lint/e2e-fixture-lifecycle.mjs',
+	'tools/tsconfig.cost-telemetry.json',
 	'tools/tsconfig.cost-telemetry-bridge.json',
+	'tools/release/billing.mjs',
 	'tools/release/deploy.mjs',
+	'tools/release/pricing.mjs',
 	'workers/kofra-api/package.json',
-	'workers/kofra-api/private-fetch.mjs',
+	ENTRY,
+	PRIVATE_FETCH,
+	ANALYTICS,
+	RUNTIME,
+	'workers/kofra-api/cost-telemetry/prices.json',
+	'workers/kofra-api/cost-telemetry/report.mjs',
+	'workers/kofra-api/cost-telemetry/spend-alert.mjs',
+	'workers/kofra-api/cost-telemetry/storage-units.mjs',
+	'workers/kofra-api/cost-telemetry/unit-costs.mjs',
 	'workers/kofra-api/src/cost_samples/insert.sql',
 	'workers/kofra-api/src/cost_samples/advance.sql',
 	'migrations/pending/cost-telemetry/0007_cost_telemetry.sql',
 	'test/cost-telemetry.test.mjs',
 	'test/private-fetch.test.mjs',
+	'test/fixtures/pricing/example-catalog.json',
 	'test/fixtures/cost-telemetry/cloudflare-day.json'
 ];
 
@@ -73,13 +88,8 @@ export function copyInputs(sourceRoot, destRoot) {
 		cpSync(src, dst);
 	};
 	for (const relPath of REQUIRED_FILES) copyOne(relPath);
-	for (const file of readdirSync(join(sourceRoot, 'workers/kofra-api/cost-telemetry'))) {
-		if (file.endsWith('.mjs') || file.endsWith('.json')) {
-			copyOne(`workers/kofra-api/cost-telemetry/${file}`);
-		}
-	}
 	for (const file of readdirSync(join(sourceRoot, 'migrations'))) {
-		if (file.endsWith('.sql')) copyOne(`migrations/${file}`);
+		if (/^\d{4}_[a-z0-9_]+\.sql$/.test(file)) copyOne(`migrations/${file}`);
 	}
 	for (const modDir of [
 		'node_modules',
@@ -186,7 +196,7 @@ async function runGate(cwd, gate, cancel) {
 	if (gate === 'eslint') {
 		const res = await spawnCommand(
 			join(cwd, 'node_modules/.bin/eslint'),
-			[ANALYTICS, RUNTIME],
+			[ENTRY, ANALYTICS, RUNTIME],
 			cwd,
 			cancel
 		);
@@ -235,6 +245,20 @@ async function runGate(cwd, gate, cancel) {
 }
 
 const BREAKS = [
+	{
+		name: 'entry.mjs adds a signal to the bridge Request',
+		file: ENTRY,
+		from: 'new Request(url, init)',
+		to: 'new Request(url, { ...init, signal: AbortSignal.timeout(15_000) })',
+		checks: [{ gate: 'eslint', says: 'Worker Loader bridge' }]
+	},
+	{
+		name: 'collector skips assertBridgeSafeInit',
+		file: RUNTIME,
+		from: 'assertBridgeSafeInit(init);',
+		to: '',
+		checks: [{ gate: 'test', test: 'the collector refuses a caller signal before invoking the bridge' }]
+	},
 	{
 		name: 'sendAnalytics attaches AbortSignal.timeout(15_000)',
 		file: ANALYTICS,

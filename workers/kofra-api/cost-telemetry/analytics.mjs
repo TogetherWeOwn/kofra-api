@@ -1,7 +1,7 @@
+import { storageGbMonthsFromDailyBytes } from './storage-units.mjs';
 import { validReadSamples } from './unit-costs.mjs';
 
 const ROW_LIMIT = 10_000;
-const GB_MONTH = 30e9;
 const GRAPHQL = 'https://api.cloudflare.com/client/v4/graphql';
 
 const CLASS_A = new Set([
@@ -157,7 +157,7 @@ function r2Operations({ dimensions: { actionType, storageClass }, sum }) {
 }
 
 function r2Storage({ dimensions: { storageClass }, max }) {
-	const units = (amount(max.payloadSize) + amount(max.metadataSize)) / GB_MONTH;
+	const units = storageGbMonthsFromDailyBytes(amount(max.payloadSize) + amount(max.metadataSize));
 	if (storageClass === 'Standard') return { r2StandardGbMonth: units };
 	if (storageClass === 'InfrequentAccess') return { r2InfrequentGbMonth: units };
 	return { r2UnclassifiedGbMonth: units };
@@ -188,7 +188,9 @@ export const datasets = {
 		dimension: 'databaseId',
 		selection: 'max { databaseSizeBytes }',
 		role: databaseRole,
-		usage: ({ max }) => ({ d1StorageGbMonth: amount(max.databaseSizeBytes) / GB_MONTH })
+		usage: ({ max }) => ({
+			d1StorageGbMonth: storageGbMonthsFromDailyBytes(amount(max.databaseSizeBytes))
+		})
 	},
 	r2Operations: {
 		name: 'r2OperationsAdaptiveGroups',
@@ -237,7 +239,9 @@ export const datasets = {
 		dimension: 'namespaceId',
 		selection: 'max { storedBytes }',
 		role: permitRole,
-		usage: ({ max }) => ({ doStorageGbMonth: amount(max.storedBytes) / GB_MONTH })
+		usage: ({ max }) => ({
+			doStorageGbMonth: storageGbMonthsFromDailyBytes(amount(max.storedBytes))
+		})
 	},
 	analytics: {
 		name: 'workersAnalyticsEngineAdaptiveGroups',

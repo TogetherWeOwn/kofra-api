@@ -20,6 +20,7 @@ pub struct AccessKeyCreate {
     ///The buckets the key can reach. Each bucket at most once.
     pub grants: crate::bounded::Grants,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    #[serde(default, deserialize_with = "crate::bounded::deserialize_present")]
     pub name: ::std::option::Option<KeyName>,
 }
 ///An access key with its secret. The secret appears in this response only.
@@ -459,10 +460,13 @@ pub struct ApiTokenCreate {
     #[serde(default)]
     pub agent: bool,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    #[serde(default, deserialize_with = "crate::bounded::deserialize_present")]
     pub allowed_ips: ::std::option::Option<crate::bounded::AllowedIps>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    #[serde(default, deserialize_with = "crate::bounded::deserialize_present")]
     pub buckets: ::std::option::Option<crate::bounded::TokenBuckets>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    #[serde(default, deserialize_with = "crate::bounded::deserialize_present")]
     pub expires_in_days: ::std::option::Option<crate::bounded::TokenLifetimeDays>,
     pub name: TokenName,
     pub scopes: crate::bounded::TokenScopes,
@@ -1154,6 +1158,7 @@ pub struct Downloads {
     pub allowance_bytes: ::std::option::Option<i64>,
     ///If false, `period_start`, `used_bytes`, and `over_bytes` are placeholders. An omitted flag means measurement availability is unknown.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    #[serde(default, deserialize_with = "crate::bounded::deserialize_present")]
     pub measured: ::std::option::Option<bool>,
     pub over_bytes: i64,
     pub period_start: Timestamp,
@@ -1689,6 +1694,7 @@ pub struct OpenUploads {
     pub limit: i64,
     ///If false, `count` and `limit` are placeholders. An omitted flag means measurement availability is unknown.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    #[serde(default, deserialize_with = "crate::bounded::deserialize_present")]
     pub measured: ::std::option::Option<bool>,
 }
 ///An operation of this API, for example `buckets.create`.
@@ -2039,6 +2045,7 @@ pub struct PresignWriteRequest {
     pub expires_in_seconds: crate::bounded::PresignLifetime,
     ///The object key. A key that ends in `/` makes a folder. Absent for `delete_objects`.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    #[serde(default, deserialize_with = "crate::bounded::deserialize_present")]
     pub key: ::std::option::Option<PresignWriteRequestKey>,
     /**The change the URL makes. The `method` of the answer follows from it:
 `put` and `multipart_part` use `PUT`, `multipart_create`,
@@ -2047,9 +2054,11 @@ pub struct PresignWriteRequest {
 */
     pub op: PresignWriteRequestOp,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    #[serde(default, deserialize_with = "crate::bounded::deserialize_present")]
     pub part_number: ::std::option::Option<crate::bounded::PartNumber>,
     ///The ID S3 gave the multipart upload. Printable ASCII without `&`, `=` or `?`.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    #[serde(default, deserialize_with = "crate::bounded::deserialize_present")]
     pub upload_id: ::std::option::Option<PresignWriteRequestUploadId>,
 }
 ///The object key. A key that ends in `/` makes a folder. Absent for `delete_objects`.
@@ -2835,6 +2844,7 @@ pub struct Upload24h {
     pub limit_bytes: ::std::option::Option<i64>,
     ///If false, `used_bytes` and `resets_at` are placeholders. An omitted flag means measurement availability is unknown.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    #[serde(default, deserialize_with = "crate::bounded::deserialize_present")]
     pub measured: ::std::option::Option<bool>,
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub remaining_bytes: ::std::option::Option<i64>,
@@ -2854,6 +2864,7 @@ pub struct Usage {
     pub storage_limit_bytes: ::std::option::Option<i64>,
     ///Storage allocation minus stored bytes, floored at zero. Omitted when the allocation is unknown or absent. Other upload limits and write restrictions may still apply.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    #[serde(default, deserialize_with = "crate::bounded::deserialize_present")]
     pub storage_remaining_bytes: ::std::option::Option<i64>,
     pub stored_bytes: i64,
     pub upload_24h: Upload24h,
@@ -2866,6 +2877,7 @@ pub struct UsageDay {
     pub peak_stored_bytes: i64,
     ///If false, `peak_stored_bytes` is a placeholder. An omitted flag means measurement availability is unknown.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    #[serde(default, deserialize_with = "crate::bounded::deserialize_present")]
     pub peak_stored_bytes_measured: ::std::option::Option<bool>,
     ///Approximate number of S3 requests that day.
     pub requests_approx: i64,
@@ -2873,6 +2885,7 @@ pub struct UsageDay {
     pub uploaded_bytes: i64,
     ///If false, `uploaded_bytes` is a placeholder. An omitted flag means measurement availability is unknown.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    #[serde(default, deserialize_with = "crate::bounded::deserialize_present")]
     pub uploaded_bytes_measured: ::std::option::Option<bool>,
 }
 ///`UsageDayList`
