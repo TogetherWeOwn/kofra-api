@@ -252,9 +252,11 @@ test('matches the server counts of a workload with injected failures', async (t)
 	t.after(() => server.close());
 	const origin = `http://127.0.0.1:${server.address().port}`;
 
-	const grants = sample.restored.grants.filter((grant) => grant.access === 'read_write');
+	const writers = sample.source.grants.filter(
+		(grant) => grant.access === 'read_write' && grant.revoked_at === null
+	);
 	const versions = Array.from(contents, ([key, body], i) => {
-		const { workspace, bucket } = grants[i % grants.length];
+		const { workspace, bucket } = writers[i % writers.length];
 		return {
 			workspace,
 			bucket,
@@ -323,23 +325,26 @@ test('matches the server counts of a workload with injected failures', async (t)
 		first_byte_p95_ms: Math.round(latency[2]),
 		retry_wait_ms: Math.round(restored[1].retryMs + restored[2].retryMs)
 	};
-	const inventory = (rows) => ({
-		taken_at: sample.cutoff,
+	const inventory = (snapshot, rows) => ({
+		...snapshot,
 		versions: rows,
-		grants,
-		totals: { versions: rows.length, grants: grants.length }
+		totals: { ...snapshot.totals, versions: rows.length }
 	});
 	const result = checkReport({
 		format: sample.format,
 		cutoff: sample.cutoff,
-		source: inventory(versions),
-		restored: inventory(restored.map((r) => r.version)),
+		source: inventory(sample.source, versions),
+		restored: inventory(
+			sample.restored,
+			restored.map((r) => r.version)
+		),
 		isolation: sample.isolation,
 		transfers: { attempts, reported },
 		usage
 	});
 	assert.deepEqual(result.findings, []);
 	assert.equal(result.status, 'verified');
+	assert.equal(result.grants.matched, 3);
 	assert.deepEqual(result.objects, { expected: 4, verified: 4 });
 	assert.deepEqual(result.figures, reported);
 	assert.deepEqual(result.restore_usage, usage.restore);
@@ -352,4 +357,12 @@ test('matches the server counts of a workload with injected failures', async (t)
 	const missing = checkTransfers(versions, { attempts });
 	assert.deepEqual(new Set(found(missing)), new Set(['timings unknown figure_missing']));
 	t.diagnostic(JSON.stringify({ figures: result.figures, restore_usage: result.restore_usage }));
+
+	await t.test('three refusals exhaust the retry budget before a fourth request', async () => {
+		const before = usage.restore.requests;
+		faults['object-0'] = ['refuse', 'refuse', 'refuse'];
+		await assert.rejects(restore(versions[0]), /restore exhausted its retry budget/);
+		assert.equal(usage.restore.requests - before, 3);
+		assert.equal(usage.restore.downloaded_bytes, 1_450_000);
+	});
 });
