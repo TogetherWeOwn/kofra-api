@@ -4,11 +4,11 @@ Code: `bucket_not_empty`
 HTTP status: 409
 Retryable: no, not without a change
 
-Object versions, delete markers and unfinished multipart uploads can block bucket deletion even when no objects are listed. If all of those S3 listings are empty, wait for cleanup to finish before trying again.
+The bucket holds data, or held some before. Storage keeps a bucket that has ever held an object or a multipart upload, finished or not, even when nothing is listed in it any more.
 
 ## What to do
 
-Remove objects, versions and delete markers, and abort unfinished multipart uploads with your S3 tool before retrying with a new idempotency key.
+Emptying the bucket does not make it deletable; to remove only its data, remove objects, versions and delete markers and abort unfinished multipart uploads with your S3 tool.
 
 ## Example
 
@@ -25,7 +25,7 @@ Kofra-Request-Id: req_01jd3examplerequestid0000
   "status": 409,
   "code": "bucket_not_empty",
   "detail": "Bucket \"photos\" still holds 1,204 objects.",
-  "hint": "Remove objects, versions and delete markers, and abort unfinished multipart uploads with your S3 tool before retrying with a new idempotency key.",
+  "hint": "Emptying the bucket does not make it deletable; to remove only its data, remove objects, versions and delete markers and abort unfinished multipart uploads with your S3 tool.",
   "docs_url": "https://github.com/TogetherWeOwn/kofra-api/blob/main/generated/docs/errors/bucket_not_empty.md",
   "request_id": "req_01jd3examplerequestid0000",
   "retryable": false

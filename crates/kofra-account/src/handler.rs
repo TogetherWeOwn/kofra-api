@@ -116,6 +116,26 @@ fn client(req: &Request) -> Client {
     }
 }
 
+/// The request's `Idempotency-Key`, if it has one. The rule for a valid key is
+/// the one of `/v1`.
+fn idempotency_key(req: &Request) -> Result<Option<&str>, AccountError> {
+    let mut keys = req
+        .headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case("Idempotency-Key"));
+    match (keys.next(), keys.next()) {
+        (None, _) => Ok(None),
+        (Some((_, key)), None)
+            if (1..=255).contains(&key.len())
+                && key.bytes().all(|b| (0x21..=0x7e).contains(&b)) =>
+        {
+            Ok(Some(key))
+        }
+        _ => Err(AccountError::new(Code::InvalidRequest)
+            .detail("Send one Idempotency-Key of 1 to 255 printable ASCII characters.")),
+    }
+}
+
 fn body<T: DeserializeOwned>(req: &Request) -> Result<T, AccountError> {
     if req.body.len() > MAX_BODY {
         return Err(
@@ -458,7 +478,8 @@ async fn route<P: Ports>(acc: &Accounts<P>, req: &Request) -> Result<Response, A
         }
         ("POST", ["workspaces"]) => {
             let b: NameOnly = body(req)?;
-            let (w, m) = acc.create_workspace(token, &b.name).await?;
+            let key = idempotency_key(req)?;
+            let (w, m) = acc.create_workspace(token, &b.name, key).await?;
             Ok(Response::json(201, &workspace(&w, &m)))
         }
         ("GET", ["security-log"]) => {

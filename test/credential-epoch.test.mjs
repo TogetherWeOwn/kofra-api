@@ -82,12 +82,26 @@ test('credentialEpoch refuses malformed subjects before querying the store', asy
 	assert.equal(lookups, 0);
 });
 
-test('credentialEpoch fails closed on unavailable storage or an invalid epoch', async () => {
-	const unavailable = withEpochs(() => {
+test('credentialEpoch throws when the lookup fails, without the store error', async () => {
+	const counted = [];
+	const down = () => {
 		throw new Error('synthetic database error');
-	});
-	assert.equal(await unavailable.credentialEpoch(owner), null);
-	assert.equal(await new CredentialEpoch({}).credentialEpoch(owner), null);
+	};
+	for (const env of [{ DB: { prepare: down } }, {}]) {
+		const rpc = new CredentialEpoch({
+			...env,
+			WORKER_ERRORS: { writeDataPoint: (point) => counted.push(point) }
+		});
+		await assert.rejects(rpc.credentialEpoch(owner), (error) => {
+			assert.equal(error.message, 'Credential epoch lookup failed');
+			assert.equal(error.cause, undefined);
+			return true;
+		});
+	}
+	assert.equal(counted.length, 2);
+});
+
+test('credentialEpoch refuses an invalid epoch', async () => {
 	for (const epoch of [-1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1, '0', { epoch: 0 }]) {
 		assert.equal(await withEpochs(() => epoch).credentialEpoch(owner), null);
 	}

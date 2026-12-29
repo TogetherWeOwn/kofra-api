@@ -326,6 +326,7 @@ test('HTTP entry points scrub roots and use fixed route labels', async () => {
 		);
 		return {
 			exports,
+			waitUntil() {},
 			tracing: {
 				getActiveSpan: () => ({
 					setAttributes: (values) => Object.assign(attributes, values),

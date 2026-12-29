@@ -6,6 +6,10 @@ use super::{BillingResult, Fault, Plan, db, ended, now, policy::Policy, stripe, 
 
 const DAY: i64 = 86_400;
 
+pub(super) const PENDING_ACTION_SQL: &str = "SELECT kind FROM billing_customer_actions
+    WHERE workspace_id = ?1 AND subscription_id = ?2
+      AND manual_review IS NOT 0 LIMIT 1";
+
 pub(super) async fn status(
     db: &impl Db,
     workspace: &str,
@@ -15,12 +19,18 @@ pub(super) async fn status(
     let Some(row) = account else {
         return Ok(serde_json::json!({"cancel": false, "withdraw": false, "pending": false}));
     };
-    let can_cancel = row.opt_text("subscription_id")?.is_some() && cancelable(&row.text("status")?);
-    let pending = if let Some(subscription) = row.opt_text("subscription_id")? {
+    let status = row.text("status")?;
+    let can_cancel = row.opt_text("subscription_id")?.is_some() && cancelable(&status);
+    let ends_at = row
+        .opt_u64("cancellation_scheduled_at")?
+        .and_then(|at| i64::try_from(at).ok())
+        .filter(|&at| super::visible_end(&status, at, now()));
+    let pending = if ends_at.is_some() && !ended(&status) {
+        true
+    } else if let Some(subscription) = row.opt_text("subscription_id")? {
         db::one(
             db,
-            "SELECT kind FROM billing_customer_actions
-            WHERE workspace_id = ?1 AND subscription_id = ?2 LIMIT 1",
+            PENDING_ACTION_SQL,
             vec![workspace.into(), subscription.into()],
         )
         .await?
@@ -32,7 +42,7 @@ pub(super) async fn status(
         "cancel": can_cancel,
         "withdraw": can_cancel && can_withdraw(row, policy)?,
         "pending": pending,
-        "ends_at": row.opt_u64("cancellation_scheduled_at")?,
+        "ends_at": ends_at,
     }))
 }
 
@@ -87,15 +97,19 @@ pub(super) async fn request(
         {
             return Err(Fault::Conflict);
         }
-        lease
-            .record_customer_action(&subscription, owner, kind)
-            .await?;
-        if kind == "cancel"
+        let scheduled = if kind == "cancel"
             && !can_withdraw(&row, policy)?
             && row.opt_u64("contract_started_at")?.is_some()
         {
-            schedule_end(&lease, env, &row, &subscription).await?;
-        }
+            schedule_end(&lease, env, &row, &subscription).await?
+        } else {
+            false
+        };
+        // Recorded last: `status` reports a recorded request as received, so one that failed at
+        // Stripe must leave no record.
+        lease
+            .record_customer_action(&subscription, owner, kind, !scheduled)
+            .await?;
         Ok(serde_json::json!({"received": true}))
     }
     .await;
@@ -131,7 +145,7 @@ async fn schedule_end(
     env: &Env,
     row: &Row,
     subscription: &str,
-) -> BillingResult<()> {
+) -> BillingResult<bool> {
     let stripe = stripe_config(env)?;
     let customer = row.text("customer_id")?;
     if !stripe::object_id(subscription, "sub_") || !stripe::object_id(&customer, "cus_") {
@@ -162,16 +176,14 @@ async fn schedule_end(
         now(),
     )?
     else {
-        return Ok(());
+        return Ok(false);
     };
     if current.cancel_at != Some(end) {
         let end_value = end.to_string();
+        // No idempotency key: Stripe repeats its first answer to a known key for at least a day.
+        // If the plan was resumed since then, that answer names an end date that is gone.
         let changed: RemoteSubscription = stripe
-            .post(
-                &path,
-                &[("cancel_at", &end_value)],
-                Some(&format!("cancel-{subscription}-{end}")),
-            )
+            .post(&path, &[("cancel_at", &end_value)], None)
             .await?;
         if changed.id != subscription
             || changed.customer != customer
@@ -183,7 +195,8 @@ async fn schedule_end(
     }
     lease
         .update("cancellation_scheduled_at = ?4", vec![end.into()])
-        .await
+        .await?;
+    Ok(true)
 }
 
 #[cfg(test)]

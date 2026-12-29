@@ -17,6 +17,12 @@ pub(super) enum MeterEventDelivery {
     Duplicate,
 }
 
+pub(super) enum Keyed {
+    Done,
+    /// Stripe repeated the error it saved for this key, so the request under it has ended.
+    Failed,
+}
+
 pub(super) struct TestMode<'a>(&'a Stripe);
 
 pub(super) struct ReadOnly<'a>(&'a Stripe);
@@ -97,6 +103,27 @@ impl Stripe {
         idempotency: Option<&str>,
     ) -> BillingResult<T> {
         self.call(path, Some(fields), idempotency).await
+    }
+
+    /// After an error that Stripe did not repeat from an earlier request, that request may still
+    /// be running. Only the same key is safe then.
+    pub(super) async fn post_keyed(
+        &self,
+        path: &str,
+        fields: &[(&str, &str)],
+        key: &str,
+    ) -> BillingResult<Keyed> {
+        let mut response = self
+            .request(Method::Post, path, Some(fields), Some(key))
+            .await?;
+        if response.status_code() == 200 {
+            let _: serde_json::Value = response.json().await?;
+            return Ok(Keyed::Done);
+        }
+        if response.headers().get("Idempotent-Replayed")?.as_deref() == Some("true") {
+            return Ok(Keyed::Failed);
+        }
+        Err(Fault::Unavailable)
     }
 
     pub(super) async fn meter_event(
