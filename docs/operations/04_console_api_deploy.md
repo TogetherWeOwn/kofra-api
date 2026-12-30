@@ -3,8 +3,8 @@
 A merge to `main` changes nothing in production. Once the `Check` of the head of `main` is green, tag that commit and start a deploy on the tag:
 
 ```sh
-tag=production-$(date -u +%Y%m%d-%H%M%S)
-gh api 'repos/{owner}/{repo}/git/refs' -f ref="refs/tags/$tag" -f sha="$(gh api 'repos/{owner}/{repo}/commits/main' --jq .sha)"
+tag=production-$(date -u +%Y%m%d-%H%M%S) &&
+gh api 'repos/{owner}/{repo}/git/refs' -f ref="refs/tags/$tag" -f sha="$(gh api 'repos/{owner}/{repo}/commits/main' --jq .sha)" &&
 gh workflow run deploy-production.yml --ref "$tag"
 ```
 
