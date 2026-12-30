@@ -335,7 +335,13 @@ async fn reconcile_active(
     let eligible = sub.status == "active"
         && sub.collection_method == "charge_automatically"
         && if plan.capacity_tb.is_some() {
-            paid_until > now()
+            let clock = now();
+            paid_until > clock
+                || funding::renewal_open(paid_until, policy.dunning_retry_days, clock)
+                    && sub
+                        .latest_invoice
+                        .as_ref()
+                        .is_some_and(|invoice| matches!(invoice.status.as_str(), "draft" | "open"))
         } else {
             card
         };
