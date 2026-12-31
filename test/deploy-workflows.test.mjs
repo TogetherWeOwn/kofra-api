@@ -8,11 +8,11 @@ const read = (name) =>
 const production = read('deploy-production.yml');
 const preview = read('deploy-preview.yml');
 
-test('production deploys only by a manual run of main, one at a time', () => {
+test('production deploys only by a manual run of a production- tag, one at a time', () => {
 	assert.deepEqual(Object.keys(production.on), ['workflow_dispatch']);
 	assert.equal(production.concurrency['cancel-in-progress'], false);
 	const job = production.jobs.deploy_production;
-	assert.match(job.if, /github\.ref == 'refs\/heads\/main'/);
+	assert.match(job.if, /startsWith\(github\.ref, 'refs\/tags\/production-'\)/);
 	assert.equal(job.environment.name, 'production');
 	assert.equal(job['timeout-minutes'], 15);
 	assert.equal(job.needs, 'build');

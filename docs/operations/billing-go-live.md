@@ -21,9 +21,9 @@ Accounts, Products and Prices read access. For the provisioning and rollback run
 also supply `STRIPE_PREPAID_CATALOG_WRITE_KEY` with Accounts read and Products and
 Prices write access.
 Keep `SELF_SERVE_ENABLED` off. With `PREPAID_PLANS_ENABLED=true`, dispatch
-`deploy-production.yml` from `main` with `prepaid_catalog=provision`.
+`deploy-production.yml` on a new [`production-*` tag](04_console_api_deploy.md) of `main` with `prepaid_catalog=provision`.
 
-For rollback, turn `PREPAID_PLANS_ENABLED` off and dispatch `deploy-production.yml`
+For rollback, turn `PREPAID_PLANS_ENABLED` off and dispatch `deploy-production.yml` on a new tag
 with `prepaid_catalog=archive`. It withdraws the list, verifies HTTP 404, and then
 archives the matching Stripe prices and products. Reprovisioning identical terms
 restores the same objects. Keep the write key scoped to these operations and
