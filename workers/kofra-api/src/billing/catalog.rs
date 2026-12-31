@@ -11,11 +11,27 @@ pub(super) struct Product {
     id: String,
     label: String,
     monthly_cents: u64,
+    #[serde(
+        default,
+        deserialize_with = "kofra_api_types::bounded::deserialize_present"
+    )]
     capacity_tb: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "kofra_api_types::bounded::deserialize_present"
+    )]
     minimum_monthly_cents: Option<u64>,
-    #[serde(rename = "FOUNDERS_LIMIT")]
+    #[serde(
+        rename = "FOUNDERS_LIMIT",
+        default,
+        deserialize_with = "kofra_api_types::bounded::deserialize_present"
+    )]
     founders_cap: Option<u32>,
-    #[serde(rename = "FOUNDERS_DISCOUNT_PCT")]
+    #[serde(
+        rename = "FOUNDERS_DISCOUNT_PCT",
+        default,
+        deserialize_with = "kofra_api_types::bounded::deserialize_present"
+    )]
     founders_discount_pct: Option<f64>,
     terms: Vec<Term>,
 }
@@ -26,6 +42,10 @@ struct Term {
     months: u8,
     #[serde(default, rename = "TERM_DISCOUNT_PCT")]
     discount_pct: f64,
+    #[serde(
+        default,
+        deserialize_with = "kofra_api_types::bounded::deserialize_present"
+    )]
     first_term: Option<FirstDiscount>,
 }
 
@@ -37,6 +57,7 @@ struct FirstDiscount {
     coupon_id: String,
 }
 
+// The persisted snapshot includes these nullable fields even when their values are None.
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Plan {
     pub id: String,
@@ -44,10 +65,14 @@ pub(super) struct Plan {
     pub setting: String,
     product: String,
     months: u8,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub capacity_tb: Option<u64>,
     pub cents: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub minimum_monthly_cents: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub first_term: Option<FirstTerm>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub founders_cap: Option<u32>,
 }
 
@@ -287,6 +312,60 @@ mod tests {
         assert_eq!(plan.cents, 68_400);
         assert_eq!(plan.founder_group(), Some("founders"));
         assert_eq!(plan.founders_cap, Some(4));
+    }
+
+    #[test]
+    fn policy_fields_accept_omission_but_refuse_null_and_duplicates() {
+        let metered = r#"{"id":"metered","label":"Metered","monthly_cents":500,
+            "minimum_monthly_cents":1000,"terms":[{"months":1}]}"#;
+        let annual = r#"{"id":"vault","label":"Vault","monthly_cents":5000,
+            "capacity_tb":1,"terms":[{"months":12}]}"#;
+        for valid in [metered, annual] {
+            assert!(serde_json::from_str::<Product>(valid).unwrap().valid());
+        }
+        for (field, base) in [
+            ("capacity_tb", metered),
+            ("minimum_monthly_cents", annual),
+            ("FOUNDERS_LIMIT", annual),
+            ("FOUNDERS_DISCOUNT_PCT", annual),
+        ] {
+            let null = format!(r#"{{"{field}":null,{}"#, &base[1..]);
+            assert!(serde_json::from_str::<Product>(&null).is_err(), "{field}");
+            let repeat = format!(r#"{{"{field}":1,"{field}":2,{}"#, &base[1..]);
+            assert!(serde_json::from_str::<Product>(&repeat).is_err(), "{field}");
+        }
+        for extra in [
+            r#","first_term":null"#,
+            r#","first_term":null,"first_term":null"#,
+        ] {
+            let invalid = annual.replace(r#""months":12"#, &format!(r#""months":12{extra}"#));
+            assert!(serde_json::from_str::<Product>(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn stored_snapshots_require_nullable_fields_emitted_by_the_writer() {
+        let policy = super::super::tests::test_policy();
+        let snapshot = Plan::find(&policy, "vault-36m")
+            .unwrap()
+            .snapshot()
+            .unwrap();
+        let read = |raw: &str| Plan::from_row(&Row(vec![("plan_snapshot".into(), raw.into())]));
+        assert!(read(&snapshot).is_ok());
+        let value: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+        assert_eq!(value["minimum_monthly_cents"], serde_json::Value::Null);
+        for field in [
+            "capacity_tb",
+            "minimum_monthly_cents",
+            "first_term",
+            "founders_cap",
+        ] {
+            let mut missing = value.clone();
+            assert!(missing.as_object_mut().unwrap().remove(field).is_some());
+            assert!(read(&missing.to_string()).is_err(), "omitted {field}");
+            let repeat = format!(r#"{{"{field}":null,{}"#, &snapshot[1..]);
+            assert!(read(&repeat).is_err(), "repeated {field}");
+        }
     }
 
     #[test]
