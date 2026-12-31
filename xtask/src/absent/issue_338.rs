@@ -53,6 +53,25 @@ const CASES: &[(&str, &str, Option<&str>)] = &[
         Some(FROM_BYTES),
     ),
     (
+        "absolute nested serde reader cannot resolve to a local lookalike",
+        "mod serde_json { pub mod value { pub fn from_value(n: u8) -> u8 { n } } }
+         fn run(v: ::serde_json::Value) { let _ = ::serde_json::value::from_value::<u8>(v); }",
+        Some(FROM_BYTES),
+    ),
+    (
+        "absolute imported serde reader cannot resolve to a local lookalike",
+        "mod serde_json { pub mod value { pub fn from_value(n: u8) -> u8 { n } } }
+         use ::serde_json::value::from_value as decode;
+         fn run(v: ::serde_json::Value) { let _ = decode::<u8>(v); }",
+        Some(FROM_BYTES),
+    ),
+    (
+        "a crate-qualified nested function named from_value is allowed",
+        "mod serde_json { pub mod value { pub fn from_value(n: u8) -> u8 { n } } }
+         fn run() { let _ = crate::serde_json::value::from_value(1); }",
+        None,
+    ),
+    (
         "serde glob in child module does not resolve to the parent's function",
         "fn from_value(n: u8) -> u8 { n }
          mod child { use serde_json::*; fn run(v: Value) { let _ = from_value::<u8>(v); } }",

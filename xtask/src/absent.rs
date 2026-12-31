@@ -382,7 +382,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
-        let name = self.names.path(&expr.path);
+        let name = self.names.path_in("", &expr.path);
         let last = name.rsplit("::").next().unwrap_or_default();
         let why = match last {
             "from_value"
