@@ -4,10 +4,13 @@
 
 The `Onboarding probe` workflow (`tools/release/onboard-probe.mjs`) probes production every six
 hours. The scheduler on `main` dispatches both probes with three onboarding samples on the tag
-from the last successful [production deploy](04_console_api_deploy.md). It waits for the next
-schedule when a deploy completes after a scheduled run was created. To recover a missed scheduled
-probe, use a fresh dispatch with `check=both` and `samples=3`. Rerunning the scheduler does not
-dispatch again. Start on-demand probes on a `production-*` tag for production and on `main` for
+from the last successful [production deploy](04_console_api_deploy.md). The scheduled probes check
+the release again before their production jobs start. A deploy in progress or one that completed
+after the schedule started prevents that schedule from running. A deploy that failed during or
+after the production update can leave production on a different version. The probe reports the
+failed deploy and waits for a successful release. To recover a missed scheduled probe after
+checking the serving version, use a fresh dispatch with `check=both` and `samples=3`. Rerunning the
+scheduler does not dispatch again. Start on-demand probes on a `production-*` tag for production and on `main` for
 staging. Onboarding runs when `CONSOLE_SMOKE_EPHEMERAL=true`. It uses the same settings as the
 release fixture smoke. Each sample mints a test invite, opens the link, signs up, waits for the
 workspace, creates a read-only API token and requests the bucket list. The run summary reports

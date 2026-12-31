@@ -23,6 +23,9 @@ on:
       recover:
         description: Earlier probe run ID and attempt whose fixtures to erase (run-id:attempt)
         type: string
+      schedule_run:
+        description: Scheduler run ID, supplied by the six-hour schedule
+        type: string
 
 permissions:
   contents: read
@@ -33,9 +36,33 @@ concurrency:
 
 jobs:
   # A scheduled run is on `main`, where the production environment gives no secrets.
+  scheduled_target:
+    name: Find the deployed production tag
+    if: github.repository == 'TogetherWeOwn/kofra-api' && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tag: ${{ steps.target.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          deployed=$(bash .github/scripts/probe-release.sh "$GITHUB_RUN_ID")
+          printf 'tag=%s\n' "${deployed%%$'\t'*}" >> "$GITHUB_OUTPUT"
+
   scheduled_start:
     name: Start both production probes on the deployed tag
-    if: github.repository == 'TogetherWeOwn/kofra-api' && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    needs: scheduled_target
+    if: needs.scheduled_target.outputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -45,32 +72,39 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          PRODUCTION_TAG: ${{ needs.scheduled_target.outputs.tag }}
+        run: |
+          gh workflow run onboard-probe.yml --ref "$PRODUCTION_TAG" -f check=both -f target=production -f samples=3 -f schedule_run="$GITHUB_RUN_ID"
+
+  verify_schedule:
+    name: Verify the scheduled probe still targets the deployed release
+    if: github.event_name == 'workflow_dispatch' && inputs.schedule_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SCHEDULE_RUN: ${{ inputs.schedule_run }}
+          PROBE_CHECK: ${{ inputs.check }}
+          PROBE_TARGET: ${{ inputs.target }}
         run: |
           set -euo pipefail
-          api="repos/$GH_REPO/actions"
-          scheduled_at=$(gh api "$api/runs/$GITHUB_RUN_ID" | jq -er .created_at)
-          deployed=$(gh api --paginate "$api/workflows/deploy-production.yml/runs?event=workflow_dispatch&status=success&per_page=100" |
-            jq -sr '[.[].workflow_runs[] | select((.head_branch // "") | test("^production-[^/]*$"))]
-              | max_by(.updated_at) | select(. != null) | [.id, .head_branch, .head_sha, .updated_at] | @tsv')
-          if [[ -z "$deployed" ]]; then
-            echo "::notice::No production tag has a successful deploy run."
-            exit 0
-          fi
-          IFS=$'\t' read -r deploy_run tag sha deployed_at <<< "$deployed"
-          if [[ "$deployed_at" > "$scheduled_at" ]]; then
-            echo "::notice::Production was deployed after this schedule started. The next schedule can probe it."
-            exit 0
-          fi
-          gh api "$api/runs/$deploy_run/jobs" |
-            jq -e 'any(.jobs[]; .name == "Deploy production" and .conclusion == "success")' >/dev/null ||
-            { echo "::error::Run $deploy_run did not complete the production deploy job."; exit 1; }
-          tag_path=$(jq -nr --arg tag "$tag" '$tag | @uri')
-          tagged_sha=$(gh api "repos/$GH_REPO/commits/tags/$tag_path" | jq -er .sha)
-          if [[ "$tagged_sha" != "$sha" ]]; then
-            echo "::error::Production tag $tag has moved since its successful deploy."
+          if [[ "$PROBE_CHECK" != both || "$PROBE_TARGET" != production || "$GITHUB_REF" != refs/tags/production-* ]]; then
+            echo "::error::A scheduled probe must run both checks on a production tag."
             exit 1
           fi
-          gh workflow run onboard-probe.yml --ref "$tag" -f check=both -f target=production -f samples=3
+          deployed=$(bash .github/scripts/probe-release.sh "$SCHEDULE_RUN")
+          if [[ "$deployed" != "$GITHUB_REF_NAME"$'\t'"$GITHUB_SHA" ]]; then
+            echo "::error::The deployed release changed before the scheduled probe started."
+            exit 1
+          fi
 
   # Without this, a cleanup on the wrong ref would skip every job and look finished.
   wrong_ref:
@@ -84,7 +118,8 @@ jobs:
           exit 1
 
   probe:
-    if: (inputs.check == 'onboarding' || inputs.check == 'both') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main')
+    needs: verify_schedule
+    if: ${{ !cancelled() && (!inputs.schedule_run || needs.verify_schedule.result == 'success') && (inputs.check == 'onboarding' || inputs.check == 'both') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main') }}
     name: Probe ${{ inputs.target }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -121,9 +156,9 @@ jobs:
 
   erase:
     name: Erase probe fixtures (${{ inputs.target }})
-    needs: probe
+    needs: [probe, verify_schedule]
     # Environment variables are not available to a job-level `if`: the step checks the switch.
-    if: always() && (inputs.check == 'onboarding' || inputs.check == 'both') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main')
+    if: always() && (!inputs.schedule_run || needs.verify_schedule.result == 'success') && (inputs.check == 'onboarding' || inputs.check == 'both') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment:
@@ -148,7 +183,8 @@ jobs:
 
   s3_probe:
     name: Probe first S3 object byte
-    if: (inputs.check == 's3' || inputs.check == 'both') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main')
+    needs: verify_schedule
+    if: ${{ !cancelled() && (!inputs.schedule_run || needs.verify_schedule.result == 'success') && (inputs.check == 's3' || inputs.check == 'both') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment:
@@ -182,8 +218,8 @@ jobs:
 
   s3_cleanup:
     name: Recover S3 probe object
-    if: always() && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main') && (inputs.check == 's3-cleanup' || needs.s3_probe.result == 'failure' || needs.s3_probe.result == 'cancelled')
-    needs: s3_probe
+    if: always() && (!inputs.schedule_run || needs.verify_schedule.result == 'success') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main') && (inputs.check == 's3-cleanup' || needs.s3_probe.result == 'failure' || needs.s3_probe.result == 'cancelled')
+    needs: [s3_probe, verify_schedule]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment:

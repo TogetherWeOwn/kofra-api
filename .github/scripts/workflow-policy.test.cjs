@@ -139,11 +139,11 @@ const strict = (context, values) =>
   });
 // Whether a job can start on `ref` for some event, attempt and result of the jobs it needs. A job that needs a skipped
 // one is skipped too, unless its own condition asks for the state of the run.
-function canStart(all, name, ref, inputs = {}, events = ["workflow_dispatch", "schedule", "push"], attempts = [1, 2]) {
+function canStart(all, name, ref, inputs = {}, events = ["workflow_dispatch", "schedule", "push"], attempts = [1, 2], fixedNeeds = {}) {
   const condition = ownIf(all[name]);
   const needs = needed(all[name]);
   const asks = /\b(?:always|cancelled|failure|success)\(\)/.test(condition);
-  if (!asks && !needs.every((need) => canStart(all, need, ref, inputs, events, attempts))) return false;
+  if (!asks && !needs.every((need) => canStart(all, need, ref, inputs, events, attempts, fixedNeeds))) return false;
   const evaluate = new Function("github", "inputs", "needs", "startsWith", "always", "cancelled", "failure", `return (${condition})`);
   const [, type, refName] = /^refs\/(head|tag)s\/(.+)$/.exec(ref);
   const known = { repository: "TogetherWeOwn/kofra-api", ref, ref_name: refName, ref_type: type === "head" ? "branch" : "tag" };
@@ -154,7 +154,7 @@ function canStart(all, name, ref, inputs = {}, events = ["workflow_dispatch", "s
     evaluate(
       strict("github", github),
       strict("inputs", inputs),
-      Object.fromEntries(needs.map((need) => [need, { result, outputs: { pending: "true", attempt: 1 } }])),
+      Object.fromEntries(needs.map((need) => [need, fixedNeeds[need] ?? { result, outputs: { pending: "true", attempt: 1, tag: productionTag } }])),
       (value, prefix) => value.startsWith(prefix),
       () => true,
       () => false,
@@ -208,7 +208,7 @@ test("a job gets a production environment only on a production- tag", () => {
     "onboard-probe.yml s3_probe",
   ]);
   const checks = ["onboarding", "s3", "s3-cleanup", "both"];
-  const production = checks.map((check) => ({ check, target: "production" }));
+  const production = checks.map((check) => ({ check, target: "production", schedule_run: undefined }));
   for (const { file, name, all } of found) {
     assert.ok(production.some((input) => canStart(all, name, productionTag, input)), `${file} ${name} refuses the tag`);
     for (const ref of ["refs/heads/main", "refs/heads/production-x", "refs/tags/main", "refs/tags/v2026.1228.0", "refs/tags/preproduction-1", "refs/tags/production", "refs/tags/productionTest"]) {
@@ -217,7 +217,7 @@ test("a job gets a production environment only on a production- tag", () => {
   }
   const probe = jobs(workflow("onboard-probe.yml"));
   for (const name of ["probe", "erase", "s3_probe", "s3_cleanup"]) {
-    const starts = (ref) => checks.some((check) => canStart(probe, name, ref, { check, target: "staging" }));
+    const starts = (ref) => checks.some((check) => canStart(probe, name, ref, { check, target: "staging", schedule_run: undefined }));
     assert.equal(starts("refs/heads/main"), true, `${name} does not probe staging from main`);
     assert.equal(starts(productionTag), false, `${name} probes staging from a tag`);
   }
@@ -229,7 +229,7 @@ test("a job gets a production environment only on a production- tag", () => {
   }
   for (const [target, ref] of [["production", productionTag], ["staging", "refs/heads/main"]]) {
     for (const name of ["probe", "erase", "s3_probe", "s3_cleanup"]) {
-      assert.equal(canStart(probe, name, ref, { check: "both", target }), true, `${name} skips the combined probe`);
+      assert.equal(canStart(probe, name, ref, { check: "both", target, schedule_run: undefined }), true, `${name} skips the combined probe`);
     }
   }
 });
@@ -277,18 +277,42 @@ test("no automatic workflow has a token that can start another workflow", () => 
   assert.deepEqual(found.map(({ file }) => file), []);
 });
 
-test("the probe's schedule dispatches both checks on the successfully deployed tag at most once", () => {
+test("the schedule only dispatches both probes after the read-only release lookup", () => {
   const all = jobs(workflow("onboard-probe.yml"));
-  const none = { check: undefined, target: undefined };
-  assert.deepEqual(Object.keys(all).filter((name) => canStart(all, name, "refs/heads/main", none, ["schedule"])), ["scheduled_start"]);
+  const none = { check: undefined, target: undefined, schedule_run: undefined };
+  assert.deepEqual(Object.keys(all).filter((name) => canStart(all, name, "refs/heads/main", none, ["schedule"])), ["scheduled_target", "scheduled_start"]);
   assert.equal(canStart(all, "scheduled_start", "refs/heads/main", none, ["workflow_dispatch", "push"]), false);
   assert.equal(canStart(all, "scheduled_start", "refs/heads/main", none, ["schedule"], [2]), false);
   assert.equal(canStart(all, "scheduled_start", productionTag, none, ["schedule"]), false);
+  assert.equal(canStart(all, "scheduled_start", "refs/heads/main", none, ["schedule"], [1], {
+    scheduled_target: { outputs: { tag: "" } },
+  }), false);
   assert.deepEqual(Object.keys(all).filter((name) => /^ {6}\S+: write/m.test(header(all[name]))), ["scheduled_start"]);
   const start = all.scheduled_start;
   assert.match(start, /^ {4}permissions:\n {6}actions: write\n {6}contents: read\n {4}steps:/m);
   assert.doesNotMatch(start, /^ {4}environment:|\bsecrets\b|\buses:/m);
-  const script = start.split(/^ {8}run: \|\n/m)[1].replace(/^ {10}/gm, "");
+  for (const name of ["scheduled_target", "verify_schedule"]) {
+    assert.match(all[name], /^ {6}actions: read$/m);
+    assert.doesNotMatch(all[name], /environment:|\bsecrets\b|\bwrite\b/m);
+    assert.match(all[name], /\.github\/scripts\/probe-release\.sh/);
+  }
+  const input = { check: "both", target: "production", schedule_run: "401" };
+  for (const job of ["probe", "erase", "s3_probe", "s3_cleanup"]) {
+    assert.equal(canStart(all, job, productionTag, input, ["workflow_dispatch"], [1], {
+      verify_schedule: { result: "success" },
+    }), true, job);
+    for (const result of ["failure", "skipped", "cancelled"]) {
+      assert.equal(canStart(all, job, productionTag, input, ["workflow_dispatch"], [1], {
+        verify_schedule: { result },
+      }), false, `${job} can use production after verification ${result}`);
+    }
+  }
+});
+
+test("scheduled probes use a deployed tag and recheck it before entering production", () => {
+  const all = jobs(workflow("onboard-probe.yml"));
+  const shell = (job) => all[job].split(/^ {8}run: \|\n/m)[1].replace(/^ {10}/gm, "");
+  const cwd = join(__dirname, "..", "..");
   const bin = mkdtempSync(join(tmpdir(), "probe-start-"));
   try {
     const log = join(bin, "log");
@@ -297,11 +321,13 @@ test("the probe's schedule dispatches both checks on the successfully deployed t
       `#!/bin/bash
 case "$*" in
   "api repos/o/r/actions/runs/401") echo "$SCHEDULE" ;;
-  "api --paginate repos/o/r/actions/workflows/deploy-production.yml/runs?event=workflow_dispatch&status=success&per_page=100")
+  "api --paginate repos/o/r/actions/workflows/deploy-production.yml/runs?event=workflow_dispatch&per_page=100")
     [[ $DEPLOYS != fail ]] || exit 1
     printf '%s\\n' "$DEPLOYS"
     ;;
-  "api repos/o/r/actions/runs/400/jobs") echo "$JOBS" ;;
+  "api repos/o/r/actions/runs/400/jobs?per_page=100") echo "$OLD_JOB" ;;
+  "api repos/o/r/actions/runs/402/jobs?per_page=100") echo "$LATEST_JOB" ;;
+  "api --paginate repos/o/r/actions/runs/402/jobs?filter=all&per_page=100") echo "$ALL_JOBS" ;;
   "api repos/o/r/commits/tags/$TAG_PATH") echo "$TAGGED" ;;
   "workflow run onboard-probe.yml --ref "*) echo "$*" >> "$LOG"; exit "$DISPATCH_EXIT" ;;
   *) echo "Unexpected gh call: $*" >&2; exit 1 ;;
@@ -311,33 +337,62 @@ esac
     );
     const tag = "production-20261231-000000";
     const sha = "a".repeat(40);
-    const deployed = { id: 400, head_branch: tag, head_sha: sha, updated_at: "2026-12-31T00:01:00Z" };
-    const later = { ...deployed, head_branch: "production-20261231-060000", updated_at: "2026-12-31T06:02:00Z" };
-    const hotfix = { ...deployed, head_branch: "production-hotfix#1" };
+    const deployed = { id: 400, status: "completed", head_branch: tag, head_sha: sha, updated_at: "2026-12-31T00:01:00Z" };
+    const later = { ...deployed, id: 402, head_branch: "production-20261231-060000", updated_at: "2026-12-31T06:02:00Z" };
+    const hotfix = { ...later, head_branch: "production-hotfix#1", updated_at: "2026-12-31T00:02:00Z" };
     const unrecognized = [null, "main", "preproduction-1", "production-nested/path"].map((head_branch) => ({ ...later, head_branch }));
     const page = (...workflow_runs) => JSON.stringify({ workflow_runs });
-    for (const [label, deploys, job, tagged, dispatchExit, code, expected] of [
-      ["no tagged success", page(...unrecognized), "success", sha, 0, 0, ""],
-      ["most recent deployed tag across pages", `${page(...unrecognized, { ...deployed, head_branch: "production-20261231-000001", updated_at: "2026-12-31T00:00:30Z" })}\n${page(deployed)}`, "success", sha, 0, 0, tag],
-      ["allowed hotfix tag", page(deployed, { ...hotfix, updated_at: "2026-12-31T00:02:00Z" }), "success", sha, 0, 0, hotfix.head_branch],
-      ["delayed across a newer deploy", page(deployed, later), "success", sha, 0, 0, ""],
-      ["green run with a skipped deploy", page(deployed), "skipped", sha, 0, 1, ""],
-      ["moved tag", page(deployed), "success", "b".repeat(40), 0, 1, ""],
-      ["API failed", "fail", "success", sha, 0, 1, ""],
-      ["dispatch failed", page(deployed), "success", sha, 1, 1, tag],
+    const job = (conclusion, step) => JSON.stringify({
+      jobs: [{ name: "Deploy production", conclusion, steps: [{ name: "Apply the database migrations and deploy", conclusion: step }] }],
+    });
+    const successfulJob = job("success", "success");
+    const failedPreflight = job("failure", "skipped");
+    const failedAfterUpdate = job("failure", "success");
+    const retried = (...attempts) => JSON.stringify({ jobs: attempts.flatMap((attempt) => JSON.parse(attempt).jobs) });
+    const env = {
+      PATH: `${bin}:${process.env.PATH}`, LOG: log, GH_REPO: "o/r", GITHUB_RUN_ID: "401",
+      SCHEDULE: JSON.stringify({ event: "schedule", head_branch: "main", path: ".github/workflows/onboard-probe.yml", created_at: "2026-12-31T06:00:00Z" }),
+      OLD_JOB: successfulJob, LATEST_JOB: successfulJob, TAGGED: JSON.stringify({ sha }), TAG_PATH: tag,
+    };
+    const run = (args, overrides) => spawnSync("bash", args, { cwd, env: { ...env, ...overrides }, encoding: "utf8" });
+    const select = (overrides) => run([".github/scripts/probe-release.sh", "401"], overrides);
+    for (const [label, overrides, code, expected] of [
+      ["no tagged success", { DEPLOYS: page(...unrecognized) }, 0, ""],
+      ["most recent deployed tag across pages", { DEPLOYS: `${page(...unrecognized)}\n${page(deployed)}` }, 0, tag],
+      ["allowed hotfix tag", { DEPLOYS: page(deployed, hotfix), TAG_PATH: encodeURIComponent(hotfix.head_branch) }, 0, hotfix.head_branch],
+      ["delayed across a newer deploy", { DEPLOYS: page(deployed, later) }, 0, ""],
+      ["new release still applying", { DEPLOYS: page(deployed, { ...later, status: "in_progress" }) }, 0, ""],
+      ["green run with a skipped deploy", { DEPLOYS: page(deployed, later), LATEST_JOB: job("skipped", "skipped") }, 0, tag],
+      ["failed preflight keeps the previous deploy", { DEPLOYS: page(deployed, later), LATEST_JOB: failedPreflight }, 0, tag],
+      ["newer failure after a production write", { DEPLOYS: page(deployed, later), LATEST_JOB: failedAfterUpdate }, 1, ""],
+      ["repeated preflight failure keeps the previous deploy", { DEPLOYS: page(deployed, { ...later, run_attempt: 2 }), LATEST_JOB: failedPreflight, ALL_JOBS: retried(failedPreflight, failedPreflight) }, 0, tag],
+      ["failed preflight after an earlier production write", { DEPLOYS: page(deployed, { ...later, run_attempt: 2 }), LATEST_JOB: failedPreflight, ALL_JOBS: retried(failedAfterUpdate, failedPreflight) }, 1, ""],
+      ["interrupted production write", { DEPLOYS: page(deployed, later), LATEST_JOB: job("cancelled", "cancelled") }, 1, ""],
+      ["unrecognized deploy steps", { DEPLOYS: page(deployed, later), LATEST_JOB: JSON.stringify({ jobs: [{ name: "Deploy production", conclusion: "failure", steps: [] }] }) }, 1, ""],
+      ["moved tag", { DEPLOYS: page(deployed), TAGGED: JSON.stringify({ sha: "b".repeat(40) }) }, 1, ""],
+      ["API failed", { DEPLOYS: "fail" }, 1, ""],
     ]) {
-      writeFileSync(log, "");
-      const env = {
-        PATH: `${bin}:${process.env.PATH}`, LOG: log, DEPLOYS: deploys, TAGGED: JSON.stringify({ sha: tagged }),
-        TAG_PATH: encodeURIComponent(expected || tag),
-        JOBS: JSON.stringify({ jobs: [{ name: "Deploy production", conclusion: job }, { name: "Build console and API", conclusion: "success" }] }),
-        DISPATCH_EXIT: String(dispatchExit), GH_REPO: "o/r", GITHUB_RUN_ID: "401",
-        SCHEDULE: JSON.stringify({ created_at: "2026-12-31T06:00:00Z" }),
-      };
-      const { status, stderr } = spawnSync("bash", ["-e", "-c", script], { env, encoding: "utf8" });
+      const { status, stderr, stdout } = select(overrides);
       assert.equal(status, code, `${label}: ${stderr}`);
-      assert.equal(readFileSync(log, "utf8"), expected ? `workflow run onboard-probe.yml --ref ${expected} -f check=both -f target=production -f samples=3\n` : "", label);
+      assert.equal(stdout, expected ? `${expected}\t${sha}\n` : "", label);
     }
+    const selected = select({ DEPLOYS: page(deployed) }).stdout.trim().split("\t")[0];
+    for (const code of [0, 1]) {
+      writeFileSync(log, "");
+      assert.equal(run(["-e", "-c", shell("scheduled_start")], { PRODUCTION_TAG: selected, DISPATCH_EXIT: String(code) }).status, code);
+      assert.equal(readFileSync(log, "utf8"), `workflow run onboard-probe.yml --ref ${tag} -f check=both -f target=production -f samples=3 -f schedule_run=401\n`);
+    }
+    const child = (overrides) => run(["-e", "-c", shell("verify_schedule")], {
+      SCHEDULE_RUN: "401", GITHUB_REF: `refs/tags/${tag}`, GITHUB_REF_NAME: tag, GITHUB_SHA: sha,
+      PROBE_CHECK: "both", PROBE_TARGET: "production", ...overrides,
+    });
+    assert.equal(child({ DEPLOYS: page(deployed) }).status, 0);
+    assert.equal(child({ DEPLOYS: page(deployed, later) }).status, 1);
+    assert.equal(child({ DEPLOYS: page(deployed, later), LATEST_JOB: job("failure", "success") }).status, 1);
+    assert.equal(child({ DEPLOYS: page(deployed), GITHUB_SHA: "c".repeat(40) }).status, 1);
+    assert.equal(child({ DEPLOYS: page(deployed), GITHUB_REF: "refs/heads/main" }).status, 1);
+    assert.equal(child({ DEPLOYS: page(deployed), SCHEDULE_RUN: "402" }).status, 1);
+    assert.equal(child({ DEPLOYS: page(deployed), SCHEDULE: JSON.stringify({ event: "workflow_dispatch", head_branch: "main", path: ".github/workflows/onboard-probe.yml", created_at: "2026-12-31T06:00:00Z" }) }).status, 1);
   } finally {
     rmSync(bin, { recursive: true });
   }
@@ -582,7 +637,7 @@ test("release.yml never cancels or drops a queued release, and announcing never 
 test("a probe's cleanup job runs whatever happened to the probe", () => {
   for (const { file, text } of workflows) {
     for (const [name, block] of Object.entries(jobs(text))) {
-      if (!/^ {4}needs: probe$/m.test(block)) continue;
+      if (!needed(block).includes("probe")) continue;
       assert.match(/^ {4}if: (.*)/m.exec(header(block))?.[1] ?? "", /^always\(\)/, `${file} ${name} must start its if with always()`);
     }
   }
