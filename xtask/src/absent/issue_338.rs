@@ -92,6 +92,26 @@ const CASES: &[(&str, &str, Option<&str>)] = &[
         Some(FROM_BYTES),
     ),
     (
+        "a serde glob in a child module wins over the parent's import",
+        "mod helpers { pub fn from_value(n: u8) -> u8 { n } }
+         use crate::helpers::from_value;
+         mod child {
+             use serde_json::*;
+             fn run(v: Value) { let _ = from_value::<u8>(v); }
+         }",
+        Some(FROM_BYTES),
+    ),
+    (
+        "a child's explicit function import still wins over its serde glob",
+        "mod helpers { pub fn from_value(n: u8) -> u8 { n } }
+         mod child {
+             use serde_json::*;
+             use crate::helpers::from_value;
+             fn run() { let _ = from_value(1); }
+         }",
+        None,
+    ),
+    (
         "parent nominal Option does not shadow the child's prelude Option",
         "struct Option;
          mod child { #[derive(serde::Deserialize)] struct A { x: Option<u8> } }",

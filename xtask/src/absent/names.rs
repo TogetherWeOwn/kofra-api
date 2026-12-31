@@ -65,6 +65,10 @@ impl<'a> Names<'a> {
             .into_iter()
             .map(|(name, function)| (parent_name(name), function))
             .collect();
+        self.imports = std::mem::take(&mut self.imports)
+            .into_iter()
+            .map(|(name, target)| (parent_name(name), target))
+            .collect();
     }
 
     pub(super) fn defining_module(&self, owner: &str) -> String {
