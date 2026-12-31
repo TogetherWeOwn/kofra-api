@@ -172,6 +172,12 @@ impl<'a> Names<'a> {
                 };
                 let Some(target) = target else { break };
                 if local(target) == first {
+                    if relative == first
+                        && target.starts_with("super::")
+                        && self.nominal_types.contains(target)
+                    {
+                        return target.clone();
+                    }
                     break;
                 }
                 name = format!("{target}{}", &relative[first.len()..]);
