@@ -65,9 +65,6 @@ const BARE: &[&str] = &[
     "kofra-account/src/passkeys.rs AuthenticationCredential.client_extension_results",
     "kofra-account/src/passkeys.rs RegistrationCredential.authenticator_attachment",
     "kofra-account/src/passkeys.rs RegistrationCredential.client_extension_results",
-    // #331
-    "workers/kofra-api/src/turnstile.rs Answer.action",
-    "workers/kofra-api/src/turnstile.rs Answer.hostname",
     // #332
     "workers/kofra-api/src/billing/catalog.rs Plan.capacity_tb",
     "workers/kofra-api/src/billing/catalog.rs Plan.first_term",
