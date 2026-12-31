@@ -199,22 +199,13 @@ impl Names<'_> {
             GenericArgument::Type(t) => Some(t),
             _ => None,
         });
-        // An absolute path starts in the extern prelude, even if a local module has the same name.
-        if path.leading_colon.is_some() {
-            let absolute = self.path_in("", path);
-            match absolute.as_str() {
-                "std::option::Option" | "core::option::Option" => return Some(true),
-                "std::boxed::Box" | "alloc::boxed::Box" | "std::sync::Arc" | "alloc::sync::Arc" => {
-                    return self.optional(arguments.next()?, module, depth, params);
-                }
-                _ => {}
-            }
-        }
         let name = self.path_in(module, path);
-        // A fallback name in a parent alias cannot refer to a type in the caller's module.
-        let in_defining_scope = (!module.starts_with("crate::") && !module.starts_with("super::"))
-            || name.starts_with("crate::")
-            || name.starts_with("super::");
+        // Absolute paths start in the extern prelude. Names in a parent alias
+        // also cannot fall back to types in the caller's module.
+        let in_defining_scope = !name.starts_with("::")
+            && ((!module.starts_with("crate::") && !module.starts_with("super::"))
+                || name.starts_with("crate::")
+                || name.starts_with("super::"));
         if in_defining_scope && let Some(alias) = self.types.get(&name) {
             let mut bindings = HashMap::new();
             for param in alias.generics.type_params() {
@@ -237,7 +228,7 @@ impl Names<'_> {
         if in_defining_scope && self.nominal_types.contains(&name) {
             return Some(false);
         }
-        match name.as_str() {
+        match name.trim_start_matches("::") {
             "std::sync::Arc" | "alloc::sync::Arc" => {
                 self.optional(arguments.next()?, module, depth, params)
             }

@@ -102,12 +102,15 @@ impl<'a> Names<'a> {
                         self.collect_in(&format!("{prefix}{}::", m.ident), items.iter());
                     }
                 }
-                Item::Use(u) if !super::test_only(&u.attrs) => uses.push(&u.tree),
+                Item::Use(u) if !super::test_only(&u.attrs) => {
+                    let root = if u.leading_colon.is_some() { "::" } else { "" };
+                    uses.push((root, &u.tree));
+                }
                 _ => {}
             }
         }
-        for tree in uses {
-            self.import(prefix, String::new(), tree);
+        for (root, tree) in uses {
+            self.import(prefix, root.to_owned(), tree);
         }
         for i in impls {
             if let syn::Type::Path(ty) = &*i.self_ty {
@@ -157,10 +160,10 @@ impl<'a> Names<'a> {
             UseTree::Name(n) => self.bind(module, prefix, &n.ident, None),
             UseTree::Rename(r) => self.bind(module, prefix, &r.ident, Some(&r.rename)),
             UseTree::Glob(_) => {
-                if prefix == "serde_json::" {
+                if matches!(prefix.as_str(), "serde_json::" | "::serde_json::") {
                     self.imports
                         .entry(format!("{module}from_value"))
-                        .or_insert_with(|| "serde_json::from_value".to_owned());
+                        .or_insert_with(|| format!("{prefix}from_value"));
                 }
                 for name in self
                     .types
@@ -199,7 +202,7 @@ impl<'a> Names<'a> {
     }
 
     pub(super) fn path(&self, path: &Path) -> String {
-        self.path_in("", path)
+        self.path_in("", path).trim_start_matches("::").to_owned()
     }
 
     pub(super) fn path_in(&self, module: &str, path: &Path) -> String {
@@ -209,27 +212,28 @@ impl<'a> Names<'a> {
             .map(|s| s.ident.to_string())
             .collect::<Vec<_>>()
             .join("::");
-        if path.leading_colon.is_none() {
-            for _ in 0..=self.imports.len() {
-                if self.qualified_type(&name) {
-                    return name;
-                }
-                let relative = local(&name);
-                let first = relative.split("::").next().unwrap_or_default();
-                let target = if first == "Self" {
-                    self.self_ty.as_ref()
-                } else {
-                    self.imports.get(&format!("{module}{first}"))
-                };
-                let Some(target) = target else { break };
-                if local(target) == first {
-                    if relative == first && self.qualified_type(target) {
-                        return target.clone();
-                    }
-                    break;
-                }
-                name = format!("{target}{}", &relative[first.len()..]);
+        if path.leading_colon.is_some() {
+            return format!("::{name}");
+        }
+        for _ in 0..=self.imports.len() {
+            if name.starts_with("::") || self.qualified_type(&name) {
+                return name;
             }
+            let relative = local(&name);
+            let first = relative.split("::").next().unwrap_or_default();
+            let target = if first == "Self" {
+                self.self_ty.as_ref()
+            } else {
+                self.imports.get(&format!("{module}{first}"))
+            };
+            let Some(target) = target else { break };
+            if local(target) == first {
+                if relative == first && self.qualified_type(target) {
+                    return target.clone();
+                }
+                break;
+            }
+            name = format!("{target}{}", &relative[first.len()..]);
         }
         let scoped = format!("{module}{}", name.trim_start_matches("self::"));
         if !module.is_empty()

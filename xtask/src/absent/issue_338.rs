@@ -182,6 +182,20 @@ const CASES: &[(&str, &str, Option<&str>)] = &[
         None,
     ),
     (
+        "an absolute standard Option import cannot resolve to a local lookalike",
+        "mod std { pub mod option { pub struct Option<T>(T); } }
+         use ::std::option::Option as Maybe;
+         #[derive(serde::Deserialize)] struct A { x: Maybe<u8> }",
+        Some("A.x: a bare `Option`"),
+    ),
+    (
+        "a crate-qualified import still resolves to its named local Option",
+        "mod std { pub mod option { #[derive(serde::Deserialize)] pub struct Option<T>(T); } }
+         use crate::std::option::Option as Required;
+         #[derive(serde::Deserialize)] struct A { x: Required<u8> }",
+        None,
+    ),
+    (
         "absolute standard Option cannot resolve to a local lookalike",
         "mod std { pub mod option { pub struct Option<T>(T); } }
          #[derive(serde::Deserialize)] struct A { x: ::std::option::Option<u8> }",
