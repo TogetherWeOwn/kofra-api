@@ -71,6 +71,18 @@ const CASES: &[(&str, &str, Option<&str>)] = &[
         None,
     ),
     (
+        "parent Option alias does not shadow the child's prelude Option",
+        "type Option<T> = Vec<T>;
+         mod child { #[derive(serde::Deserialize)] struct A { x: Option<u8> } }",
+        Some("A.x: a bare `Option`"),
+    ),
+    (
+        "explicit parent Option alias import remains a known required type",
+        "type List<T> = Vec<T>; type Option<T> = List<T>;
+         mod child { use super::Option; #[derive(serde::Deserialize)] struct A { x: Option<u8> } }",
+        None,
+    ),
+    (
         "absolute standard Option cannot resolve to a local lookalike",
         "mod std { pub mod option { pub struct Option<T>(T); } }
          #[derive(serde::Deserialize)] struct A { x: ::std::option::Option<u8> }",

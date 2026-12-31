@@ -18,16 +18,25 @@ impl<'a> Names<'a> {
     }
 
     pub(super) fn scope_parent_types(&mut self) {
+        let parent_name = |name: String| {
+            if !name.contains("::") || name.starts_with("super::") {
+                format!("super::{name}")
+            } else {
+                name
+            }
+        };
+        self.types = std::mem::take(&mut self.types)
+            .into_iter()
+            .map(|(name, alias)| (parent_name(name), alias))
+            .collect();
         self.nominal_types = std::mem::take(&mut self.nominal_types)
             .into_iter()
-            .map(|name| {
-                if !name.contains("::") || name.starts_with("super::") {
-                    format!("super::{name}")
-                } else {
-                    name
-                }
-            })
+            .map(parent_name)
             .collect();
+    }
+
+    fn has_type(&self, name: &str) -> bool {
+        self.types.contains_key(name) || self.nominal_types.contains(name)
     }
 
     fn collect_in(&mut self, prefix: &str, items: impl Iterator<Item = &'a Item>) {
@@ -172,10 +181,7 @@ impl<'a> Names<'a> {
                 };
                 let Some(target) = target else { break };
                 if local(target) == first {
-                    if relative == first
-                        && target.starts_with("super::")
-                        && self.nominal_types.contains(target)
-                    {
+                    if relative == first && target.starts_with("super::") && self.has_type(target) {
                         return target.clone();
                     }
                     break;
@@ -184,12 +190,10 @@ impl<'a> Names<'a> {
             }
         }
         let scoped = format!("{module}{}", name.trim_start_matches("self::"));
-        if !module.is_empty()
-            && (self.types.contains_key(&scoped) || self.nominal_types.contains(&scoped))
-        {
+        if !module.is_empty() && self.has_type(&scoped) {
             return scoped;
         }
-        if name.starts_with("super::") && self.nominal_types.contains(&name) {
+        if name.starts_with("super::") && self.has_type(&name) {
             return name;
         }
         local(&name).to_owned()
