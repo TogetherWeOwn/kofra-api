@@ -200,28 +200,19 @@ impl Names<'_> {
             _ => None,
         });
         let name = self.path_in(module, path);
-        // Absolute paths start in the extern prelude. Names in a parent alias
-        // also cannot fall back to types in the caller's module.
-        let in_defining_scope = !name.starts_with("::")
-            && ((!module.starts_with("crate::") && !module.starts_with("super::"))
-                || name.starts_with("crate::")
-                || name.starts_with("super::"));
-        if in_defining_scope && let Some(alias) = self.types.get(&name) {
-            let owner = name
-                .strip_suffix(&alias.ident.to_string())
-                .unwrap_or_default();
-            let owner = self.defining_module(owner);
+        if let Some(alias) = self.types.get(&name) {
+            let owner = super::names::module_of(&name);
             let mut bindings = HashMap::new();
             for param in alias.generics.type_params() {
                 let value = match arguments.next() {
                     Some(actual) => self.optional(actual, module, depth + 1, params),
-                    None => self.optional(param.default.as_ref()?, &owner, depth + 1, &bindings),
+                    None => self.optional(param.default.as_ref()?, owner, depth + 1, &bindings),
                 };
                 bindings.insert(param.ident.to_string(), value);
             }
-            return self.optional(&alias.ty, &owner, depth + 1, &bindings);
+            return self.optional(&alias.ty, owner, depth + 1, &bindings);
         }
-        if in_defining_scope && self.nominal_types.contains(&name) {
+        if self.nominal_types.contains(&name) {
             return Some(false);
         }
         match name.trim_start_matches("::") {
@@ -238,7 +229,7 @@ impl Names<'_> {
     }
 
     pub(super) fn reading(&self, field: &Field, container_default: DefaultValue) -> Reading {
-        match self.optional(&field.ty, "", 0, &HashMap::new()) {
+        match self.optional(&field.ty, &self.module, 0, &HashMap::new()) {
             Some(false) => return Reading::Other,
             None => return Reading::Unknown,
             Some(true) => {}

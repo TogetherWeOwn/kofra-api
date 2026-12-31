@@ -602,3 +602,92 @@ fn crate_rename_preserves_the_original_reader_name() {
         "answer::read",
     );
 }
+
+#[test]
+fn inherited_alias_resolves_super_from_its_declaration() {
+    let source = "type Maybe<T> = Option<T>;
+        mod child {
+            pub type Outer<T> = super::Maybe<T>;
+            mod grandchild {
+                #[derive(serde::Deserialize)] struct A { x: super::Outer<u8> }
+            }
+        }";
+    refuses(source, "A.x: a bare `Option`");
+}
+
+#[test]
+fn inherited_reader_ignores_the_callers_module_alias() {
+    let source = "use serde_json::from_value as decode;
+        mod child {
+            mod util { pub fn from_value(n: u8) -> u8 { n } }
+            use self::util as serde_json;
+            fn run(v: ::serde_json::Value) {
+                let _ = super::decode::<u8>(v);
+                let _ = serde_json::from_value(1);
+            }
+        }";
+    assert_eq!(
+        check("a.rs", source),
+        [format!("a.rs: `serde_json::from_value` {FROM_BYTES}")]
+    );
+}
+
+#[test]
+fn inherited_globs_and_reexports_stay_in_their_own_sibling() {
+    let source = "mod source {
+            pub type Maybe<T> = ::std::option::Option<T>;
+            pub use ::serde_json::from_value as decode;
+        }
+        mod optional {
+            mod middle {
+                use super::*;
+                pub type Outer<T> = self::Maybe<T>;
+                use self::decode as relay;
+                mod inner {
+                    type Maybe<T> = Vec<T>;
+                    #[derive(serde::Deserialize)] struct A {
+                        x: super::Outer<u8>, y: super::super::Maybe<u8>, local: Maybe<u8>
+                    }
+                    fn run(v: ::serde_json::Value) { let _ = super::relay::<u8>(v); }
+                }
+            }
+            pub use crate::source::*;
+        }
+        mod required {
+            mod util {
+                pub type Option<T> = Vec<T>;
+                pub fn from_value(n: u8) -> u8 { n }
+            }
+            use self::util as serde_json;
+            use serde_json::from_value as decode;
+            mod middle {
+                pub type Outer<T> = super::util::Option<T>;
+                use super::decode as relay;
+                mod inner {
+                    #[derive(serde::Deserialize)] struct B {
+                        x: super::Outer<u8>, y: crate::optional::Maybe<u8>
+                    }
+                    fn run() { let _ = super::relay(1); }
+                }
+            }
+        }";
+    let mut found = Found::default();
+    scan("a.rs", source, &mut found).expect("parses");
+    assert_eq!(found.bare, ["a.rs A.x", "a.rs A.y", "a.rs B.y"]);
+    assert_eq!(
+        found.errors,
+        [format!("a.rs: `::serde_json::from_value` {FROM_BYTES}")]
+    );
+}
+
+#[test]
+fn inherited_opaque_option_does_not_resolve_to_a_child_type() {
+    let source = "mod other;
+        use crate::other::Maybe as Option;
+        type Outer<T> = Option<T>;
+        mod child {
+            type Maybe<T> = Vec<T>;
+            #[derive(serde::Deserialize)] struct A { x: super::Outer<u8> }
+        }";
+    refuses(source, "A.x: cannot check");
+}

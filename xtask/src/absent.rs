@@ -117,7 +117,7 @@ const BARE: &[&str] = &[
 
 pub fn needs_present_reader(field: &Field) -> Result<bool, String> {
     if !matches!(
-        Names::default().reading(field, fields::DefaultValue::Absent),
+        Names::root().reading(field, fields::DefaultValue::Absent),
         Reading::Bare
     ) {
         return Ok(false);
@@ -230,13 +230,10 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-        if let Some((_, items)) = &item.content {
-            let outer = self.names.clone();
-            self.names.scope_parent_types(&item.ident);
-            self.names.collect(items.iter());
-            visit::visit_item_mod(self, item);
-            self.names = outer;
-        }
+        let outer = self.names.module.len();
+        self.names.module.push_str(&format!("{}::", item.ident));
+        visit::visit_item_mod(self, item);
+        self.names.module.truncate(outer);
     }
 
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
@@ -382,7 +379,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
-        let name = self.names.path_in("", &expr.path);
+        let name = self.names.path_in(&self.names.module, &expr.path);
         let last = name.rsplit("::").next().unwrap_or_default();
         let why = match last {
             "from_value"
@@ -428,7 +425,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
 
 fn scan(file: &str, source: &str, found: &mut Found) -> Result<(), String> {
     let parsed = syn::parse_file(source).map_err(|e| format!("{file}: {e}"))?;
-    let mut names = Names::default();
+    let mut names = Names::root();
     names.collect(parsed.items.iter());
     Scan {
         file,
