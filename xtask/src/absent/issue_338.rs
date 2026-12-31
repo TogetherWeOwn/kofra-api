@@ -92,6 +92,29 @@ const CASES: &[(&str, &str, Option<&str>)] = &[
         Some(FROM_BYTES),
     ),
     (
+        "an explicit super path resolves a parent's renamed serde reader",
+        "use serde_json::from_value as decode;
+         mod child {
+             fn run(v: serde_json::Value) { let _ = super::decode::<u8>(v); }
+         }",
+        Some(FROM_BYTES),
+    ),
+    (
+        "an explicit crate path resolves a renamed reader from a nested module",
+        "mod helpers { pub use serde_json::from_value as decode; }
+         mod child {
+             fn run(v: serde_json::Value) { let _ = crate::helpers::decode::<u8>(v); }
+         }",
+        Some(FROM_BYTES),
+    ),
+    (
+        "an explicit parent path preserves a harmless imported function",
+        "mod helpers { pub fn from_value(n: u8) -> u8 { n } }
+         use crate::helpers::from_value as decode;
+         mod child { fn run() { let _ = super::decode(1); } }",
+        None,
+    ),
+    (
         "a serde glob in a child module wins over the parent's import",
         "mod helpers { pub fn from_value(n: u8) -> u8 { n } }
          use crate::helpers::from_value;

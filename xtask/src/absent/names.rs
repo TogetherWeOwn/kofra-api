@@ -236,6 +236,18 @@ impl<'a> Names<'a> {
             if name.starts_with("::") || self.qualified_item(&name) {
                 return name;
             }
+            if name.starts_with("super::") || name.starts_with("crate::") {
+                let binding = std::iter::once(name.len())
+                    .chain(name.rmatch_indices("::").map(|(index, _)| index))
+                    .find_map(|end| self.imports.get(&name[..end]).map(|target| (end, target)));
+                let Some((end, target)) = binding else { break };
+                let resolved = format!("{target}{}", &name[end..]);
+                if resolved == name {
+                    break;
+                }
+                name = resolved;
+                continue;
+            }
             let relative = local(&name);
             let first = relative.split("::").next().unwrap_or_default();
             let target = if first == "Self" {
