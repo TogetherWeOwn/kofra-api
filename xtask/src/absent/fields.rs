@@ -130,7 +130,7 @@ impl Names<'_> {
         let Some(path) = string_path(value) else {
             return DefaultValue::Unknown;
         };
-        let Some(f) = self.functions.get(&self.path(&path)) else {
+        let Some(f) = self.functions.get(&self.value_path(&path)) else {
             return DefaultValue::Unknown;
         };
         match f.block.stmts.as_slice() {
@@ -248,7 +248,7 @@ impl Names<'_> {
             if module {
                 path.segments.push(syn::parse_quote!(deserialize));
             }
-            let reader = self.path(&path);
+            let reader = self.value_path(&path);
             if let Some(owner) = reader.strip_suffix("::deserialize")
                 && (matches!(owner.rsplit("::").next(), Some("Option" | "Deserialize"))
                     || self.types.contains_key(owner))

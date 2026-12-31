@@ -141,7 +141,7 @@ impl<'ast> Scan<'_, 'ast> {
                 let syn::Expr::Path(p) = &*c.func else {
                     return None;
                 };
-                match self.names.path(&p.path).as_str() {
+                match self.names.value_path(&p.path).trim_start_matches("::") {
                     "serde_json::Deserializer::from_slice"
                     | "serde_json::Deserializer::from_str"
                     | "serde_json::Deserializer::from_reader" => Some(Input::Bytes),
@@ -155,12 +155,14 @@ impl<'ast> Scan<'_, 'ast> {
 
     fn function(&mut self, sig: &'ast syn::Signature, block: &'ast syn::Block) {
         let outer = std::mem::take(&mut self.streams);
+        let locals = std::mem::take(&mut self.names.locals);
         self.visit_signature(sig);
         for (_, name) in names::deserializer_inputs(sig) {
             self.streams.insert(name, Input::Parameter);
         }
         self.visit_block(block);
         self.streams = outer;
+        self.names.locals = locals;
     }
 
     fn fields(&mut self, owner: &str, fields: &syn::Fields, default: fields::DefaultValue) {
@@ -251,15 +253,18 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
             syn::Pat::Type(typed) => &*typed.pat,
             pat => pat,
         };
-        if let Some(source) = stream
-            && let syn::Pat::Ident(pat) = binding
-        {
-            self.streams.insert(pat.ident.to_string(), source);
+        // The initializer still sees the previous binding.
+        if let syn::Pat::Ident(pat) = binding {
+            self.names.locals.push(&pat.ident);
+            if let Some(source) = stream {
+                self.streams.insert(pat.ident.to_string(), source);
+            }
         }
     }
 
     fn visit_block(&mut self, block: &'ast syn::Block) {
         let streams = self.streams.clone();
+        let locals = self.names.locals.len();
         let items = block.stmts.iter().filter_map(|s| match s {
             syn::Stmt::Item(
                 i @ (Item::Use(_)
@@ -281,6 +286,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
             self.names = names;
         }
         self.streams = streams;
+        self.names.locals.truncate(locals);
     }
 
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
@@ -343,8 +349,8 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
 
     fn visit_expr_call(&mut self, call: &'ast ExprCall) {
         if let syn::Expr::Path(p) = &*call.func {
-            let name = self.names.path(&p.path);
-            if let Some(inputs) = self.names.reader_inputs(&name)
+            let name = self.names.value_path(&p.path);
+            if let Some(inputs) = self.names.reader_inputs(name.trim_start_matches("::"))
                 && inputs.iter().all(|&index| {
                     match call.args.get(index).and_then(|arg| self.input(arg)) {
                         Some(Input::Bytes) => true,
@@ -365,7 +371,12 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
-        let name = self.names.path_in(&self.names.module, &expr.path);
+        if let Some(id) = expr.path.get_ident()
+            && self.names.locals.contains(&id)
+        {
+            return;
+        }
+        let name = self.names.value_path(&expr.path);
         let last = name.rsplit("::").next().unwrap_or_default();
         let why = match last {
             "from_value"

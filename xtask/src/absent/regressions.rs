@@ -777,3 +777,88 @@ fn block_imports_shadow_aliases_only_for_local_paths() {
     );
     assert!(found.errors.is_empty(), "{:?}", found.errors);
 }
+
+#[test]
+fn modules_do_not_hide_imported_reader_values() {
+    for source in [
+        "mod decode {}
+         use serde_json::from_value as decode;
+         fn run(v: serde_json::Value) { let _ = decode::<u8>(v); }",
+        "use serde_json::from_value as decode;
+         fn run(v: serde_json::Value) { mod decode {} let _ = decode::<u8>(v); }",
+        "use serde_json::from_value as decode;
+         mod child {
+             mod decode {}
+             use super::*;
+             fn run(v: serde_json::Value) { let _ = decode::<u8>(v); }
+         }",
+    ] {
+        assert_eq!(
+            check("a.rs", source),
+            [format!("a.rs: `serde_json::from_value` {FROM_BYTES}")],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn module_and_harmless_function_share_a_name() {
+    let source = "mod from_value { pub fn helper() {} }
+        mod helpers { pub fn from_value(n: u8) -> u8 { n } }
+        use helpers::from_value;
+        fn run() { from_value(1); from_value::helper(); }";
+    let errors = check("a.rs", source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn globs_skip_inaccessible_values() {
+    let source = "mod hidden {
+            use ::serde_json::from_value as helper;
+            fn decode(n: u8) -> u8 { n }
+        }
+        mod visible {
+            pub fn helper(n: u8) -> u8 { n }
+            pub use serde_json::from_value as decode;
+        }
+        use hidden::*;
+        use visible::*;
+        fn run(v: serde_json::Value) { helper(1); let _ = decode::<u8>(v); }";
+    assert_eq!(
+        check("a.rs", source),
+        [format!("a.rs: `serde_json::from_value` {FROM_BYTES}")]
+    );
+}
+
+#[test]
+fn let_shadows_a_reader_only_until_the_block_ends() {
+    let source = "use serde_json::from_value as decode;
+        fn run(v: serde_json::Value) {
+            let _: Result<u8, _> = decode(v.clone());
+            {
+                let decode = |n: u8| n;
+                decode(1);
+            }
+            let _: Result<u8, _> = decode(v);
+        }";
+    assert_eq!(
+        check("a.rs", source),
+        vec![format!("a.rs: `serde_json::from_value` {FROM_BYTES}"); 2]
+    );
+}
+
+#[test]
+fn inner_reader_import_shadows_an_outer_let() {
+    let source = "fn run(v: serde_json::Value) {
+            let decode = |n: u8| n;
+            {
+                use serde_json::from_value as decode;
+                let _: Result<u8, _> = decode(v);
+            }
+            decode(1);
+        }";
+    assert_eq!(
+        check("a.rs", source),
+        [format!("a.rs: `serde_json::from_value` {FROM_BYTES}")]
+    );
+}
