@@ -7,3 +7,9 @@ packages:
 onlyBuiltDependencies:
   - esbuild
   - workerd
+
+overrides:
+  '@isaacs/nonrecursive-glob-match@1': 1.1.11
+  js-yaml@4: 4.3.3
+  minimatch@11: 11.0.25
+  ws@8: 8.23.4
