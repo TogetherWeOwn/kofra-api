@@ -30,8 +30,14 @@ impl<'a> Names<'a> {
                 .iter()
                 .map(|name| format!("crate::{name}"))
                 .collect();
+            let root_imports: Vec<_> = self
+                .imports
+                .iter()
+                .map(|(name, target)| (format!("crate::{name}"), target.clone()))
+                .collect();
             self.types.extend(root_aliases);
             self.nominal_types.extend(root_nominals);
+            self.imports.extend(root_imports);
             self.in_child_module = true;
         }
         let parent_name = |name: String| {
@@ -41,6 +47,14 @@ impl<'a> Names<'a> {
                 name
             }
         };
+        // An imported type alias resolves its body in the module that defined it.
+        let parent_imports: Vec<_> = self
+            .imports
+            .iter()
+            .filter(|(name, _)| !name.contains("::") || name.starts_with("super::"))
+            .map(|(name, target)| (format!("super::{name}"), target.clone()))
+            .collect();
+        self.imports.extend(parent_imports);
         self.types = std::mem::take(&mut self.types)
             .into_iter()
             .map(|(name, alias)| (parent_name(name), alias))
