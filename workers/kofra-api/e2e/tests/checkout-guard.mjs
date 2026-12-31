@@ -381,6 +381,7 @@ export function checkoutGuard(options) {
 				assert.equal(meta.changes, 1);
 				assert.deepEqual(await memberships(), withViewer('disabled'));
 				await refused('ws_person', 'usr_person');
+				assert.deepEqual(await memberships(), withViewer('disabled'));
 			});
 			await t.test('allowed for the same workspace and request without the fixture', async () => {
 				await db
