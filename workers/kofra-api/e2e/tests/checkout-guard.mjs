@@ -341,8 +341,14 @@ export function checkoutGuard(options) {
 			const refused = async (id, userId) => {
 				const { status, json } = await checkout(id, userId);
 				assert.deepEqual([status, json.code, calls], [403, 'account_read_only', []]);
-				const { n } = await db.prepare('SELECT COUNT(*) AS n FROM billing_accounts').first();
-				assert.equal(n, 0, 'a refused checkout leaves no billing account');
+				assert.match(json.request_id, /^req_/);
+				const rows = await db
+					.prepare(
+						`SELECT (SELECT COUNT(*) FROM billing_accounts) AS accounts,
+						        (SELECT COUNT(*) FROM billing_checkout_consent) AS consent`
+					)
+					.first();
+				assert.deepEqual(rows, { accounts: 0, consent: 0 });
 			};
 
 			await t.test('refused when the fixture owns the workspace', () =>
@@ -352,8 +358,22 @@ export function checkoutGuard(options) {
 				await member('ws_person', 'usr_smoke', 'viewer');
 				await refused('ws_person', 'usr_person');
 			});
+			await t.test('still refused on retry after disabling the fixture viewer', async () => {
+				const { meta } = await db
+					.prepare(
+						`UPDATE api_members SET status = 'disabled'
+						 WHERE workspace_id = 'ws_person' AND user_id = 'usr_smoke'`
+					)
+					.run();
+				assert.equal(meta.changes, 1);
+				await refused('ws_person', 'usr_person');
+			});
 			await t.test('allowed for the same workspace and request without the fixture', async () => {
-				await db.prepare("DELETE FROM api_members WHERE user_id = 'usr_smoke'").run();
+				await db
+					.prepare(
+						"DELETE FROM api_members WHERE workspace_id = 'ws_person' AND user_id = 'usr_smoke'"
+					)
+					.run();
 				const { status, json } = await checkout('ws_person', 'usr_person');
 				assert.deepEqual([status, json], [200, { url: checkoutUrl }], calls.join('\n'));
 				assert.equal(calls.at(-1), 'POST https://api.stripe.com/v1/checkout/sessions');
