@@ -3,3 +3,9 @@ contact_links:
   - name: Feature request
     url: https://github.com/TogetherWeOwn/kofra-api/discussions/categories/ideas
     about: Suggest an improvement or new capability in Discussions.
+  - name: Product support
+    url: https://kofra.app/support
+    about: Get help with your Kofra account, storage, or billing.
+  - name: Report a security vulnerability privately
+    url: https://github.com/TogetherWeOwn/kofra-api/security/advisories/new
+    about: Send a private vulnerability report to the maintainers.
