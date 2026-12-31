@@ -491,7 +491,13 @@ test("Check waits for every other job and accepts only an intended skip", () => 
   const needs = /^ {4}needs:\s*\[([^\]]*)\]/m.exec(check)[1].match(/[\w-]+/g);
   assert.deepEqual(needs.sort(), Object.keys(others).sort(), "a job that Check does not wait for can fail unseen");
 
-  const script = /^ {8}run: \|\n((?: {10}.*\n)+)/m.exec(check)[1].replace(/^ {10}/gm, "");
+  assert.match(header(check), /^ {4}if: \$\{\{ always\(\) \}\}$/m, "Check must run even when a dependency fails");
+  const checkStep = steps(check).find((step) => /^ {8}run: \|$/m.test(step));
+  assert.ok(checkStep, "Check's aggregate script is missing");
+  const inputBlock = /^ {8}env:\n((?: {10}.*\n)+)/m.exec(checkStep)?.[1] ?? "";
+  assert.match(inputBlock, /^ {10}EVENT_NAME: \$\{\{ github\.event_name \}\}$/m, "Check requires the actual event");
+  assert.match(inputBlock, /^ {10}RESULTS: \$\{\{ toJSON\(needs\) \}\}$/m, "Check requires dependency results");
+  const script = /^ {8}run: \|\n((?: {10}.*\n)+)/m.exec(checkStep)[1].replace(/^ {10}/gm, "");
   const passes = (event, results = {}, outputs = {}) => {
     const all = Object.fromEntries(needs.map((name) => [name, { result: results[name] ?? "success", outputs: {} }]));
     all.changes.outputs = { typecheck: "true", build: "true", test: "true", ...outputs };
