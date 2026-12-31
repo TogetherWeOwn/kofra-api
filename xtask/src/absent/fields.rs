@@ -189,7 +189,6 @@ impl Names<'_> {
         {
             return *result;
         }
-        let name = self.path_in(module, path);
         let mut arguments = match &path.segments.last()?.arguments {
             PathArguments::AngleBracketed(args) => Some(args.args.iter()),
             _ => None,
@@ -200,6 +199,18 @@ impl Names<'_> {
             GenericArgument::Type(t) => Some(t),
             _ => None,
         });
+        // An absolute path starts in the extern prelude, even if a local module has the same name.
+        if path.leading_colon.is_some() {
+            let absolute = self.path_in("", path);
+            match absolute.as_str() {
+                "std::option::Option" | "core::option::Option" => return Some(true),
+                "std::boxed::Box" | "alloc::boxed::Box" | "std::sync::Arc" | "alloc::sync::Arc" => {
+                    return self.optional(arguments.next()?, module, depth, params);
+                }
+                _ => {}
+            }
+        }
+        let name = self.path_in(module, path);
         if let Some(alias) = self.types.get(&name) {
             let mut bindings = HashMap::new();
             for param in alias.generics.type_params() {

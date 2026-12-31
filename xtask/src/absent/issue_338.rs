@@ -71,6 +71,26 @@ const CASES: &[(&str, &str, Option<&str>)] = &[
         None,
     ),
     (
+        "absolute standard Option cannot resolve to a local lookalike",
+        "mod std { pub mod option { pub struct Option<T>(T); } }
+         #[derive(serde::Deserialize)] struct A { x: ::std::option::Option<u8> }",
+        Some("A.x: a bare `Option`"),
+    ),
+    (
+        "crate-qualified Option resolves to a local lookalike",
+        "mod std { pub mod option { #[derive(serde::Deserialize)] pub struct Option<T>(T); } }
+         #[derive(serde::Deserialize)] struct A { x: crate::std::option::Option<u8> }",
+        None,
+    ),
+    (
+        "absolute standard Arc and Box cannot resolve to local lookalikes",
+        "mod std { pub mod sync { pub struct Arc<T>(T); }
+                   pub mod boxed { pub struct Box<T>(T); } }
+         #[derive(serde::Deserialize)]
+         struct A { x: ::std::sync::Arc<::std::boxed::Box<::core::option::Option<u8>>> }",
+        Some("A.x: a bare `Option`"),
+    ),
+    (
         "Debug renamed Deserialize",
         "use std::fmt::Debug as Deserialize;
          #[derive(Deserialize)] struct A { x: Option<u8> }",
