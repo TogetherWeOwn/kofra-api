@@ -147,6 +147,23 @@ const CASES: &[(&str, &str, Option<&str>)] = &[
         Some("A.x: a bare `Option`"),
     ),
     (
+        "parent alias can use an optional alias in its defining module's submodule",
+        "mod wrappers { pub type Maybe<T> = Option<T>; }
+         type Outer<T> = wrappers::Maybe<T>;
+         mod child { #[derive(serde::Deserialize)] struct A { x: super::Outer<u8> } }",
+        Some("A.x: a bare `Option`"),
+    ),
+    (
+        "parent alias can use a required type in its defining module's submodule",
+        "mod wrappers { #[derive(serde::Deserialize)] pub struct Option<T>(T); }
+         mod outer {
+             mod wrappers { #[derive(serde::Deserialize)] pub struct Option<T>(T); }
+             type Outer<T> = wrappers::Option<T>;
+             mod child { #[derive(serde::Deserialize)] struct A { x: super::Outer<u8> } }
+         }",
+        None,
+    ),
+    (
         "absolute standard Option cannot resolve to a local lookalike",
         "mod std { pub mod option { pub struct Option<T>(T); } }
          #[derive(serde::Deserialize)] struct A { x: ::std::option::Option<u8> }",

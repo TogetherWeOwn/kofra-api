@@ -10,7 +10,7 @@ pub(super) struct Names<'a> {
     pub(super) functions: HashMap<String, &'a ItemFn>,
     readers: HashMap<String, Vec<usize>>,
     pub(super) self_ty: Option<String>,
-    in_child_module: bool,
+    module: String,
 }
 
 impl<'a> Names<'a> {
@@ -18,8 +18,8 @@ impl<'a> Names<'a> {
         self.collect_in("", items);
     }
 
-    pub(super) fn scope_parent_types(&mut self) {
-        if !self.in_child_module {
+    pub(super) fn scope_parent_types(&mut self, child: &syn::Ident) {
+        if self.module.is_empty() {
             let root_aliases: Vec<_> = self
                 .types
                 .iter()
@@ -38,8 +38,8 @@ impl<'a> Names<'a> {
             self.types.extend(root_aliases);
             self.nominal_types.extend(root_nominals);
             self.imports.extend(root_imports);
-            self.in_child_module = true;
         }
+        self.module.push_str(&format!("{child}::"));
         let parent_name = |name: String| {
             if !name.contains("::") || name.starts_with("super::") {
                 format!("super::{name}")
@@ -47,14 +47,6 @@ impl<'a> Names<'a> {
                 name
             }
         };
-        // An imported type alias resolves its body in the module that defined it.
-        let parent_imports: Vec<_> = self
-            .imports
-            .iter()
-            .filter(|(name, _)| !name.contains("::") || name.starts_with("super::"))
-            .map(|(name, target)| (format!("super::{name}"), target.clone()))
-            .collect();
-        self.imports.extend(parent_imports);
         self.types = std::mem::take(&mut self.types)
             .into_iter()
             .map(|(name, alias)| (parent_name(name), alias))
@@ -63,6 +55,22 @@ impl<'a> Names<'a> {
             .into_iter()
             .map(parent_name)
             .collect();
+    }
+
+    pub(super) fn defining_module(&self, owner: &str) -> String {
+        if !owner.starts_with("super::") {
+            return owner.to_owned();
+        }
+        let mut module = self.module.as_str();
+        let mut remaining = owner;
+        while let Some(rest) = remaining.strip_prefix("super::") {
+            remaining = rest;
+            module = module
+                .trim_end_matches("::")
+                .rfind("::")
+                .map_or("", |separator| &module[..separator + 2]);
+        }
+        format!("crate::{module}{remaining}")
     }
 
     fn qualified_type(&self, name: &str) -> bool {

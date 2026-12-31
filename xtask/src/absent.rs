@@ -232,7 +232,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
         if let Some((_, items)) = &item.content {
             let outer = self.names.clone();
-            self.names.scope_parent_types();
+            self.names.scope_parent_types(&item.ident);
             self.names.collect(items.iter());
             visit::visit_item_mod(self, item);
             self.names = outer;

@@ -227,7 +227,12 @@ impl Names<'_> {
             let owner = name
                 .strip_suffix(&alias.ident.to_string())
                 .unwrap_or_default();
-            return self.optional(&alias.ty, owner, depth + 1, &bindings);
+            return self.optional(
+                &alias.ty,
+                &self.defining_module(owner),
+                depth + 1,
+                &bindings,
+            );
         }
         if in_defining_scope && self.nominal_types.contains(&name) {
             return Some(false);
