@@ -273,7 +273,9 @@ impl<'a> Names<'a> {
                 self.imports.get(&format!("{module}{first}"))
             };
             let Some(target) = target else { break };
-            if local(target) == first {
+            let qualified_import = (target.starts_with("super::") || target.starts_with("crate::"))
+                && self.imports.contains_key(target);
+            if local(target) == first && !qualified_import {
                 if relative == first && self.qualified_item(target) {
                     return target.clone();
                 }
