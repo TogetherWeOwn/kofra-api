@@ -10,6 +10,7 @@ pub(super) struct Names<'a> {
     pub(super) functions: HashMap<String, &'a ItemFn>,
     readers: HashMap<String, Vec<usize>>,
     pub(super) self_ty: Option<String>,
+    in_child_module: bool,
 }
 
 impl<'a> Names<'a> {
@@ -18,6 +19,21 @@ impl<'a> Names<'a> {
     }
 
     pub(super) fn scope_parent_types(&mut self) {
+        if !self.in_child_module {
+            let root_aliases: Vec<_> = self
+                .types
+                .iter()
+                .map(|(name, alias)| (format!("crate::{name}"), *alias))
+                .collect();
+            let root_nominals: Vec<_> = self
+                .nominal_types
+                .iter()
+                .map(|name| format!("crate::{name}"))
+                .collect();
+            self.types.extend(root_aliases);
+            self.nominal_types.extend(root_nominals);
+            self.in_child_module = true;
+        }
         let parent_name = |name: String| {
             if !name.contains("::") || name.starts_with("super::") {
                 format!("super::{name}")
@@ -35,8 +51,9 @@ impl<'a> Names<'a> {
             .collect();
     }
 
-    fn has_type(&self, name: &str) -> bool {
-        self.types.contains_key(name) || self.nominal_types.contains(name)
+    fn qualified_type(&self, name: &str) -> bool {
+        (name.starts_with("crate::") || name.starts_with("super::"))
+            && (self.types.contains_key(name) || self.nominal_types.contains(name))
     }
 
     fn collect_in(&mut self, prefix: &str, items: impl Iterator<Item = &'a Item>) {
@@ -172,6 +189,9 @@ impl<'a> Names<'a> {
             .join("::");
         if path.leading_colon.is_none() {
             for _ in 0..=self.imports.len() {
+                if self.qualified_type(&name) {
+                    return name;
+                }
                 let relative = local(&name);
                 let first = relative.split("::").next().unwrap_or_default();
                 let target = if first == "Self" {
@@ -181,7 +201,7 @@ impl<'a> Names<'a> {
                 };
                 let Some(target) = target else { break };
                 if local(target) == first {
-                    if relative == first && target.starts_with("super::") && self.has_type(target) {
+                    if relative == first && self.qualified_type(target) {
                         return target.clone();
                     }
                     break;
@@ -190,11 +210,10 @@ impl<'a> Names<'a> {
             }
         }
         let scoped = format!("{module}{}", name.trim_start_matches("self::"));
-        if !module.is_empty() && self.has_type(&scoped) {
+        if !module.is_empty()
+            && (self.types.contains_key(&scoped) || self.nominal_types.contains(&scoped))
+        {
             return scoped;
-        }
-        if name.starts_with("super::") && self.has_type(&name) {
-            return name;
         }
         local(&name).to_owned()
     }

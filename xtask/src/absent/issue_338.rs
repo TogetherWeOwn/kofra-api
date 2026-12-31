@@ -83,6 +83,29 @@ const CASES: &[(&str, &str, Option<&str>)] = &[
         None,
     ),
     (
+        "crate-qualified optional alias is visible in a nested module",
+        "type Maybe<T> = ::std::option::Option<T>;
+         mod outer { mod child {
+             #[derive(serde::Deserialize)] struct A { x: crate::Maybe<u8> }
+         } }",
+        Some("A.x: a bare `Option`"),
+    ),
+    (
+        "crate-qualified required alias resolves independently of the prelude",
+        "type Option<T> = Vec<T>;
+         mod child { #[derive(serde::Deserialize)] struct A { x: crate::Option<u8> } }",
+        None,
+    ),
+    (
+        "crate-qualified alias remains visible through a renamed import",
+        "type Maybe<T> = ::std::option::Option<T>;
+         mod child {
+             use crate::Maybe as Field;
+             #[derive(serde::Deserialize)] struct A { x: Field<u8> }
+         }",
+        Some("A.x: a bare `Option`"),
+    ),
+    (
         "absolute standard Option cannot resolve to a local lookalike",
         "mod std { pub mod option { pub struct Option<T>(T); } }
          #[derive(serde::Deserialize)] struct A { x: ::std::option::Option<u8> }",
