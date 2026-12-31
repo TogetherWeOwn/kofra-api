@@ -207,23 +207,19 @@ impl Names<'_> {
                 || name.starts_with("crate::")
                 || name.starts_with("super::"));
         if in_defining_scope && let Some(alias) = self.types.get(&name) {
-            let mut bindings = HashMap::new();
-            for param in alias.generics.type_params() {
-                let actual = arguments.next().or(param.default.as_ref())?;
-                bindings.insert(
-                    param.ident.to_string(),
-                    self.optional(actual, module, depth + 1, params),
-                );
-            }
             let owner = name
                 .strip_suffix(&alias.ident.to_string())
                 .unwrap_or_default();
-            return self.optional(
-                &alias.ty,
-                &self.defining_module(owner),
-                depth + 1,
-                &bindings,
-            );
+            let owner = self.defining_module(owner);
+            let mut bindings = HashMap::new();
+            for param in alias.generics.type_params() {
+                let value = match arguments.next() {
+                    Some(actual) => self.optional(actual, module, depth + 1, params),
+                    None => self.optional(param.default.as_ref()?, &owner, depth + 1, &bindings),
+                };
+                bindings.insert(param.ident.to_string(), value);
+            }
+            return self.optional(&alias.ty, &owner, depth + 1, &bindings);
         }
         if in_defining_scope && self.nominal_types.contains(&name) {
             return Some(false);

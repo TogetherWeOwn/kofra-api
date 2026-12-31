@@ -229,6 +229,30 @@ const CASES: &[(&str, &str, Option<&str>)] = &[
         None,
     ),
     (
+        "a generic default uses the alias's defining scope",
+        "type Maybe<T = Option<u8>> = T;
+         mod child {
+             type Option<T> = Vec<T>;
+             #[derive(serde::Deserialize)] struct A { x: super::Maybe }
+         }",
+        Some("A.x: a bare `Option`"),
+    ),
+    (
+        "an explicit generic argument uses the calling scope",
+        "type Maybe<T = Option<u8>> = T;
+         mod child {
+             type Option<T> = Vec<T>;
+             #[derive(serde::Deserialize)] struct A { x: super::Maybe<Option<u8>> }
+         }",
+        None,
+    ),
+    (
+        "a generic default can refer to an earlier alias parameter",
+        "type Maybe<T, U = T> = U;
+         #[derive(serde::Deserialize)] struct A { x: Maybe<Option<u8>> }",
+        Some("A.x: a bare `Option`"),
+    ),
+    (
         "absolute standard Option cannot resolve to a local lookalike",
         "mod std { pub mod option { pub struct Option<T>(T); } }
          #[derive(serde::Deserialize)] struct A { x: ::std::option::Option<u8> }",
