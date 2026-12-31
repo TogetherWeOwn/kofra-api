@@ -5,7 +5,7 @@ use syn::{Item, ItemFn, ItemType, Path, UseTree};
 // A lexical scope that cannot collide with a Rust module name.
 const BLOCK: &str = "<block>::";
 
-// A module and a function may share a spelling. Only the last segment of
+// A module and a function may share a spelling. Only the last name in
 // an expression path is looked up in the value namespace.
 type Namespace = HashMap<String, Binding>;
 
