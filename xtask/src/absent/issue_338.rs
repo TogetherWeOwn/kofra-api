@@ -164,6 +164,24 @@ const CASES: &[(&str, &str, Option<&str>)] = &[
         None,
     ),
     (
+        "a parent's local module does not shadow a child's external std path",
+        "mod outer {
+             mod std { pub mod option { pub struct Option<T>(T); } }
+             mod child { #[derive(serde::Deserialize)] struct A { x: std::option::Option<u8> } }
+         }",
+        Some("A.x: a bare `Option`"),
+    ),
+    (
+        "an explicitly qualified parent module still provides its local Option",
+        "mod outer {
+             mod std { pub mod option { #[derive(serde::Deserialize)] pub struct Option<T>(T); } }
+             mod child {
+                 #[derive(serde::Deserialize)] struct A { x: super::std::option::Option<u8> }
+             }
+         }",
+        None,
+    ),
+    (
         "absolute standard Option cannot resolve to a local lookalike",
         "mod std { pub mod option { pub struct Option<T>(T); } }
          #[derive(serde::Deserialize)] struct A { x: ::std::option::Option<u8> }",

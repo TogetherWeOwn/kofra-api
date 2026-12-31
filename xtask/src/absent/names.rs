@@ -41,10 +41,10 @@ impl<'a> Names<'a> {
         }
         self.module.push_str(&format!("{child}::"));
         let parent_name = |name: String| {
-            if !name.contains("::") || name.starts_with("super::") {
-                format!("super::{name}")
-            } else {
+            if name.starts_with("crate::") {
                 name
+            } else {
+                format!("super::{name}")
             }
         };
         self.types = std::mem::take(&mut self.types)
