@@ -21,7 +21,7 @@ jobs:
     steps:
       - name: Check the current revision and all hold events
         env:
-          LABEL_IDS: "13607588098,13704973641"
+          LABEL_IDS: '13607588098,13704973641'
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 -IS - <<'PY'
