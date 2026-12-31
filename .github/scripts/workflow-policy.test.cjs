@@ -302,7 +302,7 @@ case "$*" in
     printf '%s\\n' "$DEPLOYS"
     ;;
   "api repos/o/r/actions/runs/400/jobs") echo "$JOBS" ;;
-  "api repos/o/r/commits/tags/"*) echo "$TAGGED" ;;
+  "api repos/o/r/commits/tags/$TAG_PATH") echo "$TAGGED" ;;
   "workflow run onboard-probe.yml --ref "*) echo "$*" >> "$LOG"; exit "$DISPATCH_EXIT" ;;
   *) echo "Unexpected gh call: $*" >&2; exit 1 ;;
 esac
@@ -313,11 +313,13 @@ esac
     const sha = "a".repeat(40);
     const deployed = { id: 400, head_branch: tag, head_sha: sha, updated_at: "2026-12-31T00:01:00Z" };
     const later = { ...deployed, head_branch: "production-20261231-060000", updated_at: "2026-12-31T06:02:00Z" };
-    const unrecognized = [null, "main", "production-zzz", "production-99999999-999999x"].map((head_branch) => ({ ...later, head_branch }));
+    const hotfix = { ...deployed, head_branch: "production-hotfix#1" };
+    const unrecognized = [null, "main", "preproduction-1", "production-nested/path"].map((head_branch) => ({ ...later, head_branch }));
     const page = (...workflow_runs) => JSON.stringify({ workflow_runs });
     for (const [label, deploys, job, tagged, dispatchExit, code, expected] of [
       ["no tagged success", page(...unrecognized), "success", sha, 0, 0, ""],
       ["most recent deployed tag across pages", `${page(...unrecognized, { ...deployed, head_branch: "production-20261231-000001", updated_at: "2026-12-31T00:00:30Z" })}\n${page(deployed)}`, "success", sha, 0, 0, tag],
+      ["allowed hotfix tag", page(deployed, { ...hotfix, updated_at: "2026-12-31T00:02:00Z" }), "success", sha, 0, 0, hotfix.head_branch],
       ["delayed across a newer deploy", page(deployed, later), "success", sha, 0, 0, ""],
       ["green run with a skipped deploy", page(deployed), "skipped", sha, 0, 1, ""],
       ["moved tag", page(deployed), "success", "b".repeat(40), 0, 1, ""],
@@ -327,6 +329,7 @@ esac
       writeFileSync(log, "");
       const env = {
         PATH: `${bin}:${process.env.PATH}`, LOG: log, DEPLOYS: deploys, TAGGED: JSON.stringify({ sha: tagged }),
+        TAG_PATH: encodeURIComponent(expected || tag),
         JOBS: JSON.stringify({ jobs: [{ name: "Deploy production", conclusion: job }, { name: "Build console and API", conclusion: "success" }] }),
         DISPATCH_EXIT: String(dispatchExit), GH_REPO: "o/r", GITHUB_RUN_ID: "401",
         SCHEDULE: JSON.stringify({ created_at: "2026-12-31T06:00:00Z" }),

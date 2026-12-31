@@ -50,7 +50,7 @@ jobs:
           api="repos/$GH_REPO/actions"
           scheduled_at=$(gh api "$api/runs/$GITHUB_RUN_ID" | jq -er .created_at)
           deployed=$(gh api --paginate "$api/workflows/deploy-production.yml/runs?event=workflow_dispatch&status=success&per_page=100" |
-            jq -sr '[.[].workflow_runs[] | select((.head_branch // "") | test("^production-[0-9]{8}-[0-9]{6}$"))]
+            jq -sr '[.[].workflow_runs[] | select((.head_branch // "") | test("^production-[^/]*$"))]
               | max_by(.updated_at) | select(. != null) | [.id, .head_branch, .head_sha, .updated_at] | @tsv')
           if [[ -z "$deployed" ]]; then
             echo "::notice::No production tag has a successful deploy run."
@@ -64,7 +64,8 @@ jobs:
           gh api "$api/runs/$deploy_run/jobs" |
             jq -e 'any(.jobs[]; .name == "Deploy production" and .conclusion == "success")' >/dev/null ||
             { echo "::error::Run $deploy_run did not complete the production deploy job."; exit 1; }
-          tagged_sha=$(gh api "repos/$GH_REPO/commits/tags/$tag" | jq -er .sha)
+          tag_path=$(jq -nr --arg tag "$tag" '$tag | @uri')
+          tagged_sha=$(gh api "repos/$GH_REPO/commits/tags/$tag_path" | jq -er .sha)
           if [[ "$tagged_sha" != "$sha" ]]; then
             echo "::error::Production tag $tag has moved since its successful deploy."
             exit 1
