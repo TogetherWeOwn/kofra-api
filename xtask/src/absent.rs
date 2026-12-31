@@ -68,9 +68,6 @@ const BARE: &[&str] = &[
     // #330
     "workers/kofra-api/src/operator.rs MintBody.email",
     "workers/kofra-api/src/operator.rs MintBody.ttl_minutes",
-    // #331
-    "workers/kofra-api/src/turnstile.rs Answer.action",
-    "workers/kofra-api/src/turnstile.rs Answer.hostname",
     // #332
     "workers/kofra-api/src/billing/catalog.rs Plan.capacity_tb",
     "workers/kofra-api/src/billing/catalog.rs Plan.first_term",
