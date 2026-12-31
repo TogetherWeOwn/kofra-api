@@ -65,22 +65,6 @@ const BARE: &[&str] = &[
     "kofra-account/src/passkeys.rs AuthenticationCredential.client_extension_results",
     "kofra-account/src/passkeys.rs RegistrationCredential.authenticator_attachment",
     "kofra-account/src/passkeys.rs RegistrationCredential.client_extension_results",
-    // #330
-    "workers/kofra-api/src/operator.rs MintBody.email",
-    "workers/kofra-api/src/operator.rs MintBody.ttl_minutes",
-    // #331
-    "workers/kofra-api/src/turnstile.rs Answer.action",
-    "workers/kofra-api/src/turnstile.rs Answer.hostname",
-    // #332
-    "workers/kofra-api/src/billing/catalog.rs Plan.capacity_tb",
-    "workers/kofra-api/src/billing/catalog.rs Plan.first_term",
-    "workers/kofra-api/src/billing/catalog.rs Plan.founders_cap",
-    "workers/kofra-api/src/billing/catalog.rs Plan.minimum_monthly_cents",
-    "workers/kofra-api/src/billing/catalog.rs Product.capacity_tb",
-    "workers/kofra-api/src/billing/catalog.rs Product.founders_cap",
-    "workers/kofra-api/src/billing/catalog.rs Product.founders_discount_pct",
-    "workers/kofra-api/src/billing/catalog.rs Product.minimum_monthly_cents",
-    "workers/kofra-api/src/billing/catalog.rs Term.first_term",
     // #333
     "workers/kofra-api/src/billing/actions.rs RemoteSubscription.cancel_at",
     "workers/kofra-api/src/billing/funding.rs Invoice.lines",
