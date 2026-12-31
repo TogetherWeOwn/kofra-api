@@ -8,7 +8,7 @@ We follow the [Contributor Covenant v2.1](https://www.contributor-covenant.org/v
 
 ## Report misconduct privately
 
-On GitHub, open the menu on the post and choose **Report content**.
+On GitHub, open the menu on the comment or message and choose **Report content**.
 Choose **Report to repository admins** if that option is available and the admins are independent of the report.
 If it is missing or a maintainer is involved, choose **Report abuse to GitHub Support**.
 For account-level abuse, use **Report abuse** on the person's profile.
