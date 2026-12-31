@@ -47,6 +47,36 @@ const CASES: &[(&str, &str, Option<&str>)] = &[
         None,
     ),
     (
+        "absolute serde reader cannot resolve to a local lookalike",
+        "mod serde_json { pub fn from_value(n: u8) -> u8 { n } }
+         fn run(v: ::serde_json::Value) { let _ = ::serde_json::from_value::<u8>(v); }",
+        Some(FROM_BYTES),
+    ),
+    (
+        "serde glob in child module does not resolve to the parent's function",
+        "fn from_value(n: u8) -> u8 { n }
+         mod child { use serde_json::*; fn run(v: Value) { let _ = from_value::<u8>(v); } }",
+        Some(FROM_BYTES),
+    ),
+    (
+        "parent nominal Option does not shadow the child's prelude Option",
+        "struct Option;
+         mod child { #[derive(serde::Deserialize)] struct A { x: Option<u8> } }",
+        Some("A.x: a bare `Option`"),
+    ),
+    (
+        "explicit parent Option import remains a known required type",
+        "struct Option;
+         mod child { use super::Option; #[derive(serde::Deserialize)] struct A { x: Option } }",
+        None,
+    ),
+    (
+        "Debug renamed Deserialize",
+        "use std::fmt::Debug as Deserialize;
+         #[derive(Deserialize)] struct A { x: Option<u8> }",
+        None,
+    ),
+    (
         "opaque derive renamed Deserialize",
         "mod other; use crate::other::Decode as Deserialize;
          #[derive(Deserialize)] struct A { x: Option<u8> }",

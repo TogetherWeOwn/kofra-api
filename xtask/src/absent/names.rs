@@ -17,6 +17,19 @@ impl<'a> Names<'a> {
         self.collect_in("", items);
     }
 
+    pub(super) fn scope_parent_types(&mut self) {
+        self.nominal_types = std::mem::take(&mut self.nominal_types)
+            .into_iter()
+            .map(|name| {
+                if !name.contains("::") || name.starts_with("super::") {
+                    format!("super::{name}")
+                } else {
+                    name
+                }
+            })
+            .collect();
+    }
+
     fn collect_in(&mut self, prefix: &str, items: impl Iterator<Item = &'a Item>) {
         let mut uses = Vec::new();
         let mut impls = Vec::new();
@@ -96,6 +109,11 @@ impl<'a> Names<'a> {
             UseTree::Name(n) => self.bind(module, prefix, &n.ident, None),
             UseTree::Rename(r) => self.bind(module, prefix, &r.ident, Some(&r.rename)),
             UseTree::Glob(_) => {
+                if prefix == "serde_json::" {
+                    self.imports
+                        .entry(format!("{module}from_value"))
+                        .or_insert_with(|| "serde_json::from_value".to_owned());
+                }
                 for name in self
                     .types
                     .keys()
@@ -164,6 +182,9 @@ impl<'a> Names<'a> {
             && (self.types.contains_key(&scoped) || self.nominal_types.contains(&scoped))
         {
             return scoped;
+        }
+        if name.starts_with("super::") && self.nominal_types.contains(&name) {
+            return name;
         }
         local(&name).to_owned()
     }

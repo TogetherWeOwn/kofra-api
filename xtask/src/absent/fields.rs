@@ -87,7 +87,10 @@ pub(super) fn reads(attrs: &[Attribute], names: &Names) -> Result<bool, String> 
                 if Names::renamed_to(path, &name, "Deserialize")
                     && !matches!(
                         name.as_str(),
-                        "serde::Serialize" | "serde_derive::Serialize"
+                        "serde::Serialize"
+                            | "serde_derive::Serialize"
+                            | "std::fmt::Debug"
+                            | "core::fmt::Debug"
                     )
                 {
                     return Some(name);

@@ -232,6 +232,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
         if let Some((_, items)) = &item.content {
             let outer = self.names.clone();
+            self.names.scope_parent_types();
             self.names.collect(items.iter());
             visit::visit_item_mod(self, item);
             self.names = outer;
@@ -384,7 +385,12 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
         let name = self.names.path(&expr.path);
         let last = name.rsplit("::").next().unwrap_or_default();
         let why = match last {
-            "from_value" if !self.names.functions.contains_key(&name) => Some(FROM_BYTES),
+            "from_value"
+                if name == "serde_json::from_value"
+                    || !self.names.functions.contains_key(&name) =>
+            {
+                Some(FROM_BYTES)
+            }
             _ if self.names.reader_inputs(&name).is_some() => Some(UNVERIFIED),
             _ if Names::renamed_to(&expr.path, &name, "from_value")
                 && !self.names.functions.contains_key(&name) =>
