@@ -691,3 +691,89 @@ fn inherited_opaque_option_does_not_resolve_to_a_child_type() {
         }";
     refuses(source, "A.x: cannot check");
 }
+
+#[test]
+fn parent_globs_carry_sibling_modules() {
+    let source = "mod source {
+            pub type Maybe<T> = Option<T>;
+            pub use ::serde_json::from_value as decode;
+        }
+        mod child {
+            mod nested {
+                use super::*;
+                #[derive(serde::Deserialize)] struct Chained { x: source::Maybe<u8> }
+                fn run(v: ::serde_json::Value) { let _ = source::decode::<Chained>(v); }
+            }
+            use super::*;
+            #[derive(serde::Deserialize)] struct Direct { x: source::Maybe<u8> }
+            fn run(v: ::serde_json::Value) { let _ = source::decode::<Direct>(v); }
+        }
+        mod consumer {
+            use source::*;
+            use super::*;
+            #[derive(serde::Deserialize)] struct More { x: Maybe<u8> }
+            fn run(v: ::serde_json::Value) { let _ = decode::<More>(v); }
+        }";
+    let mut found = Found::default();
+    scan("a.rs", source, &mut found).expect("parses");
+    assert_eq!(
+        found.bare,
+        ["a.rs Chained.x", "a.rs Direct.x", "a.rs More.x"]
+    );
+    assert_eq!(
+        found.errors,
+        vec![format!("a.rs: `::serde_json::from_value` {FROM_BYTES}"); 3]
+    );
+}
+
+#[test]
+fn parent_globs_respect_local_modules_and_ignore_test_modules() {
+    let source = "mod wire {
+            pub type Field<T> = Option<T>;
+            pub use ::serde_json::from_value as read;
+        }
+        mod child {
+            use super::*;
+            mod wire {
+                pub type Field<T> = Vec<T>;
+                pub use ::serde_json::from_slice as read;
+            }
+            #[derive(serde::Deserialize)] struct List { x: wire::Field<u8> }
+            fn run(b: &[u8]) { let _ = wire::read::<List>(b); }
+        }
+        #[cfg(test)] mod tests {
+            use super::*;
+            #[derive(serde::Deserialize)] struct Ignored { x: wire::Field<u8> }
+            fn run(v: ::serde_json::Value) { let _ = wire::read::<Ignored>(v); }
+        }";
+    let errors = check("a.rs", source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn block_imports_shadow_aliases_only_for_local_paths() {
+    let source = "type Maybe<T> = Vec<T>;
+        type Reverse<T> = Option<T>;
+        type Inherited<T> = Reverse<T>;
+        fn run() {
+            use std::option::Option as Maybe;
+            use std::vec::Vec as Reverse;
+            #[derive(serde::Deserialize)] struct Local {
+                optional: Maybe<u8>, required: Reverse<u8>,
+                outer: crate::Maybe<u8>, qualified: self::Reverse<u8>, inherited: Inherited<u8>
+            }
+        }
+        #[derive(serde::Deserialize)] struct After { x: Maybe<u8>, y: Reverse<u8> }";
+    let mut found = Found::default();
+    scan("a.rs", source, &mut found).expect("parses");
+    assert_eq!(
+        found.bare,
+        [
+            "a.rs Local.optional",
+            "a.rs Local.qualified",
+            "a.rs Local.inherited",
+            "a.rs After.y"
+        ]
+    );
+    assert!(found.errors.is_empty(), "{:?}", found.errors);
+}

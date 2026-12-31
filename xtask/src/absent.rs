@@ -273,7 +273,9 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
             _ => None,
         });
         let outer = items.clone().next().map(|_| self.names.clone());
-        self.names.collect(items);
+        if outer.is_some() {
+            self.names.collect_block(items);
+        }
         visit::visit_block(self, block);
         if let Some(names) = outer {
             self.names = names;

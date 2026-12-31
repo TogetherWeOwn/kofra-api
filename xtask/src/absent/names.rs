@@ -2,9 +2,13 @@ use std::collections::{HashMap, HashSet};
 
 use syn::{Item, ItemFn, ItemType, Path, UseTree};
 
+// A lexical scope that cannot collide with a Rust module name.
+const BLOCK: &str = "<block>::";
+
 #[derive(Default, Clone)]
 pub(super) struct Names<'a> {
     imports: HashMap<String, String>,
+    modules: HashSet<String>,
     pub(super) types: HashMap<String, &'a ItemType>,
     pub(super) nominal_types: HashSet<String>,
     pub(super) functions: HashMap<String, &'a ItemFn>,
@@ -19,6 +23,11 @@ impl<'a> Names<'a> {
             module: "crate::".into(),
             ..Self::default()
         }
+    }
+
+    pub(super) fn collect_block(&mut self, items: impl Iterator<Item = &'a Item>) {
+        self.module.push_str(BLOCK);
+        self.collect(items);
     }
 
     pub(super) fn collect(&mut self, items: impl Iterator<Item = &'a Item>) {
@@ -78,6 +87,7 @@ impl<'a> Names<'a> {
                 }
                 Item::Impl(i) if !super::test_only(&i.attrs) => impls.push((prefix.to_owned(), i)),
                 Item::Mod(m) if !super::test_only(&m.attrs) => {
+                    self.modules.insert(format!("{prefix}{}", m.ident));
                     if let Some((_, items)) = &m.content {
                         self.collect_in(
                             &format!("{prefix}{}::", m.ident),
@@ -142,10 +152,11 @@ impl<'a> Names<'a> {
                 .entry(format!("{module}from_value"))
                 .or_insert_with(|| format!("{prefix}from_value"));
         }
-        let prefix = qualify(module, prefix);
+        let prefix = self.resolve(module, prefix.to_owned());
         let bindings: Vec<_> = self
             .types
             .keys()
+            .chain(&self.modules)
             .chain(&self.nominal_types)
             .chain(self.functions.keys())
             .chain(self.imports.keys())
@@ -155,7 +166,9 @@ impl<'a> Names<'a> {
             })
             .collect();
         for (binding, target) in bindings {
-            self.imports.entry(binding).or_insert(target);
+            if !self.modules.contains(&binding) {
+                self.imports.entry(binding).or_insert(target);
+            }
         }
     }
 
@@ -198,19 +211,53 @@ impl<'a> Names<'a> {
         {
             name = format!("{owner}::{suffix}");
         }
+        self.resolve(module, name)
+    }
 
+    fn declared(&self, name: &str) -> bool {
+        self.types.contains_key(name)
+            || self.nominal_types.contains(name)
+            || self.functions.contains_key(name)
+            || self.readers.contains_key(name)
+            || self.modules.contains(name)
+    }
+
+    fn qualify(&self, mut scope: &str, mut name: &str) -> String {
+        if name.starts_with("crate::") || name.starts_with("::") {
+            return name.to_owned();
+        }
+        // Only unqualified paths search enclosing blocks. self and super
+        // always refer to modules, even inside a block with its own items.
+        let first = name.split_once("::").map_or(name, |(first, _)| first);
+        if matches!(first, "self" | "super") {
+            scope = scope.trim_end_matches(BLOCK);
+        } else {
+            while let Some(outer) = scope.strip_suffix(BLOCK) {
+                let key = format!("{scope}{first}");
+                if self.declared(&key) || self.imports.contains_key(&key) {
+                    break;
+                }
+                scope = outer;
+            }
+        }
+        while let Some(rest) = name.strip_prefix("super::") {
+            scope = module_of(scope.trim_end_matches("::"));
+            name = rest;
+        }
+        format!("{scope}{}", name.trim_start_matches("self::"))
+    }
+
+    fn resolve(&self, module: &str, mut name: String) -> String {
         // Every binding has a crate-qualified key. Interpret its target in the
-        // module containing that key, even when following a chain of reexports.
+        // scope containing that key, even when following a chain of reexports.
         let mut scope = module;
         for _ in 0..=self.imports.len() {
             if name.starts_with("::") {
                 break;
             }
-            let scoped = qualify(scope, &name);
-            if self.types.contains_key(&scoped)
-                || self.nominal_types.contains(&scoped)
-                || self.functions.contains_key(&scoped)
-                || self.readers.contains_key(&scoped)
+            let scoped = self.qualify(scope, &name);
+            if scoped == "crate::"
+                || self.declared(scoped.trim_end_matches("::"))
                 || scoped
                     .rsplit_once("::")
                     .is_some_and(|(owner, _)| self.types.contains_key(owner))
@@ -243,17 +290,6 @@ impl<'a> Names<'a> {
 
 pub(super) fn module_of(name: &str) -> &str {
     name.rfind("::").map_or("", |i| &name[..i + 2])
-}
-
-fn qualify(mut module: &str, mut name: &str) -> String {
-    if name.starts_with("crate::") || name.starts_with("::") {
-        return name.to_owned();
-    }
-    while let Some(rest) = name.strip_prefix("super::") {
-        module = module_of(module.trim_end_matches("::"));
-        name = rest;
-    }
-    format!("{module}{}", name.trim_start_matches("self::"))
 }
 
 pub(super) fn deserializer_inputs(sig: &syn::Signature) -> Vec<(usize, String)> {
