@@ -11,6 +11,8 @@ body:
         Use this form for broken behavior, regressions, crashes, or reliability problems.
         Feature requests belong in [Discussions](https://github.com/TogetherWeOwn/kofra-api/discussions/categories/ideas).
         Search existing issues first and keep the report focused on one problem.
+        For account, storage, or billing help, use [Kofra Support](https://kofra.app/support).
+        [Report security vulnerabilities privately](https://github.com/TogetherWeOwn/kofra-api/security/advisories/new).
 
   - type: checkboxes
     id: checks
