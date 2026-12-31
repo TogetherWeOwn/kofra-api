@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { billingSettings } from '../../../../test/fixtures/billing.mjs';
 import { meterInvoiceReadback } from '../../../../tools/observability/meter-invoice-readback.mjs';
-import { FIXTURE_TIME, withBillingWorker } from './checkout-guard.mjs';
+import { assertion, FIXTURE_TIME, withBillingWorker } from './checkout-guard.mjs';
 import { checkOperations, operationUsage } from './daily-operations.mjs';
 
 const MINUTE = 60;
@@ -19,6 +19,14 @@ const CYCLES = [
 ];
 const FINAL_AFTER = 2 * HOUR;
 const REPORTED = CLOSING_DAYS.map((day) => day + FINAL_AFTER);
+
+// The console counts completed UTC days in the calendar month. The first day has no
+// total yet. February 1 adds one request, February 27 adds three, and March starts fresh.
+const MONTH_REQUESTS = {
+	'2027-02': [null, ...Array(26).fill(1), 4],
+	'2027-03': [null, ...Array(30).fill(0)],
+	'2027-04': [null, 0]
+};
 
 const PRICES = JSON.parse(billingSettings.STRIPE_PRICE_IDS);
 export const PLAN_PRICE = PRICES.STRIPE_PRICE_PLAN_12M;
@@ -328,7 +336,21 @@ export function dailyBill(options) {
 			},
 			async ({ mf, db }) => {
 				const statement = (sql, ...values) => db.prepare(sql).bind(...values);
-				await db.batch(accountRows(db, ACCOUNTS, START));
+				const { workspace } = ACCOUNTS.find(({ name }) => name === 'operations');
+				await db.batch([
+					...accountRows(db, ACCOUNTS, START),
+					statement(
+						`INSERT INTO account_users
+						   (id, email, email_key, name, password_hash, email_verified_at, created_at, updated_at)
+						 VALUES ('usr_owner', ?1, ?1, 'Fixture', 'x', 1, 1, 1)`,
+						`owner${'@'}example.com`
+					),
+					statement(
+						`INSERT INTO api_members (workspace_id, user_id, role, status, created_at)
+						 VALUES (?1, 'usr_owner', 'owner', 'active', 1)`,
+						workspace
+					)
+				]);
 
 				const api = await mf.getWorker('api');
 				const run = async (at) => {
@@ -355,12 +377,35 @@ export function dailyBill(options) {
 					}
 				};
 
+				const checkRequests = async (at) => {
+					clock = at;
+					const date = new Date(at * 1000);
+					const iso = date.toISOString();
+					const expected = MONTH_REQUESTS[iso.slice(0, 7)][date.getUTCDate() - 1];
+					await t.test(`operations customer request total at ${iso}`, async () => {
+						const response = await mf.dispatchFetch('http://console.invalid/billing/v1/state', {
+							headers: {
+								[FIXTURE_TIME]: String(at * 1000),
+								Authorization: `Bearer ${assertion(workspace, 'usr_owner', at * 1000)}`
+							}
+						});
+						assert.equal(response.status, 200);
+						const { usage } = await response.json();
+						assert.equal(usage.requests, expected, iso);
+					});
+				};
+
 				await renew(START + MINUTE);
 				await run(FIRST_DAY + 14 * HOUR);
 				for (let day = FIRST_DAY + DAY; day <= CLOSING_DAYS[1] + 2 * DAY; day += DAY) {
-					const hours = CLOSING_DAYS.includes(day) ? 13 : 1;
+					const closing = CLOSING_DAYS.includes(day);
+					const hours = closing ? 13 : 1;
 					for (let hour = 0; hour < hours; hour++) await run(day + hour * HOUR);
-					if (day === CLOSING_DAYS[0]) await renew(RENEWAL + MINUTE);
+					await checkRequests(day + 12 * HOUR);
+					if (closing) {
+						await renew(day + TIME_OF_DAY + MINUTE);
+						await checkRequests(day + 14 * HOUR);
+					}
 				}
 
 				await t.test('each day has the storage that was recorded that day', async () => {
