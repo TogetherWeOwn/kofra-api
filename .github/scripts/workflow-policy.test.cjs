@@ -143,7 +143,11 @@ function canStart(all, name, ref, inputs = {}, events = ["workflow_dispatch", "s
   const condition = ownIf(all[name]);
   const needs = needed(all[name]);
   const asks = /\b(?:always|cancelled|failure|success)\(\)/.test(condition);
-  if (!asks && !needs.every((need) => canStart(all, need, ref, inputs, events, attempts, fixedNeeds))) return false;
+  // A partial rerun keeps the result and outputs of each prerequisite it skipped.
+  const succeeded = (need) => fixedNeeds[need]
+    ? fixedNeeds[need].result === "success"
+    : canStart(all, need, ref, inputs, events, attempts, fixedNeeds);
+  if (!asks && !needs.every(succeeded)) return false;
   const evaluate = new Function("github", "inputs", "needs", "startsWith", "always", "cancelled", "failure", `return (${condition})`);
   const [, type, refName] = /^refs\/(head|tag)s\/(.+)$/.exec(ref);
   const known = { repository: "TogetherWeOwn/kofra-api", ref, ref_name: refName, ref_type: type === "head" ? "branch" : "tag" };
@@ -285,7 +289,7 @@ test("the schedule only dispatches both probes after the read-only release looku
   assert.equal(canStart(all, "scheduled_start", "refs/heads/main", none, ["schedule"], [2]), false);
   assert.equal(canStart(all, "scheduled_start", productionTag, none, ["schedule"]), false);
   assert.equal(canStart(all, "scheduled_start", "refs/heads/main", none, ["schedule"], [1], {
-    scheduled_target: { outputs: { tag: "" } },
+    scheduled_target: { result: "success", outputs: { tag: "" } },
   }), false);
   assert.deepEqual(Object.keys(all).filter((name) => /^ {6}\S+: write/m.test(header(all[name]))), ["scheduled_start"]);
   const start = all.scheduled_start;
@@ -308,6 +312,28 @@ test("the schedule only dispatches both probes after the read-only release looku
     }
   }
 });
+
+test("retrying only the dispatcher cannot send the scheduled probe twice", () => {
+  const all = jobs(workflow("onboard-probe.yml"));
+  const retained = { scheduled_target: { result: "success", outputs: { tag: "production-20261228-180000" } } };
+  const dispatch = (attempt) => canStart(all, "scheduled_start", "refs/heads/main", {}, ["schedule"], [attempt], retained);
+  assert.equal(dispatch(1), true);
+  assert.equal(dispatch(2), false);
+  assert.equal(dispatch(3), false);
+});
+
+for (const name of ["probe", "erase", "s3_probe", "s3_cleanup"]) {
+  test(`${name} refuses a retained scheduled verification on a partial rerun`, () => {
+    const all = jobs(workflow("onboard-probe.yml"));
+    const retained = { verify_schedule: { result: "success" }, s3_probe: { result: "failure" } };
+    const start = (attempt, schedule_run, check = "both") =>
+      canStart(all, name, productionTag, { check, target: "production", schedule_run }, ["workflow_dispatch"], [attempt], retained);
+    assert.equal(start(1, "401"), true);
+    assert.equal(start(2, "401"), false);
+    assert.equal(start(2, undefined), true);
+    if (name === "s3_cleanup") assert.equal(start(2, undefined, "s3-cleanup"), true);
+  });
+}
 
 test("scheduled probes use a deployed tag and recheck it before entering production", () => {
   const all = jobs(workflow("onboard-probe.yml"));

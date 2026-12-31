@@ -62,7 +62,8 @@ jobs:
   scheduled_start:
     name: Start both production probes on the deployed tag
     needs: scheduled_target
-    if: needs.scheduled_target.outputs.tag != ''
+    # A rerun of this job alone retains the tag from the first attempt.
+    if: github.run_attempt == 1 && needs.scheduled_target.outputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -76,6 +77,8 @@ jobs:
         run: |
           gh workflow run onboard-probe.yml --ref "$PRODUCTION_TAG" -f check=both -f target=production -f samples=3 -f schedule_run="$GITHUB_RUN_ID"
 
+  # Scheduled jobs must not reuse a successful verification from an earlier attempt.
+  # Operators can recover fixtures through a fresh manual dispatch.
   verify_schedule:
     name: Verify the scheduled probe still targets the deployed release
     if: github.event_name == 'workflow_dispatch' && inputs.schedule_run
@@ -119,7 +122,7 @@ jobs:
 
   probe:
     needs: verify_schedule
-    if: ${{ !cancelled() && (!inputs.schedule_run || needs.verify_schedule.result == 'success') && (inputs.check == 'onboarding' || inputs.check == 'both') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main') }}
+    if: ${{ !cancelled() && (!inputs.schedule_run || (github.run_attempt == 1 && needs.verify_schedule.result == 'success')) && (inputs.check == 'onboarding' || inputs.check == 'both') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main') }}
     name: Probe ${{ inputs.target }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -158,7 +161,7 @@ jobs:
     name: Erase probe fixtures (${{ inputs.target }})
     needs: [probe, verify_schedule]
     # Environment variables are not available to a job-level `if`: the step checks the switch.
-    if: always() && (!inputs.schedule_run || needs.verify_schedule.result == 'success') && (inputs.check == 'onboarding' || inputs.check == 'both') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main')
+    if: always() && (!inputs.schedule_run || (github.run_attempt == 1 && needs.verify_schedule.result == 'success')) && (inputs.check == 'onboarding' || inputs.check == 'both') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment:
@@ -184,7 +187,7 @@ jobs:
   s3_probe:
     name: Probe first S3 object byte
     needs: verify_schedule
-    if: ${{ !cancelled() && (!inputs.schedule_run || needs.verify_schedule.result == 'success') && (inputs.check == 's3' || inputs.check == 'both') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main') }}
+    if: ${{ !cancelled() && (!inputs.schedule_run || (github.run_attempt == 1 && needs.verify_schedule.result == 'success')) && (inputs.check == 's3' || inputs.check == 'both') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment:
@@ -218,7 +221,7 @@ jobs:
 
   s3_cleanup:
     name: Recover S3 probe object
-    if: always() && (!inputs.schedule_run || needs.verify_schedule.result == 'success') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main') && (inputs.check == 's3-cleanup' || needs.s3_probe.result == 'failure' || needs.s3_probe.result == 'cancelled')
+    if: always() && (!inputs.schedule_run || (github.run_attempt == 1 && needs.verify_schedule.result == 'success')) && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main') && (inputs.check == 's3-cleanup' || needs.s3_probe.result == 'failure' || needs.s3_probe.result == 'cancelled')
     needs: [s3_probe, verify_schedule]
     runs-on: ubuntu-latest
     timeout-minutes: 5
