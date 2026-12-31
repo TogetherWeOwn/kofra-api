@@ -18,8 +18,17 @@ pub struct Turnstile {
 #[derive(Deserialize)]
 struct Answer {
     success: bool,
-    hostname: Option<String>,
-    action: Option<String>,
+    // Distinguish an omitted field from an explicit null. Neither verifies a signup.
+    #[serde(
+        default,
+        deserialize_with = "kofra_api_types::bounded::deserialize_present"
+    )]
+    hostname: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "kofra_api_types::bounded::deserialize_present"
+    )]
+    action: Option<Option<String>>,
     #[serde(default, rename = "error-codes")]
     error_codes: Vec<String>,
 }
@@ -41,8 +50,10 @@ pub fn passes(body: &str, hostname: &str) -> Option<bool> {
     }
     Some(
         a.success
-            && a.hostname.is_some_and(|h| h.eq_ignore_ascii_case(hostname))
-            && a.action.as_deref() == Some(ACTION),
+            && a.hostname
+                .flatten()
+                .is_some_and(|h| h.eq_ignore_ascii_case(hostname))
+            && a.action.flatten().as_deref() == Some(ACTION),
     )
 }
 
@@ -157,6 +168,38 @@ mod tests {
         );
         let without_ip = form(Some("0xsecret"), "tok", None).unwrap();
         assert!(!without_ip.contains("remoteip"), "{without_ip}");
+    }
+
+    #[test]
+    fn signup_answers_distinguish_omission_null_and_repeated_fields() {
+        let host = "console.example.com";
+        let omitted = r#"{"success":true,"action":"signup"}"#;
+        let null = r#"{"success":true,"hostname":null,"action":null}"#;
+        let present = r#"{"success":true,"hostname":"console.example.com","action":"signup"}"#;
+        let decoded: Answer = serde_json::from_str(omitted).unwrap();
+        assert_eq!(decoded.hostname, None);
+        assert!(decoded.action.is_some());
+        let decoded: Answer = serde_json::from_str(null).unwrap();
+        assert!(decoded.hostname.is_some(), "explicit null is present");
+        assert!(decoded.action.is_some(), "explicit null is present");
+
+        for body in [
+            omitted,
+            null,
+            r#"{"success":true,"hostname":"console.example.com","action":null}"#,
+            r#"{"success":true,"hostname":null,"action":"signup"}"#,
+            r#"{"success":false,"hostname":null,"action":null,"error-codes":["invalid-input-response"]}"#,
+        ] {
+            assert_eq!(passes(body, host), Some(false), "{body}");
+        }
+        for body in [
+            r#"{"success":true,"hostname":null,"hostname":"console.example.com","action":"signup"}"#,
+            r#"{"success":false,"action":null,"action":"signup"}"#,
+            r#"{"success":true,"hostname":"console.example.com","action":5}"#,
+        ] {
+            assert_eq!(passes(body, host), None, "{body}");
+        }
+        assert_eq!(passes(present, host), Some(true));
     }
 
     #[test]
