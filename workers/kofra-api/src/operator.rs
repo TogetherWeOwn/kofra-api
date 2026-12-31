@@ -98,11 +98,17 @@ pub async fn handle(db: &Rc<D1Db>, settings: &Settings, env: &Env, p: Plain) -> 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MintBody {
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "kofra_api_types::bounded::deserialize_present"
+    )]
     email: Option<String>,
     #[serde(default)]
     smoke: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "kofra_api_types::bounded::deserialize_present"
+    )]
     ttl_minutes: Option<u64>,
 }
 
@@ -321,6 +327,30 @@ mod tests {
         );
         let id = invite_id(true, 1, [1; 10]);
         assert!(id.starts_with(email::SMOKE_INVITE_PREFIX), "{id}");
+    }
+
+    #[test]
+    fn invite_inputs_reject_null_and_repeated_fields_in_both_modes() {
+        for body in [
+            r#"{"smoke":true,"email":null}"#,
+            r#"{"smoke":true,"ttl_minutes":null}"#,
+            r#"{"smoke":true,"email":"one@fixtures.kofra.invalid","email":"two@fixtures.kofra.invalid"}"#,
+            r#"{"smoke":true,"ttl_minutes":60,"ttl_minutes":90}"#,
+            r#"{"email":null}"#,
+            r#"{"email":"ada@example.com","ttl_minutes":null}"#,
+            r#"{"email":"ada@example.com","email":"bea@example.com"}"#,
+            r#"{"email":"ada@example.com","ttl_minutes":60,"ttl_minutes":90}"#,
+        ] {
+            assert_eq!(
+                plan(body.as_bytes(), || panic!(
+                    "invalid body must not generate an address"
+                )),
+                Err("The body is a JSON object with `email`, `smoke` and `ttl_minutes` only."),
+                "{body}"
+            );
+        }
+        let invite = plan(br#"{"email":"ada@example.com","ttl_minutes":60}"#, named).unwrap();
+        assert_eq!(invite.ttl_ms, 60 * MINUTE_MS);
     }
 
     #[test]
