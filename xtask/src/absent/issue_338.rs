@@ -92,6 +92,28 @@ const CASES: &[(&str, &str, Option<&str>)] = &[
         Some(FROM_BYTES),
     ),
     (
+        "an explicit crate path at the root resolves a renamed serde reader",
+        "use serde_json::from_value as decode;
+         fn run(v: serde_json::Value) { let _ = crate::decode::<u8>(v); }",
+        Some(FROM_BYTES),
+    ),
+    (
+        "a parent glob can import a renamed serde reader",
+        "use serde_json::from_value as decode;
+         mod child {
+             use super::*;
+             fn run(v: serde_json::Value) { let _ = decode::<u8>(v); }
+         }",
+        Some(FROM_BYTES),
+    ),
+    (
+        "a parent glob can import a harmless renamed function",
+        "mod helpers { pub fn from_value(n: u8) -> u8 { n } }
+         use crate::helpers::from_value as decode;
+         mod child { use super::*; fn run() { let _ = decode(1); } }",
+        None,
+    ),
+    (
         "an explicit super path resolves a parent's renamed serde reader",
         "use serde_json::from_value as decode;
          mod child {

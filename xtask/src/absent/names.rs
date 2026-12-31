@@ -182,11 +182,18 @@ impl<'a> Names<'a> {
                         .entry(format!("{module}from_value"))
                         .or_insert_with(|| format!("{prefix}from_value"));
                 }
+                let imported_bindings: Vec<_> = self
+                    .imports
+                    .keys()
+                    .filter(|name| name.starts_with(&prefix))
+                    .cloned()
+                    .collect();
                 for name in self
                     .types
                     .keys()
                     .chain(&self.nominal_types)
                     .chain(self.functions.keys())
+                    .chain(&imported_bindings)
                 {
                     if let Some(local) = name.strip_prefix(&prefix)
                         && !local.contains("::")
@@ -239,7 +246,17 @@ impl<'a> Names<'a> {
             if name.starts_with("super::") || name.starts_with("crate::") {
                 let binding = std::iter::once(name.len())
                     .chain(name.rmatch_indices("::").map(|(index, _)| index))
-                    .find_map(|end| self.imports.get(&name[..end]).map(|target| (end, target)));
+                    .find_map(|end| {
+                        let binding = &name[..end];
+                        let target = self.imports.get(binding).or_else(|| {
+                            if self.module.is_empty() {
+                                self.imports.get(binding.strip_prefix("crate::")?)
+                            } else {
+                                None
+                            }
+                        });
+                        target.map(|target| (end, target))
+                    });
                 let Some((end, target)) = binding else { break };
                 let resolved = format!("{target}{}", &name[end..]);
                 if resolved == name {
