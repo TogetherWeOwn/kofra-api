@@ -4,8 +4,11 @@
 //! unless an `Option` field says how it is read, and a parsed `Value` keeps
 //! only the last of two equal fields.
 //!
-//! This is a source check. It follows local names within a file. It cannot
-//! resolve re-exports across files, expand macros or verify custom readers.
+//! This is a source check. It follows local names within a file and diagnoses
+//! ambiguous imports renamed to `Option`, `from_value` or `Deserialize`.
+//! It has no cross-file re-export resolution, macro expansion (including
+//! statement macros that emit structs), or type information for custom wrappers
+//! and readers.
 
 use std::{
     collections::HashMap,
@@ -195,6 +198,19 @@ impl<'ast> Scan<'_, 'ast> {
             }
         }
     }
+
+    fn reads(&mut self, owner: &syn::Ident, attrs: &[syn::Attribute]) -> bool {
+        match fields::reads(attrs, &self.names) {
+            Ok(reads) => reads,
+            Err(name) => {
+                self.found.errors.push(format!(
+                    "{} {owner}: cannot resolve derive `{name}` imported as `Deserialize`",
+                    self.file
+                ));
+                false
+            }
+        }
+    }
 }
 
 impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
@@ -264,7 +280,13 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
         let streams = self.streams.clone();
         let items = block.stmts.iter().filter_map(|s| match s {
             syn::Stmt::Item(
-                i @ (Item::Use(_) | Item::Type(_) | Item::Fn(_) | Item::Mod(_) | Item::Impl(_)),
+                i @ (Item::Use(_)
+                | Item::Type(_)
+                | Item::Struct(_)
+                | Item::Enum(_)
+                | Item::Fn(_)
+                | Item::Mod(_)
+                | Item::Impl(_)),
             ) => Some(i),
             _ => None,
         });
@@ -278,7 +300,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
-        if fields::reads(&item.attrs, &self.names) {
+        if self.reads(&item.ident, &item.attrs) {
             self.fields(
                 &item.ident.to_string(),
                 &item.fields,
@@ -288,7 +310,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
-        if fields::reads(&item.attrs, &self.names) {
+        if self.reads(&item.ident, &item.attrs) {
             for variant in &item.variants {
                 self.fields(
                     &format!("{}::{}", item.ident, variant.ident),
@@ -362,8 +384,17 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
         let name = self.names.path(&expr.path);
         let last = name.rsplit("::").next().unwrap_or_default();
         let why = match last {
-            "from_value" => Some(FROM_BYTES),
+            "from_value" if !self.names.functions.contains_key(&name) => Some(FROM_BYTES),
             _ if self.names.reader_inputs(&name).is_some() => Some(UNVERIFIED),
+            _ if Names::renamed_to(&expr.path, &name, "from_value")
+                && !self.names.functions.contains_key(&name) =>
+            {
+                self.found.errors.push(format!(
+                    "{}: cannot resolve reader `{name}` imported as `from_value`",
+                    self.file
+                ));
+                None
+            }
             "from_slice" | "from_str" | "from_reader"
                 if self.file.starts_with("kofra-storage-mgmt/")
                     && self.file != "kofra-storage-mgmt/src/answer.rs"
@@ -507,3 +538,6 @@ mod tests {
 
 #[cfg(test)]
 mod regressions;
+
+#[cfg(test)]
+mod issue_338;

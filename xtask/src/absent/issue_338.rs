@@ -1,0 +1,124 @@
+use super::*;
+
+const CASES: &[(&str, &str, Option<&str>)] = &[
+    (
+        "opaque type renamed Option",
+        "mod other; use crate::other::Maybe as Option;
+         #[derive(serde::Deserialize)] struct A { x: Option<u8> }",
+        Some("A.x: cannot check"),
+    ),
+    (
+        "resolved type renamed Option",
+        "mod other { pub type Required<T> = Vec<T>; }
+         use crate::other::Required as Option;
+         #[derive(serde::Deserialize)] struct A { x: Option<u8> }",
+        None,
+    ),
+    (
+        "local type named Option",
+        "type Option<T> = Vec<T>;
+         #[derive(serde::Deserialize)] struct A { x: Option<u8> }",
+        None,
+    ),
+    (
+        "opaque function renamed from_value",
+        "mod other; use crate::other::{decode as from_value};
+         fn run(v: serde_json::Value) { from_value(v); }",
+        Some("cannot resolve"),
+    ),
+    (
+        "resolved function renamed from_value",
+        "mod other { pub fn convert(n: u8) -> u8 { n } }
+         use crate::other::convert as from_value;
+         fn run() { from_value(1); }",
+        None,
+    ),
+    (
+        "resolved function imported as from_value",
+        "mod other { pub fn from_value(n: u8) -> u8 { n } }
+         use crate::other::from_value;
+         fn run() { from_value(1); }",
+        None,
+    ),
+    (
+        "local function named from_value",
+        "fn from_value(n: u8) -> u8 { n }
+         fn run() { from_value(1); }",
+        None,
+    ),
+    (
+        "opaque derive renamed Deserialize",
+        "mod other; use crate::other::Decode as Deserialize;
+         #[derive(Deserialize)] struct A { x: Option<u8> }",
+        Some("cannot resolve"),
+    ),
+    (
+        "Serialize renamed Deserialize",
+        "use serde::Serialize as Deserialize;
+         #[derive(Deserialize)] struct A { x: Option<u8> }",
+        None,
+    ),
+    (
+        "imported impl forwards a parsed value through its alias",
+        "mod other; use crate::other::Request as R;
+         impl R {
+             fn read<D: serde::Deserializer<'static>>(d: D) { T::deserialize(d); }
+         }
+         fn run(v: serde_json::Value) { R::read(v); }",
+        Some("validate::json_body"),
+    ),
+    (
+        "imported impl forwards a parsed value through Self",
+        "mod other; use crate::other::Request as R;
+         impl R {
+             fn read<D: serde::Deserializer<'static>>(d: D) { T::deserialize(d); }
+             fn run(v: serde_json::Value) { Self::read(v); }
+         }",
+        Some("validate::json_body"),
+    ),
+    (
+        "imported impl forwards a byte stream",
+        "mod other; use crate::other::Request as R;
+         impl R {
+             fn read<D: serde::Deserializer<'static>>(d: D) { T::deserialize(d); }
+             fn run() { Self::read(serde_json::Deserializer::from_str(text)); }
+         }
+         fn run() { R::read(serde_json::Deserializer::from_str(text)); }",
+        None,
+    ),
+    (
+        "Arc wrapping Option",
+        "use std::sync::Arc as Shared;
+         #[derive(serde::Deserialize)] struct A { x: Shared<Option<u8>> }",
+        Some("A.x: a bare `Option`"),
+    ),
+    (
+        "Arc wrapping a required field",
+        "use std::sync::Arc;
+         #[derive(serde::Deserialize)] struct A { x: Arc<u8> }",
+        None,
+    ),
+    (
+        // syn leaves the item inside the statement macro's tokens.
+        "statement macro emits a struct inside a function",
+        "macro_rules! emit { ($item:item) => { $item }; }
+         fn run() { emit!(#[derive(serde::Deserialize)] struct A { x: Option<u8> }); }",
+        None,
+    ),
+];
+
+#[test]
+fn issue_338_fixtures() {
+    for &(label, source, expected) in CASES {
+        let mut found = Found::default();
+        scan("fixture.rs", source, &mut found).expect("fixture parses");
+        let errors = judge(found, &[]);
+        match expected {
+            Some(reason) => assert!(
+                errors.iter().any(|e| e.contains(reason)),
+                "{label}: {errors:?}"
+            ),
+            None => assert!(errors.is_empty(), "{label}: {errors:?}"),
+        }
+    }
+}

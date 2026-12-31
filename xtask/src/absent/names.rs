@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use syn::{Item, ItemFn, ItemType, Path, UseTree};
 
@@ -6,6 +6,7 @@ use syn::{Item, ItemFn, ItemType, Path, UseTree};
 pub(super) struct Names<'a> {
     imports: HashMap<String, String>,
     pub(super) types: HashMap<String, &'a ItemType>,
+    pub(super) nominal_types: HashSet<String>,
     pub(super) functions: HashMap<String, &'a ItemFn>,
     readers: HashMap<String, Vec<usize>>,
     pub(super) self_ty: Option<String>,
@@ -18,27 +19,23 @@ impl<'a> Names<'a> {
 
     fn collect_in(&mut self, prefix: &str, items: impl Iterator<Item = &'a Item>) {
         let mut uses = Vec::new();
+        let mut impls = Vec::new();
         for item in items {
             match item {
                 Item::Type(t) if !super::test_only(&t.attrs) => {
                     self.types.insert(format!("{prefix}{}", t.ident), t);
                 }
+                Item::Struct(t) if !super::test_only(&t.attrs) => {
+                    self.nominal_types.insert(format!("{prefix}{}", t.ident));
+                }
+                Item::Enum(t) if !super::test_only(&t.attrs) => {
+                    self.nominal_types.insert(format!("{prefix}{}", t.ident));
+                }
                 Item::Fn(f) if !super::test_only(&f.attrs) => {
                     self.functions.insert(format!("{prefix}{}", f.sig.ident), f);
                     self.reader(prefix, &f.sig);
                 }
-                Item::Impl(i) if !super::test_only(&i.attrs) => {
-                    if let syn::Type::Path(ty) = &*i.self_ty {
-                        let owner = format!("{prefix}{}::", self.path(&ty.path));
-                        for item in &i.items {
-                            if let syn::ImplItem::Fn(f) = item
-                                && !super::test_only(&f.attrs)
-                            {
-                                self.reader(&owner, &f.sig);
-                            }
-                        }
-                    }
-                }
+                Item::Impl(i) if !super::test_only(&i.attrs) => impls.push(i),
                 Item::Mod(m) if !super::test_only(&m.attrs) => {
                     if let Some((_, items)) = &m.content {
                         self.collect_in(&format!("{prefix}{}::", m.ident), items.iter());
@@ -50,6 +47,23 @@ impl<'a> Names<'a> {
         }
         for tree in uses {
             self.import(prefix, String::new(), tree);
+        }
+        for i in impls {
+            if let syn::Type::Path(ty) = &*i.self_ty {
+                let name = self.path_in(prefix, &ty.path);
+                let owner = if ty.path.is_ident(name.as_str()) {
+                    format!("{prefix}{name}::")
+                } else {
+                    format!("{name}::")
+                };
+                for item in &i.items {
+                    if let syn::ImplItem::Fn(f) = item
+                        && !super::test_only(&f.attrs)
+                    {
+                        self.reader(&owner, &f.sig);
+                    }
+                }
+            }
         }
     }
 
@@ -82,7 +96,12 @@ impl<'a> Names<'a> {
             UseTree::Name(n) => self.bind(module, prefix, &n.ident, None),
             UseTree::Rename(r) => self.bind(module, prefix, &r.ident, Some(&r.rename)),
             UseTree::Glob(_) => {
-                for name in self.types.keys().chain(self.functions.keys()) {
+                for name in self
+                    .types
+                    .keys()
+                    .chain(&self.nominal_types)
+                    .chain(self.functions.keys())
+                {
                     if let Some(local) = name.strip_prefix(&prefix)
                         && !local.contains("::")
                     {
@@ -141,10 +160,19 @@ impl<'a> Names<'a> {
             }
         }
         let scoped = format!("{module}{}", name.trim_start_matches("self::"));
-        if !module.is_empty() && self.types.contains_key(&scoped) {
+        if !module.is_empty()
+            && (self.types.contains_key(&scoped) || self.nominal_types.contains(&scoped))
+        {
             return scoped;
         }
         local(&name).to_owned()
+    }
+
+    // A rename can hide the spelling that would normally trigger a check.
+    // Callers check any targets they can identify before falling back to this.
+    pub(super) fn renamed_to(path: &Path, resolved: &str, spelling: &str) -> bool {
+        path.segments.last().is_some_and(|s| s.ident == spelling)
+            && resolved.rsplit("::").next() != Some(spelling)
     }
 }
 

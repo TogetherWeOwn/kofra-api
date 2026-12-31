@@ -74,15 +74,37 @@ fn possible<T>(meta: &Meta, inspect: &impl Fn(&Meta) -> Option<T>) -> Option<T> 
     parts.find_map(|m| possible(&m, inspect))
 }
 
-pub(super) fn reads(attrs: &[Attribute], names: &Names) -> bool {
-    attrs.iter().any(|a| {
-        possible(&a.meta, &|m| {
+pub(super) fn reads(attrs: &[Attribute], names: &Names) -> Result<bool, String> {
+    let mut reads = false;
+    for attr in attrs {
+        if let Some(name) = possible(&attr.meta, &|m| {
+            if !m.path().is_ident("derive") {
+                return None;
+            }
+            for derive in args(m) {
+                let path = derive.path();
+                let name = names.path(path);
+                if Names::renamed_to(path, &name, "Deserialize")
+                    && !matches!(
+                        name.as_str(),
+                        "serde::Serialize" | "serde_derive::Serialize"
+                    )
+                {
+                    return Some(name);
+                }
+            }
+            None
+        }) {
+            return Err(name);
+        }
+        reads |= possible(&attr.meta, &|m| {
             (m.path().is_ident("derive")
                 && args(m).any(|a| names.path(a.path()).ends_with("Deserialize")))
             .then_some(())
         })
-        .is_some()
-    })
+        .is_some();
+    }
+    Ok(reads)
 }
 
 fn serde(attrs: &[Attribute]) -> impl Iterator<Item = Meta> {
@@ -175,26 +197,33 @@ impl Names<'_> {
             GenericArgument::Type(t) => Some(t),
             _ => None,
         });
-        match name.rsplit("::").next()? {
-            "Option" => Some(true),
-            "Box" => self.optional(arguments.next()?, module, depth, params),
-            _ => {
-                let Some(alias) = self.types.get(&name) else {
-                    return Some(false);
-                };
-                let mut bindings = HashMap::new();
-                for param in alias.generics.type_params() {
-                    let actual = arguments.next().or(param.default.as_ref())?;
-                    bindings.insert(
-                        param.ident.to_string(),
-                        self.optional(actual, module, depth + 1, params),
-                    );
-                }
-                let owner = name
-                    .strip_suffix(&alias.ident.to_string())
-                    .unwrap_or_default();
-                self.optional(&alias.ty, owner, depth + 1, &bindings)
+        if let Some(alias) = self.types.get(&name) {
+            let mut bindings = HashMap::new();
+            for param in alias.generics.type_params() {
+                let actual = arguments.next().or(param.default.as_ref())?;
+                bindings.insert(
+                    param.ident.to_string(),
+                    self.optional(actual, module, depth + 1, params),
+                );
             }
+            let owner = name
+                .strip_suffix(&alias.ident.to_string())
+                .unwrap_or_default();
+            return self.optional(&alias.ty, owner, depth + 1, &bindings);
+        }
+        if self.nominal_types.contains(&name) {
+            return Some(false);
+        }
+        match name.as_str() {
+            "std::sync::Arc" | "alloc::sync::Arc" => {
+                self.optional(arguments.next()?, module, depth, params)
+            }
+            _ => match name.rsplit("::").next()? {
+                "Option" => Some(true),
+                "Box" => self.optional(arguments.next()?, module, depth, params),
+                _ if Names::renamed_to(path, &name, "Option") => None,
+                _ => Some(false),
+            },
         }
     }
 
