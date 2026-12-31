@@ -319,6 +319,18 @@ export function checkoutGuard(options) {
 			await workspace('ws_smoke', `t_${'2'.repeat(16)}`);
 			await member('ws_person', 'usr_person', 'owner');
 			await member('ws_smoke', 'usr_smoke', 'owner');
+			const memberships = () =>
+				db
+					.prepare(
+						'SELECT workspace_id, user_id, role, status, created_at FROM api_members ORDER BY rowid'
+					)
+					.raw();
+			const owners = await memberships();
+			assert.deepEqual(owners, [
+				['ws_person', 'usr_person', 'owner', 'active', now],
+				['ws_smoke', 'usr_smoke', 'owner', 'active', now]
+			]);
+			const withViewer = (status) => [...owners, ['ws_person', 'usr_smoke', 'viewer', status, now]];
 
 			const call = async (method, route, id, userId, body) => {
 				const response = await mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
@@ -356,6 +368,7 @@ export function checkoutGuard(options) {
 			);
 			await t.test('refused when the fixture is one member of a real workspace', async () => {
 				await member('ws_person', 'usr_smoke', 'viewer');
+				assert.deepEqual(await memberships(), withViewer('active'));
 				await refused('ws_person', 'usr_person');
 			});
 			await t.test('still refused on retry after disabling the fixture viewer', async () => {
@@ -366,6 +379,7 @@ export function checkoutGuard(options) {
 					)
 					.run();
 				assert.equal(meta.changes, 1);
+				assert.deepEqual(await memberships(), withViewer('disabled'));
 				await refused('ws_person', 'usr_person');
 			});
 			await t.test('allowed for the same workspace and request without the fixture', async () => {
@@ -374,9 +388,11 @@ export function checkoutGuard(options) {
 						"DELETE FROM api_members WHERE workspace_id = 'ws_person' AND user_id = 'usr_smoke'"
 					)
 					.run();
+				assert.deepEqual(await memberships(), owners);
 				const { status, json } = await checkout('ws_person', 'usr_person');
 				assert.deepEqual([status, json], [200, { url: checkoutUrl }], calls.join('\n'));
 				assert.equal(calls.at(-1), 'POST https://api.stripe.com/v1/checkout/sessions');
+				assert.deepEqual(await memberships(), owners);
 			});
 		});
 	});
