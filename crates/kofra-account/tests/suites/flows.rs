@@ -2537,6 +2537,46 @@ fn a_late_removal_notice_tells_what_happened_and_when() {
 }
 
 #[test]
+fn regenerating_recovery_codes_mails_now_or_retries_the_notice_once() {
+    for outage in [false, true] {
+        let h = Harness::new(SignupMode::Invite);
+        let session = h.signed_up("ada");
+        h.enable_totp(&session);
+        assert!(h.finish_notices());
+        let mailer = &h.ports().mailer;
+        let before = mailer.sent.borrow().len();
+        mailer.fail.set(outage);
+
+        let response = h.call("POST", "recovery-codes", Some(&session), None);
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response.body["recovery_codes"].as_array().map(Vec::len),
+            Some(10)
+        );
+        assert_eq!(mailer.sent.borrow().len() - before, usize::from(!outage));
+
+        if outage {
+            mailer.fail.set(false);
+            assert_eq!(h.cron(), 0, "a failed send waits before retrying");
+            h.advance(NOTICE_RETRY_MS);
+            assert_eq!(h.cron(), 1);
+        } else {
+            assert!(h.finish_notices());
+        }
+        h.advance(NOTICE_RETRY_MS);
+        assert_eq!(h.cron(), 0, "a delivered notice is never sent twice");
+
+        let sent = mailer.sent.borrow();
+        assert_eq!(sent.len() - before, 1);
+        assert!(
+            sent[before]
+                .text
+                .contains("New recovery codes were created")
+        );
+    }
+}
+
+#[test]
 fn a_security_notice_is_not_mailed_once_its_record_expired() {
     let h = Harness::new(SignupMode::Invite);
     let s = h.signed_up("ada");
