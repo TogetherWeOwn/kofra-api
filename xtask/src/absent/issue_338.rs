@@ -128,6 +128,25 @@ const CASES: &[(&str, &str, Option<&str>)] = &[
         Some("A.x: a bare `Option`"),
     ),
     (
+        "child alias cannot shadow the prelude used by a parent alias",
+        "type Maybe<T> = Option<T>;
+         mod child {
+             type Option<T> = Vec<T>;
+             #[derive(serde::Deserialize)] struct A { x: super::Maybe<u8> }
+         }",
+        Some("A.x: a bare `Option`"),
+    ),
+    (
+        "child module cannot shadow a crate-root alias's imported type",
+        "use std::option::Option as Container;
+         type Maybe<T> = Container<T>;
+         mod child {
+             mod std { pub mod option { pub struct Option<T>(T); } }
+             #[derive(serde::Deserialize)] struct A { x: crate::Maybe<u8> }
+         }",
+        Some("A.x: a bare `Option`"),
+    ),
+    (
         "absolute standard Option cannot resolve to a local lookalike",
         "mod std { pub mod option { pub struct Option<T>(T); } }
          #[derive(serde::Deserialize)] struct A { x: ::std::option::Option<u8> }",

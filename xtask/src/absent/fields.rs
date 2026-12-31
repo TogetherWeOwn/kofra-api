@@ -211,7 +211,11 @@ impl Names<'_> {
             }
         }
         let name = self.path_in(module, path);
-        if let Some(alias) = self.types.get(&name) {
+        // A fallback name in a parent alias cannot refer to a type in the caller's module.
+        let in_defining_scope = (!module.starts_with("crate::") && !module.starts_with("super::"))
+            || name.starts_with("crate::")
+            || name.starts_with("super::");
+        if in_defining_scope && let Some(alias) = self.types.get(&name) {
             let mut bindings = HashMap::new();
             for param in alias.generics.type_params() {
                 let actual = arguments.next().or(param.default.as_ref())?;
@@ -225,7 +229,7 @@ impl Names<'_> {
                 .unwrap_or_default();
             return self.optional(&alias.ty, owner, depth + 1, &bindings);
         }
-        if self.nominal_types.contains(&name) {
+        if in_defining_scope && self.nominal_types.contains(&name) {
             return Some(false);
         }
         match name.as_str() {
