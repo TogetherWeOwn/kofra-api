@@ -35,9 +35,15 @@ impl<'a> Names<'a> {
                 .iter()
                 .map(|(name, target)| (format!("crate::{name}"), target.clone()))
                 .collect();
+            let root_functions: Vec<_> = self
+                .functions
+                .iter()
+                .map(|(name, function)| (format!("crate::{name}"), *function))
+                .collect();
             self.types.extend(root_aliases);
             self.nominal_types.extend(root_nominals);
             self.imports.extend(root_imports);
+            self.functions.extend(root_functions);
         }
         self.module.push_str(&format!("{child}::"));
         let parent_name = |name: String| {
@@ -54,6 +60,10 @@ impl<'a> Names<'a> {
         self.nominal_types = std::mem::take(&mut self.nominal_types)
             .into_iter()
             .map(parent_name)
+            .collect();
+        self.functions = std::mem::take(&mut self.functions)
+            .into_iter()
+            .map(|(name, function)| (parent_name(name), function))
             .collect();
     }
 
@@ -73,9 +83,11 @@ impl<'a> Names<'a> {
         format!("crate::{module}{remaining}")
     }
 
-    fn qualified_type(&self, name: &str) -> bool {
+    fn qualified_item(&self, name: &str) -> bool {
         (name.starts_with("crate::") || name.starts_with("super::"))
-            && (self.types.contains_key(name) || self.nominal_types.contains(name))
+            && (self.types.contains_key(name)
+                || self.nominal_types.contains(name)
+                || self.functions.contains_key(name))
     }
 
     fn collect_in(&mut self, prefix: &str, items: impl Iterator<Item = &'a Item>) {
@@ -145,6 +157,7 @@ impl<'a> Names<'a> {
     pub(super) fn reader_inputs(&self, name: &str) -> Option<&[usize]> {
         self.readers
             .get(name)
+            .or_else(|| self.readers.get(local(name)))
             .map(Vec::as_slice)
             .or_else(|| (name.rsplit("::").next() == Some("deserialize")).then_some(&[0]))
     }
@@ -216,7 +229,7 @@ impl<'a> Names<'a> {
             return format!("::{name}");
         }
         for _ in 0..=self.imports.len() {
-            if name.starts_with("::") || self.qualified_type(&name) {
+            if name.starts_with("::") || self.qualified_item(&name) {
                 return name;
             }
             let relative = local(&name);
@@ -228,7 +241,7 @@ impl<'a> Names<'a> {
             };
             let Some(target) = target else { break };
             if local(target) == first {
-                if relative == first && self.qualified_type(target) {
+                if relative == first && self.qualified_item(target) {
                     return target.clone();
                 }
                 break;

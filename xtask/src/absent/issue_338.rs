@@ -72,6 +72,20 @@ const CASES: &[(&str, &str, Option<&str>)] = &[
         None,
     ),
     (
+        "relative external serde reader is not shadowed by a parent module",
+        "mod serde_json { pub mod value { pub fn from_value(n: u8) -> u8 { n } } }
+         mod child {
+             fn run(v: serde_json::Value) { let _ = serde_json::value::from_value::<u8>(v); }
+         }",
+        Some(FROM_BYTES),
+    ),
+    (
+        "explicit child reference can call a harmless root helper",
+        "mod serde_json { pub mod value { pub fn from_value(n: u8) -> u8 { n } } }
+         mod child { fn run() { let _ = crate::serde_json::value::from_value(1); } }",
+        None,
+    ),
+    (
         "serde glob in child module does not resolve to the parent's function",
         "fn from_value(n: u8) -> u8 { n }
          mod child { use serde_json::*; fn run(v: Value) { let _ = from_value::<u8>(v); } }",
