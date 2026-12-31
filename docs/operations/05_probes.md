@@ -3,8 +3,12 @@
 ## Onboarding probe
 
 The `Onboarding probe` workflow (`tools/release/onboard-probe.mjs`) probes production every six
-hours. The scheduled run is on `main`, which the `production` environment refuses, so it only starts a probe on the
-newest [`production-*` tag](04_console_api_deploy.md). It also runs on demand: start it on such a tag for production and on `main` for staging. It runs in an environment with `CONSOLE_SMOKE_EPHEMERAL=true`. It uses the same settings as the
+hours. The scheduler on `main` dispatches both probes with three onboarding samples on the tag
+from the last successful [production deploy](04_console_api_deploy.md). It waits for the next
+schedule when a deploy completes after a scheduled run was created. To recover a missed scheduled
+probe, use a fresh dispatch with `check=both` and `samples=3`. Rerunning the scheduler does not
+dispatch again. Start on-demand probes on a `production-*` tag for production and on `main` for
+staging. Onboarding runs when `CONSOLE_SMOKE_EPHEMERAL=true`. It uses the same settings as the
 release fixture smoke. Each sample mints a test invite, opens the link, signs up, waits for the
 workspace, creates a read-only API token and requests the bucket list. The run summary reports
 p50, p95 and max for both elapsed time from opening the invite link and time in each phase. It
@@ -18,8 +22,9 @@ For the marketing and billing event baseline, see the [self-serve funnel readbac
 
 ## S3 first-byte probe
 
-The `s3` check in the `Onboarding probe` workflow measures the signed public S3 path from a GitHub-hosted
-runner when a person starts it. Each run uploads synthetic bytes, checks the bytes returned by a full GET, deletes the object,
+The S3 check in the `Onboarding probe` workflow measures the signed public S3 path from a GitHub-hosted
+runner every six hours and on demand with `check=s3` or `check=both`, when `S3_TTFB_PROBE_ENABLED=true`.
+Each run uploads synthetic bytes, checks the bytes returned by a full GET, deletes the object,
 and verifies that a signed HEAD returns 404. The Actions summary and structured log report PUT response
 headers, GET response headers, and the first GET body byte in milliseconds. This is a read immediately
 after a write, so it measures the newly written object path.
@@ -35,7 +40,7 @@ Set `S3_TTFB_PROBE_BUCKET` and `S3_TTFB_PROBE_ENDPOINT` there and enable samplin
 
 The workflow serializes runs per environment and only writes the reserved key `lanes/s3ttfbprobe/sample`.
 It verifies cleanup before each sample and in a separate recovery job after failed or timed-out runs.
-The cleanup readback verifies that the sample is absent through S3. Before enabling samples,
+The cleanup readback verifies that the sample is absent through S3. Before enabling recurring samples,
 verify that the gateway can reclaim retired backing data for this bucket. A successful S3 deletion
 can leave retired data and catalogue records behind.
 To retire the fixture, turn off sampling, let the active run finish, and dispatch the workflow with

@@ -139,16 +139,16 @@ const strict = (context, values) =>
   });
 // Whether a job can start on `ref` for some event, attempt and result of the jobs it needs. A job that needs a skipped
 // one is skipped too, unless its own condition asks for the state of the run.
-function canStart(all, name, ref, inputs = {}, events = ["workflow_dispatch", "schedule", "push"]) {
+function canStart(all, name, ref, inputs = {}, events = ["workflow_dispatch", "schedule", "push"], attempts = [1, 2]) {
   const condition = ownIf(all[name]);
   const needs = needed(all[name]);
   const asks = /\b(?:always|cancelled|failure|success)\(\)/.test(condition);
-  if (!asks && !needs.every((need) => canStart(all, need, ref, inputs, events))) return false;
+  if (!asks && !needs.every((need) => canStart(all, need, ref, inputs, events, attempts))) return false;
   const evaluate = new Function("github", "inputs", "needs", "startsWith", "always", "cancelled", "failure", `return (${condition})`);
   const [, type, refName] = /^refs\/(head|tag)s\/(.+)$/.exec(ref);
   const known = { repository: "TogetherWeOwn/kofra-api", ref, ref_name: refName, ref_type: type === "head" ? "branch" : "tag" };
   const runs = events.flatMap((event_name) =>
-    [1, 2].flatMap((run_attempt) => [true, false].map((ref_protected) => ({ ...known, event_name, run_attempt, ref_protected }))),
+    attempts.flatMap((run_attempt) => [true, false].map((ref_protected) => ({ ...known, event_name, run_attempt, ref_protected }))),
   );
   return runs.some((github) => ["success", "failure"].some((result) =>
     evaluate(
@@ -207,7 +207,7 @@ test("a job gets a production environment only on a production- tag", () => {
     "onboard-probe.yml s3_cleanup",
     "onboard-probe.yml s3_probe",
   ]);
-  const checks = ["onboarding", "s3", "s3-cleanup"];
+  const checks = ["onboarding", "s3", "s3-cleanup", "both"];
   const production = checks.map((check) => ({ check, target: "production" }));
   for (const { file, name, all } of found) {
     assert.ok(production.some((input) => canStart(all, name, productionTag, input)), `${file} ${name} refuses the tag`);
@@ -227,6 +227,25 @@ test("a job gets a production environment only on a production- tag", () => {
       assert.equal(canStart(probe, "wrong_ref", ref, { check: "s3", target }), !right, `${target} on ${ref}`);
     }
   }
+  for (const [target, ref] of [["production", productionTag], ["staging", "refs/heads/main"]]) {
+    for (const name of ["probe", "erase", "s3_probe", "s3_cleanup"]) {
+      assert.equal(canStart(probe, name, ref, { check: "both", target }), true, `${name} skips the combined probe`);
+    }
+  }
+});
+
+test("a deploy on the wrong ref fails without entering the production jobs", () => {
+  const all = jobs(workflow("deploy-production.yml"));
+  const enabled = (ref) => Object.keys(all).filter((name) => canStart(all, name, ref));
+  assert.deepEqual(enabled(productionTag), ["build", "deploy_production"]);
+  for (const ref of ["refs/heads/main", "refs/heads/production-1", "refs/tags/main"]) {
+    assert.deepEqual(enabled(ref), ["wrong_ref"]);
+  }
+  const script = all.wrong_ref.split(/^ {6}- run: \|\n/m)[1].replace(/^ {10}/gm, "");
+  const result = spawnSync("bash", ["-e", "-c", script], { encoding: "utf8" });
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /::error::.*production- tag/);
+  assert.doesNotMatch(all.wrong_ref, /environment:|\bsecrets\b|\buses:/m);
 });
 
 test("the manual-run rule sees every way to name a production deploy", () => {
@@ -258,11 +277,13 @@ test("no automatic workflow has a token that can start another workflow", () => 
   assert.deepEqual(found.map(({ file }) => file), []);
 });
 
-test("the probe's schedule only starts a production probe on the newest production- tag", () => {
+test("the probe's schedule dispatches both checks on the successfully deployed tag at most once", () => {
   const all = jobs(workflow("onboard-probe.yml"));
   const none = { check: undefined, target: undefined };
   assert.deepEqual(Object.keys(all).filter((name) => canStart(all, name, "refs/heads/main", none, ["schedule"])), ["scheduled_start"]);
   assert.equal(canStart(all, "scheduled_start", "refs/heads/main", none, ["workflow_dispatch", "push"]), false);
+  assert.equal(canStart(all, "scheduled_start", "refs/heads/main", none, ["schedule"], [2]), false);
+  assert.equal(canStart(all, "scheduled_start", productionTag, none, ["schedule"]), false);
   assert.deepEqual(Object.keys(all).filter((name) => /^ {6}\S+: write/m.test(header(all[name]))), ["scheduled_start"]);
   const start = all.scheduled_start;
   assert.match(start, /^ {4}permissions:\n {6}actions: write\n {6}contents: read\n {4}steps:/m);
@@ -273,20 +294,46 @@ test("the probe's schedule only starts a production probe on the newest producti
     const log = join(bin, "log");
     writeFileSync(
       join(bin, "gh"),
-      '#!/bin/bash\nif [[ $1 == api ]]; then [[ $REFS != fail ]] || exit 1; printf "%s\\n" $REFS; else echo "$*" >> "$LOG"; fi\n',
+      `#!/bin/bash
+case "$*" in
+  "api repos/o/r/actions/runs/401") echo "$SCHEDULE" ;;
+  "api --paginate repos/o/r/actions/workflows/deploy-production.yml/runs?event=workflow_dispatch&status=success&per_page=100")
+    [[ $DEPLOYS != fail ]] || exit 1
+    printf '%s\\n' "$DEPLOYS"
+    ;;
+  "api repos/o/r/actions/runs/400/jobs") echo "$JOBS" ;;
+  "api repos/o/r/commits/tags/"*) echo "$TAGGED" ;;
+  "workflow run onboard-probe.yml --ref "*) echo "$*" >> "$LOG"; exit "$DISPATCH_EXIT" ;;
+  *) echo "Unexpected gh call: $*" >&2; exit 1 ;;
+esac
+`,
       { mode: 0o755 },
     );
-    for (const [refs, code, tag] of [
-      ["", 0],
-      ["refs/tags/production-20261228-180000 refs/tags/production-20270101-000000 refs/tags/production-20261231-235959", 0, "production-20270101-000000"],
-      ["refs/tags/production-20261228-180000 refs/tags/production-zzz refs/tags/production-99999999-999999x", 0, "production-20261228-180000"],
-      ["fail", 1],
+    const tag = "production-20261231-000000";
+    const sha = "a".repeat(40);
+    const deployed = { id: 400, head_branch: tag, head_sha: sha, updated_at: "2026-12-31T00:01:00Z" };
+    const later = { ...deployed, head_branch: "production-20261231-060000", updated_at: "2026-12-31T06:02:00Z" };
+    const unrecognized = [null, "main", "production-zzz", "production-99999999-999999x"].map((head_branch) => ({ ...later, head_branch }));
+    const page = (...workflow_runs) => JSON.stringify({ workflow_runs });
+    for (const [label, deploys, job, tagged, dispatchExit, code, expected] of [
+      ["no tagged success", page(...unrecognized), "success", sha, 0, 0, ""],
+      ["most recent deployed tag across pages", `${page(...unrecognized, { ...deployed, head_branch: "production-20261231-000001", updated_at: "2026-12-31T00:00:30Z" })}\n${page(deployed)}`, "success", sha, 0, 0, tag],
+      ["delayed across a newer deploy", page(deployed, later), "success", sha, 0, 0, ""],
+      ["green run with a skipped deploy", page(deployed), "skipped", sha, 0, 1, ""],
+      ["moved tag", page(deployed), "success", "b".repeat(40), 0, 1, ""],
+      ["API failed", "fail", "success", sha, 0, 1, ""],
+      ["dispatch failed", page(deployed), "success", sha, 1, 1, tag],
     ]) {
       writeFileSync(log, "");
-      const env = { PATH: `${bin}:${process.env.PATH}`, LOG: log, REFS: refs, GH_REPO: "o/r" };
-      const { status } = spawnSync("bash", ["-e", "-c", script], { env });
-      assert.equal(status, code, refs);
-      assert.equal(readFileSync(log, "utf8"), tag ? `workflow run onboard-probe.yml --ref ${tag} -f check=onboarding -f target=production\n` : "", refs);
+      const env = {
+        PATH: `${bin}:${process.env.PATH}`, LOG: log, DEPLOYS: deploys, TAGGED: JSON.stringify({ sha: tagged }),
+        JOBS: JSON.stringify({ jobs: [{ name: "Deploy production", conclusion: job }, { name: "Build console and API", conclusion: "success" }] }),
+        DISPATCH_EXIT: String(dispatchExit), GH_REPO: "o/r", GITHUB_RUN_ID: "401",
+        SCHEDULE: JSON.stringify({ created_at: "2026-12-31T06:00:00Z" }),
+      };
+      const { status, stderr } = spawnSync("bash", ["-e", "-c", script], { env, encoding: "utf8" });
+      assert.equal(status, code, `${label}: ${stderr}`);
+      assert.equal(readFileSync(log, "utf8"), expected ? `workflow run onboard-probe.yml --ref ${expected} -f check=both -f target=production -f samples=3\n` : "", label);
     }
   } finally {
     rmSync(bin, { recursive: true });

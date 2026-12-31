@@ -1,7 +1,7 @@
 name: Onboarding probe
 
 on:
-  # Only starts a production probe on the newest production- tag, see `scheduled_start`.
+  # Starts both probes on the last successfully deployed production tag.
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch:
@@ -9,7 +9,7 @@ on:
       check:
         description: Check to run
         type: choice
-        options: [onboarding, s3, s3-cleanup]
+        options: [onboarding, s3, s3-cleanup, both]
         default: onboarding
       target:
         description: Environment to probe
@@ -34,8 +34,8 @@ concurrency:
 jobs:
   # A scheduled run is on `main`, where the production environment gives no secrets.
   scheduled_start:
-    name: Start a production probe on the newest tag
-    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+    name: Start both production probes on the deployed tag
+    if: github.repository == 'TogetherWeOwn/kofra-api' && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -46,13 +46,30 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          refs=$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/production-" --jq '.[].ref')
-          tag=$(sed -nE 's#^refs/tags/(production-[0-9]{8}-[0-9]{6})$#\1#p' <<< "$refs" | sort | tail -n 1)
-          if [[ -z "$tag" ]]; then
-            echo "::notice::There is no production- tag yet, so no probe was started."
+          set -euo pipefail
+          api="repos/$GH_REPO/actions"
+          scheduled_at=$(gh api "$api/runs/$GITHUB_RUN_ID" | jq -er .created_at)
+          deployed=$(gh api --paginate "$api/workflows/deploy-production.yml/runs?event=workflow_dispatch&status=success&per_page=100" |
+            jq -sr '[.[].workflow_runs[] | select((.head_branch // "") | test("^production-[0-9]{8}-[0-9]{6}$"))]
+              | max_by(.updated_at) | select(. != null) | [.id, .head_branch, .head_sha, .updated_at] | @tsv')
+          if [[ -z "$deployed" ]]; then
+            echo "::notice::No production tag has a successful deploy run."
             exit 0
           fi
-          gh workflow run onboard-probe.yml --ref "$tag" -f check=onboarding -f target=production
+          IFS=$'\t' read -r deploy_run tag sha deployed_at <<< "$deployed"
+          if [[ "$deployed_at" > "$scheduled_at" ]]; then
+            echo "::notice::Production was deployed after this schedule started. The next schedule can probe it."
+            exit 0
+          fi
+          gh api "$api/runs/$deploy_run/jobs" |
+            jq -e 'any(.jobs[]; .name == "Deploy production" and .conclusion == "success")' >/dev/null ||
+            { echo "::error::Run $deploy_run did not complete the production deploy job."; exit 1; }
+          tagged_sha=$(gh api "repos/$GH_REPO/commits/tags/$tag" | jq -er .sha)
+          if [[ "$tagged_sha" != "$sha" ]]; then
+            echo "::error::Production tag $tag has moved since its successful deploy."
+            exit 1
+          fi
+          gh workflow run onboard-probe.yml --ref "$tag" -f check=both -f target=production -f samples=3
 
   # Without this, a cleanup on the wrong ref would skip every job and look finished.
   wrong_ref:
@@ -66,7 +83,7 @@ jobs:
           exit 1
 
   probe:
-    if: inputs.check == 'onboarding' && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main')
+    if: (inputs.check == 'onboarding' || inputs.check == 'both') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main')
     name: Probe ${{ inputs.target }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -105,7 +122,7 @@ jobs:
     name: Erase probe fixtures (${{ inputs.target }})
     needs: probe
     # Environment variables are not available to a job-level `if`: the step checks the switch.
-    if: always() && inputs.check == 'onboarding' && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main')
+    if: always() && (inputs.check == 'onboarding' || inputs.check == 'both') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment:
@@ -130,7 +147,7 @@ jobs:
 
   s3_probe:
     name: Probe first S3 object byte
-    if: inputs.check == 's3' && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main')
+    if: (inputs.check == 's3' || inputs.check == 'both') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment:
