@@ -213,8 +213,10 @@ impl<'a> Names<'a> {
                     ) {
                         derives.push(binding.clone());
                     }
-                } else if ty && !value {
-                    owners.push((binding.clone(), target.clone()));
+                } else if !value && (ty || is_macro) {
+                    if ty {
+                        owners.push((binding.clone(), target.clone()));
+                    }
                     continue;
                 }
                 selected.insert(binding.clone(), target.clone());
@@ -226,6 +228,15 @@ impl<'a> Names<'a> {
                 .extend(values.into_iter().filter(|key| !selected.contains_key(key)));
             self.deserialize_derives.extend(derives);
             self.imports = selected;
+        }
+        // A type declaration leaves the value namespace open for a glob or
+        // an outer reader only if this scope supplies no value of its own.
+        if !self.types_only {
+            self.type_only_items.retain(|name| {
+                !self.imports.contains_key(name)
+                    && !self.functions.contains_key(name)
+                    && !self.value_only.contains(name)
+            });
         }
         // An external glob can also export a value under a type's name. Prefer
         // a known type over an unclassified glob, never over an explicit import.
@@ -276,7 +287,8 @@ impl<'a> Names<'a> {
                         self.deserialize_derives.insert(binding.clone());
                     }
                     if binding != target
-                        && !self.declared.contains(&binding)
+                        && (!self.declared.contains(&binding)
+                            || (!self.types_only && self.type_only_items.contains(&binding)))
                         && (!self.imports.contains_key(&binding)
                             || (known_type && uncertain.remove(&binding)))
                     {
@@ -285,6 +297,9 @@ impl<'a> Names<'a> {
                         }
                         if *exported && self.exported.contains(&target) {
                             self.exported.insert(binding.clone());
+                        }
+                        if !self.types_only {
+                            self.type_only_items.remove(&binding);
                         }
                         self.imports.insert(binding, target);
                     }
@@ -629,6 +644,14 @@ impl<'a> Names<'a> {
         self.types.len() + self.index.map_or(0, |index| index.types.len())
     }
 
+    pub(super) fn known_value(&self, name: &str) -> bool {
+        self.function(name).is_some()
+            || self.value_only.contains(name)
+            || self
+                .index
+                .is_some_and(|index| index.value_only.contains(name))
+    }
+
     pub(super) fn function(&self, name: &str) -> Option<&'a ItemFn> {
         self.functions
             .get(name)
@@ -645,8 +668,10 @@ fn external_type(path: &str) -> bool {
         return true;
     }
     let leaf = path.rsplit("::").next().unwrap_or_default();
-    matches!(path.split("::").next(), Some("std" | "core" | "alloc"))
-        && leaf.starts_with(char::is_uppercase)
+    matches!(
+        path.split("::").next(),
+        Some("std" | "core" | "alloc" | "serde_json")
+    ) && leaf.starts_with(char::is_uppercase)
         && leaf.contains(char::is_lowercase)
 }
 

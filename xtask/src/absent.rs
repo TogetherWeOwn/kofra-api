@@ -552,7 +552,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
         let last = name.rsplit("::").next().unwrap_or_default();
         let why = match last {
             _ if self.unresolved_reader(&name, &expr.path) => Some(UNRESOLVED_READER),
-            "from_value" if self.names.function(&name).is_none() => Some(FROM_BYTES),
+            "from_value" if !self.names.known_value(&name) => Some(FROM_BYTES),
             _ if self.names.reader_inputs(&name).is_some() => Some(UNVERIFIED),
             "from_slice" | "from_str" | "from_reader"
                 if self.file.starts_with("kofra-storage-mgmt/")

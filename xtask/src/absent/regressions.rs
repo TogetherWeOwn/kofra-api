@@ -1690,3 +1690,94 @@ fn imported_macro_survives_same_name_type() {
         assert_eq!(errors.len(), 1, "{imports} {errors:?}");
     }
 }
+
+const READER_PAIR: &str = "
+    pub use serde_json::from_value as load;
+    pub fn noop<T>(_:serde_json::Value)->Vec<T>{Vec::new()}
+    pub use serde_json::Value as Data;
+    macro_rules! give { () => {} } pub(crate) use give;";
+
+#[test]
+fn inner_value_import_wins_even_with_a_same_named_type() {
+    for declaration in [
+        "struct from_value { n:u8 }",
+        "enum from_value {}",
+        "mod from_value {}",
+        "use crate::provider::Data as from_value;",
+    ] {
+        for (outer, inner, expected) in [("noop", "load", 1), ("load", "noop", 0)] {
+            let input = format!(
+                "use crate::provider::{outer} as from_value;
+                fn run(v:serde_json::Value) {{
+                    {declaration}
+                    use crate::provider::{inner} as from_value;
+                    let _=from_value::<u16>(v);
+                }}"
+            );
+            let errors = renamed_import("inner-type-value", READER_PAIR, &input);
+            assert_eq!(errors.len(), expected, "{declaration} {inner} {errors:?}");
+            assert!(errors.iter().all(|e| e.contains("validate::json_body")));
+        }
+    }
+}
+
+#[test]
+fn external_types_and_macros_leave_function_imports_intact() {
+    for other in [
+        "use serde_json::Value as from_value;",
+        "use crate::provider::Data as from_value;",
+        "use crate::provider::give as from_value;",
+    ] {
+        for (reader, count) in [
+            ("serde_json::from_value", 1),
+            ("crate::provider::load", 1),
+            ("crate::provider::noop", 0),
+        ] {
+            let value = format!("use {reader} as from_value;");
+            for imports in [format!("{other}{value}"), format!("{value}{other}")] {
+                let input =
+                    format!("{imports} fn run(v:serde_json::Value){{let _=from_value::<u8>(v);}}");
+                let errors = renamed_import("competing-reader", READER_PAIR, &input);
+                assert_eq!(errors.len(), count, "{imports} {errors:?}");
+                assert!(
+                    errors.iter().all(|e| e.contains("validate::json_body")),
+                    "{imports} {errors:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn callable_constants_shadow_readers_only_inside_the_block() {
+    for kind in ["static", "const"] {
+        let input = format!(
+            "use crate::provider::load as from_value;
+            fn run(v:serde_json::Value) {{
+                {{ {kind} from_value:fn(u8)=|_|{{}}; from_value(1); }}
+                let _=from_value::<u16>(v);
+            }}"
+        );
+        let errors = renamed_import("callable-value", READER_PAIR, &input);
+        assert_eq!(errors.len(), 1, "{kind} {errors:?}");
+        assert!(errors[0].contains("validate::json_body"));
+    }
+}
+
+#[test]
+fn glob_supplies_a_reader_only_without_a_local_value() {
+    for (local, count) in [
+        ("", 1),
+        ("fn decode(_:serde_json::Value)->Result<u8,()>{Ok(1)}", 0),
+    ] {
+        let errors = renamed_import(
+            "local-glob-value",
+            "pub use serde_json::from_value as decode;",
+            &format!(
+                "fn f(v:serde_json::Value){{struct decode{{x:u8}} {local} use crate::provider::*; let _:Result<u8,_>=decode(v);}}"
+            ),
+        );
+        assert_eq!(errors.len(), count, "{local} {errors:?}");
+        assert!(errors.iter().all(|e| e.contains("validate::json_body")));
+    }
+}
