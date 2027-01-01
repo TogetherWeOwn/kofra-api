@@ -1560,3 +1560,133 @@ fn globbed_named_struct_keeps_its_reader() {
     );
     assert_eq!(errors.len(), 1, "{errors:?}");
 }
+
+#[test]
+fn external_type_import_order_preserves_value_reader() {
+    for value in [
+        "use serde_json::from_value;",
+        "use crate::provider::read as from_value;",
+    ] {
+        let ty = "use std::collections::VecDeque as from_value;";
+        for imports in [format!("{ty}{value}"), format!("{value}{ty}")] {
+            let input =
+                format!("{imports} fn run(v:serde_json::Value) {{ let _=from_value::<u8>(v); }}");
+            let errors = renamed_import(
+                "external-reader",
+                "pub use serde_json::from_value as read;",
+                &input,
+            );
+            assert!(
+                errors.iter().any(|e| e.contains("validate::json_body")),
+                "{imports} {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inner_types_preserve_outer_values_and_derives() {
+    for item in [
+        "struct decode{x:u8}",
+        "enum decode{}",
+        "mod decode{}",
+        "use crate::provider::Tag as decode;",
+    ] {
+        let input = format!(
+            "use serde_json::from_value as decode; use crate::provider::Decode as Deserialize;
+            fn run(v:serde_json::Value) {{ {item} use crate::provider::Tag as Deserialize;
+            #[derive(Deserialize)] struct Probe {{x:Option<u8>}} decode::<u8>(v); }}"
+        );
+        for (derive, count) in [("Deserialize", 2), ("Serialize", 1)] {
+            let errors = renamed_import(
+                "block-types",
+                &format!("pub enum Tag{{}} pub use serde::{derive} as Decode;"),
+                &input,
+            );
+            assert_eq!(errors.len(), count, "{item} {derive} {errors:?}");
+            assert!(errors.iter().any(|e| e.contains("validate::json_body")));
+        }
+    }
+}
+
+#[test]
+fn test_files_cannot_supply_inline_production_names() {
+    for layout in [
+        "crates/kofra-api-types/src/review.rs",
+        "crates/kofra-api-types/src/review/mod.rs",
+    ] {
+        for (production, test, expected) in [("Option", "Vec", true), ("Vec", "Option", false)] {
+            let errors = scan_files(
+                "mixed-alias",
+                &[
+                    (
+                        "crates/kofra-api-types/src/lib.rs",
+                        &format!(
+                            "#[cfg(test)] mod review; #[cfg(not(test))] mod review {{pub type Slot={production}<u8>; pub use serde::Deserialize as Decode; mod child;}}"
+                        ),
+                    ),
+                    (
+                        layout,
+                        &format!(
+                            "pub type Slot={test}<u8>; pub use serde::Serialize as Decode; #[derive(serde::Deserialize)] struct TestOnly{{x:Option<u8>}}"
+                        ),
+                    ),
+                    (
+                        "crates/kofra-api-types/src/review/child.rs",
+                        "use super::{Slot,Decode}; #[derive(Decode)] struct Probe {x:Slot}",
+                    ),
+                ],
+            );
+            assert!(!errors.iter().any(|e| e.contains("TestOnly.x")));
+            assert_eq!(
+                errors.iter().any(|e| e.contains("Probe.x: a bare")),
+                expected,
+                "{layout} {production}"
+            );
+        }
+    }
+}
+
+#[test]
+fn primitive_static_and_macro_imports_respect_field_types() {
+    let source = "pub use std::primitive::u32 as Count; pub static N:u8=0; macro_rules! emit { ($item:item)=>{$item} } pub(crate) use emit;";
+    for import in [
+        "use std::primitive::u32 as Option;",
+        "use crate::provider::Count as Option;",
+    ] {
+        let errors = renamed_import(
+            "primitive",
+            source,
+            &format!("{import} #[derive(serde::Deserialize)] struct Probe{{x:Option}}"),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    for value in ["N", "emit"] {
+        let errors = renamed_import(
+            "non-type",
+            source,
+            &format!(
+                r#"use crate::provider::{value} as Option; #[derive(serde::Deserialize)] struct Probe{{ #[serde(deserialize_with="Option::deserialize")] x:Option<u8>, y:Option<u8> }}"#
+            ),
+        );
+        assert_eq!(errors.len(), 1, "{value} {errors:?}");
+        assert!(errors[0].contains("Probe.y: a bare"), "{value} {errors:?}");
+    }
+}
+
+#[test]
+fn imported_macro_survives_same_name_type() {
+    for imports in [
+        "emit as stringify, Tag as stringify",
+        "Tag as stringify, emit as stringify",
+    ] {
+        let errors = renamed_import(
+            "macro-type",
+            "pub enum Tag{} macro_rules! emit { ($item:item)=>{$item} } pub(crate) use emit;",
+            &format!(
+                "use crate::provider::{{{imports}}}; fn f(){{ stringify!{{#[derive(serde::Deserialize)] struct Probe{{x:Option<u8>}}}} }}"
+            ),
+        );
+        assert_eq!(errors.len(), 1, "{imports} {errors:?}");
+    }
+}

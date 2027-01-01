@@ -11,6 +11,7 @@ pub(super) struct Names<'a> {
     deserialize_derives: HashSet<String>,
     stringify_modules: HashSet<String>,
     macros: HashSet<String>,
+    imported_macros: HashSet<String>,
     alternatives: Vec<(String, String)>,
     imports: HashMap<String, String>,
     types: HashMap<String, &'a ItemType>,
@@ -76,12 +77,8 @@ impl<'a> Names<'a> {
         })
     }
 
-    pub(super) fn is_macro(&self, name: &str) -> bool {
-        // An unqualified local macro_rules definition is visible only after
-        // its statement. The visitor handles that textual ordering.
-        self.imports.contains_key("stringify")
-            && (self.macros.contains(name)
-                || self.index.is_some_and(|index| index.macros.contains(name)))
+    pub(super) fn imports_stringify(&self) -> bool {
+        self.imported_macros.contains("stringify")
     }
 
     pub(super) fn derive(&self, path: &Path) -> bool {
@@ -107,22 +104,29 @@ impl<'a> Names<'a> {
         locals: Option<&mut HashSet<String>>,
     ) {
         let imports = std::mem::take(&mut self.imports);
+        let outer_types = std::mem::take(&mut self.type_only_items);
         let declared = std::mem::take(&mut self.declared);
         let derives = std::mem::take(&mut self.deserialize_derives);
         self.collect(items);
         if let Some(locals) = locals {
-            locals.retain(|name| !self.imports.contains_key(name) && !self.declared.contains(name));
+            locals.retain(|name| {
+                self.type_only_items.contains(name)
+                    || (!self.imports.contains_key(name) && !self.declared.contains(name))
+            });
         }
         for name in derives {
-            if !self.imports.contains_key(&name) {
+            if self.type_only_items.contains(&name) || !self.imports.contains_key(&name) {
                 self.deserialize_derives.insert(name);
             }
         }
         for (binding, target) in imports {
-            if !self.declared.contains(&binding) {
+            if !self.types_only && self.type_only_items.contains(&binding) {
+                self.imports.insert(binding, target);
+            } else if !self.declared.contains(&binding) {
                 self.imports.entry(binding).or_insert(target);
             }
         }
+        self.type_only_items.extend(outer_types);
         self.declared.extend(declared);
     }
 
@@ -161,6 +165,9 @@ impl<'a> Names<'a> {
             let mut selected = HashMap::new();
             let mut values = Vec::new();
             let mut derives = Vec::new();
+            let mut type_bindings = HashSet::new();
+            let mut macro_bindings = HashSet::new();
+            let mut value_bindings = HashSet::new();
             for (binding, target) in self
                 .imports
                 .iter()
@@ -171,18 +178,30 @@ impl<'a> Names<'a> {
                     .map_or(self.module.as_str(), |(scope, _)| scope);
                 let resolved = index.indexed_path(owner, target);
                 let ty = index.types.contains_key(&resolved)
-                    || index.type_only_items.contains(&resolved);
+                    || index.type_only_items.contains(&resolved)
+                    || external_type(&resolved);
+                let is_macro =
+                    index.macros.contains(&resolved) || index.imported_macros.contains(&resolved);
+                if is_macro {
+                    macro_bindings.insert(binding.clone());
+                }
+                if ty {
+                    type_bindings.insert(binding.clone());
+                }
                 let value = index.functions.contains_key(&resolved)
                     || index.value_only.contains(&resolved)
                     || (matches!(
                         binding.rsplit("::").next(),
                         Some("Option" | "Box" | "Arc" | "Deserialize")
                     ) && external_value(&resolved));
+                if !ty && !is_macro {
+                    value_bindings.insert(binding.clone());
+                }
                 if !ty && !value {
                     explicit.insert(binding.clone());
                 }
                 if self.types_only {
-                    if value && !index.declared.contains(&resolved) {
+                    if (value || is_macro) && !index.declared.contains(&resolved) {
                         values.push(binding.clone());
                         continue;
                     }
@@ -200,6 +219,9 @@ impl<'a> Names<'a> {
                 }
                 selected.insert(binding.clone(), target.clone());
             }
+            self.type_only_items
+                .extend(type_bindings.difference(&value_bindings).cloned());
+            self.imported_macros.extend(macro_bindings);
             self.value_only
                 .extend(values.into_iter().filter(|key| !selected.contains_key(key)));
             self.deserialize_derives.extend(derives);
@@ -233,7 +255,8 @@ impl<'a> Names<'a> {
                         }
                         let resolved = index.indexed_path("", name);
                         if !self.types_only
-                            && (index.types.contains_key(&resolved)
+                            && (external_type(&resolved)
+                                || index.types.contains_key(&resolved)
                                 || index.type_only_items.contains(&resolved))
                             && !index.functions.contains_key(&resolved)
                         {
@@ -305,6 +328,13 @@ impl<'a> Names<'a> {
                         stringify |= id == "stringify";
                     }
                     continue;
+                }
+                Item::Static(c) if !super::test_only(&c.attrs) => {
+                    self.value_only.insert(format!("{prefix}{}", c.ident));
+                    if self.types_only {
+                        continue;
+                    }
+                    (&c.ident, &c.vis)
                 }
                 Item::Const(c) if !super::test_only(&c.attrs) => {
                     self.value_only.insert(format!("{prefix}{}", c.ident));
@@ -610,7 +640,20 @@ impl<'a> Names<'a> {
 // External definitions are not in the crate index. For standard library and
 // Serde items use their naming conventions to distinguish functions and
 // constants from types. Leave unknown crates and module paths unresolved.
+fn external_type(path: &str) -> bool {
+    if path.starts_with("std::primitive::") || path.starts_with("core::primitive::") {
+        return true;
+    }
+    let leaf = path.rsplit("::").next().unwrap_or_default();
+    matches!(path.split("::").next(), Some("std" | "core" | "alloc"))
+        && leaf.starts_with(char::is_uppercase)
+        && leaf.contains(char::is_lowercase)
+}
+
 fn external_value(path: &str) -> bool {
+    if external_type(path) {
+        return false;
+    }
     let Some((root, _)) = path.split_once("::") else {
         return false;
     };
