@@ -48,21 +48,24 @@ async function withSubscriber({ age = 60 }, run) {
 		id: 'sub_fixture',
 		customer: 'cus_fixture',
 		livemode: false,
+		default_payment_method: null,
+		ended_at: null,
 		cancel_at: null,
 		cancel_at_period_end: false,
 		start_date: contractStart,
 		status: 'active',
 		collection_method: 'charge_automatically',
+		latest_invoice: null,
 		items: {
 			data: [
 				{
 					quantity: 1,
-					price: { id: 'price_base', recurring: {} },
+					price: { id: 'price_base', unit_amount: 6000, recurring: { meter: null } },
 					current_period_start: start,
 					current_period_end: end
 				},
 				{
-					price: { id: 'price_over', recurring: { meter: 'mtr_over' } },
+					price: { id: 'price_over', unit_amount: null, recurring: { meter: 'mtr_over' } },
 					current_period_start: now() - DAY,
 					current_period_end: now() + 27 * DAY
 				}

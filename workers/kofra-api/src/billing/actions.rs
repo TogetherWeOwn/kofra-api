@@ -126,6 +126,7 @@ struct RemoteSubscription {
     id: String,
     customer: String,
     livemode: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
     cancel_at: Option<i64>,
     items: RemoteItems,
 }
@@ -242,5 +243,43 @@ mod tests {
         assert_eq!(end("year", 400, 700), None);
         assert!(committed_end("month", 100, 100, 150, 150).is_err());
         assert!(committed_end("month", 100, 100, 120, 150).is_err());
+    }
+
+    #[test]
+    fn remote_subscription_requires_explicit_nullable_cancel_at_and_rejects_repeated_keys() {
+        let base = |cancel_field: &str| {
+            format!(
+                r#"{{
+                    "id": "sub_fixture",
+                    "customer": "cus_fixture",
+                    "livemode": false,
+                    {cancel_field}
+                    "items": {{
+                        "data": [{{
+                            "price": {{"id": "price_base"}},
+                            "current_period_start": 100,
+                            "current_period_end": 200
+                        }}],
+                        "has_more": false
+                    }}
+                }}"#
+            )
+        };
+        let null_sub: RemoteSubscription =
+            serde_json::from_str(&base(r#""cancel_at": null,"#)).unwrap();
+        assert_eq!(null_sub.cancel_at, None);
+        let set_sub: RemoteSubscription =
+            serde_json::from_str(&base(r#""cancel_at": 200,"#)).unwrap();
+        assert_eq!(set_sub.cancel_at, Some(200));
+        assert!(serde_json::from_str::<RemoteSubscription>(&base("")).is_err());
+        assert!(
+            serde_json::from_str::<RemoteSubscription>(&base(r#""cancel_at": "200","#)).is_err()
+        );
+        assert!(
+            serde_json::from_str::<RemoteSubscription>(&base(
+                r#""cancel_at": null, "cancel_at": 200,"#
+            ))
+            .is_err()
+        );
     }
 }
