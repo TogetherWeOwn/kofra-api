@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use syn::ext::IdentExt;
 use syn::{
     Attribute, Expr, Field, GenericArgument, Lit, Meta, PathArguments, Token, Type,
     punctuated::Punctuated,
@@ -84,14 +85,14 @@ pub(super) fn reads(attrs: &[Attribute], names: &Names) -> Result<bool, String> 
                 }
                 args(m).find_map(|derive| {
                     let path = derive.path();
-                    if names.derive(path) {
-                        return Some(Ok(true));
+                    if let Some(reads) = names.derive(path) {
+                        return reads.then_some(Ok(true));
                     }
                     let name = names.path(path);
                     let spelled = path
                         .segments
                         .last()
-                        .is_some_and(|s| s.ident == "Deserialize");
+                        .is_some_and(|s| s.ident.unraw() == "Deserialize");
                     if names.unresolved(&name) && spelled {
                         Some(Err(name))
                     } else {
@@ -209,7 +210,7 @@ impl Names<'_> {
             _ => return Some(false),
         };
         if let Some(id) = path.get_ident()
-            && let Some(result) = params.get(&id.to_string())
+            && let Some(result) = params.get(&id.unraw().to_string())
         {
             return *result;
         }
@@ -227,7 +228,7 @@ impl Names<'_> {
         if let Some(alias) = self.type_alias(&name) {
             let definition = self.definition(&name, alias);
             let owner = name
-                .strip_suffix(&alias.ident.to_string())
+                .strip_suffix(&alias.ident.unraw().to_string())
                 .unwrap_or_default();
             let mut bindings = HashMap::new();
             for param in alias.generics.type_params() {
@@ -236,7 +237,7 @@ impl Names<'_> {
                 } else {
                     definition.optional(param.default.as_ref()?, owner, depth + 1, &bindings)
                 };
-                bindings.insert(param.ident.to_string(), result);
+                bindings.insert(param.ident.unraw().to_string(), result);
             }
             return definition.optional(&alias.ty, owner, depth + 1, &bindings);
         }
@@ -250,7 +251,10 @@ impl Names<'_> {
             }
             _ if self.unresolved(&name)
                 && (name.ends_with("::Option")
-                    || path.segments.last().is_some_and(|s| s.ident == "Option")) =>
+                    || path
+                        .segments
+                        .last()
+                        .is_some_and(|s| s.ident.unraw() == "Option")) =>
             {
                 None
             }

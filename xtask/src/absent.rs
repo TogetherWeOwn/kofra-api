@@ -17,6 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use syn::ext::IdentExt;
 use syn::{
     ExprCall, Field, Item,
     visit::{self, Visit},
@@ -110,7 +111,7 @@ pub fn needs_present_reader(field: &Field) -> Result<bool, String> {
     ) {
         return Ok(false);
     }
-    if matches!(&field.ty, syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "Option"))
+    if matches!(&field.ty, syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident.unraw() == "Option"))
     {
         return Ok(true);
     }
@@ -142,7 +143,10 @@ struct Scan<'a, 'ast> {
 impl<'ast> Scan<'_, 'ast> {
     fn input(&self, expr: &syn::Expr) -> Option<Input> {
         match expr {
-            syn::Expr::Path(p) => self.streams.get(&p.path.get_ident()?.to_string()).copied(),
+            syn::Expr::Path(p) => self
+                .streams
+                .get(&p.path.get_ident()?.unraw().to_string())
+                .copied(),
             syn::Expr::Reference(r) => self.input(&r.expr),
             syn::Expr::Call(c) => {
                 let syn::Expr::Path(p) = &*c.func else {
@@ -181,7 +185,7 @@ impl<'ast> Scan<'_, 'ast> {
         struct Bindings<'a>(&'a mut HashSet<String>);
         impl<'ast> Visit<'ast> for Bindings<'_> {
             fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
-                self.0.insert(pat.ident.to_string());
+                self.0.insert(pat.ident.unraw().to_string());
                 visit::visit_pat_ident(self, pat);
             }
         }
@@ -198,7 +202,7 @@ impl<'ast> Scan<'_, 'ast> {
 
     fn is_local(&self, path: &syn::Path) -> bool {
         path.get_ident()
-            .is_some_and(|id| self.locals.contains(&id.to_string()))
+            .is_some_and(|id| self.locals.contains(&id.unraw().to_string()))
     }
 
     fn fields(&mut self, owner: &str, fields: &syn::Fields, default: fields::DefaultValue) {
@@ -206,7 +210,7 @@ impl<'ast> Scan<'_, 'ast> {
             let name = field
                 .ident
                 .as_ref()
-                .map_or_else(|| index.to_string(), ToString::to_string);
+                .map_or_else(|| index.to_string(), |id| id.unraw().to_string());
             let key = format!("{} {owner}.{name}", self.file);
             match self.names.reading(&self.types, field, default) {
                 Reading::Other | Reading::Explicit => {}
@@ -250,7 +254,7 @@ impl<'ast> Scan<'_, 'ast> {
         let Some(last) = ty.segments.pop() else {
             return name;
         };
-        let method = last.into_value().ident;
+        let method = last.into_value().ident.unraw();
         ty.segments.pop_punct();
         let mut owner = self.types.path(&ty);
         for _ in 0..=self.types.type_alias_count() {
@@ -265,7 +269,7 @@ impl<'ast> Scan<'_, 'ast> {
                 break;
             };
             let scope = owner
-                .strip_suffix(&alias.ident.to_string())
+                .strip_suffix(&alias.ident.unraw().to_string())
                 .unwrap_or_default();
             owner = self
                 .types
@@ -278,10 +282,9 @@ impl<'ast> Scan<'_, 'ast> {
     fn unresolved_reader(&self, name: &str, path: &syn::Path) -> bool {
         self.names.unresolved(name)
             && (name.ends_with("::from_value")
-                || path
-                    .segments
-                    .last()
-                    .is_some_and(|s| s.ident == "from_value" || s.ident == "deserialize"))
+                || path.segments.last().is_some_and(|s| {
+                    s.ident.unraw() == "from_value" || s.ident.unraw() == "deserialize"
+                }))
     }
 }
 
@@ -337,7 +340,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
-        self.streams.remove(&pat.ident.to_string());
+        self.streams.remove(&pat.ident.unraw().to_string());
         visit::visit_pat_ident(self, pat);
     }
 
@@ -352,7 +355,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
         if let Some(source) = stream
             && let syn::Pat::Ident(pat) = binding
         {
-            self.streams.insert(pat.ident.to_string(), source);
+            self.streams.insert(pat.ident.unraw().to_string(), source);
         }
     }
 
@@ -443,7 +446,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
         if self.reads(&item.attrs) {
             self.fields(
-                &item.ident.to_string(),
+                &item.ident.unraw().to_string(),
                 &item.fields,
                 self.names.defaults(&item.attrs),
             );
@@ -454,7 +457,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
         if self.reads(&item.attrs) {
             for variant in &item.variants {
                 self.fields(
-                    &format!("{}::{}", item.ident, variant.ident),
+                    &format!("{}::{}", item.ident.unraw(), variant.ident.unraw()),
                     &variant.fields,
                     fields::DefaultValue::Absent,
                 );
@@ -466,13 +469,13 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
         let name = self.names.path(&item.mac.path);
         if let Some(ident) = &item.ident {
-            self.stringify_shadowed |= ident == "stringify";
+            self.stringify_shadowed |= ident.unraw() == "stringify";
             let tokens = item.mac.tokens.to_string();
             if !tokens.contains("struct") && !tokens.contains("enum") {
                 return;
             }
             if self.file == "kofra-api-types/src/bounded.rs"
-                && ident == "distinct_list"
+                && ident.unraw() == "distinct_list"
                 && !tokens.contains("Option")
             {
                 return;
@@ -486,7 +489,12 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_stmt_macro(&mut self, item: &'ast syn::StmtMacro) {
-        let builtin = !(item.mac.path.is_ident("stringify") && self.stringify_shadowed)
+        let builtin = !(item
+            .mac
+            .path
+            .get_ident()
+            .is_some_and(|id| id.unraw() == "stringify")
+            && self.stringify_shadowed)
             && self.types.builtin_stringify(&item.mac.path);
         if !test_only(&item.attrs)
             && !builtin
@@ -506,7 +514,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
                 .path
                 .segments
                 .iter()
-                .map(|s| s.ident.to_string())
+                .map(|s| s.ident.unraw().to_string())
                 .collect::<Vec<_>>()
                 .join("::");
             self.macro_fields(&spelling);
@@ -567,7 +575,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
                         .path
                         .segments
                         .first()
-                        .is_some_and(|s| s.ident == "serde_json")
+                        .is_some_and(|s| s.ident.unraw() == "serde_json")
                         || name.split("::").any(|segment| segment == "serde_json")
                         || name == last
                         || name.starts_with("Deserializer::")) =>
@@ -679,7 +687,7 @@ fn scan_crate(root: &Path, dir: &Path, found: &mut Found) -> Result<(), String> 
     fn declarations(module: &str, items: &[Item], children: &mut HashMap<String, Module>) {
         for item in items {
             if let Item::Mod(child) = item {
-                let key = format!("{module}{}::", child.ident);
+                let key = format!("{module}{}::", child.ident.unraw());
                 let state = children.entry(key.clone()).or_default();
                 if test_only(&child.attrs) {
                     continue;

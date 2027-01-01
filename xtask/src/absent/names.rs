@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use syn::ext::IdentExt;
 use syn::{Item, ItemFn, ItemType, Path, UseTree, Visibility};
 
 #[derive(Default, Clone)]
@@ -8,7 +9,7 @@ pub(super) struct Names<'a> {
     outer: Option<std::rc::Rc<Self>>,
     value_only: HashSet<String>,
     type_only_items: HashSet<String>,
-    deserialize_derives: HashSet<String>,
+    derive_reads: HashMap<String, bool>,
     stringify_modules: HashSet<String>,
     stringify_aliases: HashSet<String>,
     macros: HashSet<String>,
@@ -46,7 +47,7 @@ impl<'a> Names<'a> {
     pub(super) fn nested(&self, ident: &syn::Ident) -> Self {
         self.index.map_or_else(
             || self.clone(),
-            |index| Self::with_index(index, &format!("{}{ident}::", self.module)),
+            |index| Self::with_index(index, &format!("{}{}::", self.module, ident.unraw())),
         )
     }
 
@@ -80,7 +81,7 @@ impl<'a> Names<'a> {
 
     pub(super) fn builtin_stringify(&self, path: &Path) -> bool {
         if let Some(id) = path.get_ident() {
-            let name = id.to_string();
+            let name = id.unraw().to_string();
             if self.stringify_aliases.contains(&name) {
                 return true;
             }
@@ -97,15 +98,13 @@ impl<'a> Names<'a> {
         )
     }
 
-    pub(super) fn derive(&self, path: &Path) -> bool {
-        path.get_ident().is_some_and(|id| {
-            self.deserialize_derives.contains(&id.to_string())
-                || !self.imports.contains_key(&id.to_string())
-                    && self.index.is_some_and(|index| {
-                        index
-                            .deserialize_derives
-                            .contains(&format!("{}{id}", self.module))
-                    })
+    pub(super) fn derive(&self, path: &Path) -> Option<bool> {
+        let id = path.get_ident()?.unraw().to_string();
+        self.derive_reads.get(&id).copied().or_else(|| {
+            self.index?
+                .derive_reads
+                .get(&format!("{}{id}", self.module))
+                .copied()
         })
     }
 
@@ -126,7 +125,7 @@ impl<'a> Names<'a> {
         let imports = std::mem::take(&mut self.imports);
         let outer_types = std::mem::take(&mut self.type_only_items);
         let declared = std::mem::take(&mut self.declared);
-        let derives = std::mem::take(&mut self.deserialize_derives);
+        let derives = std::mem::take(&mut self.derive_reads);
         self.collect(items);
         if let Some(locals) = locals {
             locals.retain(|name| {
@@ -134,10 +133,10 @@ impl<'a> Names<'a> {
                     || (!self.imports.contains_key(name) && !self.declared.contains(name))
             });
         }
-        for name in derives {
-            if self.type_only_items.contains(&name) || !self.imports.contains_key(&name) {
-                self.deserialize_derives.insert(name);
-            }
+        // A local Serialize alias shadows Deserialize, but a same-name
+        // type or value leaves the enclosing derive in scope.
+        for (name, reads) in derives {
+            self.derive_reads.entry(name).or_insert(reads);
         }
         for (binding, target) in imports {
             if !self.types_only && self.type_only_items.contains(&binding) {
@@ -258,8 +257,8 @@ impl<'a> Names<'a> {
                         }
                         continue;
                     }
-                    if serde_derive && resolved.ends_with("::Deserialize") {
-                        derives.push(binding.clone());
+                    if serde_derive {
+                        derives.push((binding.clone(), resolved.ends_with("::Deserialize")));
                     }
                 } else if !value && (ty || is_macro) {
                     if ty {
@@ -299,7 +298,7 @@ impl<'a> Names<'a> {
             self.imported_macros.extend(macro_bindings);
             self.value_only
                 .extend(values.into_iter().filter(|key| !selected.contains_key(key)));
-            self.deserialize_derives.extend(derives);
+            self.derive_reads.extend(derives);
             self.imports = selected;
         }
         // A type declaration leaves the value namespace open for a glob or
@@ -317,7 +316,7 @@ impl<'a> Names<'a> {
 
         // Imports, including re-exports, must be available before naming an impl owner.
         loop {
-            let before = self.imports.len() + self.deserialize_derives.len();
+            let before = self.imports.len() + self.derive_reads.len();
             for (module, target, exported) in &globs {
                 let index = self.index.unwrap_or(self);
                 let scope = if module.is_empty() {
@@ -346,8 +345,14 @@ impl<'a> Names<'a> {
                         {
                             return None;
                         }
-                        let derive = resolved.ends_with("::Deserialize")
-                            || index.deserialize_derives.contains(name);
+                        let derive =
+                            index.derive_reads.get(name).copied().or_else(|| {
+                                match resolved.rsplit("::").next()? {
+                                    "Deserialize" => Some(true),
+                                    "Serialize" => Some(false),
+                                    _ => None,
+                                }
+                            });
                         let known_type = self.types_only
                             && (external_type(&resolved)
                                 || index.declared(&resolved)
@@ -357,8 +362,10 @@ impl<'a> Names<'a> {
                     })
                     .collect();
                 for (binding, target, derive, known_type) in bindings {
-                    if derive && !explicit.contains(&binding) {
-                        self.deserialize_derives.insert(binding.clone());
+                    if let Some(reads) = derive
+                        && !explicit.contains(&binding)
+                    {
+                        self.derive_reads.insert(binding.clone(), reads);
                     }
                     if binding != target
                         && (!self.declared.contains(&binding)
@@ -379,7 +386,7 @@ impl<'a> Names<'a> {
                     }
                 }
             }
-            if self.imports.len() + self.deserialize_derives.len() == before {
+            if self.imports.len() + self.derive_reads.len() == before {
                 break;
             }
         }
@@ -415,34 +422,37 @@ impl<'a> Names<'a> {
             let (ident, vis) = match item {
                 Item::Macro(m) if !super::test_only(&m.attrs) => {
                     if let Some(id) = &m.ident {
-                        self.macros.insert(format!("{prefix}{id}"));
-                        stringify |= id == "stringify";
+                        self.macros.insert(format!("{prefix}{}", id.unraw()));
+                        stringify |= id.unraw() == "stringify";
                     }
                     continue;
                 }
                 Item::Static(c) if !super::test_only(&c.attrs) => {
-                    self.value_only.insert(format!("{prefix}{}", c.ident));
+                    self.value_only
+                        .insert(format!("{prefix}{}", c.ident.unraw()));
                     if self.types_only {
                         continue;
                     }
                     (&c.ident, &c.vis)
                 }
                 Item::Const(c) if !super::test_only(&c.attrs) => {
-                    self.value_only.insert(format!("{prefix}{}", c.ident));
+                    self.value_only
+                        .insert(format!("{prefix}{}", c.ident.unraw()));
                     if self.types_only {
                         continue;
                     }
                     (&c.ident, &c.vis)
                 }
                 Item::Type(t) if !super::test_only(&t.attrs) => {
-                    self.types.insert(format!("{prefix}{}", t.ident), t);
+                    self.types.insert(format!("{prefix}{}", t.ident.unraw()), t);
                     if !self.types_only {
                         continue;
                     }
                     (&t.ident, &t.vis)
                 }
                 Item::Fn(f) if !super::test_only(&f.attrs) => {
-                    self.functions.insert(format!("{prefix}{}", f.sig.ident), f);
+                    self.functions
+                        .insert(format!("{prefix}{}", f.sig.ident.unraw()), f);
                     if self.types_only {
                         continue;
                     }
@@ -456,11 +466,11 @@ impl<'a> Names<'a> {
                 Item::Mod(m) if !super::test_only(&m.attrs) => {
                     if stringify {
                         self.stringify_modules
-                            .insert(format!("{prefix}{}::", m.ident));
+                            .insert(format!("{prefix}{}::", m.ident.unraw()));
                     }
                     if let Some((_, items)) = &m.content {
                         self.collect_items(
-                            &format!("{prefix}{}::", m.ident),
+                            &format!("{prefix}{}::", m.ident.unraw()),
                             items.iter(),
                             uses,
                             impls,
@@ -478,7 +488,7 @@ impl<'a> Names<'a> {
                 Item::Union(u) if !super::test_only(&u.attrs) => (&u.ident, &u.vis),
                 _ => continue,
             };
-            let name = format!("{prefix}{ident}");
+            let name = format!("{prefix}{}", ident.unraw());
             if matches!(
                 item,
                 Item::Enum(_)
@@ -507,7 +517,7 @@ impl<'a> Names<'a> {
             .collect();
         if !inputs.is_empty() {
             self.readers
-                .insert(format!("{prefix}{}", sig.ident), inputs);
+                .insert(format!("{prefix}{}", sig.ident.unraw()), inputs);
         }
     }
 
@@ -531,7 +541,7 @@ impl<'a> Names<'a> {
             UseTree::Path(p) => {
                 self.import(
                     module,
-                    format!("{prefix}{}::", p.ident),
+                    format!("{prefix}{}::", p.ident.unraw()),
                     &p.tree,
                     exported,
                     globs,
@@ -565,10 +575,10 @@ impl<'a> Names<'a> {
         let target = if ident == "self" {
             prefix.trim_end_matches("::").to_owned()
         } else {
-            format!("{prefix}{ident}")
+            format!("{prefix}{}", ident.unraw())
         };
         let binding = rename
-            .map(ToString::to_string)
+            .map(|id| id.unraw().to_string())
             .unwrap_or_else(|| target.rsplit("::").next().unwrap_or_default().to_owned());
         let binding = format!("{module}{binding}");
         if exported {
@@ -587,7 +597,7 @@ impl<'a> Names<'a> {
         let mut name = path
             .segments
             .iter()
-            .map(|s| s.ident.to_string())
+            .map(|s| s.ident.unraw().to_string())
             .collect::<Vec<_>>()
             .join("::");
         if path.leading_colon.is_some() {
@@ -770,8 +780,10 @@ fn external_type(path: &str) -> bool {
             | "std::prelude"
             | "core::prelude"
             | "serde::de"
-    ) || path.starts_with("std::prelude::")
-        || path.starts_with("core::prelude::")
+    ) || path
+        .strip_prefix("std::prelude::")
+        .or_else(|| path.strip_prefix("core::prelude::"))
+        .is_some_and(|suffix| !suffix.contains("::"))
         || path.starts_with("std::primitive::")
         || path.starts_with("core::primitive::")
     {
@@ -811,11 +823,11 @@ fn local(name: &str) -> &str {
 
 pub(super) fn deserializer_inputs(sig: &syn::Signature) -> Vec<(usize, String)> {
     let mut inputs = Vec::new();
-    let deserializer = |b: &syn::TypeParamBound| matches!(b, syn::TypeParamBound::Trait(t) if t.path.segments.last().is_some_and(|s| s.ident == "Deserializer"));
+    let deserializer = |b: &syn::TypeParamBound| matches!(b, syn::TypeParamBound::Trait(t) if t.path.segments.last().is_some_and(|s| s.ident.unraw() == "Deserializer"));
     let mut types = Vec::new();
     for param in sig.generics.type_params() {
         if param.bounds.iter().any(deserializer) {
-            types.push(&param.ident);
+            types.push(param.ident.unraw());
         }
     }
     if let Some(clause) = &sig.generics.where_clause {
@@ -823,10 +835,13 @@ pub(super) fn deserializer_inputs(sig: &syn::Signature) -> Vec<(usize, String)> 
             if let syn::WherePredicate::Type(t) = pred
                 && let syn::Type::Path(ty) = &t.bounded_ty
                 && let Some(id) = ty.path.get_ident()
-                && sig.generics.type_params().any(|p| p.ident == *id)
+                && sig
+                    .generics
+                    .type_params()
+                    .any(|p| p.ident.unraw() == id.unraw())
                 && t.bounds.iter().any(deserializer)
             {
-                types.push(id);
+                types.push(id.unraw());
             }
         }
     }
@@ -834,7 +849,10 @@ pub(super) fn deserializer_inputs(sig: &syn::Signature) -> Vec<(usize, String)> 
         if let syn::FnArg::Typed(arg) = arg
             && let syn::Pat::Ident(pat) = &*arg.pat
             && match &*arg.ty {
-                syn::Type::Path(ty) => types.iter().any(|t| ty.path.is_ident(*t)),
+                syn::Type::Path(ty) => ty
+                    .path
+                    .get_ident()
+                    .is_some_and(|id| types.contains(&id.unraw())),
                 // Only path calls have a receiver-independent entry in readers.
                 syn::Type::ImplTrait(ty) if sig.receiver().is_none() => {
                     ty.bounds.iter().any(deserializer)
@@ -842,7 +860,7 @@ pub(super) fn deserializer_inputs(sig: &syn::Signature) -> Vec<(usize, String)> 
                 _ => false,
             }
         {
-            inputs.push((i, pat.ident.to_string()));
+            inputs.push((i, pat.ident.unraw().to_string()));
         }
     }
 
