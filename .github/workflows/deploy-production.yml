@@ -21,16 +21,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  wrong_ref:
+    name: Refuse a production deploy outside a production tag
+    if: github.repository == 'TogetherWeOwn/kofra-api' && !startsWith(github.ref, 'refs/tags/production-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: |
+          echo "::error::Start a production deploy on a production- tag."
+          exit 1
+
   build:
     name: Build console and API
-    # A manual run from another branch would deploy that branch to production.
-    if: github.repository == 'TogetherWeOwn/kofra-api' && github.ref == 'refs/heads/main'
+    # The production environment admits only these tags, and only the release app and organization owners can make them.
+    if: github.repository == 'TogetherWeOwn/kofra-api' && startsWith(github.ref, 'refs/tags/production-')
     uses: ./.github/workflows/build-bundle.yml
 
   deploy_production:
     name: Deploy production
     needs: build
-    if: github.repository == 'TogetherWeOwn/kofra-api' && github.ref == 'refs/heads/main'
+    if: github.repository == 'TogetherWeOwn/kofra-api' && startsWith(github.ref, 'refs/tags/production-')
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     permissions:
@@ -51,14 +61,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/release-gate.sh
       - name: Check the pending migrations against production
-        env:
+        env: &migration-env
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           API_WORKER: ${{ secrets.API_WORKER }}
           CONSOLE_WORKER: ${{ secrets.CONSOLE_WORKER }}
           D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
         # The two known versions are the release of run 52213541980, from before a deploy marked its versions.
-        run: |
+        run: &migration-check |
           scripts/shared-check live-base --worker "$API_WORKER" --worker "$CONSOLE_WORKER" \
             --known acca9edc-667e-4f99-8103-a4a786565a9b=d028075141ab7f3bb7a482bdcc71e348bc29ebc0 \
             --known 8cfacafc-e301-4133-b8c0-f1c8dd3d2d8d=d028075141ab7f3bb7a482bdcc71e348bc29ebc0 \
@@ -125,6 +135,9 @@ jobs:
           set -euo pipefail
           catalog="$(node tools/release/prepaid-catalog.mjs "$ACTION" "$TARGET")"
           printf 'plans=%s\n' "$catalog" >> "$GITHUB_OUTPUT"
+      - name: Recheck production after setup and before applying migrations
+        env: *migration-env
+        run: *migration-check
       - name: Apply the database migrations and deploy
         env:
           TARGET: production

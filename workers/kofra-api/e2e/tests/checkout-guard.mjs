@@ -175,15 +175,21 @@ export function stripe(variables) {
 		})
 	};
 	const calls = [];
+	const checkoutForms = [];
 	return {
 		calls,
+		checkoutForms,
 		async handler(request) {
 			const { origin, pathname } = new URL(request.url);
 			calls.push(`${request.method} ${origin}${pathname}`);
 			const answer =
 				origin === 'https://api.stripe.com' && answers[`${request.method} ${pathname}`];
 			if (!answer) return new Response(null, { status: 500 });
-			return Response.json(answer(new URLSearchParams(await request.text())));
+			const body = await request.text();
+			if (request.method === 'POST' && pathname === '/v1/checkout/sessions') {
+				checkoutForms.push(body);
+			}
+			return Response.json(answer(new URLSearchParams(body)));
 		}
 	};
 }
@@ -271,7 +277,13 @@ export async function withBillingWorker(
 		if (scope.closed) {
 			throw new Error('billing worker cancelled before body');
 		}
-		return await run({ mf, db, calls: outbound.calls, scope });
+		return await run({
+			mf,
+			db,
+			calls: outbound.calls,
+			checkoutForms: outbound.checkoutForms,
+			scope
+		});
 	});
 }
 
@@ -284,10 +296,28 @@ export function assertion(workspace, user, now = Date.now()) {
 	return `kofra_cs_${payload}.${tag}`;
 }
 
+export function assertCheckoutRefusalRequestId({ headers, json }, previousRequestId) {
+	const requestId = headers.get('Kofra-Request-Id');
+	assert.ok(requestId, 'checkout refusal has a Kofra-Request-Id header');
+	assert.equal(json.request_id, requestId, 'checkout refusal request_id matches Kofra-Request-Id');
+	assert.notEqual(
+		requestId,
+		previousRequestId,
+		'checkout retry request_id differs from the previous refusal'
+	);
+	return requestId;
+}
+
 export function checkoutGuard(options) {
 	test('a release smoke fixture never reaches Stripe through checkout', options, async (t) => {
-		await withBillingWorker({}, async ({ mf, db, calls }) => {
-			const now = Date.now();
+		const [publishedPlan] = JSON.parse(billingSettings.KOFRA_BILLING_CATALOG).PLANS;
+		const [{ months }] = publishedPlan.terms;
+		const fixturePlan = `${publishedPlan.id}-${months}m`;
+		const fixtureCents = publishedPlan.monthly_cents * months;
+		const fixturePrice = JSON.parse(billingSettings.STRIPE_PRICE_IDS).STRIPE_PRICE_PLAN_12M;
+		await withBillingWorker({ fixtureClock: true }, async ({ mf, db, calls, checkoutForms }) => {
+			const now = Date.UTC(2026, 8, 1);
+			let clock = now;
 			const user = (id, email) =>
 				db
 					.prepare(
@@ -319,14 +349,29 @@ export function checkoutGuard(options) {
 			await workspace('ws_smoke', `t_${'2'.repeat(16)}`);
 			await member('ws_person', 'usr_person', 'owner');
 			await member('ws_smoke', 'usr_smoke', 'owner');
+			const memberships = () =>
+				db
+					.prepare(
+						'SELECT workspace_id, user_id, role, status, created_at FROM api_members ORDER BY rowid'
+					)
+					.raw();
+			const owners = await memberships();
+			assert.deepEqual(owners, [
+				['ws_person', 'usr_person', 'owner', 'active', now],
+				['ws_smoke', 'usr_smoke', 'owner', 'active', now]
+			]);
+			const withViewer = (status) => [...owners, ['ws_person', 'usr_smoke', 'viewer', status, now]];
 
 			const call = async (method, route, id, userId, body) => {
 				const response = await mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
 					method,
-					headers: { Authorization: `Bearer ${assertion(id, userId)}` },
+					headers: {
+						[FIXTURE_TIME]: String(clock),
+						Authorization: `Bearer ${assertion(id, userId, clock)}`
+					},
 					body: body && JSON.stringify(body)
 				});
-				return { status: response.status, json: await response.json() };
+				return { status: response.status, headers: response.headers, json: await response.json() };
 			};
 			const state = await call('GET', 'state', 'ws_person', 'usr_person');
 			assert.equal(state.status, 200, JSON.stringify(state.json));
@@ -338,25 +383,112 @@ export function checkoutGuard(options) {
 					start_now: true,
 					tax_region: 'other'
 				});
-			const refused = async (id, userId) => {
-				const { status, json } = await checkout(id, userId);
-				assert.deepEqual([status, json.code, calls], [403, 'account_read_only', []]);
-				const { n } = await db.prepare('SELECT COUNT(*) AS n FROM billing_accounts').first();
-				assert.equal(n, 0, 'a refused checkout leaves no billing account');
+			const refused = async (id, userId, previousRequestId) => {
+				const response = await checkout(id, userId);
+				assert.deepEqual(
+					[response.status, response.json.code, calls],
+					[403, 'account_read_only', []]
+				);
+				const requestId = assertCheckoutRefusalRequestId(response, previousRequestId);
+				const rows = await db
+					.prepare(
+						`SELECT (SELECT COUNT(*) FROM billing_accounts) AS accounts,
+						        (SELECT COUNT(*) FROM billing_checkout_consent) AS consent`
+					)
+					.first();
+				assert.deepEqual(rows, { accounts: 0, consent: 0 });
+				return requestId;
 			};
 
 			await t.test('refused when the fixture owns the workspace', () =>
 				refused('ws_smoke', 'usr_smoke')
 			);
+			const expectedTimes = [now, now, now + 52_000].map(String);
+			const expectedBody = JSON.stringify({
+				plan: fixturePlan,
+				auto_renew_consent: true,
+				terms_revision: state.json.terms.revision,
+				start_now: true,
+				tax_region: 'other'
+			});
+			// Capture strings at dispatch. The mock's call records retain mutable request options.
+			const attempts = [];
+			const dispatchFetch = mf.dispatchFetch.bind(mf);
+			t.mock.method(mf, 'dispatchFetch', (url, init) => {
+				const { method, headers, body } = init;
+				attempts.push({ url, method, body });
+				assert.equal(url, 'http://console.invalid/billing/v1/checkout', 'personal checkout URL');
+				assert.equal(method, 'POST', 'personal checkout method');
+				assert.equal(body, expectedBody, 'personal checkout body');
+				const owner = `Bearer ${assertion('ws_person', 'usr_person', clock)}`;
+				assert.ok(headers.Authorization === owner, 'personal workspace and owner');
+				assert.equal(
+					headers[FIXTURE_TIME],
+					expectedTimes[attempts.length - 1],
+					'personal checkout fixture time'
+				);
+				return dispatchFetch(url, init);
+			});
+			let originalRequestId;
 			await t.test('refused when the fixture is one member of a real workspace', async () => {
 				await member('ws_person', 'usr_smoke', 'viewer');
-				await refused('ws_person', 'usr_person');
+				assert.deepEqual(await memberships(), withViewer('active'));
+				originalRequestId = await refused('ws_person', 'usr_person');
+				assert.equal(attempts.length, 1);
+				assert.deepEqual(await memberships(), withViewer('active'));
+			});
+			await t.test('still refused on retry after disabling the fixture viewer', async () => {
+				const { meta } = await db
+					.prepare(
+						`UPDATE api_members SET status = 'disabled'
+						 WHERE workspace_id = 'ws_person' AND user_id = 'usr_smoke'`
+					)
+					.run();
+				assert.equal(meta.changes, 1);
+				assert.deepEqual(await memberships(), withViewer('disabled'));
+				await refused('ws_person', 'usr_person', originalRequestId);
+				assert.deepEqual(await memberships(), withViewer('disabled'));
+				assert.equal(attempts.length, 2);
 			});
 			await t.test('allowed for the same workspace and request without the fixture', async () => {
-				await db.prepare("DELETE FROM api_members WHERE user_id = 'usr_smoke'").run();
+				await db
+					.prepare(
+						"DELETE FROM api_members WHERE workspace_id = 'ws_person' AND user_id = 'usr_smoke'"
+					)
+					.run();
+				assert.deepEqual(await memberships(), owners);
+				// Simulate setup outlasting the original 50-second assertion.
+				clock += 52_000;
 				const { status, json } = await checkout('ws_person', 'usr_person');
+				assert.equal(attempts.length, 3);
 				assert.deepEqual([status, json], [200, { url: checkoutUrl }], calls.join('\n'));
 				assert.equal(calls.at(-1), 'POST https://api.stripe.com/v1/checkout/sessions');
+				assert.deepEqual(await memberships(), owners);
+			});
+			await t.test('all three checkouts send the same URL, method and body', () => {
+				const [original, retry, allowed] = attempts;
+				assert.deepEqual(retry, original, 'retry after disabling the viewer');
+				assert.deepEqual(allowed, original, 'checkout after removing the viewer');
+			});
+			await t.test('checkout reserves the published fixture plan and amount', async () => {
+				const { results } = await db
+					.prepare(
+						`SELECT workspace_id, plan, json_extract(plan_snapshot, '$.cents') AS cents
+						 FROM billing_accounts`
+					)
+					.all();
+				assert.deepEqual(results, [
+					{ workspace_id: 'ws_person', plan: fixturePlan, cents: fixtureCents }
+				]);
+			});
+			await t.test('the Stripe request uses the fixture price for the personal workspace', () => {
+				assert.equal(checkoutForms.length, 1, 'one checkout session request');
+				const form = new URLSearchParams(checkoutForms[0]);
+				assert.deepEqual(form.getAll('client_reference_id'), ['ws_person']);
+				assert.deepEqual([...form].filter(([key]) => key.startsWith('line_items[')).sort(), [
+					['line_items[0][price]', fixturePrice],
+					['line_items[0][quantity]', '1']
+				]);
 			});
 		});
 	});

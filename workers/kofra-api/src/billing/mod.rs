@@ -189,9 +189,10 @@ fn visible_end(status: &str, at: i64, clock: i64) -> bool {
 }
 
 /// The console knows one ended status, and reads a missing card from its own field.
-fn public_status(status: &str) -> &str {
+fn public_status(status: &str, started: bool) -> &str {
     match status {
-        "card_missing" | "source_unverified" => "checkout_pending",
+        "card_missing" if started => "suspended",
+        "card_missing" => "checkout_pending",
         status if ended(status) => "canceled",
         status => status,
     }
@@ -487,8 +488,14 @@ async fn state(
     let capacity_status =
         funding::capacity_status(account.as_ref(), active_plan.as_ref(), policy, now())?;
     let actions = actions::status(db, workspace, account.as_ref(), policy).await?;
+    let started = account
+        .as_ref()
+        .map(|row| row.opt_u64("contract_started_at"))
+        .transpose()?
+        .flatten()
+        .is_some();
     Ok(json!({
-        "status": public_status(&status),
+        "status": public_status(&status, started),
         "plan": active_plan.map(|plan| plan.label),
         "capacity_status": capacity_status,
         "card_missing": status == "card_missing",

@@ -1,6 +1,7 @@
 name: Onboarding probe
 
 on:
+  # Starts both probes on the last successfully deployed production tag.
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch:
@@ -8,7 +9,7 @@ on:
       check:
         description: Check to run
         type: choice
-        options: [onboarding, s3, s3-cleanup]
+        options: [onboarding, s3, s3-cleanup, both]
         default: onboarding
       target:
         description: Environment to probe
@@ -22,21 +23,112 @@ on:
       recover:
         description: Earlier probe run ID and attempt whose fixtures to erase (run-id:attempt)
         type: string
+      schedule_run:
+        description: Scheduler run ID, supplied by the six-hour schedule
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: onboard-probe-${{ inputs.target || 'production' }}
+  group: onboard-probe-${{ inputs.target }}
   cancel-in-progress: false
 
 jobs:
+  # A scheduled run is on `main`, where the production environment gives no secrets.
+  scheduled_target:
+    name: Find the deployed production tag
+    if: github.repository == 'TogetherWeOwn/kofra-api' && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tag: ${{ steps.target.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          deployed=$(bash .github/scripts/probe-release.sh "$GITHUB_RUN_ID")
+          printf 'tag=%s\n' "${deployed%%$'\t'*}" >> "$GITHUB_OUTPUT"
+
+  scheduled_start:
+    name: Start both production probes on the deployed tag
+    needs: scheduled_target
+    # A rerun of this job alone retains the tag from the first attempt.
+    if: github.run_attempt == 1 && needs.scheduled_target.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PRODUCTION_TAG: ${{ needs.scheduled_target.outputs.tag }}
+        run: |
+          gh workflow run onboard-probe.yml --ref "$PRODUCTION_TAG" -f check=both -f target=production -f samples=3 -f schedule_run="$GITHUB_RUN_ID"
+
+  # Scheduled jobs must not reuse a successful verification from an earlier attempt.
+  # Operators can recover fixtures through a fresh manual dispatch.
+  verify_schedule:
+    name: Verify the scheduled probe still targets the deployed release
+    if: github.event_name == 'workflow_dispatch' && inputs.schedule_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SCHEDULE_RUN: ${{ inputs.schedule_run }}
+          PROBE_CHECK: ${{ inputs.check }}
+          PROBE_TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          if [[ "$PROBE_CHECK" != both || "$PROBE_TARGET" != production || "$GITHUB_REF" != refs/tags/production-* ]]; then
+            echo "::error::A scheduled probe must run both checks on a production tag."
+            exit 1
+          fi
+          deployed=$(bash .github/scripts/probe-release.sh "$SCHEDULE_RUN")
+          if [[ "$deployed" != "$GITHUB_REF_NAME"$'\t'"$GITHUB_SHA" ]]; then
+            echo "::error::The deployed release changed before the scheduled probe started."
+            exit 1
+          fi
+
+  # Without this, a cleanup on the wrong ref would skip every job and look finished.
+  wrong_ref:
+    name: Refuse another branch or tag
+    if: ${{ github.event_name == 'workflow_dispatch' && !(inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: |
+          echo "::error::Start a production probe on a production- tag, and a staging probe on main."
+          exit 1
+
   probe:
-    if: github.event_name == 'schedule' || inputs.check == 'onboarding'
-    name: Probe ${{ inputs.target || 'production' }}
+    needs: verify_schedule
+    if: ${{ !cancelled() && (!inputs.schedule_run || (github.run_attempt == 1 && needs.verify_schedule.result == 'success')) && (inputs.check == 'onboarding' || inputs.check == 'both') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main') }}
+    name: Probe ${{ inputs.target }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    environment: ${{ inputs.target || 'production' }}
+    environment:
+      name: ${{ inputs.target }}
+      deployment: false
     outputs:
       started: ${{ steps.mark.outputs.started }}
     steps:
@@ -66,13 +158,15 @@ jobs:
         run: node tools/release/onboard-probe.mjs --run
 
   erase:
-    name: Erase probe fixtures (${{ inputs.target || 'production' }})
-    needs: probe
+    name: Erase probe fixtures (${{ inputs.target }})
+    needs: [probe, verify_schedule]
     # Environment variables are not available to a job-level `if`: the step checks the switch.
-    if: always() && (github.event_name == 'schedule' || inputs.check == 'onboarding')
+    if: always() && (!inputs.schedule_run || (github.run_attempt == 1 && needs.verify_schedule.result == 'success')) && (inputs.check == 'onboarding' || inputs.check == 'both') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    environment: ${{ inputs.target || 'production' }}
+    environment:
+      name: ${{ inputs.target }}
+      deployment: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,11 +186,12 @@ jobs:
 
   s3_probe:
     name: Probe first S3 object byte
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.check == 's3')
+    needs: verify_schedule
+    if: ${{ !cancelled() && (!inputs.schedule_run || (github.run_attempt == 1 && needs.verify_schedule.result == 'success')) && (inputs.check == 's3' || inputs.check == 'both') && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment:
-      name: ${{ inputs.target || 'production' }}
+      name: ${{ inputs.target }}
       deployment: false
     outputs:
       started: ${{ steps.mark.outputs.started }}
@@ -118,7 +213,7 @@ jobs:
         if: vars.S3_TTFB_PROBE_ENABLED == 'true'
         env:
           S3_ENDPOINT: ${{ vars.S3_TTFB_PROBE_ENDPOINT }}
-          S3_TTFB_PROBE_TARGET: ${{ inputs.target || 'production' }}
+          S3_TTFB_PROBE_TARGET: ${{ inputs.target }}
           S3_TTFB_PROBE_BUCKET: ${{ vars.S3_TTFB_PROBE_BUCKET }}
           S3_TTFB_PROBE_KEY_ID: ${{ secrets.S3_TTFB_PROBE_KEY_ID }}
           S3_TTFB_PROBE_KEY_SECRET: ${{ secrets.S3_TTFB_PROBE_KEY_SECRET }}
@@ -126,12 +221,12 @@ jobs:
 
   s3_cleanup:
     name: Recover S3 probe object
-    if: always() && github.ref == 'refs/heads/main' && (inputs.check == 's3-cleanup' || needs.s3_probe.result == 'failure' || needs.s3_probe.result == 'cancelled')
-    needs: s3_probe
+    if: always() && (!inputs.schedule_run || (github.run_attempt == 1 && needs.verify_schedule.result == 'success')) && (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') || inputs.target == 'staging' && github.ref == 'refs/heads/main') && (inputs.check == 's3-cleanup' || needs.s3_probe.result == 'failure' || needs.s3_probe.result == 'cancelled')
+    needs: [s3_probe, verify_schedule]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment:
-      name: ${{ inputs.target || 'production' }}
+      name: ${{ inputs.target }}
       deployment: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -148,7 +243,7 @@ jobs:
         if: inputs.check == 's3-cleanup' || needs.s3_probe.outputs.started == 'true' || vars.S3_TTFB_PROBE_ENABLED == 'true'
         env:
           S3_ENDPOINT: ${{ vars.S3_TTFB_PROBE_ENDPOINT }}
-          S3_TTFB_PROBE_TARGET: ${{ inputs.target || 'production' }}
+          S3_TTFB_PROBE_TARGET: ${{ inputs.target }}
           S3_TTFB_PROBE_BUCKET: ${{ vars.S3_TTFB_PROBE_BUCKET }}
           S3_TTFB_PROBE_KEY_ID: ${{ secrets.S3_TTFB_PROBE_KEY_ID }}
           S3_TTFB_PROBE_KEY_SECRET: ${{ secrets.S3_TTFB_PROBE_KEY_SECRET }}

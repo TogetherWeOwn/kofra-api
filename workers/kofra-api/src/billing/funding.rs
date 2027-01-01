@@ -134,11 +134,10 @@ pub(super) fn capacity_status(
         let paid = account
             .opt_u64("funded_through")?
             .and_then(|value| i64::try_from(value).ok());
-        return Ok(if paid.is_some_and(|end| end > clock || retrying) {
-            "paid"
-        } else {
-            "awaiting_payment"
-        });
+        let renewing = paid.is_some_and(|end| renewal_open(end, policy.dunning_retry_days, clock))
+            && account.opt_u64("cancellation_scheduled_at")?.is_none();
+        let covered = renewing || paid.is_some_and(|end| end > clock || retrying);
+        return Ok(if covered { "paid" } else { "awaiting_payment" });
     }
     Ok(if account.i64("payment_verified")? == 1 {
         "paid"
@@ -166,6 +165,12 @@ pub(super) fn write_allowed(
         policy,
         clock,
     )? == "paid")
+}
+
+/// Stripe starts the next term before collecting its invoice. Bound that gap by the
+/// same retry period as a refused payment, without extending the paid term.
+pub(super) fn renewal_open(paid_until: i64, days: i64, clock: i64) -> bool {
+    paid_until > 0 && paid_until <= clock && clock - paid_until < days * 86_400
 }
 
 fn within_retry(status: &str, failed: Option<i64>, days: i64, clock: i64) -> bool {
@@ -278,6 +283,31 @@ mod tests {
     }
 
     #[test]
+    fn a_renewing_plan_runs_until_its_retry_days_are_over() {
+        let policy = super::super::tests::test_policy();
+        let plan = Plan::find(&policy, "vault-12m").unwrap();
+        let end = 100 * 86_400;
+        let last = end + policy.dunning_retry_days * 86_400;
+        let at = |funded: Option<i64>, cancellation: Option<i64>, clock| {
+            let account = Row(vec![
+                ("status".into(), "active".into()),
+                ("payment_failed_at".into(), kofra_store::Value::Null),
+                ("funded_through".into(), funded.into()),
+                ("cancellation_scheduled_at".into(), cancellation.into()),
+            ]);
+            capacity_status(Some(&account), Some(&plan), &policy, clock).unwrap()
+        };
+        assert_eq!(at(Some(end), None, end - 1), "paid");
+        assert_eq!(at(Some(end), None, end), "paid");
+        assert_eq!(at(Some(end), None, last - 1), "paid");
+        assert_eq!(at(Some(end), None, last), "awaiting_payment");
+        assert_eq!(at(Some(end), Some(end), end - 1), "paid");
+        assert_eq!(at(Some(end), Some(end), end), "awaiting_payment");
+        assert_eq!(at(None, None, end), "awaiting_payment");
+        assert_eq!(at(Some(0), None, 1), "awaiting_payment");
+    }
+
+    #[test]
     fn refuses_upload_keys_until_the_subscription_has_a_verified_payment() {
         let policy = super::super::tests::test_policy();
         let plan = Plan::find(&policy, "storage-1m").unwrap();
@@ -332,6 +362,6 @@ mod tests {
             })
         };
         assert!(reports_paid("active") && reports_paid("past_due"));
-        assert!(!reports_paid("card_missing") && !reports_paid("source_unverified"));
+        assert!(!reports_paid("card_missing"));
     }
 }

@@ -21,9 +21,9 @@ Accounts, Products and Prices read access. For the provisioning and rollback run
 also supply `STRIPE_PREPAID_CATALOG_WRITE_KEY` with Accounts read and Products and
 Prices write access.
 Keep `SELF_SERVE_ENABLED` off. With `PREPAID_PLANS_ENABLED=true`, dispatch
-`deploy-production.yml` from `main` with `prepaid_catalog=provision`.
+`deploy-production.yml` on a new [`production-*` tag](04_console_api_deploy.md) of `main` with `prepaid_catalog=provision`.
 
-For rollback, turn `PREPAID_PLANS_ENABLED` off and dispatch `deploy-production.yml`
+For rollback, turn `PREPAID_PLANS_ENABLED` off and dispatch `deploy-production.yml` on a new tag
 with `prepaid_catalog=archive`. It withdraws the list, verifies HTTP 404, and then
 archives the matching Stripe prices and products. Reprovisioning identical terms
 restores the same objects. Keep the write key scoped to these operations and
@@ -64,6 +64,12 @@ and fails on drift. If the webhook was created before the receipt could be writt
 signing secret in Stripe Workbench. Set `STRIPE_WEBHOOK_ID` and
 `STRIPE_WEBHOOK_SECRET` in the process and rerun with a fresh receipt path. The
 provisioner writes the receipt with owner-only permissions.
+
+For an existing six-event endpoint, use the protected release gate to add
+`customer.updated`, `customer.source.deleted`, `payment_method.detached`,
+`source.canceled`, `source.chargeable` and `source.failed` in the matching Stripe mode. Keep the
+endpoint ID, signing secret and existing events. Rerun verification with the
+original receipt. Verify delivery in test mode before changing live settings.
 
 If an existing product predates the descriptor, review its ID and current descriptor in the
 matching Stripe mode. Through the protected release gate, update only `statement_descriptor`
@@ -358,6 +364,24 @@ in the Stripe Dashboard. Write access includes the reads on that resource.
 
 Meter Events Write is needed only for `POST /billing/meter_events` when meter
 delivery is released. The runtime verifies webhooks with `STRIPE_WEBHOOK_SECRET`.
+
+After a failed Stripe request, Checkout answers `503` or `409` for a while, to keep a
+workspace from getting a second customer or a second payable session:
+
+- Customer: a new request goes to Stripe ten minutes after the first try, and then in the
+  first eight minutes of every ten. First the Worker lists the customers created since the
+  try with `GET /customers`, which Customers Write includes. It answers `503` when there
+  are more than 1,000, or when the list outlasts the request's 30 seconds or the eight
+  minutes.
+- Checkout Session: the next one opens about an hour after the try, when a session that
+  Stripe may have made can no longer be paid.
+
+Two of these stops can repeat until someone looks. The Worker logs them as
+`billing: checkout stopped;` followed by `a workspace has more than one Stripe customer` or
+`too many recent Stripe customers to check`.
+
+If Stripe works on one customer request for more than two minutes, a workspace can still
+get two customers. Kofra uses only the one in `billing_accounts.customer_id`.
 
 | Provisioning resource          | Access | Calls                                               |
 | ------------------------------ | ------ | --------------------------------------------------- |

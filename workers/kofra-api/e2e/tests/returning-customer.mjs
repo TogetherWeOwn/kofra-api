@@ -983,14 +983,14 @@ export function returningCustomer(options) {
 				sub.default_payment_method = null;
 				await person.deliver('customer.subscription.updated', 'sub_one');
 				assert.deepEqual(await seen(person), {
-					status: 'checkout_pending',
+					status: 'suspended',
 					capacity_status: 'paused',
 					card_missing: true,
 					checkout: false,
 					portal: true
 				});
 				assert.deepEqual(await person.checkout(), refused);
-				assert.deepEqual([await person.act('cancel'), await person.act('withdraw')], [409, 409]);
+				assert.deepEqual([await person.act('cancel'), await person.act('withdraw')], [200, 200]);
 
 				sub.default_payment_method = card;
 				await person.deliver('customer.subscription.updated', 'sub_one');
@@ -1000,7 +1000,7 @@ export function returningCustomer(options) {
 
 		const withoutCard = {
 			...paid,
-			status: 'checkout_pending',
+			status: 'suspended',
 			capacity_status: 'paused',
 			card_missing: true
 		};
@@ -1042,24 +1042,33 @@ export function returningCustomer(options) {
 			})
 		);
 
-		await t.test('does not say a card is missing while Stripe has a legacy source', () =>
+		await t.test('recognizes an expanded legacy card source and clears card_missing', () =>
 			cardless(async ({ person, sub, account, card }) => {
-				const legacy = { ...withoutCard, card_missing: false };
+				const expanded = { id: 'card_fixture', object: 'card', customer: sub.customer };
 				for (const [name, own, theirs, method] of [
-					["the subscription's source", 'card_fixture', null, null],
-					["the subscription's source comes before a new card", 'card_fixture', null, card],
-					["the customer's source", null, 'card_fixture', null]
+					["the subscription's source", expanded, null, null],
+					["the subscription's source comes before a new card", expanded, null, card],
+					["the customer's source", null, expanded, null]
 				]) {
 					sub.default_source = own;
 					Object.assign(account, { default_source: theirs, default_method: method });
 					await person.deliver('customer.updated', account.id);
-					assert.deepEqual(await seen(person), legacy, name);
-					assert.deepEqual(await person.checkout(), refused);
-					assert.equal(await person.act('cancel'), 409);
+					assert.deepEqual(await seen(person), paid, name);
 				}
-				account.default_method = card;
+				sub.default_source = {
+					id: 'card_expired',
+					object: 'card',
+					customer: sub.customer,
+					exp_month: 1,
+					exp_year: 2020
+				};
+				Object.assign(account, { default_source: null, default_method: null });
 				await person.deliver('customer.updated', account.id);
-				assert.deepEqual(await seen(person), paid, 'a new card comes before the old source');
+				assert.deepEqual(
+					await seen(person),
+					withoutCard,
+					'an expired legacy card pauses with card_missing'
+				);
 			})
 		);
 
@@ -1118,6 +1127,65 @@ export function returningCustomer(options) {
 				assert.deepEqual(await seen(person), { ...waiting, checkout: true });
 				await sell(person, 'incomplete', unpaidInvoice);
 				assert.deepEqual(await seen(person), { ...waiting, checkout: true });
+			})
+		);
+	});
+	test('an annual plan that renews', options, async (t) => {
+		const seen = async (person) => {
+			const { status, capacity_status, checkout, actions } = await person.state();
+			return { status, capacity_status, checkout, cancel: actions.cancel };
+		};
+		const running = { status: 'active', capacity_status: 'paid', checkout: false, cancel: true };
+		// The paid year ended a minute ago and Stripe has started the next one.
+		const renewed = (invoice, run) =>
+			withCustomer(async (person) => {
+				await buy(person, 'sub_one', 'active', paidInvoice);
+				const sub = person.remote.subscriptions.get('sub_one');
+				const start = now() - 60;
+				for (const [i, days] of [365, 30].entries())
+					Object.assign(sub.items.data[i], {
+						current_period_start: start,
+						current_period_end: start + days * DAY
+					});
+				sub.latest_invoice = invoice;
+				await person.db
+					.prepare('UPDATE billing_accounts SET funded_through = ?1')
+					.bind(start)
+					.run();
+				await run({ person, sub, end: start + 365 * DAY, start });
+			});
+
+		await t.test('keeps running until the renewal is paid', () =>
+			renewed({ ...unpaidInvoice(), status: 'draft' }, async ({ person, sub, start, end }) => {
+				assert.deepEqual(await seen(person), running, 'before Stripe says so');
+				for (const status of ['draft', 'open']) {
+					sub.latest_invoice.status = status;
+					await person.deliver('customer.subscription.updated', 'sub_one');
+					assert.deepEqual(await seen(person), running, status);
+					await person.deliver('customer.updated', sub.customer);
+					assert.deepEqual(await seen(person), running, `${status}, customer changed`);
+				}
+				assert.equal((await person.row()).funded_through, start, 'nothing is paid yet');
+				sub.latest_invoice = paidInvoice(start, end);
+				await person.deliver('invoice.paid', 'sub_one');
+				assert.deepEqual(await seen(person), running);
+				assert.equal((await person.row()).funded_through, end);
+			})
+		);
+
+		await t.test('says the payment is overdue once the card is refused', () =>
+			renewed(unpaidInvoice(), async ({ person, sub }) => {
+				sub.status = 'past_due';
+				await person.deliver('invoice.payment_failed', 'sub_one');
+				assert.deepEqual(await seen(person), { ...running, status: 'past_due' });
+			})
+		);
+
+		await t.test('stops when Stripe will not collect the renewal', () =>
+			renewed(voidInvoice(), async ({ person }) => {
+				await person.deliver('customer.subscription.updated', 'sub_one');
+				const { status, capacity_status } = await seen(person);
+				assert.deepEqual([status, capacity_status], ['checkout_pending', 'paused']);
 			})
 		);
 	});

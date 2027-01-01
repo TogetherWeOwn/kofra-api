@@ -25,6 +25,8 @@ struct Event {
 #[derive(Deserialize)]
 struct EventData {
     object: Value,
+    #[serde(default)]
+    previous_attributes: Value,
 }
 
 enum Signal<'a> {
@@ -56,21 +58,26 @@ impl Event {
 
     fn signal(&self) -> BillingResult<Option<(&str, Signal<'_>)>> {
         let object = &self.data.object;
-        let signal = match self.kind.as_str() {
-            "checkout.session.completed" | "checkout.session.expired" => Signal::Checkout(
-                object["id"]
-                    .as_str()
-                    .filter(|id| stripe::checkout_id(id, self.livemode))
-                    .ok_or(Fault::Invalid)?,
+        let customer = object["customer"].as_str();
+        let (customer, signal) = match self.kind.as_str() {
+            "checkout.session.completed" | "checkout.session.expired" => (
+                customer,
+                Signal::Checkout(
+                    object["id"]
+                        .as_str()
+                        .filter(|id| stripe::checkout_id(id, self.livemode))
+                        .ok_or(Fault::Invalid)?,
+                ),
             ),
-            "customer.subscription.updated" | "customer.subscription.deleted" => {
+            "customer.subscription.updated" | "customer.subscription.deleted" => (
+                customer,
                 Signal::Subscription(
                     object["id"]
                         .as_str()
                         .filter(|id| stripe::object_id(id, "sub_"))
                         .ok_or(Fault::Invalid)?,
-                )
-            }
+                ),
+            ),
             "invoice.paid" | "invoice.payment_failed" => {
                 let parent = &object["parent"]["subscription_details"]["subscription"];
                 let Some(id) = parent.as_str().or_else(|| object["subscription"].as_str()) else {
@@ -79,17 +86,24 @@ impl Event {
                 if !stripe::object_id(id, "sub_") {
                     return Err(Fault::Invalid);
                 }
-                Signal::Subscription(id)
+                (customer, Signal::Subscription(id))
             }
-            "customer.updated" => Signal::Customer,
+            "customer.updated" => (object["id"].as_str(), Signal::Customer),
+            "customer.source.deleted"
+            | "payment_method.detached"
+            | "source.canceled"
+            | "source.chargeable"
+            | "source.failed" => {
+                // Detachment can clear the customer on the event object.
+                let previous = self.data.previous_attributes["customer"].as_str();
+                let Some(customer) = previous.or(customer) else {
+                    return Ok(None);
+                };
+                (Some(customer), Signal::Customer)
+            }
             _ => return Ok(None),
         };
-        let customer = match signal {
-            Signal::Customer => &object["id"],
-            _ => &object["customer"],
-        };
         let customer = customer
-            .as_str()
             .filter(|id| stripe::object_id(id, "cus_"))
             .ok_or(Fault::Invalid)?;
         Ok(Some((customer, signal)))
@@ -212,6 +226,15 @@ async fn reconcile(
     let linked_checkout = row.opt_text("checkout_id")?;
     let attempt = row.opt_text("attempt_id")?;
     let subscription_id = match signal {
+        Signal::Customer => {
+            let Some(id) = linked_sub else {
+                return Ok(());
+            };
+            if row.opt_text("customer_id")?.as_deref() != Some(customer) {
+                return Ok(());
+            }
+            id
+        }
         Signal::Subscription(id) if linked_sub.as_deref() == Some(id) => id.to_owned(),
         Signal::Subscription(_) if awaits_link(&row)? => {
             let superseded = expired.zip(linked_checkout).is_some_and(|(made_by, open)| {
@@ -223,10 +246,6 @@ async fn reconcile(
             return Err(Fault::Unavailable);
         }
         Signal::Subscription(_) => return Ok(()),
-        Signal::Customer => match linked_sub {
-            Some(id) => id,
-            None => return Ok(()),
-        },
         Signal::Checkout(id) => {
             let Some(attempt) = attempt else {
                 return Ok(());
@@ -292,7 +311,7 @@ async fn reconcile(
             existing_failed,
             now(),
         );
-        apply_status(lease, &sub, &row, status, failed_at).await?;
+        apply_status(lease, &sub, &row, status, failed_at, false).await?;
         if let Some(at) = payment_failure_notice_at(status, failed_at, existing_failed) {
             lease
                 .queue_payment_failure_notice(&subscription_id, at)
@@ -315,30 +334,22 @@ async fn reconcile(
     }
     let checked = match verify_items(&sub, &row, &plan) {
         Ok(items) => items,
-        Err(_) => return apply_status(lease, &sub, &row, "suspended", None).await,
+        Err(_) => return apply_status(lease, &sub, &row, "suspended", None, false).await,
     };
     let base_price = row.text("base_price_id")?;
     let paid_until = licensed_payment(&sub, &row, &plan, &base_price)?;
     let attach = checked.is_none() && plan.interval() == "year" && paid_until > now();
-    let mut sub = if attach {
+    let sub = if attach {
         attach_overage(lease, stripe, &row, &plan, &subscription_id, customer).await?
     } else {
         sub
     };
-    // Stripe charges the customer's default when the subscription has no method of its own.
-    if plan.capacity_tb.is_none()
-        && sub.default_payment_method.is_none()
-        && sub.default_source.is_none()
-    {
-        let customer = get_customer(stripe, customer).await?;
-        sub.default_payment_method = customer.invoice_settings.default_payment_method;
-        sub.default_source = customer.default_source;
-    }
-    reconcile_active(lease, &sub, &row, &plan, paid_until, policy).await
+    reconcile_active(lease, stripe, &sub, &row, &plan, paid_until, policy).await
 }
 
 async fn reconcile_active(
     lease: &db::Lease<'_, impl Db>,
+    stripe: &stripe::Stripe,
     sub: &Subscription,
     row: &Row,
     plan: &Plan,
@@ -349,16 +360,43 @@ async fn reconcile_active(
     let subscription_id = sub.id.as_str();
     let base_price = row.text("base_price_id")?;
     let Some((item, storage_meter)) = verify_items(sub, row, plan)? else {
-        return apply_status(lease, sub, row, "checkout_pending", None).await;
+        return apply_status(lease, sub, row, "checkout_pending", None, false).await;
     };
-    if let Some(status) = pending_status(sub, plan, customer, paid_until > now()) {
-        return apply_status(lease, sub, row, status, None).await;
-    }
     let paid = row.i64("payment_verified")? == 1
         || sub
             .latest_invoice
             .as_ref()
             .is_some_and(Invoice::has_collected_payment);
+    let eligible = sub.status == "active"
+        && sub.collection_method == "charge_automatically"
+        && if plan.capacity_tb.is_some() {
+            let clock = now();
+            paid_until > clock
+                || funding::renewal_open(paid_until, policy.dunning_retry_days, clock)
+                    && sub
+                        .latest_invoice
+                        .as_ref()
+                        .is_some_and(|invoice| matches!(invoice.status.as_str(), "draft" | "open"))
+        } else {
+            sub.pause_collection.is_null() && sub.has_default_card(stripe).await?
+        };
+    if !eligible {
+        // Losing a payment source or pausing collection pauses writes, while an
+        // existing metered contract keeps cancellation rights and verified payment
+        // evidence is persisted atomically with the status change.
+        let status = if plan.capacity_tb.is_none()
+            && sub.status == "active"
+            && sub.collection_method == "charge_automatically"
+            && sub.pause_collection.is_null()
+        {
+            "card_missing"
+        } else if plan.capacity_tb.is_none() && row.opt_u64("contract_started_at")?.is_some() {
+            "suspended"
+        } else {
+            "checkout_pending"
+        };
+        return apply_status(lease, sub, row, status, None, paid).await;
+    }
     lease
         .update(
             "funded_through = ?4, payment_verified = ?5",
@@ -406,35 +444,7 @@ async fn reconcile_active(
                 .await?;
         }
     }
-    apply_status(lease, sub, row, "active", None).await
-}
-
-/// Why a subscription does not run the plan yet, or `None` when it does.
-fn pending_status(
-    sub: &Subscription,
-    plan: &Plan,
-    customer: &str,
-    term_paid: bool,
-) -> Option<&'static str> {
-    if sub.status != "active" || sub.collection_method != "charge_automatically" {
-        return Some("checkout_pending");
-    }
-    if plan.capacity_tb.is_some() {
-        return (!term_paid).then_some("checkout_pending");
-    }
-    let card = sub.default_payment_method.as_ref().is_some_and(|method| {
-        method.kind == "card" && method.customer.as_deref() == Some(customer)
-    });
-    if card {
-        return None;
-    }
-    // Stripe may charge an older source, but nothing here proves that it can.
-    let source = sub.default_payment_method.is_none() && sub.default_source.is_some();
-    Some(if source {
-        "source_unverified"
-    } else {
-        "card_missing"
-    })
+    apply_status(lease, sub, row, "active", None, false).await
 }
 
 fn licensed_payment(
@@ -591,6 +601,7 @@ async fn apply_status(
     row: &Row,
     status: &str,
     failed_at: Option<i64>,
+    persist_paid: bool,
 ) -> BillingResult<()> {
     let clock = now();
     let actually_paid = sub
@@ -626,9 +637,10 @@ async fn apply_status(
         "status = ?4, ever_billed = ?5, payment_failed_at = ?6, billing_ended_at = ?7, next_lifecycle_at = ?8,
          contract_started_at = coalesce(contract_started_at, ?9),
          cancellation_scheduled_at = ?10,
+         payment_verified = CASE WHEN ?11 = 1 THEN 1 ELSE payment_verified END,
          founding_state = CASE WHEN founding_state = 1 AND ?4 = 'active' AND ?5 = 1 THEN 2 WHEN founding_state = 1 AND ?4 IN ('canceled', 'incomplete_expired') THEN 0 ELSE founding_state END,
          founder_group = CASE WHEN founding_state = 1 AND ?4 IN ('canceled', 'incomplete_expired') THEN NULL ELSE founder_group END",
-        vec![status.into(), i64::from(billed).into(), failed, ended_at, next, start, cancel_scheduled],
+        vec![status.into(), i64::from(billed).into(), failed, ended_at, next, start, cancel_scheduled, i64::from(persist_paid).into()],
     ).await
 }
 
@@ -665,8 +677,11 @@ struct Subscription {
     livemode: bool,
     status: String,
     default_payment_method: Option<PaymentMethod>,
-    default_source: Option<Value>,
+    #[serde(default)]
+    default_source: DefaultSource,
     collection_method: String,
+    #[serde(default)]
+    pause_collection: Value,
     ended_at: Option<i64>,
     start_date: i64,
     #[serde(default)]
@@ -676,11 +691,152 @@ struct Subscription {
     items: Items,
 }
 
+impl Subscription {
+    async fn has_default_card(&self, stripe: &stripe::Stripe) -> BillingResult<bool> {
+        if let Some(method) = &self.default_payment_method {
+            return Ok(method.kind == "card" && method.customer.as_deref() == Some(&self.customer));
+        }
+        let clock = now();
+        if !matches!(
+            self.default_source,
+            DefaultSource::Missing | DefaultSource::Null(())
+        ) {
+            return Ok(self
+                .default_source
+                .is_card_for(&self.customer, stripe.live, clock));
+        }
+        let id = &self.customer;
+        let customer: CustomerSource = stripe
+            .get(&format!(
+                "/customers/{id}?expand%5B%5D=invoice_settings.default_payment_method&expand%5B%5D=default_source"
+            ))
+            .await?;
+        if customer.id != *id || customer.livemode != stripe.live {
+            return Err(Fault::Unavailable);
+        }
+        if let Some(method) = &customer.invoice_settings.default_payment_method {
+            return Ok(method.kind == "card" && method.customer.as_deref() == Some(id));
+        }
+        Ok(customer.default_source.is_card_for(id, stripe.live, clock))
+    }
+}
+
 #[derive(Deserialize)]
 struct PaymentMethod {
     #[serde(rename = "type")]
     kind: String,
     customer: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CustomerSource {
+    id: String,
+    livemode: bool,
+    invoice_settings: CustomerInvoiceSettings,
+    #[serde(default)]
+    default_source: DefaultSource,
+}
+
+#[derive(Deserialize)]
+struct CustomerInvoiceSettings {
+    #[serde(deserialize_with = "Option::deserialize")]
+    default_payment_method: Option<PaymentMethod>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+enum DefaultSource {
+    #[default]
+    #[serde(skip)]
+    Missing,
+    Null(()),
+    Expanded(LegacySource),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "object", rename_all = "snake_case")]
+enum LegacySource {
+    Card {
+        id: String,
+        customer: String,
+        #[serde(default)]
+        deleted: bool,
+        #[serde(
+            default,
+            deserialize_with = "kofra_api_types::bounded::deserialize_present"
+        )]
+        exp_month: Option<u32>,
+        #[serde(
+            default,
+            deserialize_with = "kofra_api_types::bounded::deserialize_present"
+        )]
+        exp_year: Option<i32>,
+    },
+    Source {
+        id: String,
+        customer: String,
+        #[serde(
+            default,
+            deserialize_with = "kofra_api_types::bounded::deserialize_present"
+        )]
+        livemode: Option<bool>,
+        #[serde(rename = "type")]
+        kind: String,
+        status: String,
+        usage: String,
+    },
+}
+
+fn card_unexpired(exp_month: Option<u32>, exp_year: Option<i32>, clock: i64) -> bool {
+    match (exp_month, exp_year) {
+        (Some(month), Some(year)) => {
+            if !(1..=12).contains(&month) {
+                return false;
+            }
+            let Ok(date) = time::OffsetDateTime::from_unix_timestamp(clock) else {
+                return false;
+            };
+            (year, month) >= (date.year(), u32::from(u8::from(date.month())))
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl DefaultSource {
+    fn is_card_for(&self, owner: &str, live: bool, clock: i64) -> bool {
+        match self {
+            Self::Expanded(LegacySource::Card {
+                id,
+                customer,
+                deleted,
+                exp_month,
+                exp_year,
+            }) => {
+                !deleted
+                    && customer == owner
+                    && stripe::object_id(id, "card_")
+                    && card_unexpired(*exp_month, *exp_year, clock)
+            }
+            Self::Expanded(LegacySource::Source {
+                id,
+                customer,
+                livemode,
+                kind,
+                status,
+                usage,
+            }) => {
+                livemode.is_none_or(|mode| mode == live)
+                    && customer == owner
+                    && stripe::object_id(id, "src_")
+                    && kind == "card"
+                    && status == "chargeable"
+                    && usage == "reusable"
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -741,37 +897,12 @@ async fn get_subscription(
     customer: &str,
 ) -> BillingResult<Subscription> {
     let sub: Subscription = stripe
-        .get(&format!("/subscriptions/{id}?expand%5B%5D=latest_invoice&expand%5B%5D=latest_invoice.payments&expand%5B%5D=default_payment_method"))
+        .get(&format!("/subscriptions/{id}?expand%5B%5D=latest_invoice&expand%5B%5D=latest_invoice.payments&expand%5B%5D=default_payment_method&expand%5B%5D=default_source"))
         .await?;
     if sub.id != id || sub.customer != customer || sub.livemode != stripe.live {
         return Err(Fault::Unavailable);
     }
     Ok(sub)
-}
-
-#[derive(Deserialize)]
-struct Customer {
-    id: String,
-    livemode: bool,
-    default_source: Option<Value>,
-    invoice_settings: CustomerInvoiceSettings,
-}
-
-#[derive(Deserialize)]
-struct CustomerInvoiceSettings {
-    default_payment_method: Option<PaymentMethod>,
-}
-
-async fn get_customer(stripe: &stripe::Stripe, id: &str) -> BillingResult<Customer> {
-    let customer: Customer = stripe
-        .get(&format!(
-            "/customers/{id}?expand%5B%5D=invoice_settings.default_payment_method"
-        ))
-        .await?;
-    if customer.id != id || customer.livemode != stripe.live {
-        return Err(Fault::Unavailable);
-    }
-    Ok(customer)
 }
 
 #[derive(Deserialize)]
@@ -1219,60 +1350,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_metered_plan_without_its_own_card_reports_a_missing_card() {
-        let policy = super::super::tests::test_policy();
-        let metered = Plan::find(&policy, "storage-1m").unwrap();
-        let vault = Plan::find(&policy, "vault-12m").unwrap();
-        let status = |plan: &Plan, edit: fn(&mut Subscription)| {
-            let mut sub = subscription(None, serde_json::json!([]));
-            sub.default_payment_method = Some(PaymentMethod {
-                kind: "card".into(),
-                customer: Some("cus_fixture".into()),
-            });
-            edit(&mut sub);
-            pending_status(&sub, plan, "cus_fixture", false)
-        };
-        let missing = Some("card_missing");
-        let pending = Some("checkout_pending");
-        assert_eq!(status(&metered, |_| {}), None);
-        assert_eq!(
-            status(&metered, |sub| sub.default_payment_method = None),
-            missing
-        );
-        assert_eq!(
-            status(&metered, |sub| {
-                sub.default_payment_method.as_mut().unwrap().customer = Some("cus_other".into());
-            }),
-            missing
-        );
-        assert_eq!(
-            status(&metered, |sub| {
-                sub.default_payment_method = None;
-                sub.default_source = Some("card_fixture".into());
-            }),
-            Some("source_unverified")
-        );
-        assert_eq!(
-            status(&metered, |sub| {
-                sub.default_payment_method = None;
-                sub.status = "incomplete".into();
-            }),
-            pending
-        );
-        assert_eq!(
-            status(&metered, |sub| {
-                sub.default_payment_method = None;
-                sub.collection_method = "send_invoice".into();
-            }),
-            pending
-        );
-        assert_eq!(
-            status(&vault, |sub| sub.default_payment_method = None),
-            pending
-        );
-    }
-
-    #[test]
     fn failure_timestamp_survives_out_of_order_webhooks_and_clock_skew() {
         let unpaid: Invoice =
             serde_json::from_value(receipt("price_base", "open", 0, 200)).unwrap();
@@ -1440,6 +1517,68 @@ mod tests {
             write!(signature, "{byte:02x}").unwrap();
         }
         signature
+    }
+
+    #[test]
+    fn source_status_changes_refresh_the_linked_customer() {
+        for kind in ["source.canceled", "source.chargeable", "source.failed"] {
+            let event: Event = serde_json::from_value(serde_json::json!({
+                "id":"evt_change","created":1,"livemode":false,"type":kind,
+                "data":{"object":{"id":"src_fixture","customer":"cus_fixture"}}
+            }))
+            .unwrap();
+            assert!(matches!(
+                event.signal().unwrap(),
+                Some(("cus_fixture", Signal::Customer))
+            ));
+        }
+    }
+
+    #[test]
+    fn legacy_source_rejects_deleted_expired_and_wrong_livemode() {
+        let clock = time::OffsetDateTime::new_utc(
+            time::Date::from_calendar_date(2027, time::Month::January, 15).unwrap(),
+            time::Time::MIDNIGHT,
+        )
+        .unix_timestamp();
+        let valid_card: DefaultSource = serde_json::from_value(serde_json::json!({
+            "id": "card_fixture", "object": "card", "customer": "cus_fixture",
+            "exp_month": 1, "exp_year": 2027
+        }))
+        .unwrap();
+        assert!(valid_card.is_card_for("cus_fixture", false, clock));
+
+        for invalid in [
+            serde_json::json!({
+                "id": "card_fixture", "object": "card", "customer": "cus_fixture",
+                "deleted": true, "exp_month": 12, "exp_year": 2028
+            }),
+            serde_json::json!({
+                "id": "card_fixture", "object": "card", "customer": "cus_fixture",
+                "exp_month": 12, "exp_year": 2026
+            }),
+            serde_json::json!({
+                "id": "card_fixture", "object": "card", "customer": "cus_fixture",
+                "exp_month": 1
+            }),
+            serde_json::json!({
+                "id": "card_fixture", "object": "card", "customer": "cus_fixture",
+                "exp_month": 13, "exp_year": 2028
+            }),
+            serde_json::json!({
+                "id": "src_fixture", "object": "source", "customer": "cus_fixture",
+                "livemode": true, "type": "card", "status": "chargeable", "usage": "reusable"
+            }),
+        ] {
+            let source: DefaultSource = serde_json::from_value(invalid).unwrap();
+            assert!(!source.is_card_for("cus_fixture", false, clock));
+        }
+        let matching_live: DefaultSource = serde_json::from_value(serde_json::json!({
+            "id": "src_fixture", "object": "source", "customer": "cus_fixture",
+            "livemode": false, "type": "card", "status": "chargeable", "usage": "reusable"
+        }))
+        .unwrap();
+        assert!(matching_live.is_card_for("cus_fixture", false, clock));
     }
 
     #[test]
@@ -1746,9 +1885,133 @@ mod tests {
             ("payment_failed_at".into(), 1_795_000_000_i64.into()),
             ("billing_ended_at".into(), kofra_store::Value::Null),
         ]);
-        pollster::block_on(apply_status(&lease, &sub, &row, "past_due", new_failed)).unwrap();
+        pollster::block_on(apply_status(
+            &lease, &sub, &row, "past_due", new_failed, false,
+        ))
+        .unwrap();
         // Param 5 (SQL ?6) is payment_failed_at; it stays at the original 1_795_000_000.
         assert_eq!(db.0.borrow()[5], kofra_store::Value::Int(1_795_000_000));
+    }
+
+    #[test]
+    fn paused_collection_persists_payment_verification_atomically_with_suspension() {
+        use std::cell::RefCell;
+        struct RecordDb(RefCell<Vec<(String, Vec<kofra_store::Value>)>>);
+        impl Db for RecordDb {
+            async fn run(
+                &self,
+                stmt: &kofra_store::Stmt,
+            ) -> Result<kofra_store::Done, kofra_store::DbError> {
+                self.0
+                    .borrow_mut()
+                    .push((stmt.sql.clone(), stmt.params.clone()));
+                Ok(kofra_store::Done {
+                    rows: Vec::new(),
+                    changes: 1,
+                })
+            }
+            async fn batch(
+                &self,
+                _: &[kofra_store::Stmt],
+            ) -> Result<Vec<kofra_store::Done>, kofra_store::DbError> {
+                Err(kofra_store::DbError::Other)
+            }
+        }
+        struct FailDb(RefCell<usize>);
+        impl Db for FailDb {
+            async fn run(
+                &self,
+                _: &kofra_store::Stmt,
+            ) -> Result<kofra_store::Done, kofra_store::DbError> {
+                *self.0.borrow_mut() += 1;
+                Err(kofra_store::DbError::Other)
+            }
+            async fn batch(
+                &self,
+                _: &[kofra_store::Stmt],
+            ) -> Result<Vec<kofra_store::Done>, kofra_store::DbError> {
+                Err(kofra_store::DbError::Other)
+            }
+        }
+        let policy = super::super::tests::test_policy();
+        let plan = Plan::find(&policy, "storage-1m").unwrap();
+        let start = now() - 60;
+        let invoice_json = serde_json::json!({
+            "id": "in_paid",
+            "status": "paid",
+            "amount_paid": 1000,
+            "collection_method": "charge_automatically",
+            "total_taxes": [{"amount": 0}],
+            "payments": {
+                "has_more": false,
+                "data": [{"status": "paid", "amount_paid": 1000, "payment": {"type": "payment_intent"}}]
+            }
+        });
+        let mut sub_json = serde_json::json!({
+            "id": "sub_fixture",
+            "customer": "cus_fixture",
+            "livemode": false,
+            "status": "active",
+            "collection_method": "charge_automatically",
+            "default_payment_method": {"type": "card", "customer": "cus_fixture"},
+            "pause_collection": {"behavior": "void"},
+            "ended_at": null,
+            "start_date": start,
+            "cancel_at": null,
+            "cancel_at_period_end": false,
+            "latest_invoice": invoice_json,
+            "items": {
+                "has_more": false,
+                "data": [
+                    item("price_base", Some("mtr_storage"), None, 100 + 30 * 86_400),
+                    item("price_over", Some("mtr_download"), None, 100 + 30 * 86_400)
+                ]
+            }
+        });
+        let sub: Subscription = serde_json::from_value(sub_json.take()).unwrap();
+        let row = Row(vec![
+            ("status".into(), "active".into()),
+            ("base_price_id".into(), "price_base".into()),
+            ("overage_price_id".into(), "price_over".into()),
+            ("storage_meter_id".into(), "mtr_storage".into()),
+            ("download_meter_id".into(), "mtr_download".into()),
+            ("ever_billed".into(), 0_i64.into()),
+            ("payment_verified".into(), 0_i64.into()),
+            ("payment_failed_at".into(), kofra_store::Value::Null),
+            ("billing_ended_at".into(), kofra_store::Value::Null),
+            ("contract_started_at".into(), start.into()),
+        ]);
+
+        let db = RecordDb(RefCell::new(Vec::new()));
+        pollster::block_on(reconcile_active(
+            &db::Lease::held(&db, "ws_1"),
+            &stripe::Stripe::offline(false),
+            &sub,
+            &row,
+            &plan,
+            0,
+            &policy,
+        ))
+        .unwrap();
+        let writes = db.0.borrow();
+        assert_eq!(writes.len(), 1, "expected a single atomic fenced update");
+        assert!(writes[0].0.contains("payment_verified = CASE WHEN ?11 = 1"));
+        assert_eq!(writes[0].1[3], kofra_store::Value::Text("suspended".into()));
+        assert_eq!(writes[0].1[4], kofra_store::Value::Int(1));
+        assert_eq!(writes[0].1[10], kofra_store::Value::Int(1));
+
+        let fail = FailDb(RefCell::new(0));
+        let err = pollster::block_on(reconcile_active(
+            &db::Lease::held(&fail, "ws_1"),
+            &stripe::Stripe::offline(false),
+            &sub,
+            &row,
+            &plan,
+            0,
+            &policy,
+        ));
+        assert!(err.is_err());
+        assert_eq!(*fail.0.borrow(), 1);
     }
 
     #[derive(Clone)]
@@ -1910,6 +2173,7 @@ mod tests {
         let row = db.account_row();
         pollster::block_on(reconcile_active(
             &db::Lease::for_test(&db, "ws_fixture"),
+            &stripe::Stripe::offline(false),
             &sub,
             &row,
             &plan,
@@ -1951,6 +2215,7 @@ mod tests {
             let row = db.account_row();
             pollster::block_on(reconcile_active(
                 &db::Lease::for_test(&db, "ws_fixture"),
+                &stripe::Stripe::offline(false),
                 &sub,
                 &row,
                 &plan,
@@ -1989,6 +2254,7 @@ mod tests {
         let row = db.account_row();
         pollster::block_on(reconcile_active(
             &db::Lease::for_test(&db, "ws_fixture"),
+            &stripe::Stripe::offline(false),
             &scheduled,
             &row,
             &plan,
@@ -2015,6 +2281,7 @@ mod tests {
         let row = db.account_row();
         pollster::block_on(reconcile_active(
             &db::Lease::for_test(&db, "ws_fixture"),
+            &stripe::Stripe::offline(false),
             &active,
             &row,
             &plan,

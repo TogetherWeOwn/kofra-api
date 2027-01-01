@@ -145,7 +145,10 @@ async function withMeteredMonth({ own = false } = {}, steps) {
 					const { capacity_status, card_missing } = await response.json();
 					assert.deepEqual(
 						{ capacity_status, card_missing },
-						{ capacity_status: card ? 'paid' : 'paused', card_missing: !card && !stripe.source }
+						{
+							capacity_status: card || stripe.source ? 'paid' : 'paused',
+							card_missing: !card && !stripe.source
+						}
 					);
 				},
 				// What Stripe counted, and what Kofra knows that Stripe accepted.
@@ -231,7 +234,7 @@ export function cardMissingUsage(options) {
 
 		await t.test('a legacy source is left after the card is removed', () =>
 			withMeteredMonth({}, async ({ stripe, cron, setCard, expectSent }) => {
-				stripe.source = 'card_fixture';
+				stripe.source = { id: 'card_fixture', object: 'card', customer: CUSTOMER };
 				await setCard(REPORTED - 30 * MINUTE, false);
 				await cron(REPORTED);
 				await cron(REPORTED + HOUR);

@@ -20,7 +20,8 @@ pub(super) async fn status(
         return Ok(serde_json::json!({"cancel": false, "withdraw": false, "pending": false}));
     };
     let status = row.text("status")?;
-    let can_cancel = row.opt_text("subscription_id")?.is_some() && cancelable(&status);
+    let started = row.opt_u64("contract_started_at")?.is_some();
+    let can_cancel = row.opt_text("subscription_id")?.is_some() && cancelable(&status, started);
     let ends_at = row
         .opt_u64("cancellation_scheduled_at")?
         .and_then(|at| i64::try_from(at).ok())
@@ -46,12 +47,10 @@ pub(super) async fn status(
     }))
 }
 
-fn cancelable(status: &str) -> bool {
+fn cancelable(status: &str, started: bool) -> bool {
     !ended(status)
-        && !matches!(
-            status,
-            "none" | "checkout_pending" | "card_missing" | "source_unverified"
-        )
+        && !matches!(status, "none" | "checkout_pending")
+        && (status != "card_missing" || started)
 }
 
 fn can_withdraw(row: &Row, policy: &Policy) -> BillingResult<bool> {
@@ -97,7 +96,9 @@ pub(super) async fn request(
     let outcome = async {
         let row = db::account(db, workspace).await?.ok_or(Fault::NotFound)?;
         let subscription = row.opt_text("subscription_id")?.ok_or(Fault::Conflict)?;
-        if !cancelable(&row.text("status")?) || (kind == "withdraw" && !can_withdraw(&row, policy)?)
+        let started = row.opt_u64("contract_started_at")?.is_some();
+        if !cancelable(&row.text("status")?, started)
+            || (kind == "withdraw" && !can_withdraw(&row, policy)?)
         {
             return Err(Fault::Conflict);
         }
@@ -210,17 +211,14 @@ mod tests {
     #[test]
     fn only_a_standing_subscription_can_be_canceled() {
         for status in ["active", "past_due", "unpaid", "suspended"] {
-            assert!(cancelable(status), "{status}");
+            assert!(cancelable(status, true), "{status}");
+            assert!(cancelable(status, false), "{status}");
         }
-        for status in [
-            "none",
-            "checkout_pending",
-            "card_missing",
-            "source_unverified",
-            "canceled",
-            "incomplete_expired",
-        ] {
-            assert!(!cancelable(status), "{status}");
+        assert!(cancelable("card_missing", true), "card_missing started");
+        assert!(!cancelable("card_missing", false), "card_missing unstarted");
+        for status in ["none", "checkout_pending", "canceled", "incomplete_expired"] {
+            assert!(!cancelable(status, true), "{status}");
+            assert!(!cancelable(status, false), "{status}");
         }
     }
 
