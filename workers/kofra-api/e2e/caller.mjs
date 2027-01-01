@@ -85,7 +85,8 @@ export default {
 	}
 };
 
-const EXACT_EMAIL = /^[^%\s@]+@[^%\s@]+$/;
+const EMAIL_LOCAL = /^[A-Za-z0-9!#$&'*+/=?^_`{|}~.-]+$/;
+const EMAIL_LABEL = /^[a-z0-9-]+$/;
 const EXACT_USER_ID = /^usr_[0-7][0-9a-hjkmnp-tv-z]{25}$/;
 const EXACT_WORKSPACE_ID = /^ws_[0-9a-hjkmnp-tv-z]{26}$/;
 const EXACT_INVITE_ID = /^inv_[a-z0-9_]{1,64}$/;
@@ -103,13 +104,46 @@ function bearerMatch(request, expected) {
 	return diff === 0;
 }
 
-function exactList(value, pattern, normalize = (v) => v) {
+function parseExactEmail(input) {
+	const s = input.trim();
+	if (!s || s.length > 254) return null;
+	for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 0x7f) return null;
+	const at = s.lastIndexOf('@');
+	if (at <= 0 || at === s.length - 1) return null;
+	const local = s.slice(0, at);
+	const domain = s.slice(at + 1).toLowerCase();
+	if (
+		local.length > 64 ||
+		local.includes('@') ||
+		!EMAIL_LOCAL.test(local) ||
+		local.startsWith('.') ||
+		local.endsWith('.') ||
+		local.includes('..')
+	)
+		return null;
+	const labels = domain.split('.');
+	if (labels.length < 2) return null;
+	for (const label of labels) {
+		if (
+			!label ||
+			label.length > 63 ||
+			label.startsWith('-') ||
+			label.endsWith('-') ||
+			!EMAIL_LABEL.test(label)
+		)
+			return null;
+	}
+	if (/^[0-9]+$/.test(labels.at(-1))) return null;
+	return `${local.toLowerCase()}@${domain}`;
+}
+
+function exactList(value, parse) {
 	if (!Array.isArray(value)) return null;
 	const out = [];
 	for (const entry of value) {
 		if (typeof entry !== 'string') return null;
-		const item = normalize(entry);
-		if (!pattern.test(item)) return null;
+		const item = parse(entry);
+		if (item === null) return null;
 		out.push(item);
 	}
 	return [...new Set(out)];
@@ -118,10 +152,11 @@ function exactList(value, pattern, normalize = (v) => v) {
 function parseCleanupTargets(body) {
 	if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
 	for (const key of Object.keys(body)) if (!CLEANUP_KEYS.has(key)) return null;
-	const emails = exactList(body.emails, EXACT_EMAIL, (s) => s.trim().toLowerCase());
-	const userIds = exactList(body.user_ids, EXACT_USER_ID);
-	const workspaceIds = exactList(body.workspace_ids, EXACT_WORKSPACE_ID);
-	const inviteIds = exactList(body.invite_ids, EXACT_INVITE_ID);
+	const match = (pattern) => (s) => (pattern.test(s) ? s : null);
+	const emails = exactList(body.emails, parseExactEmail);
+	const userIds = exactList(body.user_ids, match(EXACT_USER_ID));
+	const workspaceIds = exactList(body.workspace_ids, match(EXACT_WORKSPACE_ID));
+	const inviteIds = exactList(body.invite_ids, match(EXACT_INVITE_ID));
 	if (!emails || !userIds || !workspaceIds || !inviteIds) return null;
 	return { emails, userIds, workspaceIds, inviteIds };
 }
@@ -145,19 +180,15 @@ async function cleanup(env, { emails, userIds, workspaceIds, inviteIds }) {
 		.all();
 	const exactUsers = [...new Set([...userIds, ...userRows.map((r) => r.id)])];
 	const exactUsersJson = JSON.stringify(exactUsers);
-	const { results: memberWsRows } = await env.DB.prepare(
-		`SELECT DISTINCT workspace_id AS id FROM api_members
-		 WHERE user_id IN (SELECT value FROM json_each(?1))`
-	)
-		.bind(exactUsersJson)
-		.all();
-	const exactWorkspaces = [...new Set([...workspaceIds, ...memberWsRows.map((r) => r.id)])];
-	const exactWorkspacesJson = JSON.stringify(exactWorkspaces);
+	const exactWorkspacesJson = JSON.stringify(workspaceIds);
 	const inviteIdsJson = JSON.stringify(inviteIds);
 	const in1 = 'IN (SELECT value FROM json_each(?1))';
 	const in2 = 'IN (SELECT value FROM json_each(?2))';
 	await env.DB.batch([
-		env.DB.prepare(`DELETE FROM api_tokens WHERE workspace_id ${in1}`).bind(exactWorkspacesJson),
+		env.DB.prepare(`DELETE FROM api_tokens WHERE workspace_id ${in1} OR user_id ${in2}`).bind(
+			exactWorkspacesJson,
+			exactUsersJson
+		),
 		env.DB.prepare(`DELETE FROM api_audit WHERE workspace_id ${in1}`).bind(exactWorkspacesJson),
 		env.DB.prepare(`DELETE FROM api_idempotency WHERE workspace_id ${in1}`).bind(
 			exactWorkspacesJson
