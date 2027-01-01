@@ -152,7 +152,10 @@ pub(super) async fn handle(
         vec![customer.into()],
     )
     .await?
-    {
+    // A checkout links its subscription before it reads Stripe, so it sees this change itself.
+    .filter(|row| {
+        !matches!(signal, Signal::Customer) || !matches!(row.opt_text("subscription_id"), Ok(None))
+    }) {
         let workspace = row.text("workspace_id")?;
         // Asked before the lease is taken, so that a sale never waits for the answer.
         let expired = match &signal {
@@ -381,8 +384,13 @@ async fn reconcile_active(
         // Losing a payment source or pausing collection pauses writes, while an
         // existing metered contract keeps cancellation rights and verified payment
         // evidence is persisted atomically with the status change.
-        let status = if plan.capacity_tb.is_none() && row.opt_u64("contract_started_at")?.is_some()
+        let status = if plan.capacity_tb.is_none()
+            && sub.status == "active"
+            && sub.collection_method == "charge_automatically"
+            && sub.pause_collection.is_null()
         {
+            "card_missing"
+        } else if plan.capacity_tb.is_none() && row.opt_u64("contract_started_at")?.is_some() {
             "suspended"
         } else {
             "checkout_pending"
@@ -699,13 +707,17 @@ impl Subscription {
         }
         let id = &self.customer;
         let customer: CustomerSource = stripe
-            .get(&format!("/customers/{id}?expand%5B%5D=default_source"))
+            .get(&format!(
+                "/customers/{id}?expand%5B%5D=invoice_settings.default_payment_method&expand%5B%5D=default_source"
+            ))
             .await?;
         if customer.id != *id || customer.livemode != stripe.live {
             return Err(Fault::Unavailable);
         }
-        Ok(customer.invoice_settings.default_payment_method.is_none()
-            && customer.default_source.is_card_for(id, stripe.live, clock))
+        if let Some(method) = &customer.invoice_settings.default_payment_method {
+            return Ok(method.kind == "card" && method.customer.as_deref() == Some(id));
+        }
+        Ok(customer.default_source.is_card_for(id, stripe.live, clock))
     }
 }
 
@@ -728,7 +740,7 @@ struct CustomerSource {
 #[derive(Deserialize)]
 struct CustomerInvoiceSettings {
     #[serde(deserialize_with = "Option::deserialize")]
-    default_payment_method: Option<String>,
+    default_payment_method: Option<PaymentMethod>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1581,6 +1593,24 @@ mod tests {
             got.signal().unwrap(),
             Some(("cus_fixture", Signal::Subscription("sub_fixture")))
         ));
+    }
+
+    #[test]
+    fn a_customer_event_names_its_own_customer() {
+        let signal = |object: &str| {
+            let raw = format!(
+                r#"{{"id":"evt_fixture","created":1,"livemode":false,"type":"customer.updated","data":{{"object":{object}}}}}"#
+            );
+            let raw = raw.as_bytes();
+            let event = Event::parse(KEY, &sign(raw, CLOCK), raw, false, CLOCK).unwrap();
+            event
+                .signal()
+                .map(|found| matches!(found, Some(("cus_fixture", Signal::Customer))))
+                .ok()
+        };
+        assert_eq!(signal(r#"{"id":"cus_fixture"}"#), Some(true));
+        assert_eq!(signal(r#"{"id":"sub_fixture"}"#), None);
+        assert_eq!(signal(r#"{"customer":"cus_fixture"}"#), None);
     }
 
     #[test]

@@ -614,6 +614,10 @@ struct ListedCustomer {
 
 #[derive(Deserialize)]
 struct CustomerMetadata {
+    #[serde(
+        default,
+        deserialize_with = "kofra_api_types::bounded::deserialize_present"
+    )]
     kofra_workspace: Option<String>,
 }
 

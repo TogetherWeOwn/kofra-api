@@ -52,17 +52,36 @@ const zeroInvoice = () => ({
 	lines: { data: [] }
 });
 
+const meteredPrice = {
+	id: 'price_metered',
+	active: true,
+	livemode: false,
+	currency: 'usd',
+	product: 'prod_metered',
+	billing_scheme: 'per_unit',
+	unit_amount_decimal: '0.0005',
+	tax_behavior: 'exclusive',
+	recurring: {
+		interval: 'month',
+		interval_count: 1,
+		usage_type: 'metered',
+		meter: 'mtr_storage'
+	}
+};
+
 const stripeCustomer = (workspace) => workspace.replace('ws_', 'cus_');
 
 function fakeStripe() {
 	const base = stripe({ ...prices, STRIPE_METER_DOWNLOAD: meter });
 	const sessions = new Map();
 	const subscriptions = new Map();
+	const accounts = new Map();
 	const answer = (value) => (value ? Response.json(value) : new Response(null, { status: 404 }));
 	const remote = {
 		calls: base.calls,
 		sessions,
 		subscriptions,
+		accounts,
 		held: new Map(),
 		list: (data) => answer({ data, has_more: false }),
 		async handler(request) {
@@ -71,12 +90,22 @@ function fakeStripe() {
 				/^\/v1\/(checkout\/sessions|customers|subscriptions|subscription_items)(?:\/(.+))?$/.exec(
 					pathname
 				) ?? [];
+			if (pathname === `/v1/prices/${meteredPrice.id}`) return answer(meteredPrice);
 			if (origin !== 'https://api.stripe.com' || !kind) return base.handler(request);
 			base.calls.push(`${request.method} ${origin}${pathname}`);
 			if (request.method === 'GET' && kind === 'checkout/sessions' && !id) {
 				const wanted = searchParams.get('subscription');
 				assert.ok(wanted, 'sessions are only listed for one subscription');
 				return remote.list([...sessions.values()].filter((s) => s.subscription === wanted));
+			}
+			if (request.method === 'GET' && kind === 'customers') {
+				const found = accounts.get(id);
+				if (found.outage) return new Response(null, { status: 500 });
+				const expanded = searchParams.getAll('expand[]');
+				if (!expanded.includes('invoice_settings.default_payment_method')) return answer(found);
+				const { default_method, ...account } = found;
+				account.invoice_settings.default_payment_method = default_method ?? null;
+				return answer(account);
 			}
 			if (request.method === 'GET') {
 				const found = answer((kind === 'subscriptions' ? subscriptions : sessions).get(id));
@@ -85,12 +114,13 @@ function fakeStripe() {
 			}
 			const form = new URLSearchParams(await request.text());
 			if (kind === 'customers') {
-				const customer = { id: id ?? stripeCustomer(form.get('metadata[kofra_workspace]')) };
-				return answer({
-					...customer,
+				const customer = {
+					id: id ?? stripeCustomer(form.get('metadata[kofra_workspace]')),
 					livemode: false,
 					invoice_settings: { footer: form.get('invoice_settings[footer]') }
-				});
+				};
+				accounts.set(customer.id, customer);
+				return answer(customer);
 			}
 			if (kind === 'subscription_items') {
 				const { items } = subscriptions.get(form.get('subscription'));
@@ -216,7 +246,12 @@ async function withCustomers(names, options, run) {
 					created: now(),
 					livemode: false,
 					type,
-					data: { object: { ...object, customer: stripeCustomer(workspace) } }
+					data: {
+						object:
+							type === 'customer.updated'
+								? object
+								: { ...object, customer: stripeCustomer(workspace) }
+					}
 				});
 				const sent = now();
 				const tag = createHmac('sha256', billingSettings.STRIPE_WEBHOOK_SECRET)
@@ -890,6 +925,208 @@ export function returningCustomer(options) {
 			withCustomer(async (person) => {
 				await buy(person, 'sub_one', 'incomplete_expired', voidInvoice);
 				assert.deepEqual([await person.act('cancel'), await person.act('withdraw')], [409, 409]);
+			})
+		);
+	});
+	test('a metered plan without a card', options, async (t) => {
+		const metered = (run) => {
+			const policy = JSON.parse(billingVariables().KOFRA_BILLING_POLICY);
+			policy.PLANS = [
+				{
+					id: 'metered',
+					label: 'Metered',
+					monthly_cents: 500,
+					minimum_monthly_cents: 500,
+					terms: [{ months: 1 }]
+				}
+			];
+			const settings = {
+				KOFRA_BILLING_POLICY: JSON.stringify(policy),
+				STRIPE_PRICE_METERED_1M: meteredPrice.id,
+				STRIPE_METER_PLAN_METERED: meteredPrice.recurring.meter
+			};
+			return withCustomer({ settings }, async (person) => {
+				const opened = await person.checkout();
+				assert.deepEqual([opened.status, opened.url], [200, checkoutUrl], opened.calls.join('\n'));
+				await run(person);
+			});
+		};
+		const sell = async (person, status, invoice) => {
+			const session = completeAtStripe(person, 'sub_one', status, invoice);
+			const sub = person.remote.subscriptions.get('sub_one');
+			sub.default_payment_method = { type: 'card', customer: session.customer };
+			sub.items.data = [
+				{ ...overageItem(), price: { ...meteredPrice, unit_amount: null } },
+				overageItem()
+			];
+			await person.deliver('checkout.session.completed', session.id);
+			return sub;
+		};
+		const seen = async (person) => {
+			const { status, capacity_status, card_missing, checkout, portal } = await person.state();
+			return { status, capacity_status, card_missing, checkout, portal };
+		};
+		const paid = {
+			status: 'active',
+			capacity_status: 'paid',
+			card_missing: false,
+			checkout: false,
+			portal: true
+		};
+
+		await t.test('says the card is missing until one is back', () =>
+			metered(async (person) => {
+				const sub = await sell(person, 'active', paidInvoice);
+				assert.deepEqual(await seen(person), paid);
+
+				const card = sub.default_payment_method;
+				sub.default_payment_method = null;
+				await person.deliver('customer.subscription.updated', 'sub_one');
+				assert.deepEqual(await seen(person), {
+					status: 'suspended',
+					capacity_status: 'paused',
+					card_missing: true,
+					checkout: false,
+					portal: true
+				});
+				assert.deepEqual(await person.checkout(), refused);
+				assert.deepEqual([await person.act('cancel'), await person.act('withdraw')], [200, 200]);
+
+				sub.default_payment_method = card;
+				await person.deliver('customer.subscription.updated', 'sub_one');
+				assert.deepEqual(await seen(person), paid);
+			})
+		);
+
+		const withoutCard = {
+			...paid,
+			status: 'suspended',
+			capacity_status: 'paused',
+			card_missing: true
+		};
+		const cardless = (run) =>
+			metered(async (person) => {
+				const sub = await sell(person, 'active', paidInvoice);
+				sub.default_payment_method = null;
+				await person.deliver('customer.subscription.updated', 'sub_one');
+				assert.deepEqual(await seen(person), withoutCard);
+				const account = person.remote.accounts.get(sub.customer);
+				await run({ person, sub, account, card: { type: 'card', customer: sub.customer } });
+			});
+
+		await t.test('restores storage when the customer adds a default card', () =>
+			cardless(async ({ person, account, card }) => {
+				account.default_method = card;
+				await person.deliver('customer.updated', account.id);
+				assert.deepEqual(await seen(person), paid);
+
+				account.default_method = null;
+				await person.deliver('customer.updated', account.id);
+				assert.deepEqual(await seen(person), withoutCard);
+			})
+		);
+
+		await t.test('ignores a default that Stripe would not charge as a card', () =>
+			cardless(async ({ person, sub, account, card }) => {
+				const link = { ...card, type: 'link' };
+				for (const [name, own, fallback] of [
+					['another customer', null, { ...card, customer: 'cus_other' }],
+					['not a card', null, link],
+					['the subscription has its own method', link, card]
+				]) {
+					sub.default_payment_method = own;
+					account.default_method = fallback;
+					await person.deliver('customer.updated', account.id);
+					assert.deepEqual(await seen(person), withoutCard, name);
+				}
+			})
+		);
+
+		await t.test('recognizes an expanded legacy card source and clears card_missing', () =>
+			cardless(async ({ person, sub, account, card }) => {
+				const expanded = { id: 'card_fixture', object: 'card', customer: sub.customer };
+				for (const [name, own, theirs, method] of [
+					["the subscription's source", expanded, null, null],
+					["the subscription's source comes before a new card", expanded, null, card],
+					["the customer's source", null, expanded, null]
+				]) {
+					sub.default_source = own;
+					Object.assign(account, { default_source: theirs, default_method: method });
+					await person.deliver('customer.updated', account.id);
+					assert.deepEqual(await seen(person), paid, name);
+				}
+				sub.default_source = {
+					id: 'card_expired',
+					object: 'card',
+					customer: sub.customer,
+					exp_month: 1,
+					exp_year: 2020
+				};
+				Object.assign(account, { default_source: null, default_method: null });
+				await person.deliver('customer.updated', account.id);
+				assert.deepEqual(
+					await seen(person),
+					withoutCard,
+					'an expired legacy card pauses with card_missing'
+				);
+			})
+		);
+
+		await t.test('follows Stripe when customer events repeat or arrive late', () =>
+			cardless(async ({ person, account, card }) => {
+				account.default_method = card;
+				assert.equal(await person.send('customer.updated', account.id, 'evt_added'), 204);
+				assert.deepEqual(await seen(person), paid);
+				const { calls } = person.remote;
+				const before = calls.length;
+				assert.equal(await person.send('customer.updated', account.id, 'evt_added'), 204);
+				assert.equal(calls.length, before, 'a settled event is not looked up again');
+
+				account.default_method = null;
+				assert.equal(await person.send('customer.updated', account.id, 'evt_removed'), 204);
+				assert.equal(await person.send('customer.updated', account.id, 'evt_added_late'), 204);
+				assert.deepEqual(await seen(person), withoutCard);
+			})
+		);
+
+		await t.test('keeps the last answer when the card lookup fails, and retries', () =>
+			cardless(async ({ person, sub, account, card }) => {
+				const change = async (method, event, before, after) => {
+					Object.assign(account, { default_method: method, outage: true });
+					assert.equal(await person.send('customer.updated', account.id, event), 503);
+					assert.deepEqual(await seen(person), before);
+					account.outage = false;
+					assert.equal(await person.send('customer.updated', account.id, event), 204);
+					assert.deepEqual(await seen(person), after);
+				};
+				await change(card, 'evt_added', withoutCard, paid);
+				await change(null, 'evt_removed', paid, withoutCard);
+
+				account.outage = true;
+				sub.default_payment_method = card;
+				await person.deliver('customer.subscription.updated', 'sub_one');
+				assert.deepEqual(await seen(person), paid, 'its own card needs no lookup');
+			})
+		);
+
+		await t.test('settles customer events without a subscription', () =>
+			metered(async (person) => {
+				const [id] = person.remote.accounts.keys();
+				const before = await person.row();
+				const calls = person.remote.calls.length;
+				for (const customer of [id, 'cus_unknown'])
+					await person.deliver('customer.updated', customer);
+				assert.equal(person.remote.calls.length, calls, 'Stripe is not asked');
+				assert.deepEqual(await person.row(), before);
+			})
+		);
+
+		await t.test('does not say so during the first checkout', () =>
+			metered(async (person) => {
+				const waiting = { ...paid, status: 'checkout_pending', capacity_status: 'paused' };
+				assert.deepEqual(await seen(person), { ...waiting, checkout: true });
+				await sell(person, 'incomplete', unpaidInvoice);
+				assert.deepEqual(await seen(person), { ...waiting, checkout: true });
 			})
 		);
 	});

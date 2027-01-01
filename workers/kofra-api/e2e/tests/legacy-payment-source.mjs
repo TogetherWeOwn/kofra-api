@@ -70,7 +70,11 @@ export function legacyPaymentSource(options) {
 				object: 'customer',
 				livemode: false,
 				default_source: one.customerSource ? source : null,
-				invoice_settings: { default_payment_method: one.customerMethod ? 'pm_fixture' : null }
+				invoice_settings: {
+					default_payment_method: one.customerMethod
+						? { type: 'sepa_debit', customer: sub.customer }
+						: null
+				}
 			});
 		}
 		const handler = (request) => {

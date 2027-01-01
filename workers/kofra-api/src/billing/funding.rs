@@ -345,4 +345,23 @@ mod tests {
             "paid"
         );
     }
+
+    #[test]
+    fn a_missing_card_is_never_reported_with_paid_capacity() {
+        let policy = super::super::tests::test_policy();
+        let clock = 100 * 86_400;
+        let reports_paid = |status: &str| {
+            Plan::choices(&policy).iter().any(|plan| {
+                let account = Row(vec![
+                    ("status".into(), status.into()),
+                    ("payment_failed_at".into(), (clock - 1).into()),
+                    ("funded_through".into(), (clock + 1).into()),
+                    ("payment_verified".into(), 1_i64.into()),
+                ]);
+                capacity_status(Some(&account), Some(plan), &policy, clock).unwrap() == "paid"
+            })
+        };
+        assert!(reports_paid("active") && reports_paid("past_due"));
+        assert!(!reports_paid("card_missing"));
+    }
 }
