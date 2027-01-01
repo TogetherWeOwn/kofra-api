@@ -296,10 +296,16 @@ export function assertion(workspace, user, now = Date.now()) {
 	return `kofra_cs_${payload}.${tag}`;
 }
 
-export function assertCheckoutRefusalRequestId({ headers, json }) {
+export function assertCheckoutRefusalRequestId({ headers, json }, previousRequestId) {
 	const requestId = headers.get('Kofra-Request-Id');
 	assert.ok(requestId, 'checkout refusal has a Kofra-Request-Id header');
 	assert.equal(json.request_id, requestId, 'checkout refusal request_id matches Kofra-Request-Id');
+	assert.notEqual(
+		requestId,
+		previousRequestId,
+		'checkout retry request_id differs from the previous refusal'
+	);
+	return requestId;
 }
 
 export function checkoutGuard(options) {
@@ -377,14 +383,13 @@ export function checkoutGuard(options) {
 					start_now: true,
 					tax_region: 'other'
 				});
-			const refused = async (id, userId) => {
+			const refused = async (id, userId, previousRequestId) => {
 				const response = await checkout(id, userId);
 				assert.deepEqual(
 					[response.status, response.json.code, calls],
 					[403, 'account_read_only', []]
 				);
-				// The guard evaluates each checkout attempt and returns a fresh refusal.
-				assertCheckoutRefusalRequestId(response);
+				const requestId = assertCheckoutRefusalRequestId(response, previousRequestId);
 				const rows = await db
 					.prepare(
 						`SELECT (SELECT COUNT(*) FROM billing_accounts) AS accounts,
@@ -392,6 +397,7 @@ export function checkoutGuard(options) {
 					)
 					.first();
 				assert.deepEqual(rows, { accounts: 0, consent: 0 });
+				return requestId;
 			};
 
 			await t.test('refused when the fixture owns the workspace', () =>
@@ -423,10 +429,11 @@ export function checkoutGuard(options) {
 				);
 				return dispatchFetch(url, init);
 			});
+			let originalRequestId;
 			await t.test('refused when the fixture is one member of a real workspace', async () => {
 				await member('ws_person', 'usr_smoke', 'viewer');
 				assert.deepEqual(await memberships(), withViewer('active'));
-				await refused('ws_person', 'usr_person');
+				originalRequestId = await refused('ws_person', 'usr_person');
 				assert.equal(attempts.length, 1);
 				assert.deepEqual(await memberships(), withViewer('active'));
 			});
@@ -439,7 +446,7 @@ export function checkoutGuard(options) {
 					.run();
 				assert.equal(meta.changes, 1);
 				assert.deepEqual(await memberships(), withViewer('disabled'));
-				await refused('ws_person', 'usr_person');
+				await refused('ws_person', 'usr_person', originalRequestId);
 				assert.deepEqual(await memberships(), withViewer('disabled'));
 				assert.equal(attempts.length, 2);
 			});

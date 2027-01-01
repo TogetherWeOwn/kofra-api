@@ -9,8 +9,9 @@ function refusal(bodyId, headerId) {
 }
 
 test('checkout refusals accept matching opaque IDs on the original attempt and retry', () => {
-	assertCheckoutRefusalRequestId(refusal('first-attempt', 'first-attempt'));
-	assertCheckoutRefusalRequestId(refusal('second-attempt', 'second-attempt'));
+	const firstId = assertCheckoutRefusalRequestId(refusal('first-attempt', 'first-attempt'));
+	assert.equal(firstId, 'first-attempt');
+	assertCheckoutRefusalRequestId(refusal('second-attempt', 'second-attempt'), firstId);
 });
 
 test('a checkout refusal rejects a mismatched body ID with the req_ prefix', () => {
@@ -25,6 +26,16 @@ test('a checkout retry rejects the previous refusal ID under its own response he
 	assert.throws(
 		() => assertCheckoutRefusalRequestId(refusal('req_previous', 'req_current')),
 		/checkout refusal request_id matches Kofra-Request-Id/
+	);
+});
+
+test('a checkout retry rejects reusing the previous refusal ID in both header and body', () => {
+	const previousRequestId = 'req_previous';
+	assertCheckoutRefusalRequestId(refusal(previousRequestId, previousRequestId));
+	const retry = refusal(previousRequestId, previousRequestId);
+	assert.throws(
+		() => assertCheckoutRefusalRequestId(retry, previousRequestId),
+		/checkout retry request_id differs from the previous refusal/
 	);
 });
 
