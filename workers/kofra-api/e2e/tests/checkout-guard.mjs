@@ -370,7 +370,7 @@ export function checkoutGuard(options) {
 			await t.test('refused when the fixture owns the workspace', () =>
 				refused('ws_smoke', 'usr_smoke')
 			);
-			// Check the body at dispatch time. The mock records retain mutable request options.
+			const expectedTimes = [now, now, now + 52_000].map(String);
 			const expectedBody = JSON.stringify({
 				plan: state.json.preferred_plan,
 				auto_renew_consent: true,
@@ -378,23 +378,29 @@ export function checkoutGuard(options) {
 				start_now: true,
 				tax_region: 'other'
 			});
+			// Capture strings at dispatch. The mock's call records retain mutable request options.
+			const attempts = [];
 			const dispatchFetch = mf.dispatchFetch.bind(mf);
-			const dispatch = t.mock.method(mf, 'dispatchFetch', (url, init) => {
-				assert.equal(init.body, expectedBody, 'personal checkout body');
+			t.mock.method(mf, 'dispatchFetch', (url, init) => {
+				const { method, headers, body } = init;
+				attempts.push({ url, method, body });
+				assert.equal(url, 'http://console.invalid/billing/v1/checkout', 'personal checkout URL');
+				assert.equal(method, 'POST', 'personal checkout method');
+				assert.equal(body, expectedBody, 'personal checkout body');
+				const owner = `Bearer ${assertion('ws_person', 'usr_person', clock)}`;
+				assert.ok(headers.Authorization === owner, 'personal workspace and owner');
+				assert.equal(
+					headers[FIXTURE_TIME],
+					expectedTimes[attempts.length - 1],
+					'personal checkout fixture time'
+				);
 				return dispatchFetch(url, init);
 			});
-			const personalCheckoutBody = (call) => {
-				const [url, { method, headers, body }] = call.arguments;
-				assert.equal(url, 'http://console.invalid/billing/v1/checkout');
-				assert.equal(method, 'POST');
-				const owner = `Bearer ${assertion('ws_person', 'usr_person', now)}`;
-				assert.ok(headers.Authorization === owner, 'personal workspace and owner');
-				return body;
-			};
 			await t.test('refused when the fixture is one member of a real workspace', async () => {
 				await member('ws_person', 'usr_smoke', 'viewer');
 				assert.deepEqual(await memberships(), withViewer('active'));
 				await refused('ws_person', 'usr_person');
+				assert.equal(attempts.length, 1);
 				assert.deepEqual(await memberships(), withViewer('active'));
 			});
 			await t.test('still refused on retry after disabling the fixture viewer', async () => {
@@ -408,9 +414,7 @@ export function checkoutGuard(options) {
 				assert.deepEqual(await memberships(), withViewer('disabled'));
 				await refused('ws_person', 'usr_person');
 				assert.deepEqual(await memberships(), withViewer('disabled'));
-				assert.equal(dispatch.mock.callCount(), 2);
-				const [original, retry] = dispatch.mock.calls.map(personalCheckoutBody);
-				assert.equal(retry, original, 'retry sends the original checkout body');
+				assert.equal(attempts.length, 2);
 			});
 			await t.test('allowed for the same workspace and request without the fixture', async () => {
 				await db
@@ -422,10 +426,15 @@ export function checkoutGuard(options) {
 				// Simulate setup outlasting the original 50-second assertion.
 				clock += 52_000;
 				const { status, json } = await checkout('ws_person', 'usr_person');
-				assert.equal(dispatch.mock.callCount(), 3);
+				assert.equal(attempts.length, 3);
 				assert.deepEqual([status, json], [200, { url: checkoutUrl }], calls.join('\n'));
 				assert.equal(calls.at(-1), 'POST https://api.stripe.com/v1/checkout/sessions');
 				assert.deepEqual(await memberships(), owners);
+			});
+			await t.test('all three checkouts send the same URL, method and body', () => {
+				const [original, retry, allowed] = attempts;
+				assert.deepEqual(retry, original, 'retry after disabling the viewer');
+				assert.deepEqual(allowed, original, 'checkout after removing the viewer');
 			});
 		});
 	});
