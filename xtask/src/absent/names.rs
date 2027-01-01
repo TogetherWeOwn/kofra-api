@@ -7,6 +7,7 @@ pub(super) struct Names<'a> {
     types_only: bool,
     outer: Option<std::rc::Rc<Self>>,
     constants: HashSet<String>,
+    type_only_items: HashSet<String>,
     derive_globs: HashSet<String>,
     stringify_modules: HashSet<String>,
     imports: HashMap<String, String>,
@@ -76,14 +77,34 @@ impl<'a> Names<'a> {
     pub(super) fn derive(&self, path: &Path) -> bool {
         path.get_ident().is_some_and(|id| {
             self.derive_globs.contains(&id.to_string())
-                || self.index.is_some_and(|index| {
-                    index.derive_globs.contains(&format!("{}{id}", self.module))
-                })
+                || !self.imports.contains_key(&id.to_string())
+                    && self.index.is_some_and(|index| {
+                        index.derive_globs.contains(&format!("{}{id}", self.module))
+                    })
         })
     }
 
     pub(super) fn collect(&mut self, items: impl Iterator<Item = &'a Item>) {
         self.collect_modules([("", items)]);
+    }
+
+    // A block import takes precedence over an enclosing item, even for globs.
+    pub(super) fn collect_block(&mut self, items: impl Iterator<Item = &'a Item>) {
+        let imports = std::mem::take(&mut self.imports);
+        let declared = std::mem::take(&mut self.declared);
+        let derives = std::mem::take(&mut self.derive_globs);
+        self.collect(items);
+        for name in derives {
+            if !self.imports.contains_key(&name) {
+                self.derive_globs.insert(name);
+            }
+        }
+        for (binding, target) in imports {
+            if !self.declared.contains(&binding) {
+                self.imports.entry(binding).or_insert(target);
+            }
+        }
+        self.declared.extend(declared);
     }
 
     pub(super) fn collect_modules<'m>(
@@ -123,7 +144,14 @@ impl<'a> Names<'a> {
                         .map_or(self.module.as_str(), |(scope, _)| scope);
                     let resolved = index.indexed_path(owner, target);
                     ((index.functions.contains_key(&resolved)
-                        || index.constants.contains(&resolved))
+                        || index.constants.contains(&resolved)
+                        || matches!(
+                            resolved.as_str(),
+                            "std::mem::drop"
+                                | "core::mem::drop"
+                                | "std::mem::forget"
+                                | "core::mem::forget"
+                        ))
                         && !index.declared.contains(&resolved))
                     .then(|| binding.clone())
                 })
@@ -135,6 +163,7 @@ impl<'a> Names<'a> {
         // An external glob can also export a value under a type's name. Prefer
         // a known type over an unclassified glob, never over an explicit import.
         let mut uncertain = HashSet::new();
+        let explicit: HashSet<_> = self.imports.keys().cloned().collect();
         // Imports, including re-exports, must be available before naming an impl owner.
         loop {
             let before = self.imports.len() + self.derive_globs.len();
@@ -159,7 +188,8 @@ impl<'a> Names<'a> {
                         }
                         let resolved = index.indexed_path("", name);
                         if !self.types_only
-                            && index.types.contains_key(&resolved)
+                            && (index.types.contains_key(&resolved)
+                                || index.type_only_items.contains(&resolved))
                             && !index.functions.contains_key(&resolved)
                         {
                             return None;
@@ -174,7 +204,7 @@ impl<'a> Names<'a> {
                     })
                     .collect();
                 for (binding, target, derive, known_type) in bindings {
-                    if derive {
+                    if derive && !explicit.contains(&binding) {
                         self.derive_globs.insert(binding.clone());
                     }
                     if binding != target
@@ -275,6 +305,17 @@ impl<'a> Names<'a> {
                 _ => continue,
             };
             let name = format!("{prefix}{ident}");
+            if matches!(
+                item,
+                Item::Enum(_)
+                    | Item::Union(_)
+                    | Item::Struct(syn::ItemStruct {
+                        fields: syn::Fields::Named(_),
+                        ..
+                    })
+            ) {
+                self.type_only_items.insert(name.clone());
+            }
             if !matches!(vis, Visibility::Inherited) {
                 self.exported.insert(name.clone());
             }

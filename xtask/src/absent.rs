@@ -12,7 +12,7 @@
 //! and leaves external re-exports and arbitrary custom reader behavior to review.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -135,6 +135,7 @@ struct Scan<'a, 'ast> {
     names: Names<'ast>,
     types: Names<'ast>,
     stringify_shadowed: bool,
+    locals: HashSet<String>,
     streams: HashMap<String, Input>,
 }
 
@@ -161,12 +162,34 @@ impl<'ast> Scan<'_, 'ast> {
 
     fn function(&mut self, sig: &'ast syn::Signature, block: &'ast syn::Block) {
         let outer = std::mem::take(&mut self.streams);
+        let locals = std::mem::take(&mut self.locals);
         self.visit_signature(sig);
+        for arg in &sig.inputs {
+            if let syn::FnArg::Typed(arg) = arg {
+                self.bind_local(&arg.pat);
+            }
+        }
         for (_, name) in names::deserializer_inputs(sig) {
             self.streams.insert(name, Input::Parameter);
         }
         self.visit_block(block);
         self.streams = outer;
+        self.locals = locals;
+    }
+
+    fn bind_local(&mut self, pat: &syn::Pat) {
+        match pat {
+            syn::Pat::Ident(p) => {
+                self.locals.insert(p.ident.to_string());
+            }
+            syn::Pat::Type(p) => self.bind_local(&p.pat),
+            _ => {}
+        }
+    }
+
+    fn is_local(&self, path: &syn::Path) -> bool {
+        path.get_ident()
+            .is_some_and(|id| self.locals.contains(&id.to_string()))
     }
 
     fn fields(&mut self, owner: &str, fields: &syn::Fields, default: fields::DefaultValue) {
@@ -312,6 +335,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     fn visit_local(&mut self, local: &'ast syn::Local) {
         let stream = local.init.as_ref().and_then(|i| self.input(&i.expr));
         visit::visit_local(self, local);
+        self.bind_local(&local.pat);
         let binding = match &local.pat {
             syn::Pat::Type(typed) => &*typed.pat,
             pat => pat,
@@ -323,8 +347,20 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
         }
     }
 
+    fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
+        let locals = self.locals.clone();
+        let streams = self.streams.clone();
+        for pat in &closure.inputs {
+            self.bind_local(pat);
+        }
+        visit::visit_expr_closure(self, closure);
+        self.locals = locals;
+        self.streams = streams;
+    }
+
     fn visit_block(&mut self, block: &'ast syn::Block) {
         let streams = self.streams.clone();
+        let locals = self.locals.clone();
         let items = block.stmts.iter().filter_map(|s| match s {
             syn::Stmt::Item(
                 i @ (Item::Use(_)
@@ -345,9 +381,9 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
             .map(|_| (self.names.clone(), self.types.clone()));
         if outer.is_some() {
             self.types.enter_block();
+            self.types.collect_block(items.clone());
+            self.names.collect_block(items);
         }
-        self.types.collect(items.clone());
-        self.names.collect(items);
         let shadowed = self.stringify_shadowed;
         visit::visit_block(self, block);
         self.stringify_shadowed = shadowed;
@@ -355,6 +391,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
             self.names = names;
             self.types = types;
         }
+        self.locals = locals;
         self.streams = streams;
     }
 
@@ -406,7 +443,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     fn visit_stmt_macro(&mut self, item: &'ast syn::StmtMacro) {
         let name = self.types.path(&item.mac.path);
         let builtin = matches!(name.as_str(), "std::stringify" | "core::stringify")
-            || (name == "stringify" && !self.stringify_shadowed);
+            || (item.mac.path.is_ident("stringify") && !self.stringify_shadowed);
         if !test_only(&item.attrs)
             && !builtin
             && syn::parse2::<syn::File>(item.mac.tokens.clone()).is_ok_and(|file| {
@@ -436,7 +473,9 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_expr_call(&mut self, call: &'ast ExprCall) {
-        if let syn::Expr::Path(p) = &*call.func {
+        if let syn::Expr::Path(p) = &*call.func
+            && !self.is_local(&p.path)
+        {
             let name = self.reader_path(&p.path);
             if !self.unresolved_reader(&name, &p.path)
                 && let Some(inputs) = self.names.reader_inputs(&name)
@@ -460,6 +499,9 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
+        if self.is_local(&expr.path) {
+            return;
+        }
         let name = self.reader_path(&expr.path);
         let last = name.rsplit("::").next().unwrap_or_default();
         let why = match last {
@@ -507,6 +549,7 @@ fn scan_parsed<'ast>(
         names,
         types,
         stringify_shadowed: inherited,
+        locals: HashSet::new(),
         streams: HashMap::new(),
     }
     .visit_file(parsed);
@@ -579,9 +622,7 @@ fn scan_crate(root: &Path, dir: &Path, found: &mut Found) -> Result<(), String> 
     let mut children = HashMap::new();
     for (module, _, file) in &parsed {
         for item in &file.items {
-            if let Item::Mod(child) = item
-                && child.content.is_none()
-            {
+            if let Item::Mod(child) = item {
                 let key = format!("{module}{}::", child.ident);
                 *children.entry(key).or_insert(false) |= !test_only(&child.attrs);
             }

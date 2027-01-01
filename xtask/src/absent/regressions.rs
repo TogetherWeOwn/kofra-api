@@ -150,6 +150,8 @@ fn scan_files(case: &str, files: &[(&str, &str)]) -> Vec<String> {
         fs::create_dir_all(root.join(path)).expect("create source directory");
     }
     for (path, source) in files {
+        fs::create_dir_all(root.join(path).parent().expect("fixture parent"))
+            .expect("create fixture directory");
         fs::write(root.join(path), source).expect("write fixture");
     }
     let errors = problems(&root);
@@ -1248,4 +1250,118 @@ fn out_of_line_test_module_is_excluded_only_when_never_production() {
             expected
         );
     }
+}
+
+#[test]
+fn inline_production_module_keeps_children_in_scope() {
+    let errors = scan_files(
+        "mixed-inline",
+        &[
+            (
+                "crates/kofra-api-types/src/lib.rs",
+                "#[cfg(test)] mod b; #[cfg(not(test))] mod b { mod child; }",
+            ),
+            (
+                "crates/kofra-api-types/src/b/child.rs",
+                "fn run(v:serde_json::Value){serde_json::from_value::<u8>(v);}",
+            ),
+        ],
+    );
+    assert!(errors.iter().any(|e| e.contains("validate::json_body")));
+}
+
+#[test]
+fn imported_values_and_types_leave_builtins_visible() {
+    for import in ["use crate::provider::*;", "use std::mem::drop as Option;"] {
+        let errors = renamed_import(
+            "value-option",
+            "pub use std::mem::drop as Option;",
+            &format!("{import} #[derive(serde::Deserialize)] struct Probe {{ x: Option<u8> }}"),
+        );
+        assert_eq!(errors.len(), 1, "{import}: {errors:?}");
+    }
+    assert!(renamed_import("type-stringify","pub struct Text {x:u8}","use crate::provider::Text as stringify; fn f(){ stringify!{#[derive(serde::Deserialize)] struct Probe {x:Option<u8>}} }").is_empty());
+}
+
+#[test]
+fn explicit_derive_beats_a_glob_in_both_orders() {
+    for imports in [
+        "use crate::provider::*; use crate::other::Alias as Deserialize;",
+        "use crate::other::Alias as Deserialize; use crate::provider::*;",
+    ] {
+        let errors = scan_files(
+            "explicit-derive",
+            &[
+                (
+                    "crates/kofra-api-types/src/provider.rs",
+                    "pub use serde::Deserialize;",
+                ),
+                (
+                    "crates/kofra-api-types/src/other.rs",
+                    "pub use serde::Serialize as Alias;",
+                ),
+                (
+                    "crates/kofra-api-types/src/input.rs",
+                    &format!("{imports} #[derive(Deserialize)] struct Probe {{ x: Option<u8> }}"),
+                ),
+            ],
+        );
+        assert!(!errors.iter().any(|e| e.contains("Probe.x")));
+    }
+}
+
+#[test]
+fn globbed_types_cannot_hide_reader_values() {
+    for ty in ["pub enum decode {}", "pub struct decode { x:u8 }"] {
+        for imports in [
+            "use crate::types::*; use crate::values::*;",
+            "use crate::values::*; use crate::types::*;",
+        ] {
+            let errors = scan_files(
+                "glob-readers",
+                &[
+                    ("crates/kofra-api-types/src/types.rs", ty),
+                    (
+                        "crates/kofra-api-types/src/values.rs",
+                        "pub use serde_json::from_value as decode;",
+                    ),
+                    (
+                        "crates/kofra-api-types/src/input.rs",
+                        &format!("{imports} fn run(v:serde_json::Value) {{decode::<u8>(v);}}"),
+                    ),
+                ],
+            );
+            assert!(
+                errors.iter().any(|e| e.contains("validate::json_body")),
+                "{ty} {imports}"
+            );
+        }
+    }
+}
+
+#[test]
+fn block_globs_shadow_outer_items() {
+    for (inner, outer, count) in [("Option<u8>", "u8", 2), ("u8", "Option<u8>", 1)] {
+        let errors = renamed_import(
+            "block-glob",
+            &format!("pub type Column={inner}; pub use serde_json::from_value as decode;"),
+            &format!(
+                "type Column={outer}; fn decode(_:u8){{}} fn f(v:serde_json::Value){{ use crate::provider::*; #[derive(serde::Deserialize)] struct Probe {{x:Column}} decode::<u8>(v); }}"
+            ),
+        );
+        assert_eq!(errors.len(), count, "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("validate::json_body")));
+    }
+}
+
+#[test]
+fn bindings_hide_readers_only_for_their_scope() {
+    let errors = renamed_import(
+        "local-reader",
+        "pub use serde_json::from_value as decode;",
+        "use crate::provider::decode;
+        fn f(decode:fn(u8)){decode(0);}
+        fn g(v:serde_json::Value){ {let decode=|x:u8| x; decode(1);} decode::<u8>(v); }",
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
 }
