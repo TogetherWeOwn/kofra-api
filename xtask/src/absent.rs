@@ -503,7 +503,15 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
                 })
             })
         {
-            self.macro_fields(&self.names.path(&item.mac.path));
+            let spelling = item
+                .mac
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect::<Vec<_>>()
+                .join("::");
+            self.macro_fields(&spelling);
         }
     }
 

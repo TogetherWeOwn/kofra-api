@@ -166,7 +166,7 @@ impl<'a> Names<'a> {
         // Rust permits multiple explicit imports with the same spelling in
         // different namespaces. Resolve re-exports before choosing a binding.
         let mut explicit = HashSet::new();
-        let mut owners = Vec::new();
+        let mut fallback_paths = Vec::new();
         if has_imports {
             let alternatives = std::mem::take(&mut self.alternatives);
             let index = self.index.unwrap_or(self);
@@ -196,34 +196,47 @@ impl<'a> Names<'a> {
                 if ty {
                     type_bindings.insert(binding.clone());
                 }
+                let external = external_value(&resolved);
                 let value = index.functions.contains_key(&resolved)
                     || index.value_only.contains(&resolved)
-                    || (matches!(
-                        binding.rsplit("::").next(),
-                        Some("Option" | "Box" | "Arc" | "Deserialize")
-                    ) && external_value(&resolved));
+                    || external;
+                let serde_derive = matches!(
+                    resolved.as_str(),
+                    "serde::Deserialize"
+                        | "serde_derive::Deserialize"
+                        | "serde::de::Deserialize"
+                        | "serde::Serialize"
+                        | "serde_derive::Serialize"
+                        | "serde::ser::Serialize"
+                );
                 if !ty && !is_macro {
                     value_bindings.insert(binding.clone());
                 }
-                if !ty && !value {
+                if serde_derive || (!ty && !value) {
                     explicit.insert(binding.clone());
                 }
                 if self.types_only {
                     if (value || is_macro) && !index.declared.contains(&resolved) {
-                        values.push(binding.clone());
+                        // Lowercase external names may also be modules. Keep a
+                        // qualified path fallback, but never displace a type.
+                        let local = binding.rsplit("::").next().unwrap_or_default();
+                        if external
+                            && !super::fields::option(local)
+                            && !super::fields::transparent_wrapper(local)
+                            && local != "Deserialize"
+                        {
+                            fallback_paths.push((binding.clone(), target.clone()));
+                        } else {
+                            values.push(binding.clone());
+                        }
                         continue;
                     }
-                    if matches!(
-                        resolved.as_str(),
-                        "serde::Deserialize"
-                            | "serde_derive::Deserialize"
-                            | "serde::de::Deserialize"
-                    ) {
+                    if serde_derive && resolved.ends_with("::Deserialize") {
                         derives.push(binding.clone());
                     }
                 } else if !value && (ty || is_macro) {
                     if ty {
-                        owners.push((binding.clone(), target.clone()));
+                        fallback_paths.push((binding.clone(), target.clone()));
                     }
                     continue;
                 }
@@ -284,7 +297,8 @@ impl<'a> Names<'a> {
                         let derive = resolved.ends_with("::Deserialize")
                             || index.deserialize_derives.contains(name);
                         let known_type = self.types_only
-                            && (index.declared(&resolved)
+                            && (external_type(&resolved)
+                                || index.declared(&resolved)
                                 || super::fields::option(&resolved)
                                 || super::fields::transparent_wrapper(&resolved));
                         Some((format!("{module}{local}"), name.clone(), derive, known_type))
@@ -317,8 +331,8 @@ impl<'a> Names<'a> {
                 break;
             }
         }
-        // Preserve paths to associated readers without displacing value imports.
-        for (binding, target) in owners {
+        // Resolve module prefixes and associated readers only after direct and glob imports.
+        for (binding, target) in fallback_paths {
             self.imports.entry(binding).or_insert(target);
         }
         for (module, item) in impls {
@@ -686,7 +700,7 @@ fn external_type(path: &str) -> bool {
     let leaf = path.rsplit("::").next().unwrap_or_default();
     matches!(
         path.split("::").next(),
-        Some("std" | "core" | "alloc" | "serde_json")
+        Some("std" | "core" | "alloc" | "serde" | "serde_derive" | "serde_json")
     ) && leaf.starts_with(char::is_uppercase)
         && leaf.contains(char::is_lowercase)
 }
