@@ -10,7 +10,7 @@ const suite = fileURLToPath(new URL('../run.mjs', import.meta.url));
 const recorder = new URL('./external-fetch.mjs', import.meta.url).href;
 
 // A workspace opened on a deployed copy opens a storage tenant that the clean-up never closes.
-export function externalMode({ skip, worker, api, assertionKey, operatorToken }) {
+export function externalMode({ skip, worker, api, assertionKey, operatorToken, cleanupToken }) {
 	test('an external run opens no workspace', { skip, timeout: 180_000 }, async (t) => {
 		await withTempDir('kofra-external-mode-', async (dir) => {
 			const log = path.join(dir, 'requests');
@@ -21,6 +21,7 @@ export function externalMode({ skip, worker, api, assertionKey, operatorToken })
 				KOFRA_E2E_API: api,
 				KOFRA_E2E_OPERATOR: undefined,
 				KOFRA_E2E_OPERATOR_TOKEN: operatorToken,
+				KOFRA_E2E_CLEANUP_TOKEN: cleanupToken,
 				KOFRA_E2E_ASSERTION_KEY: assertionKey,
 				RECORDED_LOCAL_WORKER: worker,
 				RECORDED_REQUESTS: log

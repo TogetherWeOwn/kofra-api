@@ -488,12 +488,22 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 				}
 			};
 			const readyToken = 'tok-unresponsive-19993';
+			const cleanupToken = 'tok-cleanup-19993';
+			const cleanupTargets = () => ({
+				emails: ['owner+cafebabe@example.com'],
+				user_ids: ['usr_0123456789abcdefghjkmnpqrs'],
+				workspace_ids: ['ws_0123456789abcdefghjkmnpqrs'],
+				invite_ids: ['inv_conf_1']
+			});
+			const cleanupRequests = [];
 			await withLocalWorker(
 				{
 					base: 'http://127.0.0.1:19993',
 					port: 19993,
 					runId: 'cafebabe',
 					readyToken,
+					cleanupToken,
+					cleanupTargets,
 					root,
 					wrangler: '/bin/wrangler',
 					envVars: { ACCOUNT_SECRET_KEY: 'abc' },
@@ -506,9 +516,13 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 							spawnOptions.push(options);
 							return child;
 						},
-						fetch: async (url) => {
+						fetch: async (url, init) => {
 							fetched.push(url);
 							if (url.endsWith('/__test/ready')) return readyJson(readyToken);
+							cleanupRequests.push({
+								headers: init?.headers,
+								body: JSON.parse(String(init?.body ?? 'null'))
+							});
 							return new Response(null, { status: 204 });
 						},
 						sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 5))),
@@ -524,8 +538,18 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 						'utf8'
 					);
 					assert.match(callerToml, new RegExp(`KOFRA_E2E_READY_TOKEN = "${readyToken}"`));
+					assert.match(callerToml, new RegExp(`KOFRA_E2E_CLEANUP_TOKEN = "${cleanupToken}"`));
 				}
 			);
+			assert.deepEqual(cleanupRequests, [
+				{
+					headers: {
+						'Content-Type': 'application/json',
+						Authorization: `Bearer ${cleanupToken}`
+					},
+					body: cleanupTargets()
+				}
+			]);
 			assert.equal(spawnOptions.length, 1);
 			assert.equal(
 				spawnOptions[0].detached,

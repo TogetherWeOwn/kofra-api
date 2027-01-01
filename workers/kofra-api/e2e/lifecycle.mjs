@@ -124,14 +124,25 @@ function registerExitCleanup(fn) {
 
 /**
  * @typedef {{
+ *   emails: string[];
+ *   user_ids: string[];
+ *   workspace_ids: string[];
+ *   invite_ids: string[];
+ * }} CleanupTargets
+ */
+
+/**
+ * @typedef {{
  *   external?: string;
  *   base: string;
  *   port: number;
- *   runId: string;
+ *   runId?: string;
  *   root: string;
  *   wrangler: string;
  *   envVars: Record<string, string>;
  *   readyToken?: string;
+ *   cleanupToken?: string;
+ *   cleanupTargets?: () => CleanupTargets;
  *   baseDir?: string;
  *   killGraceMs?: number;
  *   cleanupTimeoutMs?: number;
@@ -691,11 +702,12 @@ export function createLocalWorkerLifecycle({
 	external,
 	base,
 	port,
-	runId,
 	root,
 	wrangler,
 	envVars,
 	readyToken = randomBytes(16).toString('hex'),
+	cleanupToken = external ? undefined : readyToken,
+	cleanupTargets = () => ({ emails: [], user_ids: [], workspace_ids: [], invite_ids: [] }),
 	baseDir = tmpdir(),
 	killGraceMs = 5_000,
 	cleanupTimeoutMs = 30_000,
@@ -849,9 +861,13 @@ export function createLocalWorkerLifecycle({
 				);
 				timer.unref?.();
 				try {
+					/** @type {Record<string, string>} */
+					const headers = { 'Content-Type': 'application/json' };
+					if (cleanupToken) headers.Authorization = `Bearer ${cleanupToken}`;
 					cleaned = await runFetch(`${base}/__test/cleanup`, {
 						method: 'POST',
-						body: JSON.stringify({ run: runId }),
+						headers,
+						body: JSON.stringify(cleanupTargets()),
 						signal: controller.signal
 					}).catch(() => null);
 				} finally {
@@ -934,7 +950,8 @@ export function createLocalWorkerLifecycle({
 			fs.writeFileSync(
 				callerConfig,
 				buildIsolatedSidecarConfig(root, ownedState, fs, 'caller.wrangler.toml', 'caller.mjs', {
-					KOFRA_E2E_READY_TOKEN: readyToken
+					KOFRA_E2E_READY_TOKEN: readyToken,
+					...(cleanupToken ? { KOFRA_E2E_CLEANUP_TOKEN: cleanupToken } : {})
 				}),
 				{ flag: 'wx' }
 			);
