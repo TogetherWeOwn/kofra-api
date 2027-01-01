@@ -2310,3 +2310,81 @@ fn glob_imported_stringify_alias_is_ignored() {
     );
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn external_crate_macro_globs_leave_reader_visible() {
+    for imports in [
+        "use crate::q::*; use crate::p::*;",
+        "use crate::p::*; use crate::q::*;",
+    ] {
+        let input = format!("{imports} fn f(v:serde_json::Value){{let _=from_value::<u16>(v);}}");
+        let errors = scan_files(
+            "ext-macro-glob",
+            &[
+                (
+                    "crates/kofra-api-types/src/p.rs",
+                    "pub use serde_json::from_value;",
+                ),
+                (
+                    "crates/kofra-api-types/src/q.rs",
+                    "pub use syn::parse_quote as from_value;",
+                ),
+                ("crates/kofra-api-types/src/c.rs", &input),
+            ],
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("validate::json_body")),
+            "{imports} {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn nested_unclassified_macro_globs_preserve_outer_readers() {
+    for macro_path in ["std::todo", "std::vec", "std::panic", "syn::parse_quote"] {
+        let q = format!("pub use {macro_path} as from_value;");
+        for outer in ["use serde_json::from_value;", "use crate::p::*;"] {
+            let input =
+                format!("{outer} fn f(v:serde_json::Value){{use crate::q::*; let _=from_value::<u16>(v);}}");
+            let errors = scan_files(
+                "nested-macro-glob",
+                &[
+                    (
+                        "crates/kofra-api-types/src/p.rs",
+                        "pub use serde_json::from_value;",
+                    ),
+                    ("crates/kofra-api-types/src/q.rs", &q),
+                    ("crates/kofra-api-types/src/c.rs", &input),
+                ],
+            );
+            assert!(
+                errors.iter().any(|e| e.contains("validate::json_body")),
+                "{macro_path} {outer} {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn chained_glob_stringify_alias_is_ignored() {
+    for provider in [
+        "pub use std::stringify as quote;",
+        "pub use std::stringify as quote; pub fn quote() {}",
+    ] {
+        let errors: Vec<_> = scan_files(
+            "chained-glob-stringify",
+            &[
+                ("crates/kofra-api-types/src/p.rs", provider),
+                ("crates/kofra-api-types/src/q.rs", "pub use crate::p::*;"),
+                (
+                    "crates/kofra-api-types/src/c.rs",
+                    "use crate::q::*; fn f(){quote!{#[derive(serde::Deserialize)] struct Wire{slot:Option<u16>}}; }",
+                ),
+            ],
+        )
+        .into_iter()
+        .filter(|e| !e.contains("no longer a bare `Option`"))
+        .collect();
+        assert!(errors.is_empty(), "{provider} {errors:?}");
+    }
+}

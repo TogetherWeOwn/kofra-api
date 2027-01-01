@@ -16,6 +16,7 @@ pub(super) struct Names<'a> {
     imported_macros: HashSet<String>,
     alternatives: Vec<(String, String)>,
     imports: HashMap<String, String>,
+    uncertain_values: HashSet<String>,
     types: HashMap<String, &'a ItemType>,
     functions: HashMap<String, &'a ItemFn>,
     declared: HashSet<String>,
@@ -123,6 +124,7 @@ impl<'a> Names<'a> {
         let functions = std::mem::take(&mut self.functions);
         let values = std::mem::take(&mut self.value_only);
         let imports = std::mem::take(&mut self.imports);
+        let outer_uncertain = std::mem::take(&mut self.uncertain_values);
         let outer_types = std::mem::take(&mut self.type_only_items);
         let declared = std::mem::take(&mut self.declared);
         let derives = std::mem::take(&mut self.derive_reads);
@@ -139,10 +141,20 @@ impl<'a> Names<'a> {
             self.derive_reads.entry(name).or_insert(reads);
         }
         for (binding, target) in imports {
-            if !self.types_only && self.type_only_items.contains(&binding) {
+            if !self.types_only
+                && (self.type_only_items.contains(&binding)
+                    || (!outer_uncertain.contains(&binding)
+                        && self.uncertain_values.remove(&binding)))
+            {
                 self.imports.insert(binding, target);
             } else if !self.declared.contains(&binding) {
-                self.imports.entry(binding).or_insert(target);
+                let entry = self.imports.entry(binding.clone());
+                if matches!(entry, std::collections::hash_map::Entry::Vacant(_))
+                    && outer_uncertain.contains(&binding)
+                {
+                    self.uncertain_values.insert(binding);
+                }
+                entry.or_insert(target);
             }
         }
         for (name, function) in functions {
@@ -315,8 +327,10 @@ impl<'a> Names<'a> {
 
         // Imports, including re-exports, must be available before naming an impl owner.
         loop {
-            let before =
-                self.imports.len() + self.derive_reads.len() + self.stringify_aliases.len();
+            let before = self.imports.len()
+                + self.derive_reads.len()
+                + self.stringify_aliases.len()
+                + self.exported.len();
             for (module, target, exported) in &globs {
                 let index = self.index.unwrap_or(self);
                 let scope = if module.is_empty() {
@@ -383,8 +397,7 @@ impl<'a> Names<'a> {
                                 || super::fields::transparent_wrapper(&resolved));
                         let uncertain_value = !self.types_only
                             && !index.known_value(&resolved)
-                            && resolved != "serde_json::from_value"
-                            && external_value(&resolved);
+                            && resolved != "serde_json::from_value";
                         Some((
                             format!("{module}{local}"),
                             name.clone(),
@@ -406,11 +419,17 @@ impl<'a> Names<'a> {
                     import_binding,
                 ) in bindings
                 {
+                    let target_exported = *exported
+                        && (self.exported.contains(&target)
+                            || self.index.is_some_and(|idx| idx.exported.contains(&target)));
                     if stringify_alias
                         && !explicit.contains(&binding)
                         && !self.macros.contains(&binding)
                     {
                         self.stringify_aliases.insert(binding.clone());
+                        if target_exported {
+                            self.exported.insert(binding.clone());
+                        }
                     }
                     if !import_binding {
                         continue;
@@ -433,8 +452,13 @@ impl<'a> Names<'a> {
                     {
                         if (self.types_only && !known_type) || uncertain_value {
                             uncertain.insert(binding.clone());
+                            if uncertain_value {
+                                self.uncertain_values.insert(binding.clone());
+                            }
+                        } else {
+                            self.uncertain_values.remove(&binding);
                         }
-                        if *exported && self.exported.contains(&target) {
+                        if target_exported {
                             self.exported.insert(binding.clone());
                         }
                         if !self.types_only {
@@ -444,7 +468,11 @@ impl<'a> Names<'a> {
                     }
                 }
             }
-            if self.imports.len() + self.derive_reads.len() + self.stringify_aliases.len() == before
+            if self.imports.len()
+                + self.derive_reads.len()
+                + self.stringify_aliases.len()
+                + self.exported.len()
+                == before
             {
                 break;
             }
