@@ -89,7 +89,10 @@ impl Event {
                 (customer, Signal::Subscription(id))
             }
             "customer.updated" => (object["id"].as_str(), Signal::Customer),
-            "customer.source.deleted" | "payment_method.detached" => {
+            "customer.source.deleted"
+            | "payment_method.detached"
+            | "source.canceled"
+            | "source.failed" => {
                 // Detachment can clear the customer on the event object.
                 let previous = self.data.previous_attributes["customer"].as_str();
                 let Some(customer) = previous.or(customer) else {
@@ -366,10 +369,18 @@ async fn reconcile_active(
                         .as_ref()
                         .is_some_and(|invoice| matches!(invoice.status.as_str(), "draft" | "open"))
         } else {
-            sub.has_default_card(stripe).await?
+            sub.pause_collection.is_null() && sub.has_default_card(stripe).await?
         };
     if !eligible {
-        return apply_status(lease, sub, row, "checkout_pending", None).await;
+        // Losing a payment source pauses writes, but an existing metered
+        // contract must still allow cancellation and timely withdrawal.
+        let status = if plan.capacity_tb.is_none() && row.opt_u64("contract_started_at")?.is_some()
+        {
+            "suspended"
+        } else {
+            "checkout_pending"
+        };
+        return apply_status(lease, sub, row, status, None).await;
     }
     let paid = row.i64("payment_verified")? == 1
         || sub
@@ -657,6 +668,8 @@ struct Subscription {
     #[serde(default)]
     default_source: DefaultSource,
     collection_method: String,
+    #[serde(default)]
+    pause_collection: Value,
     ended_at: Option<i64>,
     start_date: i64,
     #[serde(default)]
@@ -1441,6 +1454,21 @@ mod tests {
             write!(signature, "{byte:02x}").unwrap();
         }
         signature
+    }
+
+    #[test]
+    fn source_status_changes_refresh_the_linked_customer() {
+        for kind in ["source.canceled", "source.failed"] {
+            let event: Event = serde_json::from_value(serde_json::json!({
+                "id":"evt_change","created":1,"livemode":false,"type":kind,
+                "data":{"object":{"id":"src_fixture","customer":"cus_fixture"}}
+            }))
+            .unwrap();
+            assert!(matches!(
+                event.signal().unwrap(),
+                Some(("cus_fixture", Signal::Customer))
+            ));
+        }
     }
 
     #[test]

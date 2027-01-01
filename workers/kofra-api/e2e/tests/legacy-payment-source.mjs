@@ -21,6 +21,8 @@ export function legacyPaymentSource(options) {
 			{ name: 'reusable_source', customerSource: true, reusable: true, expected: 'paid' },
 			{ name: 'unverified', customerSource: true, verified: false, expected: 'awaiting_payment' },
 			{ name: 'no_source', expected: 'paused' },
+			{ name: 'paused_collection', customerSource: true, paused: true, expected: 'paused' },
+			{ name: 'paused_modern', method: 'card', paused: true, expected: 'paused' },
 			{ name: 'modern_card', method: 'card', expected: 'paid' },
 			{ name: 'noncard_override', method: 'sepa_debit', customerSource: true, expected: 'paused' },
 			{ name: 'customer_override', customerMethod: true, customerSource: true, expected: 'paused' },
@@ -44,6 +46,7 @@ export function legacyPaymentSource(options) {
 			sub.default_source = one.subscriptionSource ? source : null;
 			sub.default_payment_method = one.method ? { type: one.method, customer: sub.customer } : null;
 			if (one.name === 'subscription_card') delete sub.default_payment_method;
+			if (one.paused) sub.pause_collection = { behavior: 'void' };
 			if (one.manual) sub.collection_method = 'send_invoice';
 			replies.set(`/v1/subscriptions/${sub.id}`, sub);
 			replies.set(`/v1/customers/${sub.customer}`, {
@@ -84,7 +87,7 @@ export function legacyPaymentSource(options) {
 						workspace
 					),
 					statement(
-						`UPDATE billing_accounts SET status = 'checkout_pending', payment_verified = ?2
+						`UPDATE billing_accounts SET status = 'checkout_pending', payment_verified = ?2, contract_started_at = NULL
 						 WHERE workspace_id = ?1`,
 						workspace,
 						Number(verified)
@@ -92,7 +95,7 @@ export function legacyPaymentSource(options) {
 				])
 			]);
 
-			const state = async (workspace, at) => {
+			const state = async (workspace, at, checkActions = false) => {
 				const response = await mf.dispatchFetch('http://console.invalid/billing/v1/state', {
 					headers: {
 						[FIXTURE_TIME]: String(at * 1000),
@@ -100,7 +103,8 @@ export function legacyPaymentSource(options) {
 					}
 				});
 				assert.equal(response.status, 200);
-				const { status, capacity_status } = await response.json();
+				const { status, capacity_status, actions } = await response.json();
+				if (checkActions) assert.deepEqual([actions.cancel, actions.withdraw], [true, true]);
 				return [status, capacity_status];
 			};
 			for (const { name, workspace, expected } of cases) {
@@ -168,7 +172,13 @@ export function legacyPaymentSource(options) {
 						webhook(at, { id: `evt_change_${name}`, created: at, type, data })
 					);
 					assert.equal(response.status, 204, await response.text());
-					assert.deepEqual(await state(workspace, at), ['checkout_pending', 'paused']);
+					assert.deepEqual(await state(workspace, at, true), ['suspended', 'paused']);
+					const repeated = await mf.dispatchFetch(
+						WEBHOOK_URL,
+						webhook(at, { id: `evt_change_${name}`, created: at, type, data })
+					);
+					assert.equal(repeated.status, 204, await repeated.text());
+					assert.deepEqual(await state(workspace, at, true), ['suspended', 'paused']);
 				});
 			}
 		});

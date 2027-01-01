@@ -232,6 +232,21 @@ test('reuses matched Stripe objects and requires the saved secret when Stripe om
 	assert.equal(receipt.STRIPE_PRICE_IDS.STRIPE_METER_DOWNLOAD, undefined);
 	assert.equal(receipt.STRIPE_METER_DOWNLOAD, 'mtr_1');
 	const prior = receipt;
+	const hook = records.get('/webhook_endpoints')[0];
+	const expected = hook.enabled_events;
+	for (const event of [
+		'customer.updated',
+		'customer.source.deleted',
+		'payment_method.detached',
+		'source.canceled',
+		'source.failed'
+	]) {
+		assert.ok(expected.includes(event), event);
+		hook.enabled_events = expected.filter((name) => name !== event);
+		await assert.rejects(provision(plan, { ...options, prior }), /Kofra webhook/);
+		assert.equal(writes, 22);
+	}
+	hook.enabled_events = expected;
 	await provision(plan, { ...options, prior });
 	assert.deepEqual(receipt, prior);
 	await assert.rejects(provision(plan, options), /Recover the existing signing secret/);
