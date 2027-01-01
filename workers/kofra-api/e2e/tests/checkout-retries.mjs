@@ -115,11 +115,22 @@ function fakeStripe() {
 				list(stripe.customers.filter(({ workspace }) => query.get('query').includes(workspace)))
 		],
 		[
+			/^GET \/customers$/,
+			(_, query) =>
+				list(stripe.customers.filter(({ created }) => created >= Number(query.get('created[gte]'))))
+		],
+		[
 			/^POST \/customers$/,
 			(_, form) => {
 				const workspace = form.get('metadata[kofra_workspace]');
 				const id = `cus_${workspace.slice(3)}${stripe.customers.length}`;
-				stripe.customers.push({ id, livemode: false, workspace });
+				stripe.customers.push({
+					id,
+					livemode: false,
+					workspace,
+					created: stripe.clock,
+					metadata: { kofra_workspace: workspace }
+				});
 				return stripe.customers.at(-1);
 			}
 		],
@@ -459,7 +470,7 @@ export function checkoutRetries(options) {
 						stripe.clock += delay;
 						await times(6, (n) => buy(names[n % 2]));
 						stripe.clock += MINUTE;
-						if (blocked && !made[0]) {
+						if (blocked && write === 'POST /checkout/sessions' && !made[0]) {
 							for (const name of names) assert.equal((await buy(name)).status, 409);
 							assert.deepEqual(
 								names.map((name) => sessions(name).length),
