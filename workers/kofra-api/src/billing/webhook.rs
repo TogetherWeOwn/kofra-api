@@ -312,11 +312,12 @@ async fn reconcile(
     } else {
         sub
     };
-    reconcile_active(lease, &sub, &row, &plan, paid_until, policy).await
+    reconcile_active(lease, stripe, &sub, &row, &plan, paid_until, policy).await
 }
 
 async fn reconcile_active(
     lease: &db::Lease<'_, impl Db>,
+    stripe: &stripe::Stripe,
     sub: &Subscription,
     row: &Row,
     plan: &Plan,
@@ -329,9 +330,6 @@ async fn reconcile_active(
     let Some((item, storage_meter)) = verify_items(sub, row, plan)? else {
         return apply_status(lease, sub, row, "checkout_pending", None).await;
     };
-    let card = sub.default_payment_method.as_ref().is_some_and(|method| {
-        method.kind == "card" && method.customer.as_deref() == Some(customer)
-    });
     let eligible = sub.status == "active"
         && sub.collection_method == "charge_automatically"
         && if plan.capacity_tb.is_some() {
@@ -343,7 +341,7 @@ async fn reconcile_active(
                         .as_ref()
                         .is_some_and(|invoice| matches!(invoice.status.as_str(), "draft" | "open"))
         } else {
-            card
+            sub.has_default_card(stripe).await?
         };
     if !eligible {
         return apply_status(lease, sub, row, "checkout_pending", None).await;
@@ -631,6 +629,8 @@ struct Subscription {
     livemode: bool,
     status: String,
     default_payment_method: Option<PaymentMethod>,
+    #[serde(default)]
+    default_source: DefaultSource,
     collection_method: String,
     ended_at: Option<i64>,
     start_date: i64,
@@ -641,11 +641,101 @@ struct Subscription {
     items: Items,
 }
 
+impl Subscription {
+    async fn has_default_card(&self, stripe: &stripe::Stripe) -> BillingResult<bool> {
+        if let Some(method) = &self.default_payment_method {
+            return Ok(method.kind == "card" && method.customer.as_deref() == Some(&self.customer));
+        }
+        if !matches!(
+            self.default_source,
+            DefaultSource::Missing | DefaultSource::Null(())
+        ) {
+            return Ok(self.default_source.is_card_for(&self.customer));
+        }
+        let id = &self.customer;
+        let customer: CustomerSource = stripe
+            .get(&format!("/customers/{id}?expand%5B%5D=default_source"))
+            .await?;
+        if customer.id != *id || customer.livemode != stripe.live {
+            return Err(Fault::Unavailable);
+        }
+        Ok(customer.invoice_settings.default_payment_method.is_none()
+            && customer.default_source.is_card_for(id))
+    }
+}
+
 #[derive(Deserialize)]
 struct PaymentMethod {
     #[serde(rename = "type")]
     kind: String,
     customer: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CustomerSource {
+    id: String,
+    livemode: bool,
+    invoice_settings: CustomerInvoiceSettings,
+    #[serde(default)]
+    default_source: DefaultSource,
+}
+
+#[derive(Deserialize)]
+struct CustomerInvoiceSettings {
+    #[serde(deserialize_with = "Option::deserialize")]
+    default_payment_method: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+enum DefaultSource {
+    #[default]
+    #[serde(skip)]
+    Missing,
+    Null(()),
+    Expanded(LegacySource),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "object", rename_all = "snake_case")]
+enum LegacySource {
+    Card {
+        id: String,
+        customer: String,
+    },
+    Source {
+        id: String,
+        customer: String,
+        #[serde(rename = "type")]
+        kind: String,
+        status: String,
+        usage: String,
+    },
+}
+
+impl DefaultSource {
+    fn is_card_for(&self, owner: &str) -> bool {
+        match self {
+            Self::Expanded(LegacySource::Card { id, customer }) => {
+                customer == owner && stripe::object_id(id, "card_")
+            }
+            Self::Expanded(LegacySource::Source {
+                id,
+                customer,
+                kind,
+                status,
+                usage,
+            }) => {
+                customer == owner
+                    && stripe::object_id(id, "src_")
+                    && kind == "card"
+                    && status == "chargeable"
+                    && usage == "reusable"
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -706,7 +796,7 @@ async fn get_subscription(
     customer: &str,
 ) -> BillingResult<Subscription> {
     let sub: Subscription = stripe
-        .get(&format!("/subscriptions/{id}?expand%5B%5D=latest_invoice&expand%5B%5D=latest_invoice.payments&expand%5B%5D=default_payment_method"))
+        .get(&format!("/subscriptions/{id}?expand%5B%5D=latest_invoice&expand%5B%5D=latest_invoice.payments&expand%5B%5D=default_payment_method&expand%5B%5D=default_source"))
         .await?;
     if sub.id != id || sub.customer != customer || sub.livemode != stripe.live {
         return Err(Fault::Unavailable);
@@ -1778,6 +1868,7 @@ mod tests {
         let row = db.account_row();
         pollster::block_on(reconcile_active(
             &db::Lease::for_test(&db, "ws_fixture"),
+            &stripe::Stripe::offline(false),
             &sub,
             &row,
             &plan,
@@ -1819,6 +1910,7 @@ mod tests {
             let row = db.account_row();
             pollster::block_on(reconcile_active(
                 &db::Lease::for_test(&db, "ws_fixture"),
+                &stripe::Stripe::offline(false),
                 &sub,
                 &row,
                 &plan,
@@ -1857,6 +1949,7 @@ mod tests {
         let row = db.account_row();
         pollster::block_on(reconcile_active(
             &db::Lease::for_test(&db, "ws_fixture"),
+            &stripe::Stripe::offline(false),
             &scheduled,
             &row,
             &plan,
@@ -1883,6 +1976,7 @@ mod tests {
         let row = db.account_row();
         pollster::block_on(reconcile_active(
             &db::Lease::for_test(&db, "ws_fixture"),
+            &stripe::Stripe::offline(false),
             &active,
             &row,
             &plan,
