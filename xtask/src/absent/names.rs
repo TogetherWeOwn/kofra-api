@@ -190,6 +190,9 @@ impl<'a> Names<'a> {
                 &mut globs,
             );
         }
+        // An external glob can also export a value under a type's name. Prefer
+        // a known type over an unclassified glob, never over an explicit import.
+        let mut uncertain = HashSet::new();
         // Rust permits multiple explicit imports with the same spelling in
         // different namespaces. Resolve re-exports before choosing a binding.
         let mut explicit = HashSet::new();
@@ -199,6 +202,7 @@ impl<'a> Names<'a> {
             let index = self.index.unwrap_or(self);
             let mut selected = HashMap::new();
             let mut definite_values = HashMap::new();
+            let mut uncertain_explicit = Vec::new();
             let mut stringify_aliases = HashSet::new();
             let mut macro_sources = Vec::new();
             let mut values = Vec::new();
@@ -280,15 +284,26 @@ impl<'a> Names<'a> {
                 // A proven function or constant takes precedence over a name
                 // inferred from an external path, which could also be a macro.
                 if !self.types_only
-                    && (index.known_value(&resolved) || resolved == "serde_json::from_value")
+                    && (index.known_value(&resolved)
+                        || resolved == "serde_json::from_value"
+                        || definite_external_fn(&resolved))
                 {
                     definite_values.insert(binding.clone(), target.clone());
                 } else {
+                    if !self.types_only {
+                        uncertain.insert(binding.clone());
+                        uncertain_explicit.push(binding.clone());
+                    }
                     selected.insert(binding.clone(), target.clone());
                 }
             }
             self.type_only_items
                 .extend(type_bindings.difference(&value_bindings).cloned());
+            self.uncertain_values.extend(uncertain_explicit);
+            for key in definite_values.keys() {
+                uncertain.remove(key);
+                self.uncertain_values.remove(key);
+            }
             selected.extend(definite_values);
             // Follow macro re-exports independently of the selected type or
             // value. A cycle terminates once no new aliases are discovered.
@@ -321,10 +336,6 @@ impl<'a> Names<'a> {
                     && !self.value_only.contains(name)
             });
         }
-        // An external glob can also export a value under a type's name. Prefer
-        // a known type over an unclassified glob, never over an explicit import.
-        let mut uncertain = HashSet::new();
-
         // Imports, including re-exports, must be available before naming an impl owner.
         loop {
             let before = self.imports.len()
@@ -397,7 +408,8 @@ impl<'a> Names<'a> {
                                 || super::fields::transparent_wrapper(&resolved));
                         let uncertain_value = !self.types_only
                             && !index.known_value(&resolved)
-                            && resolved != "serde_json::from_value";
+                            && resolved != "serde_json::from_value"
+                            && !definite_external_fn(&resolved);
                         Some((
                             format!("{module}{local}"),
                             name.clone(),
@@ -902,6 +914,17 @@ fn external_macro(path: &str) -> bool {
             | "core::assert"
             | "serde_json::json"
     )
+}
+
+fn definite_external_fn(path: &str) -> bool {
+    let mut parts = path.split("::");
+    matches!(parts.next(), Some("std" | "core" | "alloc"))
+        && parts.next().is_some_and(|seg| seg != "prelude")
+        && parts.next().is_some()
+        && path
+            .rsplit("::")
+            .next()
+            .is_some_and(|leaf| leaf.starts_with(char::is_lowercase))
 }
 
 fn external_value(path: &str) -> bool {
