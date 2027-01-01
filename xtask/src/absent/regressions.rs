@@ -2002,3 +2002,79 @@ fn stringify_alias_is_independent_of_an_enum() {
         assert!(errors.is_empty(), "{imports} {errors:?}");
     }
 }
+
+#[test]
+fn absolute_reader_imports_keep_their_namespace() {
+    let other = "use std::stringify as from_value;";
+    for reader in ["::serde_json::from_value", "crate::provider::read"] {
+        let value = format!("use {reader} as from_value;");
+        for imports in [format!("{other}{value}"), format!("{value}{other}")] {
+            let input =
+                format!("{imports} fn run(v:serde_json::Value){{let _=from_value::<u8>(v);}}");
+            let errors = renamed_import(
+                "absolute-reader",
+                "pub use ::serde_json::from_value as read;",
+                &input,
+            );
+            assert_eq!(errors.len(), 1, "{imports} {errors:?}");
+            assert!(errors[0].contains("validate::json_body"), "{errors:?}");
+        }
+    }
+}
+
+#[test]
+fn absolute_drop_imports_cannot_hide_option() {
+    let value = "pub use ::std::mem::drop as T;";
+    let ty = "pub use std::option::Option as T;";
+    for imports in [format!("{value}{ty}"), format!("{ty}{value}")] {
+        for (provider, consumer) in [
+            ("", imports.replace("as T", "as Option")),
+            (
+                imports.as_str(),
+                "use crate::provider::T as Option;".to_owned(),
+            ),
+        ] {
+            let errors = renamed_import(
+                "absolute-drop",
+                provider,
+                &format!("{consumer} #[derive(serde::Deserialize)] struct Packet{{x:Option<u8>}}"),
+            );
+            assert_eq!(errors.len(), 1, "{provider} {consumer} {errors:?}");
+            assert!(errors[0].contains("Packet.x: a bare"), "{errors:?}");
+        }
+    }
+}
+
+#[test]
+fn declared_alias_is_not_displaced_by_a_value_reexport() {
+    let value = "pub use std::mem::drop as Same;";
+    for (inner, count) in [("Vec", 0), ("Option", 1)] {
+        let ty = format!("pub type Same<T>={inner}<T>;");
+        for provider in [format!("{value}{ty}"), format!("{ty}{value}")] {
+            let errors = renamed_import(
+                "declared-alias",
+                &provider,
+                "use crate::provider::Same as Option; #[derive(serde::Deserialize)] struct Packet{x:Option<u8>}",
+            );
+            assert_eq!(errors.len(), count, "{provider} {errors:?}");
+            assert!(
+                errors.iter().all(|e| e.contains("Packet.x: a bare")),
+                "{errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stringify_reexport_keeps_its_macro_identity() {
+    let text = "pub use std::stringify as text;";
+    let ty = "pub use std::option::Option as text;";
+    for provider in [format!("{text}{ty}"), format!("{ty}{text}")] {
+        let errors = renamed_import(
+            "stringify-reexport",
+            &provider,
+            "use crate::provider::text as render; fn g(){render!{#[derive(serde::Deserialize)] struct Packet{x:Option<u16>}};}",
+        );
+        assert!(errors.is_empty(), "{provider} {errors:?}");
+    }
+}

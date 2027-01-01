@@ -189,6 +189,7 @@ impl<'a> Names<'a> {
             let mut selected = HashMap::new();
             let mut definite_values = HashMap::new();
             let mut stringify_aliases = HashSet::new();
+            let mut macro_sources = Vec::new();
             let mut values = Vec::new();
             let mut derives = Vec::new();
             let mut type_bindings = HashSet::new();
@@ -202,14 +203,17 @@ impl<'a> Names<'a> {
                 let owner = binding
                     .rsplit_once("::")
                     .map_or(self.module.as_str(), |(scope, _)| scope);
+                let source = index.qualify(owner, target, true);
                 let resolved = index.resolve(owner, target, true);
                 let ty = index.types.contains_key(&resolved)
                     || index.type_only_items.contains(&resolved)
                     || external_type(&resolved);
                 if matches!(resolved.as_str(), "std::stringify" | "core::stringify")
-                    || index.stringify_aliases.contains(&resolved)
+                    || index.stringify_aliases.contains(&source)
                 {
                     stringify_aliases.insert(binding.clone());
+                } else if source.starts_with("crate::") {
+                    macro_sources.push((binding, source));
                 }
                 let is_macro =
                     index.macros.contains(&resolved) || index.imported_macros.contains(&resolved);
@@ -276,6 +280,19 @@ impl<'a> Names<'a> {
             self.type_only_items
                 .extend(type_bindings.difference(&value_bindings).cloned());
             selected.extend(definite_values);
+            // Follow macro re-exports independently of the selected type or
+            // value. A cycle terminates once no new aliases are discovered.
+            loop {
+                let before = stringify_aliases.len();
+                for (binding, source) in &macro_sources {
+                    if stringify_aliases.contains(source) {
+                        stringify_aliases.insert((*binding).clone());
+                    }
+                }
+                if before == stringify_aliases.len() {
+                    break;
+                }
+            }
             self.stringify_aliases
                 .retain(|name| !macro_bindings.contains(name));
             self.stringify_aliases.extend(stringify_aliases);
@@ -368,7 +385,9 @@ impl<'a> Names<'a> {
         }
         // Resolve module prefixes and associated readers only after direct and glob imports.
         for (binding, target) in fallback_paths {
-            self.imports.entry(binding).or_insert(target);
+            if !self.declared.contains(&binding) {
+                self.imports.entry(binding).or_insert(target);
+            }
         }
         for (module, item) in impls {
             if let syn::Type::Path(ty) = &*item.self_ty {
@@ -616,47 +635,54 @@ impl<'a> Names<'a> {
         self.resolve(module, path, false)
     }
 
+    fn qualify(&self, module: &str, path: &str, include_macros: bool) -> String {
+        if let Some(absolute) = path.strip_prefix("::") {
+            return absolute.to_owned();
+        }
+        if path.starts_with("crate::") {
+            return path.to_owned();
+        }
+        let mut scope = module.trim_end_matches("::");
+        let mut relative = path;
+        while let Some(rest) = relative
+            .strip_prefix("super::")
+            .or_else(|| (relative == "super").then_some(""))
+        {
+            scope = scope.rsplit_once("::").map_or(scope, |(parent, _)| parent);
+            relative = rest;
+        }
+        if matches!(relative, "" | "self") {
+            return scope.to_owned();
+        }
+        let bare = relative.trim_start_matches("self::");
+        let scoped = if scope.is_empty() {
+            bare.to_owned()
+        } else {
+            format!("{scope}::{bare}")
+        };
+        if bare != path
+            || prefixes(&scoped).any(|p| {
+                p.len() > scope.len()
+                    && (self.declared.contains(p)
+                        || (include_macros
+                            && (self.macros.contains(p) || self.imported_macros.contains(p)))
+                        || self.imports.contains_key(p)
+                        || self.readers.contains_key(p))
+            })
+        {
+            scoped
+        } else {
+            path.to_owned()
+        }
+    }
+
     // Only imports can refer to all namespaces. A macro with the same spelling
     // must not qualify an ordinary field type or function reference.
     fn resolve(&self, module: &str, path: &str, importing: bool) -> String {
-        let qualify = |module: &str, path: &str, include_macros: bool| {
-            if path.starts_with("crate::") {
-                return path.to_owned();
-            }
-            let mut scope = module.trim_end_matches("::");
-            let mut relative = path;
-            while let Some(rest) = relative
-                .strip_prefix("super::")
-                .or_else(|| (relative == "super").then_some(""))
-            {
-                scope = scope.rsplit_once("::").map_or(scope, |(parent, _)| parent);
-                relative = rest;
-            }
-            if matches!(relative, "" | "self") {
-                return scope.to_owned();
-            }
-            let bare = relative.trim_start_matches("self::");
-            let scoped = if scope.is_empty() {
-                bare.to_owned()
-            } else {
-                format!("{scope}::{bare}")
-            };
-            if bare != path
-                || prefixes(&scoped).any(|p| {
-                    p.len() > scope.len()
-                        && (self.declared.contains(p)
-                            || (include_macros
-                                && (self.macros.contains(p) || self.imported_macros.contains(p)))
-                            || self.imports.contains_key(p)
-                            || self.readers.contains_key(p))
-                })
-            {
-                scoped
-            } else {
-                path.to_owned()
-            }
-        };
-        let mut name = qualify(module, path, importing);
+        if let Some(absolute) = path.strip_prefix("::") {
+            return absolute.to_owned();
+        }
+        let mut name = self.qualify(module, path, importing);
         for _ in 0..=self.imports.len() {
             let Some((binding, target)) =
                 prefixes(&name).find_map(|prefix| self.imports.get_key_value(prefix))
@@ -668,7 +694,7 @@ impl<'a> Names<'a> {
             if let Some(absolute) = target.strip_prefix("::") {
                 return format!("{absolute}{suffix}");
             }
-            let qualified = qualify(scope, target, true);
+            let qualified = self.qualify(scope, target, true);
             if qualified == *binding {
                 if self.macros.contains(binding) {
                     break;
