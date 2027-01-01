@@ -2171,3 +2171,85 @@ fn raw_macro_and_reader_bindings_have_ordinary_scope() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn macro_globs_leave_reader_values_visible() {
+    for imports in [
+        "use crate::q::*; use crate::p::*;",
+        "use crate::p::*; use crate::q::*;",
+    ] {
+        let input = format!("{imports} fn f(v:serde_json::Value){{let _=from_value::<u16>(v);}}");
+        let errors = scan_files(
+            "macro-glob",
+            &[
+                (
+                    "crates/kofra-api-types/src/p.rs",
+                    "pub use serde_json::from_value;",
+                ),
+                (
+                    "crates/kofra-api-types/src/q.rs",
+                    "pub use std::stringify as from_value;",
+                ),
+                ("crates/kofra-api-types/src/c.rs", &input),
+            ],
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("validate::json_body")),
+            "{imports} {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn local_macro_import_preserves_outer_reader() {
+    for alias in [
+        "use crate::provider::*;",
+        "use std::stringify as r#from_value;",
+    ] {
+        let input = format!(
+            "use serde_json::from_value; fn f(v:serde_json::Value){{{alias} let _=from_value::<u16>(v);}}"
+        );
+        let errors = renamed_import("local-macro", "pub use std::println as from_value;", &input);
+        assert!(
+            errors.iter().any(|e| e.contains("validate::json_body")),
+            "{alias} {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn serde_trait_globs_do_not_shadow_derive_macros() {
+    for (outer, inner, count) in [
+        ("Deserialize", "ser::Serialize", 1),
+        ("Serialize", "de::Deserialize", 0),
+    ] {
+        let errors = renamed_import(
+            "trait-glob",
+            &format!("pub use serde::{inner} as Deserialize;"),
+            &format!(
+                "use serde::{outer} as Deserialize; fn f(){{use crate::provider::*; #[derive(Deserialize)] struct Parcel{{slot:Option<u16>}}}}"
+            ),
+        );
+        assert_eq!(errors.len(), count, "{outer} {errors:?}");
+    }
+}
+
+#[test]
+fn raw_cfg_test_is_excluded() {
+    let errors = renamed_import(
+        "raw-cfg",
+        "pub use serde::Deserialize as Read;",
+        "#[r#cfg(test)] use crate::provider::Read; #[r#cfg(test)] #[derive(Read)] struct Parcel{slot:Option<u16>}",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn local_macro_shadows_stringify_alias_only_in_scope() {
+    let errors = renamed_import(
+        "shadow-alias",
+        "",
+        "use std::stringify as show; fn f(){{macro_rules! show {($i:item)=>{$i}} show!{#[derive(serde::Deserialize)] struct Parcel{slot:Option<u16>}}} show!{#[derive(serde::Deserialize)] struct Text{slot:Option<u16>}}}",
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}

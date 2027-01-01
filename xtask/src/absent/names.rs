@@ -214,8 +214,9 @@ impl<'a> Names<'a> {
                 } else if source.starts_with("crate::") {
                     macro_sources.push((binding, source));
                 }
-                let is_macro =
-                    index.macros.contains(&resolved) || index.imported_macros.contains(&resolved);
+                let is_macro = external_macro(&resolved)
+                    || index.macros.contains(&resolved)
+                    || index.imported_macros.contains(&resolved);
                 if is_macro {
                     macro_bindings.insert(binding.clone());
                 }
@@ -230,10 +231,8 @@ impl<'a> Names<'a> {
                     resolved.as_str(),
                     "serde::Deserialize"
                         | "serde_derive::Deserialize"
-                        | "serde::de::Deserialize"
                         | "serde::Serialize"
                         | "serde_derive::Serialize"
-                        | "serde::ser::Serialize"
                 );
                 if !ty && !is_macro {
                     value_bindings.insert(binding.clone());
@@ -338,7 +337,8 @@ impl<'a> Names<'a> {
                         }
                         let resolved = index.indexed_path("", name);
                         if !self.types_only
-                            && (external_type(&resolved)
+                            && (external_macro(&resolved)
+                                || external_type(&resolved)
                                 || index.types.contains_key(&resolved)
                                 || index.type_only_items.contains(&resolved))
                             && !index.functions.contains_key(&resolved)
@@ -347,10 +347,13 @@ impl<'a> Names<'a> {
                         }
                         let derive =
                             index.derive_reads.get(name).copied().or_else(|| {
-                                match resolved.rsplit("::").next()? {
-                                    "Deserialize" => Some(true),
-                                    "Serialize" => Some(false),
-                                    _ => None,
+                                match resolved.as_str() {
+                                    "serde::de::Deserialize" | "serde::ser::Serialize" => None,
+                                    _ => match resolved.rsplit("::").next()? {
+                                        "Deserialize" => Some(true),
+                                        "Serialize" => Some(false),
+                                        _ => None,
+                                    },
                                 }
                             });
                         let known_type = self.types_only
@@ -797,8 +800,16 @@ fn external_type(path: &str) -> bool {
         && leaf.contains(char::is_lowercase)
 }
 
+// These macros cannot supply a callable value, even when renamed.
+fn external_macro(path: &str) -> bool {
+    matches!(
+        path,
+        "std::stringify" | "core::stringify" | "std::println" | "serde_json::json"
+    )
+}
+
 fn external_value(path: &str) -> bool {
-    if external_type(path) {
+    if external_type(path) || external_macro(path) {
         return false;
     }
     let Some((root, _)) = path.split_once("::") else {

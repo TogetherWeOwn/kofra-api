@@ -135,7 +135,7 @@ struct Scan<'a, 'ast> {
     found: &'a mut Found,
     names: Names<'ast>,
     types: Names<'ast>,
-    stringify_shadowed: bool,
+    shadowed_macros: HashSet<String>,
     locals: HashSet<String>,
     streams: HashMap<String, Input>,
 }
@@ -312,9 +312,9 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
             let outer_types = std::mem::replace(&mut self.types, nested_types);
             self.types.collect(items.iter());
             self.names.collect(items.iter());
-            let shadowed = self.stringify_shadowed;
+            let shadowed = self.shadowed_macros.clone();
             visit::visit_item_mod(self, item);
-            self.stringify_shadowed = shadowed;
+            self.shadowed_macros = shadowed;
             self.names = outer;
             self.types = outer_types;
         }
@@ -432,9 +432,9 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
             self.types.collect_block(items.clone(), None);
             self.names.collect_block(items, Some(&mut self.locals));
         }
-        let shadowed = self.stringify_shadowed;
+        let shadowed = self.shadowed_macros.clone();
         visit::visit_block(self, block);
-        self.stringify_shadowed = shadowed;
+        self.shadowed_macros = shadowed;
         if let Some((names, types)) = outer {
             self.names = names;
             self.types = types;
@@ -469,7 +469,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
         let name = self.names.path(&item.mac.path);
         if let Some(ident) = &item.ident {
-            self.stringify_shadowed |= ident.unraw() == "stringify";
+            self.shadowed_macros.insert(ident.unraw().to_string());
             let tokens = item.mac.tokens.to_string();
             if !tokens.contains("struct") && !tokens.contains("enum") {
                 return;
@@ -489,12 +489,11 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_stmt_macro(&mut self, item: &'ast syn::StmtMacro) {
-        let builtin = !(item
+        let builtin = !item
             .mac
             .path
             .get_ident()
-            .is_some_and(|id| id.unraw() == "stringify")
-            && self.stringify_shadowed)
+            .is_some_and(|id| self.shadowed_macros.contains(&id.unraw().to_string()))
             && self.types.builtin_stringify(&item.mac.path);
         if !test_only(&item.attrs)
             && !builtin
@@ -608,7 +607,10 @@ fn scan_parsed<'ast>(
         found,
         names,
         types,
-        stringify_shadowed: inherited,
+        shadowed_macros: inherited
+            .then(|| "stringify".to_owned())
+            .into_iter()
+            .collect(),
         locals: HashSet::new(),
         streams: HashMap::new(),
     }

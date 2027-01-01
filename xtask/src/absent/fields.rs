@@ -31,17 +31,21 @@ fn args(meta: &Meta) -> impl Iterator<Item = Meta> {
     list.into_iter().flatten()
 }
 
+fn attr_name(path: &syn::Path, name: &str) -> bool {
+    path.get_ident().is_some_and(|id| id.unraw() == name)
+}
+
 // Evaluate with test=false. Features and target predicates can go either way.
 fn production(meta: &Meta) -> Option<bool> {
     let path = meta.path();
-    if path.is_ident("test") {
+    if attr_name(path, "test") {
         return Some(false);
     }
-    if path.is_ident("not") {
+    if attr_name(path, "not") {
         return production(&args(meta).next()?).map(|v| !v);
     }
-    let all = path.is_ident("all");
-    if !all && !path.is_ident("any") {
+    let all = attr_name(path, "all");
+    if !all && !attr_name(path, "any") {
         return None;
     }
     let mut result = Some(all);
@@ -57,15 +61,15 @@ fn production(meta: &Meta) -> Option<bool> {
 
 pub(super) fn test_only(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|a| {
-        a.path().is_ident("test")
-            || (a.path().is_ident("cfg")
+        attr_name(a.path(), "test")
+            || (attr_name(a.path(), "cfg")
                 && a.parse_args::<Meta>()
                     .is_ok_and(|m| production(&m) == Some(false)))
     })
 }
 
 fn possible<T>(meta: &Meta, inspect: &impl Fn(&Meta) -> Option<T>) -> Option<T> {
-    if !meta.path().is_ident("cfg_attr") {
+    if !attr_name(meta.path(), "cfg_attr") {
         return inspect(meta);
     }
     let mut parts = args(meta);
