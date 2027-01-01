@@ -823,8 +823,9 @@ impl MeterClient for FakeStripe {
         &self,
         identifier: &str,
         fields: &[(&str, &str)],
-        idempotency_key: &str,
+        idempotency_key: &stripe::CreateKey,
     ) -> BillingResult<stripe::MeterEventDelivery> {
+        let idempotency_key = idempotency_key.as_str();
         let ts = fields
             .iter()
             .find(|(k, _)| *k == "timestamp")

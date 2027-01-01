@@ -621,38 +621,9 @@ struct CustomerMetadata {
     kofra_workspace: Option<String>,
 }
 
-/// Stripe repeats its first answer to a known key for at least a day, errors included, so a
-/// later try needs a new key. The key changes every ten minutes. In the last two of them no
-/// customer is created: a request sent under the old key can finish, and `listed_customer`
-/// sees what it made before the next key is used.
-///
-/// Only a workspace's first attempt starts with the workspace's own key. A later attempt can
-/// begin while Stripe still repeats an error under that key.
-const CUSTOMER_KEY_SECONDS: i64 = 600;
-const CUSTOMER_CREATE_SECONDS: i64 = 480;
-
-fn customer_key(workspace: &str, attempt: &str, first: bool, age: i64) -> Option<String> {
-    if age % CUSTOMER_KEY_SECONDS >= CUSTOMER_CREATE_SECONDS {
-        return None;
-    }
-    Some(match age / CUSTOMER_KEY_SECONDS {
-        0 if first => format!("customer-{workspace}"),
-        window => format!("customer-{attempt}-{window}"),
-    })
-}
-
-/// Every attempt saves its consent in the batch that creates it, and consents stay.
-async fn first_attempt(lease: &db::Lease<'_, impl Db>, attempt: &str) -> BillingResult<bool> {
-    let earlier = db::one(
-        lease.db,
-        "SELECT attempt_id FROM billing_checkout_consent
-         WHERE workspace_id = ?1 AND attempt_id <> ?2 LIMIT 1",
-        vec![lease.workspace.into(), attempt.into()],
-    )
-    .await?;
-    Ok(earlier.is_none())
-}
-
+/// Stripe repeats its first answer to a known key for at least a day, errors included.
+/// A workspace keeps one customer-creation key until Stripe marks a replayed error with
+/// `Idempotent-Replayed: true`, proving the earlier request ended without succeeding.
 const DUPLICATE_CUSTOMERS: &str =
     "billing: checkout stopped; a workspace has more than one Stripe customer";
 
@@ -754,35 +725,29 @@ async fn customer(
         };
     }
     let started = row.i64("attempt_started_at")?;
-    let attempt = row.text("attempt_id")?;
-    let first = first_attempt(lease, &attempt).await?;
-    let age = || (now() - started).max(0);
-    let key = || customer_key(lease.workspace, &attempt, first, age());
-    let chosen = key();
-    let found = if age() < CUSTOMER_CREATE_SECONDS {
-        None
-    } else {
-        listed_customer(stripe, lease.workspace, started - 600).await?
-    };
-    let customer = match found {
-        Some(found) => found,
-        None => {
-            // The scan takes time. By now another try may have made the customer, on a
-            // page that was already read, so only the key's own window may still create one.
-            lease.ensure_held().await?;
-            let key = chosen
-                .filter(|chosen| key().as_ref() == Some(chosen))
-                .ok_or(Fault::Unavailable)?;
-            stripe
-                .post(
-                    "/customers",
-                    &[("metadata[kofra_workspace]", lease.workspace)],
-                    Some(&key),
-                )
-                .await?
+    let mut failures = db::customer_failures(row)?;
+    for try_again in [true, false] {
+        let key = stripe::CreateKey::customer(lease.workspace, failures);
+        match stripe
+            .create::<Customer>(&key, &[("metadata[kofra_workspace]", lease.workspace)])
+            .await?
+        {
+            stripe::CreateResult::Done(customer) => {
+                return save_customer(lease, stripe, customer).await;
+            }
+            stripe::CreateResult::Failed(proof) => {
+                if let Some(found) = listed_customer(stripe, lease.workspace, started - 600).await?
+                {
+                    return save_customer(lease, stripe, found).await;
+                }
+                failures = lease.record_customer_failure(failures, &proof).await?;
+                if !try_again {
+                    break;
+                }
+            }
         }
-    };
-    save_customer(lease, stripe, customer).await
+    }
+    Err(Fault::Unavailable)
 }
 
 async fn create_checkout(
@@ -830,13 +795,8 @@ async fn create_checkout(
     if plan.interval() == "month" {
         fields.push(("line_items[1][price]", &overage));
     }
-    stripe
-        .post(
-            "/checkout/sessions",
-            &fields,
-            Some(&format!("checkout-{attempt}")),
-        )
-        .await
+    let key = stripe::CreateKey::checkout(&attempt);
+    stripe.create_once(&key, &fields).await
 }
 
 async fn set_invoice_footer(
@@ -852,10 +812,9 @@ async fn set_invoice_footer(
     // invoice itself. A separate set also covers customers created by older builds
     // and leaves the existing customer and Checkout create keys reusable.
     let updated: CustomerInvoiceSettings = stripe
-        .post(
+        .update(
             &format!("/customers/{customer}"),
             &[("invoice_settings[footer]", &footer)],
-            None,
         )
         .await?;
     if updated.customer.id != customer
@@ -916,14 +875,13 @@ pub(super) async fn portal(
     }
     let ret = format!("{}/billing", settings.console_origin);
     let link: Link = stripe
-        .post(
+        .update(
             "/billing_portal/sessions",
             &[
                 ("customer", &customer),
                 ("return_url", &ret),
                 ("configuration", &configuration),
             ],
-            None,
         )
         .await?;
     if link.livemode != stripe.live || !stripe::hosted_url(&link.url, "billing.stripe.com") {
@@ -1076,28 +1034,6 @@ mod tests {
             Some("usd")
         ));
         assert!(!first_term_matches(1000, 1000, None, None, Some("usd")));
-    }
-
-    #[test]
-    fn a_customer_key_changes_only_after_a_pause() {
-        let key = |age| customer_key("ws_fixture", "attempt", true, age);
-        let later = |age| customer_key("ws_fixture", "attempt", false, age);
-        assert_eq!(later(0).as_deref(), Some("customer-attempt-0"));
-        assert_eq!(later(480), None);
-        assert_eq!(later(600), key(600));
-        assert_eq!(key(0).as_deref(), Some("customer-ws_fixture"));
-        assert_eq!(key(479), key(0));
-        for age in (480..600).chain(1080..1200) {
-            assert_eq!(key(age), None, "{age}");
-        }
-        assert_eq!(key(600).as_deref(), Some("customer-attempt-1"));
-        assert_eq!(key(1079), key(600));
-        assert_eq!(key(1200).as_deref(), Some("customer-attempt-2"));
-        assert_eq!(
-            key(23 * 3600 - 1),
-            None,
-            "nothing is in flight when recovery searches"
-        );
     }
 
     #[test]

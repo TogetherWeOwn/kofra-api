@@ -3,7 +3,7 @@ use serde::de::DeserializeOwned;
 use sha2::Sha256;
 use worker::{Env, Headers, Method, Request, RequestInit, RequestRedirect, Url};
 
-use super::{BillingResult, Fault};
+use super::{BillingResult, Fault, db};
 
 pub(super) struct Stripe {
     pub(super) key: String,
@@ -17,10 +17,85 @@ pub(super) enum MeterEventDelivery {
     Duplicate,
 }
 
-pub(super) enum Keyed {
-    Done,
+/// Proof from Stripe (`Idempotent-Replayed: true` on a non-200 response) that the
+/// earlier request under a creation key finished with an error and can no longer succeed.
+pub(super) struct PermanentFailure(());
+
+impl PermanentFailure {
+    #[cfg(test)]
+    pub(super) fn for_test() -> Self {
+        Self(())
+    }
+}
+
+pub(super) enum CreateResult<T> {
+    Done(T),
     /// Stripe repeated the error it saved for this key, so the request under it has ended.
-    Failed,
+    Failed(PermanentFailure),
+}
+
+/// Single key source for Stripe requests that create objects.
+///
+/// Keys never depend on wall-clock time. Moving from one key to the next requires a
+/// `PermanentFailure` proof from Stripe recorded into D1 under the workspace lease.
+pub(super) struct CreateKey {
+    path: &'static str,
+    key: String,
+}
+
+impl CreateKey {
+    pub(super) fn customer(workspace: &str, failures: db::CustomerFailures) -> Self {
+        let count = failures.get();
+        let key = if count == 0 {
+            format!("customer-{workspace}")
+        } else {
+            format!("customer-{workspace}-{count}")
+        };
+        Self {
+            path: "/customers",
+            key,
+        }
+    }
+
+    pub(super) fn checkout(attempt: &str) -> Self {
+        Self {
+            path: "/checkout/sessions",
+            key: format!("checkout-{attempt}"),
+        }
+    }
+
+    pub(super) fn annual_overage(subscription: &str, failures: db::OverageFailures) -> Self {
+        let count = failures.get();
+        let key = if count == 0 {
+            format!("annual-overage-{subscription}")
+        } else {
+            format!("annual-overage-{subscription}-{count}")
+        };
+        Self {
+            path: "/subscription_items",
+            key,
+        }
+    }
+
+    pub(super) fn meter_event(identifier: &str, event_at: i64) -> Self {
+        Self {
+            path: "/billing/meter_events",
+            key: format!("{identifier}-{event_at}"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn as_str(&self) -> &str {
+        &self.key
+    }
+}
+
+fn is_create_path(path: &str) -> bool {
+    let bare = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+    matches!(
+        bare,
+        "/customers" | "/checkout/sessions" | "/subscription_items" | "/billing/meter_events"
+    )
 }
 
 pub(super) struct TestMode<'a>(&'a Stripe);
@@ -96,49 +171,62 @@ impl Stripe {
         }
     }
 
-    pub(super) async fn post<T: DeserializeOwned>(
+    /// Updates an existing Stripe object or opens an ephemeral redirect session.
+    /// Creation endpoints must go through `create`, `create_once`, or `meter_event`.
+    pub(super) async fn update<T: DeserializeOwned>(
         &self,
         path: &str,
         fields: &[(&str, &str)],
-        idempotency: Option<&str>,
     ) -> BillingResult<T> {
-        self.call(path, Some(fields), idempotency).await
+        if is_create_path(path) {
+            return Err(Fault::Unavailable);
+        }
+        self.call(path, Some(fields), None).await
     }
 
-    /// After an error that Stripe did not repeat from an earlier request, that request may still
-    /// be running. Only the same key is safe then.
-    pub(super) async fn post_keyed(
+    /// Creates a Stripe object using a centralized `CreateKey`. After an error that Stripe
+    /// did not repeat from an earlier request (`Idempotent-Replayed: true`), that request may
+    /// still be running; only the same key is safe then, so this returns `Err(Fault::Unavailable)`.
+    pub(super) async fn create<T: DeserializeOwned>(
         &self,
-        path: &str,
+        target: &CreateKey,
         fields: &[(&str, &str)],
-        key: &str,
-    ) -> BillingResult<Keyed> {
+    ) -> BillingResult<CreateResult<T>> {
         let mut response = self
-            .request(Method::Post, path, Some(fields), Some(key))
+            .request(Method::Post, target.path, Some(fields), Some(&target.key))
             .await?;
         if response.status_code() == 200 {
-            let _: serde_json::Value = response.json().await?;
-            return Ok(Keyed::Done);
+            return Ok(CreateResult::Done(response.json().await?));
         }
         if response.headers().get("Idempotent-Replayed")?.as_deref() == Some("true") {
-            return Ok(Keyed::Failed);
+            return Ok(CreateResult::Failed(PermanentFailure(())));
         }
         Err(Fault::Unavailable)
+    }
+
+    /// Creates a Stripe object whose key never advances within the same logical attempt.
+    pub(super) async fn create_once<T: DeserializeOwned>(
+        &self,
+        target: &CreateKey,
+        fields: &[(&str, &str)],
+    ) -> BillingResult<T> {
+        match self.create(target, fields).await? {
+            CreateResult::Done(value) => Ok(value),
+            CreateResult::Failed(_) => Err(Fault::Unavailable),
+        }
     }
 
     pub(super) async fn meter_event(
         &self,
         identifier: &str,
         fields: &[(&str, &str)],
-        idempotency: &str,
+        target: &CreateKey,
     ) -> BillingResult<MeterEventDelivery> {
+        if target.path != "/billing/meter_events" {
+            return Err(Fault::Unavailable);
+        }
         let mut response = self
-            .request(
-                Method::Post,
-                "/billing/meter_events",
-                Some(fields),
-                Some(idempotency),
-            )
+            .request(Method::Post, target.path, Some(fields), Some(&target.key))
             .await?;
         match response.status_code() {
             200 => {
@@ -353,5 +441,55 @@ mod tests {
             id,
         ));
         assert!(!duplicate_identifier(&json!({"error": {}}), id));
+    }
+
+    #[test]
+    fn create_keys_are_deterministic_and_advance_only_on_persisted_failures() {
+        assert_eq!(
+            CreateKey::customer("ws_fixture", db::CustomerFailures::for_test(0)).as_str(),
+            "customer-ws_fixture"
+        );
+        assert_eq!(
+            CreateKey::customer("ws_fixture", db::CustomerFailures::for_test(1)).as_str(),
+            "customer-ws_fixture-1"
+        );
+        assert_eq!(
+            CreateKey::annual_overage("sub_fixture", db::OverageFailures::for_test(0)).as_str(),
+            "annual-overage-sub_fixture"
+        );
+        assert_eq!(
+            CreateKey::annual_overage("sub_fixture", db::OverageFailures::for_test(1)).as_str(),
+            "annual-overage-sub_fixture-1"
+        );
+        assert_eq!(
+            CreateKey::checkout("att_fixture").as_str(),
+            "checkout-att_fixture"
+        );
+        assert_eq!(
+            CreateKey::meter_event("kofra-evt-1", 1_796_411_000).as_str(),
+            "kofra-evt-1-1796411000"
+        );
+    }
+
+    #[test]
+    fn update_refuses_stripe_create_collection_paths() {
+        for path in [
+            "/customers",
+            "/customers/",
+            "/customers?expand[]=default_source",
+            "/checkout/sessions",
+            "/subscription_items",
+            "/billing/meter_events",
+        ] {
+            assert!(is_create_path(path), "{path}");
+        }
+        for path in [
+            "/customers/cus_123",
+            "/subscriptions/sub_123",
+            "/checkout/sessions/cs_test_123/expire",
+            "/billing_portal/sessions",
+        ] {
+            assert!(!is_create_path(path), "{path}");
+        }
     }
 }

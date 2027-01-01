@@ -92,11 +92,7 @@ async fn clear_stripe(
         }
         if session.status == "open" {
             let expired: super::sessions::Checkout = stripe
-                .post(
-                    &format!("/checkout/sessions/{}/expire", session.id),
-                    &[],
-                    None,
-                )
+                .update(&format!("/checkout/sessions/{}/expire", session.id), &[])
                 .await?;
             if expired.status != "expired" {
                 return Err(Fault::Unavailable);

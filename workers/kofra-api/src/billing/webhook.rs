@@ -983,29 +983,25 @@ async fn attach_overage(
         ("price", overage.as_str()),
         ("proration_behavior", "none"),
     ];
-    let failures = row.i64("overage_failures")?;
-    for failures in [failures, failures + 1] {
-        let key = overage_key(subscription, failures);
-        let answer = stripe
-            .post_keyed("/subscription_items", &fields, &key)
-            .await?;
+    let mut failures = db::overage_failures(row)?;
+    for try_again in [true, false] {
+        let key = stripe::CreateKey::annual_overage(subscription, failures);
+        let answer = stripe.create::<serde_json::Value>(&key, &fields).await?;
         let sub = get_subscription(stripe, subscription, customer).await?;
-        if matches!(answer, stripe::Keyed::Done) || verify_items(&sub, row, plan)?.is_some() {
-            return Ok(sub);
+        match answer {
+            stripe::CreateResult::Done(_) => return Ok(sub),
+            stripe::CreateResult::Failed(proof) => {
+                if verify_items(&sub, row, plan)?.is_some() {
+                    return Ok(sub);
+                }
+                failures = lease.record_overage_failure(failures, &proof).await?;
+                if !try_again {
+                    break;
+                }
+            }
         }
-        lease
-            .update("overage_failures = ?4", vec![(failures + 1).into()])
-            .await?;
     }
     Err(Fault::Unavailable)
-}
-
-fn overage_key(subscription: &str, failures: i64) -> String {
-    if failures == 0 {
-        format!("annual-overage-{subscription}")
-    } else {
-        format!("annual-overage-{subscription}-{failures}")
-    }
 }
 
 fn verify_items<'a>(
@@ -1152,9 +1148,14 @@ mod tests {
 
     #[test]
     fn an_overage_request_gets_a_new_key_only_after_a_failure() {
-        assert_eq!(overage_key("sub_fixture", 0), "annual-overage-sub_fixture");
         assert_eq!(
-            overage_key("sub_fixture", 1),
+            stripe::CreateKey::annual_overage("sub_fixture", db::OverageFailures::for_test(0))
+                .as_str(),
+            "annual-overage-sub_fixture"
+        );
+        assert_eq!(
+            stripe::CreateKey::annual_overage("sub_fixture", db::OverageFailures::for_test(1))
+                .as_str(),
             "annual-overage-sub_fixture-1"
         );
     }
