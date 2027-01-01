@@ -1,0 +1,168 @@
+"""Check the working files, index or a committed tree without mixing snapshots."""
+import argparse
+import ast
+import collections
+import hashlib
+import string
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+BOUNDARY = "3fa138f9ebe3551892bd99de037b2d38764864a785c1b40101a643b5fe31acf8"
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args]).decode().rstrip("\n")
+
+
+def snapshot(root, args):
+    if args.staged:
+        tree = git("write-tree")
+        changed = git("diff", "--cached", "--no-renames", "--name-only", "-z").split("\0")
+        if not any(p.endswith((".py", ".toml", "uv.lock", "pyrightconfig.json", ".python-check.json"))
+                   or p in ("scripts/check-python", "scripts/shared-check", "scripts/python-tools") for p in changed):
+            return False
+    elif args.tree is not None:
+        tree = git("rev-parse", "--verify", "--end-of-options", args.tree + "^{tree}")
+    else:
+        for name in git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0"):
+            path = Path(name)
+            if name and path.is_file() and name.endswith((".py", ".toml", ".json", "uv.lock", ".python-version")):
+                dest = root / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, dest)
+        return True
+    env = dict(os.environ, GIT_INDEX_FILE=str(root.parent / "index"))
+    subprocess.run(["git", "read-tree", tree], env=env, check=True)
+    subprocess.run(["git", "checkout-index", "-a", "--prefix", str(root) + "/"], env=env, check=True)
+    return True
+
+
+class Reads(ast.NodeVisitor):
+    def __init__(self):
+        self.scope = []
+        self.counts = collections.Counter()
+
+    def visit_FunctionDef(self, node):
+        self.scope.append(node.name)
+        self.generic_visit(node)
+        self.scope.pop()
+
+    visit_AsyncFunctionDef = visit_ClassDef = visit_FunctionDef
+
+    def visit_Call(self, node):
+        if (isinstance(node.func, ast.Attribute) and node.func.attr in {"format", "format_map"}
+                and isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str)):
+            for _, field, _, _ in string.Formatter().parse(node.func.value.value):
+                if field and "[" in field:
+                    self.counts[field, ".".join(self.scope)] += 1
+        self.generic_visit(node)
+
+    def visit_Subscript(self, node):
+        if isinstance(node.ctx, ast.Load) and ast.unparse(node.value) != "os.environ":
+            key = node.slice
+            if isinstance(key, ast.JoinedStr) or isinstance(key, ast.Constant) and isinstance(key.value, str):
+                field = key.value if isinstance(key, ast.Constant) else ast.unparse(key)
+                self.counts[field, ".".join(self.scope)] += 1
+        self.generic_visit(node)
+
+
+def check(root):
+    config = tomllib.loads((root / ".python-check.toml").read_text())
+    debt = json.loads((root / ".python-check.json").read_text())
+    if hashlib.sha256((root / config["boundary"]).read_bytes()).hexdigest() != BOUNDARY:
+        sys.exit("Unexpected change to json_boundary.py")
+    for ref in ("refs/remotes/origin/main", "refs/heads/main", "HEAD"):
+        if subprocess.run(["git", "rev-parse", "--verify", "-q", ref], stdout=subprocess.DEVNULL).returncode == 0:
+            base = git("merge-base", "HEAD", ref)
+            previous = json.loads(git("show", base + ":.python-check.json"))
+            for name, entry in debt.items():
+                old = previous.get(name, {})
+                for category, values in entry.items():
+                    if category == "types":
+                        def counted(rows):
+                            return collections.Counter(json.dumps(row, sort_keys=True) for row in rows)
+                        increased = counted(values) - counted(old.get(category, []))
+                    elif category == "rules":
+                        increased = collections.Counter(values) - collections.Counter(old.get(category, {}))
+                    elif category == "reads":
+                        increased = any(n > old.get(category, {}).get(field, {}).get(scope, [0, 0, 0])[i]
+                                        for field, scopes in values.items() for scope, limits in scopes.items()
+                                        for i, n in enumerate(limits))
+                    else:
+                        sys.exit(f"Unknown Python baseline category: {category}")
+                    if increased:
+                        sys.exit(f"{name}: Python {category} debt increased against main")
+            break
+    paths = sorted(p.relative_to(root).as_posix() for p in root.rglob("*.py"))
+    for name in paths:
+        path = Path(name)
+        if (name == config["boundary"] or name.startswith(tuple(config["generated"]))
+                or "tests" in path.parts):
+            continue
+        reads = Reads()
+        reads.visit(ast.parse((root / path).read_text(), name))
+        allowed = debt.get(name, {}).get("reads", {})
+        for (field, scope), count in reads.counts.items():
+            if count > allowed.get(field, {}).get(scope, [0])[0]:
+                sys.exit(f"{name}: unchecked read of {field!r} in {scope}")
+
+    tools = subprocess.run(["bash", "scripts/python-tools"], text=True, stdout=subprocess.PIPE)
+    if tools.returncode:
+        sys.exit(2)
+    ruff, uv, bp = tools.stdout.splitlines()
+    result = subprocess.run([ruff, "check", "--no-cache", "--output-format=json", "--config", "ruff.toml", "--", *paths],
+                            cwd=root, stdout=subprocess.PIPE, text=True)
+    if result.returncode not in (0, 1):
+        sys.exit(2)
+    counts = collections.Counter()
+    for error in json.loads(result.stdout):
+        name = Path(error["filename"]).relative_to(root).as_posix()
+        code = error["code"]
+        counts[name, code] += 1
+        if counts[name, code] > debt.get(name, {}).get("rules", {}).get(code, 0):
+            sys.exit(f"{name}:{error['location']['row']} {code} {error['message']}")
+
+    cache = root / ".basedpyright"
+    cache.mkdir(exist_ok=True)
+    sdk = root / config["sdk"]
+    stdlib = root.parent / "stdlib"
+    subprocess.run(["python3", "-m", "venv", "--without-pip", stdlib], check=True)
+    subprocess.run([uv, "sync", "--locked", "--no-install-project", "--project", sdk], check=True,
+                   env=dict(os.environ, UV_PROJECT_ENVIRONMENT=str(root.parent / "sdk")))
+    github = ".github/scripts/"
+    for prefix, filename, project, interpreter in [
+        (github, "github-scripts-baseline.json", root / github, stdlib),
+        ("", "baseline.json", root, root.parent / "sdk"),
+    ]:
+        files = {"./" + p.removeprefix(prefix): entry["types"] for p, entry in debt.items()
+                 if "types" in entry and p.startswith(github) == bool(prefix)}
+        (cache / filename).write_text(json.dumps({"files": files}))
+        selected = [p.removeprefix(prefix) for p in paths if p.startswith(github) == bool(prefix)]
+        if selected:
+            subprocess.run(["node", bp, "--pythonpath", interpreter / "bin/python", *selected],
+                           cwd=project, check=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--staged", action="store_true")
+    parser.add_argument("--tree")
+    args = parser.parse_args()
+    if args.staged and args.tree is not None:
+        parser.error("--staged and --tree cannot be used together")
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work) / "source"
+        root.mkdir()
+        try:
+            if snapshot(root, args):
+                check(root)
+        except (SyntaxError, ValueError) as error:
+            sys.exit(str(error))
+        except subprocess.CalledProcessError as error:
+            sys.exit(1 if error.returncode == 1 else 2)
