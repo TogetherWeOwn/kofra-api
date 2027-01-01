@@ -1,63 +1,157 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use syn::{Item, ItemFn, ItemType, Path, UseTree};
+use syn::{Item, ItemFn, ItemType, Path, UseTree, Visibility};
 
 #[derive(Default, Clone)]
 pub(super) struct Names<'a> {
     imports: HashMap<String, String>,
     types: HashMap<String, &'a ItemType>,
-    pub(super) functions: HashMap<String, &'a ItemFn>,
+    functions: HashMap<String, &'a ItemFn>,
+    declared: HashSet<String>,
+    exported: HashSet<String>,
     readers: HashMap<String, Vec<usize>>,
     pub(super) self_ty: Option<String>,
     index: Option<&'a Names<'a>>,
+    module: String,
 }
 
 impl<'a> Names<'a> {
-    pub(super) fn with_index(index: &'a Self) -> Self {
+    pub(super) fn with_index(index: &'a Self, module: &str) -> Self {
         Self {
             index: Some(index),
+            module: module.to_owned(),
             ..Self::default()
         }
     }
 
-    pub(super) fn collect(&mut self, items: impl Iterator<Item = &'a Item>) {
-        self.collect_in("", items);
+    pub(super) fn nested(&self, ident: &syn::Ident) -> Self {
+        self.index.map_or_else(
+            || self.clone(),
+            |index| Self::with_index(index, &format!("{}{ident}::", self.module)),
+        )
     }
 
-    pub(super) fn collect_in(&mut self, prefix: &str, items: impl Iterator<Item = &'a Item>) {
+    pub(super) fn collect(&mut self, items: impl Iterator<Item = &'a Item>) {
+        self.collect_modules([("", items)]);
+    }
+
+    pub(super) fn collect_modules<'m>(
+        &mut self,
+        modules: impl IntoIterator<Item = (&'m str, impl Iterator<Item = &'a Item>)>,
+    ) {
         let mut uses = Vec::new();
+        let mut impls = Vec::new();
+        for (prefix, items) in modules {
+            self.collect_items(prefix, items, &mut uses, &mut impls);
+        }
+        let mut globs = Vec::new();
+        for (module, item) in uses {
+            let prefix = if item.leading_colon.is_some() {
+                "::"
+            } else {
+                ""
+            };
+            self.import(
+                &module,
+                prefix.to_owned(),
+                &item.tree,
+                !matches!(item.vis, Visibility::Inherited),
+                &mut globs,
+            );
+        }
+        // Imports, including re-exports, must be available before naming an impl owner.
+        loop {
+            let before = self.imports.len();
+            for (module, target, exported) in &globs {
+                let prefix = format!("{}::", self.indexed_path(module, target));
+                let bindings: Vec<_> = self
+                    .declared
+                    .iter()
+                    .chain(self.imports.keys())
+                    .filter_map(|name| {
+                        let local = name.strip_prefix(&prefix)?;
+                        (!local.contains("::")
+                            && (module.starts_with(&prefix) || self.exported.contains(name)))
+                        .then(|| (format!("{module}{local}"), name.clone()))
+                    })
+                    .collect();
+                for (binding, target) in bindings {
+                    if binding != target
+                        && !self.declared.contains(&binding)
+                        && !self.imports.contains_key(&binding)
+                    {
+                        if *exported && self.exported.contains(&target) {
+                            self.exported.insert(binding.clone());
+                        }
+                        self.imports.insert(binding, target);
+                    }
+                }
+            }
+            if self.imports.len() == before {
+                break;
+            }
+        }
+        for (module, item) in impls {
+            if let syn::Type::Path(ty) = &*item.self_ty {
+                let owner = format!("{}::", self.path_in(&module, &ty.path));
+                for item in &item.items {
+                    if let syn::ImplItem::Fn(f) = item
+                        && !super::test_only(&f.attrs)
+                    {
+                        self.reader(&owner, &f.sig);
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_items(
+        &mut self,
+        prefix: &str,
+        items: impl Iterator<Item = &'a Item>,
+        uses: &mut Vec<(String, &'a syn::ItemUse)>,
+        impls: &mut Vec<(String, &'a syn::ItemImpl)>,
+    ) {
         for item in items {
-            match item {
+            let (ident, vis) = match item {
                 Item::Type(t) if !super::test_only(&t.attrs) => {
                     self.types.insert(format!("{prefix}{}", t.ident), t);
+                    (&t.ident, &t.vis)
                 }
                 Item::Fn(f) if !super::test_only(&f.attrs) => {
                     self.functions.insert(format!("{prefix}{}", f.sig.ident), f);
                     self.reader(prefix, &f.sig);
+                    (&f.sig.ident, &f.vis)
                 }
                 Item::Impl(i) if !super::test_only(&i.attrs) => {
-                    if let syn::Type::Path(ty) = &*i.self_ty {
-                        let owner = format!("{prefix}{}::", self.path(&ty.path));
-                        for item in &i.items {
-                            if let syn::ImplItem::Fn(f) = item
-                                && !super::test_only(&f.attrs)
-                            {
-                                self.reader(&owner, &f.sig);
-                            }
-                        }
-                    }
+                    impls.push((prefix.to_owned(), i));
+                    continue;
                 }
                 Item::Mod(m) if !super::test_only(&m.attrs) => {
                     if let Some((_, items)) = &m.content {
-                        self.collect_in(&format!("{prefix}{}::", m.ident), items.iter());
+                        self.collect_items(
+                            &format!("{prefix}{}::", m.ident),
+                            items.iter(),
+                            uses,
+                            impls,
+                        );
                     }
+                    (&m.ident, &m.vis)
                 }
-                Item::Use(u) if !super::test_only(&u.attrs) => uses.push(&u.tree),
-                _ => {}
+                Item::Use(u) if !super::test_only(&u.attrs) => {
+                    uses.push((prefix.to_owned(), u));
+                    continue;
+                }
+                Item::Struct(s) if !super::test_only(&s.attrs) => (&s.ident, &s.vis),
+                Item::Enum(e) if !super::test_only(&e.attrs) => (&e.ident, &e.vis),
+                Item::Union(u) if !super::test_only(&u.attrs) => (&u.ident, &u.vis),
+                _ => continue,
+            };
+            let name = format!("{prefix}{ident}");
+            if !matches!(vis, Visibility::Inherited) {
+                self.exported.insert(name.clone());
             }
-        }
-        for tree in uses {
-            self.import(prefix, String::new(), tree);
+            self.declared.insert(name);
         }
     }
 
@@ -75,30 +169,42 @@ impl<'a> Names<'a> {
     pub(super) fn reader_inputs(&self, name: &str) -> Option<&[usize]> {
         self.readers
             .get(name)
+            .or_else(|| self.index.and_then(|index| index.readers.get(name)))
             .map(Vec::as_slice)
             .or_else(|| (name.rsplit("::").next() == Some("deserialize")).then_some(&[0]))
     }
 
-    fn import(&mut self, module: &str, prefix: String, tree: &UseTree) {
+    fn import(
+        &mut self,
+        module: &str,
+        prefix: String,
+        tree: &UseTree,
+        exported: bool,
+        globs: &mut Vec<(String, String, bool)>,
+    ) {
         match tree {
-            UseTree::Path(p) => self.import(module, format!("{prefix}{}::", p.ident), &p.tree),
+            UseTree::Path(p) => {
+                self.import(
+                    module,
+                    format!("{prefix}{}::", p.ident),
+                    &p.tree,
+                    exported,
+                    globs,
+                );
+            }
             UseTree::Group(g) => {
                 for item in &g.items {
-                    self.import(module, prefix.clone(), item);
+                    self.import(module, prefix.clone(), item, exported, globs);
                 }
             }
-            UseTree::Name(n) => self.bind(module, prefix, &n.ident, None),
-            UseTree::Rename(r) => self.bind(module, prefix, &r.ident, Some(&r.rename)),
+            UseTree::Name(n) => self.bind(module, prefix, &n.ident, None, exported),
+            UseTree::Rename(r) => self.bind(module, prefix, &r.ident, Some(&r.rename), exported),
             UseTree::Glob(_) => {
-                for name in self.types.keys().chain(self.functions.keys()) {
-                    if let Some(local) = name.strip_prefix(&prefix)
-                        && !local.contains("::")
-                    {
-                        self.imports
-                            .entry(format!("{module}{local}"))
-                            .or_insert_with(|| name.clone());
-                    }
-                }
+                globs.push((
+                    module.to_owned(),
+                    prefix.trim_end_matches("::").to_owned(),
+                    exported,
+                ));
             }
         }
     }
@@ -109,6 +215,7 @@ impl<'a> Names<'a> {
         prefix: String,
         ident: &syn::Ident,
         rename: Option<&syn::Ident>,
+        exported: bool,
     ) {
         let target = if ident == "self" {
             prefix.trim_end_matches("::").to_owned()
@@ -118,7 +225,11 @@ impl<'a> Names<'a> {
         let binding = rename
             .map(ToString::to_string)
             .unwrap_or_else(|| target.rsplit("::").next().unwrap_or_default().to_owned());
-        self.imports.insert(format!("{module}{binding}"), target);
+        let binding = format!("{module}{binding}");
+        if exported {
+            self.exported.insert(binding.clone());
+        }
+        self.imports.insert(binding, target);
     }
 
     pub(super) fn path(&self, path: &Path) -> String {
@@ -132,53 +243,120 @@ impl<'a> Names<'a> {
             .map(|s| s.ident.to_string())
             .collect::<Vec<_>>()
             .join("::");
-        if path.leading_colon.is_none() {
-            for _ in 0..=self.imports.len() {
-                if name.starts_with("crate::")
-                    && let Some(resolved) = self.index.and_then(|index| index.indexed_path(&name))
-                {
-                    return resolved;
-                }
-                let relative = local(&name);
-                let first = relative.split("::").next().unwrap_or_default();
-                let target = if first == "Self" {
-                    self.self_ty.as_ref()
-                } else {
-                    self.imports.get(&format!("{module}{first}"))
-                };
-                let Some(target) = target else { break };
-                if local(target) == first {
-                    break;
-                }
-                name = format!("{target}{}", &relative[first.len()..]);
+        if path.leading_colon.is_some() {
+            return name;
+        }
+        if module.starts_with("crate::") {
+            return self.index.unwrap_or(self).indexed_path(module, &name);
+        }
+        let indexed_module = format!("{}{module}", self.module);
+        for _ in 0..=self.imports.len() {
+            if let Some(absolute) = name.strip_prefix("::") {
+                return absolute.to_owned();
             }
-            if module.starts_with("crate::")
-                && let Some(resolved) = self.index.and_then(|index| {
-                    index.indexed_path(&format!("{module}{}", name.trim_start_matches("self::")))
-                })
+            if let Some(index) = self.index
+                && (name.starts_with("crate::") || name.starts_with("super::"))
             {
-                return resolved;
+                return index.indexed_path(&indexed_module, &name);
             }
+            let relative = local(&name);
+            let first = relative.split("::").next().unwrap_or_default();
+            let target = if first == "Self" {
+                self.self_ty.as_ref()
+            } else {
+                self.imports.get(&format!("{module}{first}"))
+            };
+            let Some(target) = target else { break };
+            if target == first {
+                break;
+            }
+            name = format!("{target}{}", &relative[first.len()..]);
         }
         let scoped = format!("{module}{}", name.trim_start_matches("self::"));
-        if !module.is_empty() && self.types.contains_key(&scoped) {
+        if self.declared.contains(&scoped) || self.readers.contains_key(&scoped) {
             return scoped;
+        }
+        if let Some(index) = self.index {
+            return index.indexed_path(&indexed_module, &name);
         }
         local(&name).to_owned()
     }
 
-    fn indexed_path(&self, path: &str) -> Option<String> {
-        let mut name = path.to_owned();
-        for _ in 0..=self.imports.len() {
-            let binding = std::iter::once(name.len())
-                .chain(name.rmatch_indices("::").map(|(i, _)| i))
-                .find_map(|end| self.imports.get_key_value(&name[..end]));
-            let Some((binding, target)) = binding else {
-                return (name != path || self.types.contains_key(&name)).then_some(name);
+    fn indexed_path(&self, module: &str, path: &str) -> String {
+        let qualify = |module: &str, path: &str| {
+            if path.starts_with("crate::") {
+                return path.to_owned();
+            }
+            let mut scope = module.trim_end_matches("::");
+            let mut relative = path;
+            while let Some(rest) = relative
+                .strip_prefix("super::")
+                .or_else(|| (relative == "super").then_some(""))
+            {
+                scope = scope.rsplit_once("::").map_or(scope, |(parent, _)| parent);
+                relative = rest;
+            }
+            if matches!(relative, "" | "self") {
+                return scope.to_owned();
+            }
+            let bare = relative.trim_start_matches("self::");
+            let scoped = if scope.is_empty() {
+                bare.to_owned()
+            } else {
+                format!("{scope}::{bare}")
             };
-            name = format!("{target}{}", &name[binding.len()..]);
+            if bare != path
+                || prefixes(&scoped).any(|p| {
+                    p.len() > scope.len()
+                        && (self.declared.contains(p)
+                            || self.imports.contains_key(p)
+                            || self.readers.contains_key(p))
+                })
+            {
+                scoped
+            } else {
+                path.to_owned()
+            }
+        };
+        let mut name = qualify(module, path);
+        for _ in 0..=self.imports.len() {
+            let Some((binding, target)) =
+                prefixes(&name).find_map(|prefix| self.imports.get_key_value(prefix))
+            else {
+                break;
+            };
+            let scope = binding.rsplit_once("::").map_or("", |(parent, _)| parent);
+            let suffix = &name[binding.len()..];
+            if let Some(absolute) = target.strip_prefix("::") {
+                return format!("{absolute}{suffix}");
+            }
+            let qualified = qualify(scope, target);
+            if qualified == *binding {
+                if target != binding {
+                    // A grouping such as `use serde_json::{self, Value}` binds the extern crate.
+                    return format!("{target}{suffix}");
+                }
+                break;
+            }
+            name = format!("{qualified}{suffix}");
         }
-        None
+        name
+    }
+
+    pub(super) fn declared(&self, name: &str) -> bool {
+        self.declared.contains(name)
+            || self
+                .index
+                .is_some_and(|index| index.declared.contains(name))
+    }
+
+    pub(super) fn unresolved(&self, name: &str) -> bool {
+        name.starts_with("crate::")
+            && !self.declared(name)
+            && !self.readers.contains_key(name)
+            && !self
+                .index
+                .is_some_and(|index| index.readers.contains_key(name))
     }
 
     pub(super) fn type_alias(&self, name: &str) -> Option<&'a ItemType> {
@@ -191,6 +369,17 @@ impl<'a> Names<'a> {
     pub(super) fn type_alias_count(&self) -> usize {
         self.types.len() + self.index.map_or(0, |index| index.types.len())
     }
+
+    pub(super) fn function(&self, name: &str) -> Option<&'a ItemFn> {
+        self.functions
+            .get(name)
+            .or_else(|| self.index.and_then(|index| index.functions.get(name)))
+            .copied()
+    }
+}
+
+fn prefixes(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(path).chain(path.rmatch_indices("::").map(|(i, _)| &path[..i]))
 }
 
 fn local(name: &str) -> &str {

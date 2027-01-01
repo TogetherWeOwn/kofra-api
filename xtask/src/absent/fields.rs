@@ -74,15 +74,30 @@ fn possible<T>(meta: &Meta, inspect: &impl Fn(&Meta) -> Option<T>) -> Option<T> 
     parts.find_map(|m| possible(&m, inspect))
 }
 
-pub(super) fn reads(attrs: &[Attribute], names: &Names) -> bool {
-    attrs.iter().any(|a| {
-        possible(&a.meta, &|m| {
-            (m.path().is_ident("derive")
-                && args(m).any(|a| names.path(a.path()).ends_with("Deserialize")))
-            .then_some(())
+pub(super) fn reads(attrs: &[Attribute], names: &Names) -> Result<bool, String> {
+    attrs
+        .iter()
+        .find_map(|attr| {
+            possible(&attr.meta, &|m| {
+                if !m.path().is_ident("derive") {
+                    return None;
+                }
+                args(m).find_map(|derive| {
+                    let path = derive.path();
+                    let name = names.path(path);
+                    let spelled = path
+                        .segments
+                        .last()
+                        .is_some_and(|s| s.ident == "Deserialize");
+                    if names.unresolved(&name) && spelled {
+                        Some(Err(name))
+                    } else {
+                        (name.rsplit("::").next() == Some("Deserialize")).then_some(Ok(true))
+                    }
+                })
+            })
         })
-        .is_some()
-    })
+        .unwrap_or(Ok(false))
 }
 
 fn serde(attrs: &[Attribute]) -> impl Iterator<Item = Meta> {
@@ -100,12 +115,31 @@ fn string_path(value: &Expr) -> Option<syn::Path> {
     value.parse().ok()
 }
 
+fn option(name: &str) -> bool {
+    matches!(
+        name,
+        "Option" | "std::option::Option" | "core::option::Option"
+    )
+}
+
+fn transparent_wrapper(name: &str) -> bool {
+    matches!(
+        name,
+        "Box"
+            | "std::boxed::Box"
+            | "alloc::boxed::Box"
+            | "Arc"
+            | "std::sync::Arc"
+            | "alloc::sync::Arc"
+    )
+}
+
 impl Names<'_> {
     fn custom_default(&self, value: &Expr) -> DefaultValue {
         let Some(path) = string_path(value) else {
             return DefaultValue::Unknown;
         };
-        let Some(f) = self.functions.get(&self.path(&path)) else {
+        let Some(f) = self.function(&self.path(&path)) else {
             return DefaultValue::Unknown;
         };
         match f.block.stmts.as_slice() {
@@ -175,26 +209,35 @@ impl Names<'_> {
             GenericArgument::Type(t) => Some(t),
             _ => None,
         });
-        match name.rsplit("::").next()? {
-            "Option" => Some(true),
-            "Box" => self.optional(arguments.next()?, module, depth, params),
-            _ => {
-                let Some(alias) = self.type_alias(&name) else {
-                    return Some(false);
+        if let Some(alias) = self.type_alias(&name) {
+            let owner = name
+                .strip_suffix(&alias.ident.to_string())
+                .unwrap_or_default();
+            let mut bindings = HashMap::new();
+            for param in alias.generics.type_params() {
+                let result = if let Some(actual) = arguments.next() {
+                    self.optional(actual, module, depth + 1, params)
+                } else {
+                    self.optional(param.default.as_ref()?, owner, depth + 1, &bindings)
                 };
-                let mut bindings = HashMap::new();
-                for param in alias.generics.type_params() {
-                    let actual = arguments.next().or(param.default.as_ref())?;
-                    bindings.insert(
-                        param.ident.to_string(),
-                        self.optional(actual, module, depth + 1, params),
-                    );
-                }
-                let owner = name
-                    .strip_suffix(&alias.ident.to_string())
-                    .unwrap_or_default();
-                self.optional(&alias.ty, owner, depth + 1, &bindings)
+                bindings.insert(param.ident.to_string(), result);
             }
+            return self.optional(&alias.ty, owner, depth + 1, &bindings);
+        }
+        if self.declared(&name) {
+            return Some(false);
+        }
+        match name.as_str() {
+            _ if option(&name) => Some(true),
+            _ if transparent_wrapper(&name) => {
+                self.optional(arguments.next()?, module, depth, params)
+            }
+            _ if self.unresolved(&name)
+                && path.segments.last().is_some_and(|s| s.ident == "Option") =>
+            {
+                None
+            }
+            _ => Some(false),
         }
     }
 
@@ -220,8 +263,14 @@ impl Names<'_> {
             }
             let reader = self.path(&path);
             if let Some(owner) = reader.strip_suffix("::deserialize")
-                && (matches!(owner.rsplit("::").next(), Some("Option" | "Deserialize"))
-                    || self.type_alias(owner).is_some())
+                && (self.type_alias(owner).is_some()
+                    || (!self.declared(owner)
+                        && (option(owner)
+                            || transparent_wrapper(owner)
+                            || matches!(
+                                owner,
+                                "Deserialize" | "serde::Deserialize" | "serde::de::Deserialize"
+                            ))))
             {
                 let mut default = self.defaults(&field.attrs);
                 if default == DefaultValue::Absent {
