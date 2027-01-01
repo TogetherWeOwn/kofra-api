@@ -10,8 +10,8 @@ use kofra_account::{
     },
     ports::{
         DeletePasskey, DeleteSession, EVENT_RETENTION_MS, InsertPasskey, InsertUser,
-        InsertWorkspace, NOTICE_RETRY_MS, PortError, PortResult, RemovalNotice, RenamePasskey,
-        ResetPassword, StepUp, Store, Throttle, UserSecuritySummary,
+        InsertWorkspace, NOTICE_MAX_RETRY_MS, NOTICE_RETRY_MS, PortError, PortResult,
+        RemovalNotice, RenamePasskey, ResetPassword, StepUp, Store, Throttle, UserSecuritySummary,
     },
     service::{PROVISION_RETRY_MAX_MS, PROVISION_RETRY_MS, retry_batch},
 };
@@ -657,7 +657,7 @@ impl<D: Db> SqlStore<D> {
                 "UPDATE {table} SET last_try_at = ?1 WHERE event_id IN (\
                          SELECT n.event_id FROM {table} n \
                          JOIN account_security_events e ON e.id = n.event_id \
-                         WHERE n.last_try_at + max(?2, n.last_try_at - e.at) <= ?1 \
+                         WHERE n.last_try_at + min(?6, max(?2, n.last_try_at - e.at)) <= ?1 \
                          AND e.at >= ?5 AND (?4 IS NULL OR n.event_id = ?4) \
                          ORDER BY n.last_try_at LIMIT ?3) \
                      RETURNING event_id, {columns}, (SELECT e.kind {of_event}) AS kind, \
@@ -669,7 +669,8 @@ impl<D: Db> SqlStore<D> {
                 NOTICE_RETRY_MS,
                 u64::try_from(limit).unwrap_or(u64::MAX),
                 only,
-                now_ms.saturating_sub(EVENT_RETENTION_MS)
+                now_ms.saturating_sub(EVENT_RETENTION_MS),
+                NOTICE_MAX_RETRY_MS
             ],
         )
         .await
