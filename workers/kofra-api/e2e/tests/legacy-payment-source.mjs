@@ -27,6 +27,9 @@ export function legacyPaymentSource(options) {
 			{ name: 'noncard_override', method: 'sepa_debit', customerSource: true, expected: 'paused' },
 			{ name: 'customer_override', customerMethod: true, customerSource: true, expected: 'paused' },
 			{ name: 'other_customer', subscriptionSource: true, wrongOwner: true, expected: 'paused' },
+			{ name: 'deleted_card', customerSource: true, deleted: true, expected: 'paused' },
+			{ name: 'expired_card', customerSource: true, expired: true, expected: 'paused' },
+			{ name: 'wrong_livemode_source', customerSource: true, reusable: true, wrongLivemode: true, expected: 'paused' },
 			{ name: 'manual_invoice', subscriptionSource: true, manual: true, expected: 'paused' }
 		].map((one, i) => withIds({ ...one, plan: PAYG }, i));
 		const replies = new Map();
@@ -36,12 +39,19 @@ export function legacyPaymentSource(options) {
 				? {
 						id: 'src_fixture',
 						object: 'source',
+						livemode: Boolean(one.wrongLivemode),
 						type: 'card',
 						status: 'chargeable',
 						usage: 'reusable',
 						customer: sub.customer
 					}
-				: { id: 'card_fixture', object: 'card', customer: sub.customer };
+				: {
+						id: 'card_fixture',
+						object: 'card',
+						customer: sub.customer,
+						...(one.deleted ? { deleted: true } : {}),
+						...(one.expired ? { exp_month: 1, exp_year: 2020 } : {})
+					};
 			if (one.wrongOwner) source.customer = 'cus_other';
 			sub.default_source = one.subscriptionSource ? source : null;
 			sub.default_payment_method = one.method ? { type: one.method, customer: sub.customer } : null;
@@ -181,6 +191,95 @@ export function legacyPaymentSource(options) {
 					assert.deepEqual(await state(workspace, at, true), ['suspended', 'paused']);
 				});
 			}
+
+			await t.test('source.chargeable restores capacity once a reusable source becomes chargeable', async () => {
+				const { workspace } = cases.find((one) => one.name === 'reusable_source');
+				const at = NOW + 2;
+				const customerPath = '/v1/customers/cus_reusable_source';
+				replies.get(customerPath).default_source = {
+					id: 'src_fixture',
+					object: 'source',
+					livemode: false,
+					type: 'card',
+					status: 'chargeable',
+					usage: 'reusable',
+					customer: 'cus_reusable_source'
+				};
+				const response = await mf.dispatchFetch(
+					WEBHOOK_URL,
+					webhook(at, {
+						id: 'evt_chargeable_reusable_source',
+						created: at,
+						type: 'source.chargeable',
+						data: { object: { id: 'src_fixture', object: 'source', customer: 'cus_reusable_source' } }
+					})
+				);
+				assert.equal(response.status, 204, await response.text());
+				assert.deepEqual(await state(workspace, at), ['active', 'paid']);
+			});
+
+			await t.test('payment collected during pause_collection survives draft invoice and resumption', async () => {
+				const { workspace } = cases.find((one) => one.name === 'unverified');
+				const sub = replies.get('/v1/subscriptions/sub_unverified');
+				sub.default_payment_method = { type: 'card', customer: 'cus_unverified' };
+				const at = NOW + 3;
+				assert.deepEqual(await state(workspace, at), ['active', 'awaiting_payment']);
+
+				sub.pause_collection = { behavior: 'void' };
+				sub.latest_invoice = {
+					id: 'in_paid_during_pause',
+					status: 'paid',
+					amount_paid: 1000,
+					collection_method: 'charge_automatically',
+					total_taxes: [{ amount: 0 }],
+					payments: {
+						has_more: false,
+						data: [{ status: 'paid', amount_paid: 1000, payment: { type: 'payment_intent' } }]
+					}
+				};
+				const paidEvent = await mf.dispatchFetch(
+					WEBHOOK_URL,
+					webhook(at, {
+						id: 'evt_paid_during_pause',
+						created: at,
+						type: 'invoice.paid',
+						data: { object: { id: 'in_paid_during_pause', customer: 'cus_unverified', subscription: 'sub_unverified' } }
+					})
+				);
+				assert.equal(paidEvent.status, 204, await paidEvent.text());
+				assert.deepEqual(await state(workspace, at, true), ['suspended', 'paused']);
+
+				sub.latest_invoice = {
+					id: 'in_draft_during_pause',
+					status: 'draft',
+					amount_paid: 0,
+					collection_method: 'charge_automatically'
+				};
+				const draftEvent = await mf.dispatchFetch(
+					WEBHOOK_URL,
+					webhook(at + 1, {
+						id: 'evt_draft_during_pause',
+						created: at + 1,
+						type: 'customer.subscription.updated',
+						data: { object: { id: 'sub_unverified', customer: 'cus_unverified' } }
+					})
+				);
+				assert.equal(draftEvent.status, 204, await draftEvent.text());
+				assert.deepEqual(await state(workspace, at + 1, true), ['suspended', 'paused']);
+
+				sub.pause_collection = null;
+				const resumedEvent = await mf.dispatchFetch(
+					WEBHOOK_URL,
+					webhook(at + 2, {
+						id: 'evt_resumed_after_pause',
+						created: at + 2,
+						type: 'customer.subscription.updated',
+						data: { object: { id: 'sub_unverified', customer: 'cus_unverified' } }
+					})
+				);
+				assert.equal(resumedEvent.status, 204, await resumedEvent.text());
+				assert.deepEqual(await state(workspace, at + 2), ['active', 'paid']);
+			});
 		});
 	});
 }

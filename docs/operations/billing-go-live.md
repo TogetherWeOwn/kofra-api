@@ -67,7 +67,7 @@ provisioner writes the receipt with owner-only permissions.
 
 For an existing six-event endpoint, use the protected release gate to add
 `customer.updated`, `customer.source.deleted`, `payment_method.detached`,
-`source.canceled` and `source.failed` in the matching Stripe mode. Keep the
+`source.canceled`, `source.chargeable` and `source.failed` in the matching Stripe mode. Keep the
 endpoint ID, signing secret and existing events. Rerun verification with the
 original receipt. Verify delivery in test mode before changing live settings.
 

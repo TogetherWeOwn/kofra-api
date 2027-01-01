@@ -13,6 +13,7 @@ const events = [
 	'customer.source.deleted',
 	'payment_method.detached',
 	'source.canceled',
+	'source.chargeable',
 	'source.failed',
 	'customer.subscription.updated',
 	'customer.subscription.deleted',

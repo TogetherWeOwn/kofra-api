@@ -239,6 +239,7 @@ test('reuses matched Stripe objects and requires the saved secret when Stripe om
 		'customer.source.deleted',
 		'payment_method.detached',
 		'source.canceled',
+		'source.chargeable',
 		'source.failed'
 	]) {
 		assert.ok(expected.includes(event), event);

@@ -92,6 +92,7 @@ impl Event {
             "customer.source.deleted"
             | "payment_method.detached"
             | "source.canceled"
+            | "source.chargeable"
             | "source.failed" => {
                 // Detachment can clear the customer on the event object.
                 let previous = self.data.previous_attributes["customer"].as_str();
@@ -358,6 +359,11 @@ async fn reconcile_active(
     let Some((item, storage_meter)) = verify_items(sub, row, plan)? else {
         return apply_status(lease, sub, row, "checkout_pending", None).await;
     };
+    let paid = row.i64("payment_verified")? == 1
+        || sub
+            .latest_invoice
+            .as_ref()
+            .is_some_and(Invoice::has_collected_payment);
     let eligible = sub.status == "active"
         && sub.collection_method == "charge_automatically"
         && if plan.capacity_tb.is_some() {
@@ -372,6 +378,12 @@ async fn reconcile_active(
             sub.pause_collection.is_null() && sub.has_default_card(stripe).await?
         };
     if !eligible {
+        // Persist collected-payment evidence independently of current capacity eligibility.
+        if paid && row.i64("payment_verified")? == 0 {
+            lease
+                .update("payment_verified = ?4", vec![1_i64.into()])
+                .await?;
+        }
         // Losing a payment source pauses writes, but an existing metered
         // contract must still allow cancellation and timely withdrawal.
         let status = if plan.capacity_tb.is_none() && row.opt_u64("contract_started_at")?.is_some()
@@ -382,11 +394,6 @@ async fn reconcile_active(
         };
         return apply_status(lease, sub, row, status, None).await;
     }
-    let paid = row.i64("payment_verified")? == 1
-        || sub
-            .latest_invoice
-            .as_ref()
-            .is_some_and(Invoice::has_collected_payment);
     lease
         .update(
             "funded_through = ?4, payment_verified = ?5",
@@ -684,11 +691,14 @@ impl Subscription {
         if let Some(method) = &self.default_payment_method {
             return Ok(method.kind == "card" && method.customer.as_deref() == Some(&self.customer));
         }
+        let clock = now();
         if !matches!(
             self.default_source,
             DefaultSource::Missing | DefaultSource::Null(())
         ) {
-            return Ok(self.default_source.is_card_for(&self.customer));
+            return Ok(self
+                .default_source
+                .is_card_for(&self.customer, stripe.live, clock));
         }
         let id = &self.customer;
         let customer: CustomerSource = stripe
@@ -698,7 +708,7 @@ impl Subscription {
             return Err(Fault::Unavailable);
         }
         Ok(customer.invoice_settings.default_payment_method.is_none()
-            && customer.default_source.is_card_for(id))
+            && customer.default_source.is_card_for(id, stripe.live, clock))
     }
 }
 
@@ -741,10 +751,27 @@ enum LegacySource {
     Card {
         id: String,
         customer: String,
+        #[serde(default)]
+        deleted: bool,
+        #[serde(
+            default,
+            deserialize_with = "kofra_api_types::bounded::deserialize_present"
+        )]
+        exp_month: Option<u32>,
+        #[serde(
+            default,
+            deserialize_with = "kofra_api_types::bounded::deserialize_present"
+        )]
+        exp_year: Option<i32>,
     },
     Source {
         id: String,
         customer: String,
+        #[serde(
+            default,
+            deserialize_with = "kofra_api_types::bounded::deserialize_present"
+        )]
+        livemode: Option<bool>,
         #[serde(rename = "type")]
         kind: String,
         status: String,
@@ -752,20 +779,47 @@ enum LegacySource {
     },
 }
 
+fn card_unexpired(exp_month: Option<u32>, exp_year: Option<i32>, clock: i64) -> bool {
+    match (exp_month, exp_year) {
+        (Some(month), Some(year)) => {
+            if !(1..=12).contains(&month) {
+                return false;
+            }
+            let Ok(date) = time::OffsetDateTime::from_unix_timestamp(clock) else {
+                return false;
+            };
+            (year, month) >= (date.year(), u32::from(u8::from(date.month())))
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 impl DefaultSource {
-    fn is_card_for(&self, owner: &str) -> bool {
+    fn is_card_for(&self, owner: &str, live: bool, clock: i64) -> bool {
         match self {
-            Self::Expanded(LegacySource::Card { id, customer }) => {
-                customer == owner && stripe::object_id(id, "card_")
+            Self::Expanded(LegacySource::Card {
+                id,
+                customer,
+                deleted,
+                exp_month,
+                exp_year,
+            }) => {
+                !deleted
+                    && customer == owner
+                    && stripe::object_id(id, "card_")
+                    && card_unexpired(*exp_month, *exp_year, clock)
             }
             Self::Expanded(LegacySource::Source {
                 id,
                 customer,
+                livemode,
                 kind,
                 status,
                 usage,
             }) => {
-                customer == owner
+                livemode.is_none_or(|mode| mode == live)
+                    && customer == owner
                     && stripe::object_id(id, "src_")
                     && kind == "card"
                     && status == "chargeable"
@@ -1458,7 +1512,7 @@ mod tests {
 
     #[test]
     fn source_status_changes_refresh_the_linked_customer() {
-        for kind in ["source.canceled", "source.failed"] {
+        for kind in ["source.canceled", "source.chargeable", "source.failed"] {
             let event: Event = serde_json::from_value(serde_json::json!({
                 "id":"evt_change","created":1,"livemode":false,"type":kind,
                 "data":{"object":{"id":"src_fixture","customer":"cus_fixture"}}
@@ -1469,6 +1523,53 @@ mod tests {
                 Some(("cus_fixture", Signal::Customer))
             ));
         }
+    }
+
+    #[test]
+    fn legacy_source_rejects_deleted_expired_and_wrong_livemode() {
+        let clock = time::OffsetDateTime::new_utc(
+            time::Date::from_calendar_date(2027, time::Month::January, 15).unwrap(),
+            time::Time::MIDNIGHT,
+        )
+        .unix_timestamp();
+        let valid_card: DefaultSource = serde_json::from_value(serde_json::json!({
+            "id": "card_fixture", "object": "card", "customer": "cus_fixture",
+            "exp_month": 1, "exp_year": 2027
+        }))
+        .unwrap();
+        assert!(valid_card.is_card_for("cus_fixture", false, clock));
+
+        for invalid in [
+            serde_json::json!({
+                "id": "card_fixture", "object": "card", "customer": "cus_fixture",
+                "deleted": true, "exp_month": 12, "exp_year": 2028
+            }),
+            serde_json::json!({
+                "id": "card_fixture", "object": "card", "customer": "cus_fixture",
+                "exp_month": 12, "exp_year": 2026
+            }),
+            serde_json::json!({
+                "id": "card_fixture", "object": "card", "customer": "cus_fixture",
+                "exp_month": 1
+            }),
+            serde_json::json!({
+                "id": "card_fixture", "object": "card", "customer": "cus_fixture",
+                "exp_month": 13, "exp_year": 2028
+            }),
+            serde_json::json!({
+                "id": "src_fixture", "object": "source", "customer": "cus_fixture",
+                "livemode": true, "type": "card", "status": "chargeable", "usage": "reusable"
+            }),
+        ] {
+            let source: DefaultSource = serde_json::from_value(invalid).unwrap();
+            assert!(!source.is_card_for("cus_fixture", false, clock));
+        }
+        let matching_live: DefaultSource = serde_json::from_value(serde_json::json!({
+            "id": "src_fixture", "object": "source", "customer": "cus_fixture",
+            "livemode": false, "type": "card", "status": "chargeable", "usage": "reusable"
+        }))
+        .unwrap();
+        assert!(matching_live.is_card_for("cus_fixture", false, clock));
     }
 
     #[test]
