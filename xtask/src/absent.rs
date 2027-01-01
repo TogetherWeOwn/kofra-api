@@ -178,13 +178,22 @@ impl<'ast> Scan<'_, 'ast> {
     }
 
     fn bind_local(&mut self, pat: &syn::Pat) {
-        match pat {
-            syn::Pat::Ident(p) => {
-                self.locals.insert(p.ident.to_string());
+        struct Bindings<'a>(&'a mut HashSet<String>);
+        impl<'ast> Visit<'ast> for Bindings<'_> {
+            fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
+                self.0.insert(pat.ident.to_string());
+                visit::visit_pat_ident(self, pat);
             }
-            syn::Pat::Type(p) => self.bind_local(&p.pat),
-            _ => {}
         }
+        Bindings(&mut self.locals).visit_pat(pat);
+    }
+
+    fn scoped(&mut self, visit: impl FnOnce(&mut Self)) {
+        let locals = self.locals.clone();
+        let streams = self.streams.clone();
+        visit(self);
+        self.locals = locals;
+        self.streams = streams;
     }
 
     fn is_local(&self, path: &syn::Path) -> bool {
@@ -244,7 +253,11 @@ impl<'ast> Scan<'_, 'ast> {
         let method = last.into_value().ident;
         ty.segments.pop_punct();
         let mut owner = self.types.path(&ty);
-        for _ in 0..self.types.type_alias_count() {
+        for _ in 0..=self.types.type_alias_count() {
+            let candidate = format!("{owner}::{method}");
+            if self.names.reader_inputs(&candidate).is_some() {
+                return candidate;
+            }
             let Some(alias) = self.types.type_alias(&owner) else {
                 break;
             };
@@ -258,10 +271,6 @@ impl<'ast> Scan<'_, 'ast> {
                 .types
                 .definition(&owner, alias)
                 .path_in(scope, &target.path);
-            let candidate = format!("{owner}::{method}");
-            if self.names.reader_inputs(&candidate).is_some() {
-                return candidate;
-            }
         }
         name
     }
@@ -348,14 +357,48 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
-        let locals = self.locals.clone();
-        let streams = self.streams.clone();
-        for pat in &closure.inputs {
-            self.bind_local(pat);
+        self.scoped(|scan| {
+            for pat in &closure.inputs {
+                scan.bind_local(pat);
+            }
+            visit::visit_expr_closure(scan, closure);
+        });
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        self.scoped(|scan| {
+            scan.bind_local(&arm.pat);
+            visit::visit_arm(scan, arm);
+        });
+    }
+
+    fn visit_expr_let(&mut self, expr: &'ast syn::ExprLet) {
+        self.visit_expr(&expr.expr);
+        self.visit_pat(&expr.pat);
+        self.bind_local(&expr.pat);
+    }
+
+    fn visit_expr_if(&mut self, expr: &'ast syn::ExprIf) {
+        self.scoped(|scan| {
+            scan.visit_expr(&expr.cond);
+            scan.visit_block(&expr.then_branch);
+        });
+        if let Some((_, otherwise)) = &expr.else_branch {
+            self.visit_expr(otherwise);
         }
-        visit::visit_expr_closure(self, closure);
-        self.locals = locals;
-        self.streams = streams;
+    }
+
+    fn visit_expr_while(&mut self, expr: &'ast syn::ExprWhile) {
+        self.scoped(|scan| visit::visit_expr_while(scan, expr));
+    }
+
+    fn visit_expr_for_loop(&mut self, expr: &'ast syn::ExprForLoop) {
+        self.visit_expr(&expr.expr);
+        self.scoped(|scan| {
+            scan.visit_pat(&expr.pat);
+            scan.bind_local(&expr.pat);
+            scan.visit_block(&expr.body);
+        });
     }
 
     fn visit_block(&mut self, block: &'ast syn::Block) {

@@ -1415,6 +1415,10 @@ fn external_values_cannot_replace_the_option_type() {
                 &format!("{import} #[derive(serde::Deserialize)] struct Probe {{ x:Option<u8> }}"),
             );
             assert_eq!(errors.len(), 1, "{value} {import}");
+            assert!(
+                errors[0].contains("Probe.x: a bare"),
+                "{value} {import}: {errors:?}"
+            );
         }
     }
 }
@@ -1462,5 +1466,97 @@ fn imported_named_struct_keeps_its_associated_reader() {
         "use crate::provider::Request as Payload;
          fn bad(v:serde_json::Value){Payload::read(v);}
          fn good(bytes:&[u8]) {let mut d=serde_json::Deserializer::from_slice(bytes); Payload::read(&mut d);}");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+#[test]
+fn modules_and_values_cannot_displace_readers_and_derives() {
+    let unrelated = "use crate::provider::Tag as from_value; use std::mem::drop as Deserialize;";
+    for guarded in [
+        "use serde_json::from_value; use serde::Deserialize;",
+        "use crate::provider::{read as from_value, Decode as Deserialize};",
+    ] {
+        for imports in [
+            format!("{unrelated}{guarded}"),
+            format!("{guarded}{unrelated}"),
+        ] {
+            let errors = renamed_import(
+                "module-order",
+                "pub mod Tag {} pub use serde_json::from_value as read; pub use serde::Deserialize as Decode;",
+                &format!(
+                    "{imports} #[derive(Deserialize)] struct Probe {{x:Option<u8>}} fn run(v:serde_json::Value) {{from_value::<u8>(v);}}"
+                ),
+            );
+            for reason in ["Probe.x: a bare", "validate::json_body"] {
+                assert!(
+                    errors.iter().any(|e| e.contains(reason)),
+                    "{imports} {errors:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn external_types_and_value_only_reexports() {
+    let errors = renamed_import(
+        "external-types",
+        "pub use std::collections::VecDeque as Queue; pub use std::result::Result as Outcome;",
+        "use crate::provider::Queue as Option; #[derive(serde::Deserialize)] struct Probe {x:Option<u8>} fn f(){use crate::provider::Outcome as Option; #[derive(serde::Deserialize)] struct Inner {x:Option<u8,u8>}}",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    for import in [
+        "use crate::provider::*;",
+        "use crate::provider::{Box,Option};",
+    ] {
+        let errors = renamed_import(
+            "external-box",
+            "pub use std::mem::drop as Box; pub use std::cmp::min as Option;",
+            &format!(
+                r#"{import} #[derive(serde::Deserialize)] struct Probe {{ x:Box<Option<u8>>, #[serde(deserialize_with="Option::deserialize")] valid:Option<u8> }}"#
+            ),
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("Probe.x: a bare"), "{errors:?}");
+    }
+}
+
+#[test]
+fn pattern_bindings_end_at_their_branch() {
+    let errors = renamed_import(
+        "pattern-shadow",
+        "pub use serde_json::from_value as decode;",
+        "use crate::provider::decode;
+        fn f((decode,):(fn(u8),)){decode(1);}
+        fn g(cb:Option<fn(u8)>,v:serde_json::Value){
+            let _=|(decode,):(fn(u8),)|decode(2);
+            if let Some(decode)=cb {decode(3);}
+            match cb {Some(decode)=>decode(4),None=>{}}
+            for decode in cb {decode(5);}
+            decode::<u8>(v);
+        }",
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+#[test]
+fn module_macro_only_shadows_after_definition() {
+    let errors = renamed_import(
+        "late-stringify",
+        "",
+        "fn before(){stringify!{#[derive(serde::Deserialize)] struct Text {x:Option<u8>}}}
+        macro_rules! stringify { ($item:item) => { $item } }
+        fn after(){stringify!{#[derive(serde::Deserialize)] struct Real {x:Option<u8>}}}",
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+#[test]
+fn globbed_named_struct_keeps_its_reader() {
+    let errors = renamed_import(
+        "globbed-reader",
+        "pub struct Request { x:u8 } impl Request { pub fn read<'de>(d: impl serde::Deserializer<'de>) {} }",
+        "use crate::provider::*; fn bad(v:serde_json::Value){Request::read(v);} fn good(bytes:&[u8]) {let mut d=serde_json::Deserializer::from_slice(bytes); Request::read(&mut d);}",
+    );
     assert_eq!(errors.len(), 1, "{errors:?}");
 }

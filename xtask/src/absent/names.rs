@@ -6,9 +6,9 @@ use syn::{Item, ItemFn, ItemType, Path, UseTree, Visibility};
 pub(super) struct Names<'a> {
     types_only: bool,
     outer: Option<std::rc::Rc<Self>>,
-    constants: HashSet<String>,
+    value_only: HashSet<String>,
     type_only_items: HashSet<String>,
-    derive_globs: HashSet<String>,
+    deserialize_derives: HashSet<String>,
     stringify_modules: HashSet<String>,
     macros: HashSet<String>,
     alternatives: Vec<(String, String)>,
@@ -77,15 +77,21 @@ impl<'a> Names<'a> {
     }
 
     pub(super) fn is_macro(&self, name: &str) -> bool {
-        self.macros.contains(name) || self.index.is_some_and(|index| index.macros.contains(name))
+        // An unqualified local macro_rules definition is visible only after
+        // its statement. The visitor handles that textual ordering.
+        self.imports.contains_key("stringify")
+            && (self.macros.contains(name)
+                || self.index.is_some_and(|index| index.macros.contains(name)))
     }
 
     pub(super) fn derive(&self, path: &Path) -> bool {
         path.get_ident().is_some_and(|id| {
-            self.derive_globs.contains(&id.to_string())
+            self.deserialize_derives.contains(&id.to_string())
                 || !self.imports.contains_key(&id.to_string())
                     && self.index.is_some_and(|index| {
-                        index.derive_globs.contains(&format!("{}{id}", self.module))
+                        index
+                            .deserialize_derives
+                            .contains(&format!("{}{id}", self.module))
                     })
         })
     }
@@ -102,14 +108,14 @@ impl<'a> Names<'a> {
     ) {
         let imports = std::mem::take(&mut self.imports);
         let declared = std::mem::take(&mut self.declared);
-        let derives = std::mem::take(&mut self.derive_globs);
+        let derives = std::mem::take(&mut self.deserialize_derives);
         self.collect(items);
         if let Some(locals) = locals {
             locals.retain(|name| !self.imports.contains_key(name) && !self.declared.contains(name));
         }
         for name in derives {
             if !self.imports.contains_key(&name) {
-                self.derive_globs.insert(name);
+                self.deserialize_derives.insert(name);
             }
         }
         for (binding, target) in imports {
@@ -153,6 +159,8 @@ impl<'a> Names<'a> {
             let alternatives = std::mem::take(&mut self.alternatives);
             let index = self.index.unwrap_or(self);
             let mut selected = HashMap::new();
+            let mut values = Vec::new();
+            let mut derives = Vec::new();
             for (binding, target) in self
                 .imports
                 .iter()
@@ -164,25 +172,27 @@ impl<'a> Names<'a> {
                 let resolved = index.indexed_path(owner, target);
                 let ty = index.types.contains_key(&resolved)
                     || index.type_only_items.contains(&resolved);
-                let value =
-                    index.functions.contains_key(&resolved) || index.constants.contains(&resolved);
+                let value = index.functions.contains_key(&resolved)
+                    || index.value_only.contains(&resolved)
+                    || (matches!(
+                        binding.rsplit("::").next(),
+                        Some("Option" | "Box" | "Arc" | "Deserialize")
+                    ) && external_value(&resolved));
                 if !ty && !value {
                     explicit.insert(binding.clone());
                 }
                 if self.types_only {
                     if value && !index.declared.contains(&resolved) {
+                        values.push(binding.clone());
                         continue;
                     }
-                    // An external item renamed Option cannot establish that the
-                    // prelude type was replaced without evidence of a type.
-                    if binding.rsplit("::").next() == Some("Option")
-                        && !resolved.starts_with("crate::")
-                        && !index.declared.contains(&resolved)
-                        && !super::fields::option(&resolved)
-                        && !super::fields::transparent_wrapper(&resolved)
-                        && !matches!(resolved.as_str(), "std::vec::Vec" | "alloc::vec::Vec")
-                    {
-                        continue;
+                    if matches!(
+                        resolved.as_str(),
+                        "serde::Deserialize"
+                            | "serde_derive::Deserialize"
+                            | "serde::de::Deserialize"
+                    ) {
+                        derives.push(binding.clone());
                     }
                 } else if ty && !value {
                     owners.push((binding.clone(), target.clone()));
@@ -190,6 +200,9 @@ impl<'a> Names<'a> {
                 }
                 selected.insert(binding.clone(), target.clone());
             }
+            self.value_only
+                .extend(values.into_iter().filter(|key| !selected.contains_key(key)));
+            self.deserialize_derives.extend(derives);
             self.imports = selected;
         }
         // An external glob can also export a value under a type's name. Prefer
@@ -198,7 +211,7 @@ impl<'a> Names<'a> {
 
         // Imports, including re-exports, must be available before naming an impl owner.
         loop {
-            let before = self.imports.len() + self.derive_globs.len();
+            let before = self.imports.len() + self.deserialize_derives.len();
             for (module, target, exported) in &globs {
                 let index = self.index.unwrap_or(self);
                 let scope = if module.is_empty() {
@@ -227,7 +240,7 @@ impl<'a> Names<'a> {
                             return None;
                         }
                         let derive = resolved.ends_with("::Deserialize")
-                            || index.derive_globs.contains(name);
+                            || index.deserialize_derives.contains(name);
                         let known_type = self.types_only
                             && (index.declared(&resolved)
                                 || super::fields::option(&resolved)
@@ -237,7 +250,7 @@ impl<'a> Names<'a> {
                     .collect();
                 for (binding, target, derive, known_type) in bindings {
                     if derive && !explicit.contains(&binding) {
-                        self.derive_globs.insert(binding.clone());
+                        self.deserialize_derives.insert(binding.clone());
                     }
                     if binding != target
                         && !self.declared.contains(&binding)
@@ -254,7 +267,7 @@ impl<'a> Names<'a> {
                     }
                 }
             }
-            if self.imports.len() + self.derive_globs.len() == before {
+            if self.imports.len() + self.deserialize_derives.len() == before {
                 break;
             }
         }
@@ -294,7 +307,7 @@ impl<'a> Names<'a> {
                     continue;
                 }
                 Item::Const(c) if !super::test_only(&c.attrs) => {
-                    self.constants.insert(format!("{prefix}{}", c.ident));
+                    self.value_only.insert(format!("{prefix}{}", c.ident));
                     if self.types_only {
                         continue;
                     }
@@ -347,6 +360,7 @@ impl<'a> Names<'a> {
             if matches!(
                 item,
                 Item::Enum(_)
+                    | Item::Mod(_)
                     | Item::Union(_)
                     | Item::Struct(syn::ItemStruct {
                         fields: syn::Fields::Named(_),
@@ -591,6 +605,20 @@ impl<'a> Names<'a> {
             .or_else(|| self.index.and_then(|index| index.functions.get(name)))
             .copied()
     }
+}
+
+// External definitions are not in the crate index. For standard library and
+// Serde items use their naming conventions to distinguish functions and
+// constants from types. Leave unknown crates and module paths unresolved.
+fn external_value(path: &str) -> bool {
+    let Some((root, _)) = path.split_once("::") else {
+        return false;
+    };
+    if !matches!(root, "std" | "core" | "alloc" | "serde" | "serde_json") {
+        return false;
+    }
+    let leaf = path.rsplit("::").next().unwrap_or_default();
+    leaf.starts_with(char::is_lowercase) || !leaf.contains(char::is_lowercase)
 }
 
 fn prefixes(path: &str) -> impl Iterator<Item = &str> {
