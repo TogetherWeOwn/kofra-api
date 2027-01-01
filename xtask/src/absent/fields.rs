@@ -119,7 +119,16 @@ fn option(name: &str) -> bool {
     matches!(
         name,
         "Option" | "std::option::Option" | "core::option::Option"
-    )
+    ) || name
+        .strip_prefix("std::prelude::")
+        .or_else(|| name.strip_prefix("core::prelude::"))
+        .and_then(|path| path.strip_suffix("::Option"))
+        .is_some_and(|edition| {
+            matches!(
+                edition,
+                "v1" | "rust_2015" | "rust_2018" | "rust_2021" | "rust_2024"
+            )
+        })
 }
 
 fn transparent_wrapper(name: &str) -> bool {
@@ -241,8 +250,13 @@ impl Names<'_> {
         }
     }
 
-    pub(super) fn reading(&self, field: &Field, container_default: DefaultValue) -> Reading {
-        match self.optional(&field.ty, "", 0, &HashMap::new()) {
+    pub(super) fn reading(
+        &self,
+        types: &Self,
+        field: &Field,
+        container_default: DefaultValue,
+    ) -> Reading {
+        match types.optional(&field.ty, "", 0, &HashMap::new()) {
             Some(false) => return Reading::Other,
             None => return Reading::Unknown,
             Some(true) => {}

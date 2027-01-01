@@ -105,7 +105,7 @@ const BARE: &[&str] = &[
 
 pub fn needs_present_reader(field: &Field) -> Result<bool, String> {
     if !matches!(
-        Names::default().reading(field, fields::DefaultValue::Absent),
+        Names::default().reading(&Names::field_types(), field, fields::DefaultValue::Absent),
         Reading::Bare
     ) {
         return Ok(false);
@@ -133,6 +133,7 @@ struct Scan<'a, 'ast> {
     file: &'a str,
     found: &'a mut Found,
     names: Names<'ast>,
+    types: Names<'ast>,
     streams: HashMap<String, Input>,
 }
 
@@ -174,7 +175,7 @@ impl<'ast> Scan<'_, 'ast> {
                 .as_ref()
                 .map_or_else(|| index.to_string(), ToString::to_string);
             let key = format!("{} {owner}.{name}", self.file);
-            match self.names.reading(field, default) {
+            match self.names.reading(&self.types, field, default) {
                 Reading::Other | Reading::Explicit => {}
                 Reading::Bare => self.found.bare.push(key),
                 Reading::DefaultNullable => self.found.errors.push(format!(
@@ -210,9 +211,11 @@ impl<'ast> Scan<'_, 'ast> {
     fn unresolved_reader(&self, name: &str, path: &syn::Path) -> bool {
         self.names.unresolved(name)
             && (name.ends_with("::from_value")
-                || path
-                    .get_ident()
-                    .is_some_and(|id| id == "from_value" || id == "deserialize"))
+                || (path.segments.len() == 1
+                    && path
+                        .segments
+                        .first()
+                        .is_some_and(|s| s.ident == "from_value" || s.ident == "deserialize")))
     }
 }
 
@@ -236,9 +239,13 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
         if let Some((_, items)) = &item.content {
             let nested = self.names.nested(&item.ident);
             let outer = std::mem::replace(&mut self.names, nested);
+            let nested_types = self.types.nested(&item.ident);
+            let outer_types = std::mem::replace(&mut self.types, nested_types);
+            self.types.collect(items.iter());
             self.names.collect(items.iter());
             visit::visit_item_mod(self, item);
             self.names = outer;
+            self.types = outer_types;
         }
     }
 
@@ -295,11 +302,16 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
             ) => Some(i),
             _ => None,
         });
-        let outer = items.clone().next().map(|_| self.names.clone());
+        let outer = items
+            .clone()
+            .next()
+            .map(|_| (self.names.clone(), self.types.clone()));
+        self.types.collect(items.clone());
         self.names.collect(items);
         visit::visit_block(self, block);
-        if let Some(names) = outer {
+        if let Some((names, types)) = outer {
             self.names = names;
+            self.types = types;
         }
         self.streams = streams;
     }
@@ -350,6 +362,10 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
 
     fn visit_stmt_macro(&mut self, item: &'ast syn::StmtMacro) {
         if !test_only(&item.attrs)
+            && !matches!(
+                self.names.path(&item.mac.path).as_str(),
+                "stringify" | "std::stringify" | "core::stringify"
+            )
             && syn::parse2::<syn::File>(item.mac.tokens.clone()).is_ok_and(|file| {
                 file.items.iter().any(|item| {
                     let attrs = match item {
@@ -436,13 +452,16 @@ fn scan_parsed<'ast>(
     file: &str,
     parsed: &'ast syn::File,
     mut names: Names<'ast>,
+    mut types: Names<'ast>,
     found: &mut Found,
 ) {
     names.collect(parsed.items.iter());
+    types.collect(parsed.items.iter());
     Scan {
         file,
         found,
         names,
+        types,
         streams: HashMap::new(),
     }
     .visit_file(parsed);
@@ -511,13 +530,20 @@ fn scan_crate(root: &Path, dir: &Path, found: &mut Found) -> Result<(), String> 
         parsed.push((module, name.to_string_lossy().into_owned(), file));
     }
     let mut index = Names::default();
-    index.collect_modules(
-        parsed
-            .iter()
-            .map(|(module, _, file)| (module.as_str(), file.items.iter())),
-    );
+    let mut types = Names::field_types();
+    let modules = parsed
+        .iter()
+        .map(|(module, _, file)| (module.as_str(), file.items.iter()));
+    index.collect_modules(modules.clone());
+    types.collect_modules(modules);
     for (module, name, file) in &parsed {
-        scan_parsed(name, file, Names::with_index(&index, module), found);
+        scan_parsed(
+            name,
+            file,
+            Names::with_index(&index, module),
+            Names::with_index(&types, module),
+            found,
+        );
     }
     Ok(())
 }
@@ -540,7 +566,7 @@ mod tests {
 
     pub(super) fn scan(file: &str, source: &str, found: &mut Found) -> Result<(), String> {
         let parsed = syn::parse_file(source).map_err(|e| format!("{file}: {e}"))?;
-        scan_parsed(file, &parsed, Names::default(), found);
+        scan_parsed(file, &parsed, Names::default(), Names::field_types(), found);
         Ok(())
     }
 

@@ -919,3 +919,92 @@ fn crate_qualified_default_resolves_in_the_defining_file() {
     );
     assert!(!errors.iter().any(|e| e.contains("Probe.x")), "{errors:?}");
 }
+
+#[test]
+fn function_names_do_not_hide_optional_types() {
+    for (case, imports) in [
+        ("function", "fn Option() {}"),
+        ("value-first", "use crate::value::*; use crate::ty::*;"),
+        ("type-first", "use crate::ty::*; use crate::value::*;"),
+    ] {
+        let source =
+            format!("{imports} #[derive(serde::Deserialize)] struct Probe {{ x: Option<u8> }}");
+        let errors = scan_files(
+            case,
+            &[
+                ("crates/kofra-api-types/src/value.rs", "pub fn Option() {}"),
+                (
+                    "crates/kofra-api-types/src/ty.rs",
+                    "pub use std::option::Option;",
+                ),
+                ("crates/kofra-api-types/src/input.rs", &source),
+            ],
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("Probe.x: a bare")),
+            "{case}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn prelude_option_is_optional_even_when_renamed() {
+    let errors = renamed_import(
+        "prelude",
+        "pub use core::prelude::rust_2021::Option as Maybe;",
+        "use crate::provider::Maybe;
+         #[derive(serde::Deserialize)] struct Probe { x: std::prelude::v1::Option<i32>, y: Maybe<i32> }",
+    );
+    assert_eq!(errors.len(), 2, "{errors:?}");
+}
+
+#[test]
+fn block_items_shadow_imports_only_inside_the_block() {
+    let errors = renamed_import(
+        "block-items",
+        "pub use serde_json::from_value as decode; pub type Field = u8;",
+        "use crate::provider::{decode as from_value, Field};
+         fn local() {
+             fn from_value(_: u8) {}
+             from_value(4);
+             type Field = Option<u8>;
+             #[derive(serde::Deserialize)] struct Inner { x: Field }
+         }
+         fn outside(v: serde_json::Value) { from_value(v); }
+         #[derive(serde::Deserialize)] struct Outer { x: Field }",
+    );
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors.iter().any(|e| e.contains("Inner.x: a bare")),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("validate::json_body")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn generic_and_inferred_unresolved_calls_agree() {
+    let errors = renamed_import(
+        "generic",
+        "",
+        "use crate::provider::read as from_value;
+         fn read(v: serde_json::Value) { from_value(v); from_value::<i32>(v); }",
+    );
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors
+            .iter()
+            .all(|e| e.contains("cannot resolve imported reader"))
+    );
+}
+
+#[test]
+fn stringify_is_text_even_with_a_derive_attribute() {
+    let errors = check(
+        "a.rs",
+        "fn f() { stringify!(#[derive(serde::Deserialize)] struct Probe { x: Option<i32> }); }",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}

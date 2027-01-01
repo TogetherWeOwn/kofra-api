@@ -4,6 +4,7 @@ use syn::{Item, ItemFn, ItemType, Path, UseTree, Visibility};
 
 #[derive(Default, Clone)]
 pub(super) struct Names<'a> {
+    types_only: bool,
     imports: HashMap<String, String>,
     types: HashMap<String, &'a ItemType>,
     functions: HashMap<String, &'a ItemFn>,
@@ -16,8 +17,17 @@ pub(super) struct Names<'a> {
 }
 
 impl<'a> Names<'a> {
+    // A value named Option must not shadow a field type, even through globs.
+    pub(super) fn field_types() -> Self {
+        Self {
+            types_only: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn with_index(index: &'a Self, module: &str) -> Self {
         Self {
+            types_only: index.types_only,
             index: Some(index),
             module: module.to_owned(),
             ..Self::default()
@@ -118,12 +128,12 @@ impl<'a> Names<'a> {
                     self.types.insert(format!("{prefix}{}", t.ident), t);
                     (&t.ident, &t.vis)
                 }
-                Item::Fn(f) if !super::test_only(&f.attrs) => {
+                Item::Fn(f) if !self.types_only && !super::test_only(&f.attrs) => {
                     self.functions.insert(format!("{prefix}{}", f.sig.ident), f);
                     self.reader(prefix, &f.sig);
                     (&f.sig.ident, &f.vis)
                 }
-                Item::Impl(i) if !super::test_only(&i.attrs) => {
+                Item::Impl(i) if !self.types_only && !super::test_only(&i.attrs) => {
                     impls.push((prefix.to_owned(), i));
                     continue;
                 }
@@ -151,6 +161,7 @@ impl<'a> Names<'a> {
             if !matches!(vis, Visibility::Inherited) {
                 self.exported.insert(name.clone());
             }
+            self.imports.remove(&name);
             self.declared.insert(name);
         }
     }
