@@ -10,6 +10,8 @@ pub(super) struct Names<'a> {
     type_only_items: HashSet<String>,
     derive_globs: HashSet<String>,
     stringify_modules: HashSet<String>,
+    macros: HashSet<String>,
+    alternatives: Vec<(String, String)>,
     imports: HashMap<String, String>,
     types: HashMap<String, &'a ItemType>,
     functions: HashMap<String, &'a ItemFn>,
@@ -74,6 +76,10 @@ impl<'a> Names<'a> {
         })
     }
 
+    pub(super) fn is_macro(&self, name: &str) -> bool {
+        self.macros.contains(name) || self.index.is_some_and(|index| index.macros.contains(name))
+    }
+
     pub(super) fn derive(&self, path: &Path) -> bool {
         path.get_ident().is_some_and(|id| {
             self.derive_globs.contains(&id.to_string())
@@ -89,11 +95,18 @@ impl<'a> Names<'a> {
     }
 
     // A block import takes precedence over an enclosing item, even for globs.
-    pub(super) fn collect_block(&mut self, items: impl Iterator<Item = &'a Item>) {
+    pub(super) fn collect_block(
+        &mut self,
+        items: impl Iterator<Item = &'a Item>,
+        locals: Option<&mut HashSet<String>>,
+    ) {
         let imports = std::mem::take(&mut self.imports);
         let declared = std::mem::take(&mut self.declared);
         let derives = std::mem::take(&mut self.derive_globs);
         self.collect(items);
+        if let Some(locals) = locals {
+            locals.retain(|name| !self.imports.contains_key(name) && !self.declared.contains(name));
+        }
         for name in derives {
             if !self.imports.contains_key(&name) {
                 self.derive_globs.insert(name);
@@ -117,7 +130,7 @@ impl<'a> Names<'a> {
             self.collect_items(prefix, items, &mut uses, &mut impls);
         }
         let mut globs = Vec::new();
-        let filter_values = self.types_only && !uses.is_empty();
+        let has_imports = !uses.is_empty();
         for (module, item) in uses {
             let prefix = if item.leading_colon.is_some() {
                 "::"
@@ -132,38 +145,57 @@ impl<'a> Names<'a> {
                 &mut globs,
             );
         }
-        // A value-only import cannot shadow a prelude type.
-        if filter_values {
+        // Rust permits multiple explicit imports with the same spelling in
+        // different namespaces. Resolve re-exports before choosing a binding.
+        let mut explicit = HashSet::new();
+        let mut owners = Vec::new();
+        if has_imports {
+            let alternatives = std::mem::take(&mut self.alternatives);
             let index = self.index.unwrap_or(self);
-            let values: Vec<_> = self
+            let mut selected = HashMap::new();
+            for (binding, target) in self
                 .imports
                 .iter()
-                .filter_map(|(binding, target)| {
-                    let owner = binding
-                        .rsplit_once("::")
-                        .map_or(self.module.as_str(), |(scope, _)| scope);
-                    let resolved = index.indexed_path(owner, target);
-                    ((index.functions.contains_key(&resolved)
-                        || index.constants.contains(&resolved)
-                        || matches!(
-                            resolved.as_str(),
-                            "std::mem::drop"
-                                | "core::mem::drop"
-                                | "std::mem::forget"
-                                | "core::mem::forget"
-                        ))
-                        && !index.declared.contains(&resolved))
-                    .then(|| binding.clone())
-                })
-                .collect();
-            for binding in values {
-                self.imports.remove(&binding);
+                .chain(alternatives.iter().map(|(k, v)| (k, v)))
+            {
+                let owner = binding
+                    .rsplit_once("::")
+                    .map_or(self.module.as_str(), |(scope, _)| scope);
+                let resolved = index.indexed_path(owner, target);
+                let ty = index.types.contains_key(&resolved)
+                    || index.type_only_items.contains(&resolved);
+                let value =
+                    index.functions.contains_key(&resolved) || index.constants.contains(&resolved);
+                if !ty && !value {
+                    explicit.insert(binding.clone());
+                }
+                if self.types_only {
+                    if value && !index.declared.contains(&resolved) {
+                        continue;
+                    }
+                    // An external item renamed Option cannot establish that the
+                    // prelude type was replaced without evidence of a type.
+                    if binding.rsplit("::").next() == Some("Option")
+                        && !resolved.starts_with("crate::")
+                        && !index.declared.contains(&resolved)
+                        && !super::fields::option(&resolved)
+                        && !super::fields::transparent_wrapper(&resolved)
+                        && !matches!(resolved.as_str(), "std::vec::Vec" | "alloc::vec::Vec")
+                    {
+                        continue;
+                    }
+                } else if ty && !value {
+                    owners.push((binding.clone(), target.clone()));
+                    continue;
+                }
+                selected.insert(binding.clone(), target.clone());
             }
+            self.imports = selected;
         }
         // An external glob can also export a value under a type's name. Prefer
         // a known type over an unclassified glob, never over an explicit import.
         let mut uncertain = HashSet::new();
-        let explicit: HashSet<_> = self.imports.keys().cloned().collect();
+
         // Imports, including re-exports, must be available before naming an impl owner.
         loop {
             let before = self.imports.len() + self.derive_globs.len();
@@ -226,6 +258,10 @@ impl<'a> Names<'a> {
                 break;
             }
         }
+        // Preserve paths to associated readers without displacing value imports.
+        for (binding, target) in owners {
+            self.imports.entry(binding).or_insert(target);
+        }
         for (module, item) in impls {
             if let syn::Type::Path(ty) = &*item.self_ty {
                 let owner = format!("{}::", self.path_in(&module, &ty.path));
@@ -251,7 +287,10 @@ impl<'a> Names<'a> {
         for item in items {
             let (ident, vis) = match item {
                 Item::Macro(m) if !super::test_only(&m.attrs) => {
-                    stringify |= m.ident.as_ref().is_some_and(|id| id == "stringify");
+                    if let Some(id) = &m.ident {
+                        self.macros.insert(format!("{prefix}{id}"));
+                        stringify |= id == "stringify";
+                    }
                     continue;
                 }
                 Item::Const(c) if !super::test_only(&c.attrs) => {
@@ -398,7 +437,9 @@ impl<'a> Names<'a> {
         if exported {
             self.exported.insert(binding.clone());
         }
-        self.imports.insert(binding, target);
+        if let Some(previous) = self.imports.insert(binding.clone(), target) {
+            self.alternatives.push((binding, previous));
+        }
     }
 
     pub(super) fn path(&self, path: &Path) -> String {
@@ -503,6 +544,9 @@ impl<'a> Names<'a> {
             }
             let qualified = qualify(scope, target);
             if qualified == *binding {
+                if self.macros.contains(binding) {
+                    break;
+                }
                 if target != binding {
                     // A grouping such as `use serde_json::{self, Value}` binds the extern crate.
                     return format!("{target}{suffix}");

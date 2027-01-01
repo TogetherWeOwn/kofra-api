@@ -1365,3 +1365,102 @@ fn bindings_hide_readers_only_for_their_scope() {
     );
     assert_eq!(errors.len(), 1, "{errors:?}");
 }
+
+#[test]
+fn inline_children_override_test_file_declarations() {
+    let errors = scan_files(
+        "mixed-child",
+        &[
+            (
+                "crates/kofra-api-types/src/lib.rs",
+                "#[cfg(test)] mod a; #[cfg(not(test))] mod a { mod child; }",
+            ),
+            ("crates/kofra-api-types/src/a.rs", "#[cfg(test)] mod child;"),
+            (
+                "crates/kofra-api-types/src/a/child.rs",
+                "#[derive(serde::Deserialize)] struct Packet { item: Option<u16> }",
+            ),
+        ],
+    );
+    assert!(errors.iter().any(|e| e.contains("Packet.item")));
+}
+
+#[test]
+fn inner_imports_hide_parameters_and_locals() {
+    for import in [
+        "use crate::provider::*;",
+        "use crate::provider::read;",
+        "use serde_json::from_value as read;",
+    ] {
+        let errors=renamed_import("reverse-shadow","pub use serde_json::from_value as read;",&format!("
+        fn f(read:fn(u8),v:serde_json::Value) {{ {{ {import} let _:Result<u8,_>=read(v); }} read(1); }}
+        fn g(v:serde_json::Value) {{ let read=|x:u8|x; {{ {import} let _:Result<u8,_>=read(v); }} read(1); }}
+        fn h(v:serde_json::Value) {{ let _=|read:fn(u8)| {{ {import} let _:Result<u8,_>=read(v); }}; }}"));
+        assert_eq!(errors.len(), 3, "{import}: {errors:?}");
+    }
+}
+
+#[test]
+fn external_values_cannot_replace_the_option_type() {
+    for value in [
+        "std::mem::size_of",
+        "std::cmp::min",
+        "std::f32::consts::PI",
+        "serde_json::from_value",
+    ] {
+        for import in ["use crate::provider::*;", "use crate::provider::Option;"] {
+            let errors = renamed_import(
+                "external-value",
+                &format!("pub use {value} as Option;"),
+                &format!("{import} #[derive(serde::Deserialize)] struct Probe {{ x:Option<u8> }}"),
+            );
+            assert_eq!(errors.len(), 1, "{value} {import}");
+        }
+    }
+}
+
+#[test]
+fn explicit_imports_can_bind_distinct_namespaces() {
+    let values = "use crate::provider::{load as from_value, f as Option};";
+    let types = "use crate::provider::{Tag as from_value, List as Option, Tag as Deserialize};";
+    for imports in [format!("{values}{types}"), format!("{types}{values}")] {
+        let errors = renamed_import(
+            "explicit-namespaces",
+            "pub use serde_json::from_value as load; pub fn f(){} pub enum Tag{} pub type List<T>=Vec<T>; pub use serde::Deserialize;",
+            &format!(
+                "{imports} use crate::provider::*;
+            #[derive(Deserialize)] struct Probe {{ valid:Option<u8>, bad:std::option::Option<u8> }}
+            fn run(v:serde_json::Value){{from_value::<u8>(v);}}"
+            ),
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("validate::json_body")),
+            "{errors:?}"
+        );
+        assert!(errors.iter().any(|e| e.contains("Probe.bad")), "{errors:?}");
+        assert!(
+            !errors.iter().any(|e| e.contains("Probe.valid")),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn imported_macro_can_shadow_stringify() {
+    let errors = renamed_import(
+        "macro-import",
+        "macro_rules! emit { ($item:item) => { $item } } pub(crate) use emit;",
+        "use crate::provider::emit as stringify; fn f(){ stringify!{#[derive(serde::Deserialize)] struct Probe {x:Option<u8>}} }",
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+#[test]
+fn imported_named_struct_keeps_its_associated_reader() {
+    let errors=renamed_import("named-impl",
+        "pub struct Request { x:u8 } impl Request { pub fn read<'de>(d: impl serde::Deserializer<'de>) {} }",
+        "use crate::provider::Request as Payload;
+         fn bad(v:serde_json::Value){Payload::read(v);}
+         fn good(bytes:&[u8]) {let mut d=serde_json::Deserializer::from_slice(bytes); Payload::read(&mut d);}");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}

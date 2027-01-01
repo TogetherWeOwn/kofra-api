@@ -381,8 +381,8 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
             .map(|_| (self.names.clone(), self.types.clone()));
         if outer.is_some() {
             self.types.enter_block();
-            self.types.collect_block(items.clone());
-            self.names.collect_block(items);
+            self.types.collect_block(items.clone(), None);
+            self.names.collect_block(items, Some(&mut self.locals));
         }
         let shadowed = self.stringify_shadowed;
         visit::visit_block(self, block);
@@ -443,7 +443,9 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     fn visit_stmt_macro(&mut self, item: &'ast syn::StmtMacro) {
         let name = self.types.path(&item.mac.path);
         let builtin = matches!(name.as_str(), "std::stringify" | "core::stringify")
-            || (item.mac.path.is_ident("stringify") && !self.stringify_shadowed);
+            || (item.mac.path.is_ident("stringify")
+                && !self.stringify_shadowed
+                && !self.types.is_macro(&name));
         if !test_only(&item.attrs)
             && !builtin
             && syn::parse2::<syn::File>(item.mac.tokens.clone()).is_ok_and(|file| {
@@ -619,14 +621,21 @@ fn scan_crate(root: &Path, dir: &Path, found: &mut Found) -> Result<(), String> 
     }
     // A conventional child file may be declared by both production and test builds.
     // Keep undeclared files in scope, since the scanner cannot expand macros.
-    let mut children = HashMap::new();
-    for (module, _, file) in &parsed {
-        for item in &file.items {
+    fn declarations(module: &str, items: &[Item], children: &mut HashMap<String, bool>) {
+        for item in items {
             if let Item::Mod(child) = item {
                 let key = format!("{module}{}::", child.ident);
-                *children.entry(key).or_insert(false) |= !test_only(&child.attrs);
+                let production = !test_only(&child.attrs);
+                *children.entry(key.clone()).or_default() |= production;
+                if production && let Some((_, items)) = &child.content {
+                    declarations(&key, items, children);
+                }
             }
         }
+    }
+    let mut children = HashMap::new();
+    for (module, _, file) in &parsed {
+        declarations(module, &file.items, &mut children);
     }
     parsed.retain(|(module, _, _)| {
         !children
