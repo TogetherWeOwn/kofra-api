@@ -917,14 +917,10 @@ fn external_macro(path: &str) -> bool {
 }
 
 fn definite_external_fn(path: &str) -> bool {
-    let mut parts = path.split("::");
-    matches!(parts.next(), Some("std" | "core" | "alloc"))
-        && parts.next().is_some_and(|seg| seg != "prelude")
-        && parts.next().is_some()
-        && path
-            .rsplit("::")
-            .next()
-            .is_some_and(|leaf| leaf.starts_with(char::is_lowercase))
+    matches!(
+        path,
+        "std::mem::drop" | "core::mem::drop" | "std::convert::identity" | "core::convert::identity"
+    )
 }
 
 fn external_value(path: &str) -> bool {

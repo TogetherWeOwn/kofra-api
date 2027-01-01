@@ -2446,3 +2446,30 @@ fn nested_external_function_glob_shadows_outer_reader() {
         assert!(errors.is_empty(), "{q} {errors:?}");
     }
 }
+
+#[test]
+fn nested_stdlib_macro_reexports_preserve_outer_reader() {
+    for macro_path in ["std::ptr::addr_of", "std::arch::is_x86_feature_detected"] {
+        let q = format!("pub use {macro_path} as from_value;");
+        for consumer in [
+            "use crate::p::*; fn f(v:serde_json::Value){use crate::q::*; let _=from_value::<u16>(v);}",
+            "use crate::p::*; fn f(v:serde_json::Value){use crate::q::from_value; let _=from_value::<u16>(v);}",
+        ] {
+            let errors = scan_files(
+                "nested-stdlib-macro",
+                &[
+                    (
+                        "crates/kofra-api-types/src/p.rs",
+                        "pub use serde_json::from_value;",
+                    ),
+                    ("crates/kofra-api-types/src/q.rs", &q),
+                    ("crates/kofra-api-types/src/c.rs", consumer),
+                ],
+            );
+            assert!(
+                errors.iter().any(|e| e.contains("validate::json_body")),
+                "{macro_path} {consumer} {errors:?}"
+            );
+        }
+    }
+}
