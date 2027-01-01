@@ -1,10 +1,21 @@
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+	copyFileSync,
+	mkdtempSync,
+	readFileSync,
+	readdirSync,
+	rmSync,
+	writeFileSync
+} from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { pathToFileURL } from 'node:url';
-import { Linter } from 'eslint';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import { ESLint, Linter } from 'eslint';
 import { contractedStorageUnitsRule } from '../tools/lint/contracted-storage-units.mjs';
 import { approvedCatalog } from '../tools/release/billing.mjs';
 import { costPolicy, validateMargins } from '../tools/release/pricing.mjs';
@@ -16,6 +27,7 @@ import {
 	parseScope
 } from '../workers/kofra-api/cost-telemetry/analytics.mjs';
 import { collect, serveCostReport } from '../workers/kofra-api/cost-telemetry/runtime.mjs';
+import { privateFetch } from '../workers/kofra-api/private-fetch.mjs';
 import {
 	logicalStorageFromPortfolioSnapshot,
 	managedStorageFromDailySamples
@@ -93,39 +105,64 @@ function setup(t) {
 	};
 }
 
+function abortedBodyResponse() {
+	return new Response(
+		new ReadableStream({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode('{"data":'));
+			},
+			pull(controller) {
+				controller.error(new DOMException('synthetic-body-secret timeout', 'TimeoutError'));
+			}
+		}),
+		{ status: 200, headers: { 'Content-Type': 'application/json' } }
+	);
+}
+
 function cloudflare(env, outcome = () => null) {
+	const { accountId } = JSON.parse(env.COST_TELEMETRY_SCOPE);
 	return async (url, options) => {
+		assert.equal(options.method, 'POST');
 		assert.equal(options.redirect, 'manual');
+		assert.equal(options.signal, undefined);
 		assert.equal(options.headers.Authorization, 'Bearer ' + env.COST_TELEMETRY_ANALYTICS_TOKEN);
 		if (url.endsWith('/analytics_engine/sql')) {
+			assert.equal(options.headers['Content-Type'], 'text/plain');
 			assert.equal(
 				url,
-				`https://api.cloudflare.com/client/v4/accounts/${scope.accountId}/analytics_engine/sql`
+				`https://api.cloudflare.com/client/v4/accounts/${accountId}/analytics_engine/sql`
 			);
-			if (options.body.includes("index1 = 'get.body.v1'")) {
+			const day = /timestamp >= toDateTime\('(\d{4}-\d{2}-\d{2}) /.exec(options.body)[1];
+			const streamed = options.body.includes("index1 = 'get.body.v1'");
+			if (streamed) {
 				assert.match(options.body, /SUM\(_sample_interval \* double1\)/);
 				assert.doesNotMatch(options.body, /double4|double5/);
-				const day = /timestamp >= toDateTime\('(\d{4}-\d{2}-\d{2}) /.exec(options.body)[1];
-				const result = outcome('streamedDownloads', day);
-				if (result === 'empty')
-					return Response.json({ data: [{ points: '0', bytes: null }], rows: 1 });
-				if (result === 'zero') return Response.json({ data: [{ points: '1', bytes: 0 }], rows: 1 });
-				if (result) return new Response(null, { status: 503 });
-				return Response.json(fixtures.streamedDownloads);
+			} else {
+				assert.match(options.body, /SUM\(_sample_interval \* double5 \* double4\)/);
+				assert.match(
+					options.body,
+					/AND blob1 = 'req' AND blob2 = 'GET' AND blob3 = '2xx' AND blob4 = 's3'/
+				);
 			}
-			assert.match(options.body, /SUM\(_sample_interval \* double5 \* double4\)/);
-			assert.match(
-				options.body,
-				/AND blob1 = 'req' AND blob2 = 'GET' AND blob3 = '2xx' AND blob4 = 's3'/
-			);
-			return Response.json(fixtures.downloads);
+			const key = streamed ? 'streamedDownloads' : 'downloads';
+			const result = outcome(key, day);
+			if (result === 'request') throw new Error('Private outbound request failed');
+			if (result === 'mid_body_abort') return abortedBodyResponse();
+			if (result === 'empty')
+				return Response.json({ data: [{ points: '0', bytes: null }], rows: 1 });
+			if (result === 'zero') return Response.json({ data: [{ points: '1', bytes: 0 }], rows: 1 });
+			if (result) return new Response(null, { status: 503 });
+			return Response.json(fixtures[key]);
 		}
 		assert.equal(url, 'https://api.cloudflare.com/client/v4/graphql');
+		assert.equal(options.headers['Content-Type'], 'application/json');
 		const { query, variables } = JSON.parse(options.body);
-		assert.equal(variables.account, scope.accountId);
+		assert.equal(variables.account, accountId);
 		const key = Object.keys(datasets).find((name) => query.includes(datasets[name].name + '('));
 		assert.ok(key, query);
 		const result = outcome(key, variables.day);
+		if (result === 'request') throw new Error('Private outbound request failed');
+		if (result === 'mid_body_abort') return abortedBodyResponse();
 		if (result === 'empty')
 			return Response.json({ data: { viewer: { accounts: [{ usage: [] }] } } });
 		if (result) return Response.json({ ...fixtures[key], errors: [{ message: 'provider error' }] });
@@ -294,6 +331,47 @@ test('retries missing days without duplicating totals or erasing previous snapsh
 	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 39);
 });
 
+test('late analytics responses cannot overwrite a newer collection or affect another account', async (t) => {
+	const { env } = setup(t);
+	const other = setup(t).env;
+	other.COST_TELEMETRY_SCOPE = JSON.stringify({ ...scope, accountId: tag('b') });
+	other.COST_TELEMETRY_ANALYTICS_TOKEN = 'another-synthetic-fixture-token';
+	let clock = now;
+	t.mock.method(Date, 'now', () => clock);
+	const started = Promise.withResolvers();
+	const resume = Promise.withResolvers();
+	const answer = cloudflare(env);
+	const late = collect(now, env, async (url, init) => {
+		started.resolve(true);
+		await resume.promise;
+		return answer(url, init);
+	});
+	assert.equal(
+		await Promise.race([started.promise, late.then(() => false)]),
+		true,
+		'collection finished before starting the delayed request'
+	);
+	clock++;
+	await Promise.all([
+		collect(
+			now,
+			env,
+			cloudflare(env, (key) => (['queues', 'downloads'].includes(key) ? 'empty' : null))
+		),
+		collect(now, other, cloudflare(other))
+	]);
+	resume.resolve();
+	await late;
+	const report = async (account) =>
+		(await serveCostReport(new Request(reportPath + '?day=' + second), account, now)).json();
+	const newer = await report(env);
+	const separate = await report(other);
+	assert.equal(newer.lines.queueOperations.projectQuantity, 0);
+	assert.equal(newer.downloads.sampledResponseGb, 0);
+	assert.ok(separate.lines.queueOperations.projectQuantity > 0);
+	assert.ok(separate.downloads.sampledResponseGb > 0);
+});
+
 test('the collector reaches both analytics interfaces through the private bridge', async (t) => {
 	// Node cannot tell which requests survive the Worker Loader RPC; workerd can.
 	const worker = createRequire(new URL('../workers/kofra-api/package.json', import.meta.url));
@@ -355,8 +433,12 @@ test('the collector reaches both analytics interfaces through the private bridge
 						handler: async (request) => {
 							outbound.push(new URL(request.url).hostname);
 							return answer(request.url, {
+								method: request.method,
 								redirect: 'manual',
-								headers: { Authorization: request.headers.get('Authorization') },
+								headers: {
+									Authorization: request.headers.get('Authorization'),
+									'Content-Type': request.headers.get('Content-Type')
+								},
 								body: await request.text()
 							});
 						}
@@ -390,22 +472,39 @@ test('the collector reaches both analytics interfaces through the private bridge
 
 test('a failed source names its stage without bodies or secrets', async (t) => {
 	const sources = [...Object.keys(datasets), 'downloads', 'streamedDownloads'];
-	const cases = {
-		request: () => async () => {
-			throw new Error('Private outbound request failed');
-		},
-		http_403: () => async () =>
-			Response.json({ errors: [{ message: 'synthetic-body-secret' }] }, { status: 403 }),
-		rejected: () => async () =>
-			Response.json({ data: null, errors: [{ message: 'synthetic-body-secret' }] }),
-		write: (env, sql) => {
-			sql.exec(`CREATE TRIGGER refuse BEFORE INSERT ON cost_analytics_days
+	const cases = [
+		[
+			'request',
+			'request',
+			() => async () => {
+				throw new Error('Private outbound request failed');
+			}
+		],
+		[
+			'http_403',
+			'http_403',
+			() => async () =>
+				Response.json({ errors: [{ message: 'synthetic-body-secret' }] }, { status: 403 })
+		],
+		[
+			'rejected',
+			'rejected',
+			() => async () =>
+				Response.json({ data: null, errors: [{ message: 'synthetic-body-secret' }] })
+		],
+		['rejected mid-body abort', 'rejected', () => async () => abortedBodyResponse()],
+		[
+			'write',
+			'write',
+			(env, sql) => {
+				sql.exec(`CREATE TRIGGER refuse BEFORE INSERT ON cost_analytics_days
 				BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END`);
-			return cloudflare(env);
-		}
-	};
-	for (const [stage, fetcher] of Object.entries(cases)) {
-		await t.test(stage, async (t) => {
+				return cloudflare(env);
+			}
+		]
+	];
+	for (const [label, stage, fetcher] of cases) {
+		await t.test(label, async (t) => {
 			const { sql, env } = setup(t);
 			const error = t.mock.method(console, 'error', () => {});
 			await collect(now + 3_600_000, env, fetcher(env, sql));
@@ -422,6 +521,240 @@ test('a failed source names its stage without bodies or secrets', async (t) => {
 	}
 });
 
+test('measured zero is stored and reported separately from failed reads across both interfaces', async (t) => {
+	const { sql, env } = setup(t);
+	const error = t.mock.method(console, 'error', () => {});
+	const report = async (query) =>
+		(await serveCostReport(new Request(reportPath + query), env, now)).json();
+	await collect(
+		now,
+		env,
+		cloudflare(env, (key, day) => {
+			if (day === '2026-10-31' && key === 'streamedDownloads') return 'empty';
+			if (day === first && key === 'queues') return 'empty';
+			if (day === first && key === 'downloads') return 'empty';
+			if (day === first && key === 'streamedDownloads') return 'zero';
+			if (day === second && key === 'queues') return 'request';
+			if (day === second && key === 'downloads') return 'http_503';
+			if (day === second && key === 'streamedDownloads') return 'mid_body_abort';
+			return null;
+		})
+	);
+	assert.deepEqual(error.mock.calls.map(({ arguments: line }) => line).toSorted(), [
+		['cost telemetry: dataset unavailable', 'downloads', 'http_503'],
+		['cost telemetry: dataset unavailable', 'queues', 'request'],
+		['cost telemetry: dataset unavailable', 'streamedDownloads', 'rejected']
+	]);
+	const counts = sql
+		.prepare('SELECT day, COUNT(*) AS sources FROM cost_analytics_days GROUP BY day ORDER BY day')
+		.all();
+	assert.deepEqual(counts.map(Object.values), [
+		['2026-10-31', 12],
+		[first, 13],
+		[second, 10]
+	]);
+	const zeroDay = await report('?day=' + first);
+	assert.deepEqual(zeroDay.analyticsCoverage.queues.missingDays, []);
+	assert.deepEqual(zeroDay.analyticsCoverage.downloads.missingDays, []);
+	assert.deepEqual(zeroDay.analyticsCoverage.streamedDownloads.missingDays, []);
+	assert.equal(zeroDay.lines.queueOperations.projectQuantity, 0);
+	assert.equal(zeroDay.lines.queueOperations.observedListUsd, 0);
+	assert.ok(zeroDay.listUsd.activity > 0);
+	assert.ok(zeroDay.listUsd.infrastructure > 0);
+	assert.equal(zeroDay.downloads.sampledResponseGb, 0);
+	assert.equal(zeroDay.downloads.streamedObjectGb, 0);
+	assert.equal(zeroDay.downloads.streamedObjectSamplePoints, 1);
+	const failedDay = await report('?day=' + second);
+	assert.deepEqual(failedDay.analyticsCoverage.queues.missingDays, [second]);
+	assert.deepEqual(failedDay.analyticsCoverage.downloads.missingDays, [second]);
+	assert.deepEqual(failedDay.analyticsCoverage.streamedDownloads.missingDays, [second]);
+	assert.equal(failedDay.listUsd.activity, null);
+	assert.equal(failedDay.listUsd.infrastructure, null);
+	assert.equal(failedDay.downloads.sampledResponseGb, null);
+	assert.equal(failedDay.downloads.streamedObjectGb, null);
+});
+
+test('scheduled collection preserves the 15 second bridge timeout without caller AbortSignals', async (t) => {
+	const { sql, env } = setup(t);
+	const error = t.mock.method(console, 'error', () => {});
+	const timers = [];
+	const pendingTimeouts = new Set();
+	const urls = [];
+	const bridgeEnv = {
+		API_VERSION: { id: 'fixture-version' },
+		PRIVATE_FETCH: {
+			get(id, configure) {
+				assert.equal(id, 'kofra-api-outbound:fixture-version');
+				const config = configure();
+				return {
+					getEntrypoint() {
+						return {
+							async send(request) {
+								const { modules, mainModule, env: workerEnv } = await config;
+								const source = modules[mainModule]
+									.replace("import { WorkerEntrypoint } from 'cloudflare:workers';", '')
+									.replace('export default class', '(class');
+								const Worker = runInNewContext(`${source})`, {
+									URL,
+									AbortSignal: {
+										timeout(ms) {
+											const controller = new AbortController();
+											timers.push(ms);
+											pendingTimeouts.add(controller.signal);
+											setImmediate(() =>
+												controller.abort(new DOMException('synthetic timeout', 'TimeoutError'))
+											);
+											return controller.signal;
+										}
+									},
+									fetch: (outbound, { signal }) => {
+										urls.push(new URL(outbound.url).pathname);
+										if (!pendingTimeouts.has(signal)) throw new Error('missing bridge timeout');
+										return new Promise((_, reject) =>
+											signal.addEventListener('abort', () => {
+												pendingTimeouts.delete(signal);
+												reject(signal.reason);
+											})
+										);
+									},
+									WorkerEntrypoint: class {
+										env = workerEnv;
+									}
+								});
+								return new Worker().send(request);
+							}
+						};
+					}
+				};
+			}
+		}
+	};
+	await collect(now + 3_600_000, env, (url, init) => {
+		assert.equal(init.signal, undefined);
+		return privateFetch(bridgeEnv, new Request(url, init));
+	});
+	const sources = [...Object.keys(datasets), 'downloads', 'streamedDownloads'];
+	assert.equal(timers.length, 39);
+	assert.equal(pendingTimeouts.size, 0, 'fetch must observe every bridge timeout');
+	assert.ok(timers.every((ms) => ms === 15_000));
+	assert.equal(urls.filter((path) => path === '/client/v4/graphql').length, 33);
+	assert.equal(
+		urls.filter((path) => path === `/client/v4/accounts/${scope.accountId}/analytics_engine/sql`)
+			.length,
+		6
+	);
+	assert.deepEqual(
+		error.mock.calls.map(({ arguments: line }) => line).toSorted(),
+		sources
+			.flatMap((key) => Array(3).fill(['cost telemetry: dataset unavailable', key, 'request']))
+			.toSorted()
+	);
+	assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM cost_analytics_days').get().n, 0);
+	const report = await (await serveCostReport(new Request(reportPath), env, now)).json();
+	assert.equal(report.listUsd.infrastructure, null);
+	assert.equal(report.downloads.sampledResponseGb, null);
+	assert.equal(report.downloads.streamedObjectGb, null);
+	for (const key of sources) {
+		assert.deepEqual(report.analyticsCoverage[key].missingDays, [first, second], key);
+	}
+});
+
+test('cost analytics bridge type contract rejects AbortSignal statically', () => {
+	const tsc = createRequire(new URL('../sdk/typescript/package.json', import.meta.url)).resolve(
+		'typescript/bin/tsc'
+	);
+	const configPath = fileURLToPath(
+		new URL('../tools/tsconfig.cost-telemetry-bridge.json', import.meta.url)
+	);
+	execFileSync(process.execPath, [tsc, '-p', configPath], { encoding: 'utf8' });
+
+	const scratch = mkdtempSync(join(tmpdir(), 'kofra-bridge-type-'));
+	try {
+		const analyticsPath = fileURLToPath(
+			new URL('../workers/kofra-api/cost-telemetry/analytics.mjs', import.meta.url)
+		);
+		const probePath = join(scratch, 'negative-signal.mjs');
+		const probeConfigPath = join(scratch, 'tsconfig.json');
+		writeFileSync(
+			probePath,
+			`/** @typedef {import(${JSON.stringify(analyticsPath)}).BridgeRequestInit} BridgeRequestInit */\n` +
+				`/** @type {BridgeRequestInit} */\n` +
+				`export const invalidBridgeInit = {\n` +
+				`\tmethod: 'POST',\n` +
+				`\theaders: { Authorization: 'Bearer fixture', 'Content-Type': 'application/json' },\n` +
+				`\tbody: '{}',\n` +
+				`\tredirect: 'manual',\n` +
+				`\tsignal: AbortSignal.timeout(15_000)\n` +
+				`};\n`
+		);
+		writeFileSync(probeConfigPath, JSON.stringify({ extends: configPath, files: [probePath] }));
+		const negative = spawnSync(process.execPath, [tsc, '-p', probeConfigPath], {
+			encoding: 'utf8'
+		});
+		assert.notEqual(negative.status, 0, 'BridgeRequestInit must reject a supplied AbortSignal');
+		assert.match(`${negative.stdout}\n${negative.stderr}`, /TS2322/);
+	} finally {
+		rmSync(scratch, { recursive: true, force: true });
+	}
+});
+
+test('the collector refuses a caller signal before invoking the bridge', async (t) => {
+	// Inject the original defect upstream of the runtime check without changing the Worker.
+	const dir = mkdtempSync(join(tmpdir(), 'kofra-bridge-init-'));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const source = new URL('../workers/kofra-api/cost-telemetry/', import.meta.url);
+	for (const file of readdirSync(source)) {
+		if (file.endsWith('.mjs') || file === 'prices.json')
+			copyFileSync(new URL(file, source), join(dir, file));
+	}
+	const path = join(dir, 'analytics.mjs');
+	const analytics = readFileSync(path, 'utf8');
+	const unsafe = analytics.replace(
+		'fetcher(url, init)',
+		'fetcher(url, { ...init, signal: new AbortController().signal })'
+	);
+	assert.notEqual(unsafe, analytics);
+	writeFileSync(path, unsafe);
+	const { collect } = await import(pathToFileURL(join(dir, 'runtime.mjs')));
+	const { env } = setup(t);
+	const error = t.mock.method(console, 'error', () => {});
+	const bridge = t.mock.fn();
+	const sources = [...Object.keys(datasets), 'downloads', 'streamedDownloads'];
+	await collect(now, env, bridge);
+	assert.equal(bridge.mock.callCount(), 0);
+	assert.deepEqual(
+		error.mock.calls.map(({ arguments: line }) => line).toSorted(),
+		sources
+			.flatMap((key) => Array(3).fill(['cost telemetry: dataset unavailable', key, 'request']))
+			.toSorted()
+	);
+});
+
+test('lint rejects caller signals up to entry and limits direct calls in the collector', async () => {
+	const eslint = new ESLint();
+	const forbidden = async (file, source) => {
+		const [result] = await eslint.lintText(source, { filePath: 'workers/kofra-api/' + file });
+		return result.messages.some(({ ruleId }) => ruleId === 'no-restricted-syntax');
+	};
+	for (const file of ['entry.mjs', 'cost-telemetry/analytics.mjs', 'cost-telemetry/runtime.mjs']) {
+		for (const code of [
+			'AbortSignal.timeout(15000)',
+			'new AbortController()',
+			'({ signal: undefined })',
+			'({ "signal": null })'
+		]) {
+			assert.ok(await forbidden(file, code), file + ' allowed ' + code);
+		}
+		for (const code of ['fetch(url)', 'globalThis.fetch(url)', 'fetcher(url, init)']) {
+			assert.equal(await forbidden(file, code), file !== 'entry.mjs', file + ' ' + code);
+		}
+	}
+	assert.equal(
+		await forbidden('private-fetch.mjs', 'fetch(url, { signal: AbortSignal.timeout(15000) })'),
+		false
+	);
+});
+
 test('the deployed spend-alert off setting skips the report during the daily refresh', async (t) => {
 	const { sql, env } = setup(t);
 	const batch = t.mock.method(env.DB, 'batch');
@@ -436,7 +769,7 @@ test('keeps declared lengths separate and retries days without streamed observat
 	const { env } = setup(t);
 	let clock = now;
 	t.mock.method(Date, 'now', () => clock);
-	t.mock.method(console, 'error', () => {});
+	const error = t.mock.method(console, 'error', () => {});
 	const report = async (query = '') =>
 		(await serveCostReport(new Request(reportPath + query), env, now)).json();
 	await collect(
@@ -469,6 +802,7 @@ test('keeps declared lengths separate and retries days without streamed observat
 	assert.deepEqual(refreshed.analyticsCoverage.streamedDownloads.missingDays, []);
 	assert.equal(refreshed.downloads.streamedObjectGb, 1.5);
 	assert.equal(refreshed.downloads.streamedObjectSamplePoints, 31);
+	assert.equal(error.mock.callCount(), 0);
 });
 
 test('workspace sample batches converge on duplicate cursors and an empty population', async (t) => {
