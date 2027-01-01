@@ -175,15 +175,21 @@ export function stripe(variables) {
 		})
 	};
 	const calls = [];
+	const checkoutForms = [];
 	return {
 		calls,
+		checkoutForms,
 		async handler(request) {
 			const { origin, pathname } = new URL(request.url);
 			calls.push(`${request.method} ${origin}${pathname}`);
 			const answer =
 				origin === 'https://api.stripe.com' && answers[`${request.method} ${pathname}`];
 			if (!answer) return new Response(null, { status: 500 });
-			return Response.json(answer(new URLSearchParams(await request.text())));
+			const body = await request.text();
+			if (request.method === 'POST' && pathname === '/v1/checkout/sessions') {
+				checkoutForms.push(body);
+			}
+			return Response.json(answer(new URLSearchParams(body)));
 		}
 	};
 }
@@ -271,7 +277,13 @@ export async function withBillingWorker(
 		if (scope.closed) {
 			throw new Error('billing worker cancelled before body');
 		}
-		return await run({ mf, db, calls: outbound.calls, scope });
+		return await run({
+			mf,
+			db,
+			calls: outbound.calls,
+			checkoutForms: outbound.checkoutForms,
+			scope
+		});
 	});
 }
 
@@ -284,9 +296,20 @@ export function assertion(workspace, user, now = Date.now()) {
 	return `kofra_cs_${payload}.${tag}`;
 }
 
+export function assertCheckoutRefusalRequestId({ headers, json }) {
+	const requestId = headers.get('Kofra-Request-Id');
+	assert.ok(requestId, 'checkout refusal has a Kofra-Request-Id header');
+	assert.equal(json.request_id, requestId, 'checkout refusal request_id matches Kofra-Request-Id');
+}
+
 export function checkoutGuard(options) {
 	test('a release smoke fixture never reaches Stripe through checkout', options, async (t) => {
-		await withBillingWorker({ fixtureClock: true }, async ({ mf, db, calls }) => {
+		const [publishedPlan] = JSON.parse(billingSettings.KOFRA_BILLING_CATALOG).PLANS;
+		const [{ months }] = publishedPlan.terms;
+		const fixturePlan = `${publishedPlan.id}-${months}m`;
+		const fixtureCents = publishedPlan.monthly_cents * months;
+		const fixturePrice = JSON.parse(billingSettings.STRIPE_PRICE_IDS).STRIPE_PRICE_PLAN_12M;
+		await withBillingWorker({ fixtureClock: true }, async ({ mf, db, calls, checkoutForms }) => {
 			const now = Date.UTC(2026, 8, 1);
 			let clock = now;
 			const user = (id, email) =>
@@ -342,7 +365,7 @@ export function checkoutGuard(options) {
 					},
 					body: body && JSON.stringify(body)
 				});
-				return { status: response.status, json: await response.json() };
+				return { status: response.status, headers: response.headers, json: await response.json() };
 			};
 			const state = await call('GET', 'state', 'ws_person', 'usr_person');
 			assert.equal(state.status, 200, JSON.stringify(state.json));
@@ -355,9 +378,13 @@ export function checkoutGuard(options) {
 					tax_region: 'other'
 				});
 			const refused = async (id, userId) => {
-				const { status, json } = await checkout(id, userId);
-				assert.deepEqual([status, json.code, calls], [403, 'account_read_only', []]);
-				assert.match(json.request_id, /^req_/);
+				const response = await checkout(id, userId);
+				assert.deepEqual(
+					[response.status, response.json.code, calls],
+					[403, 'account_read_only', []]
+				);
+				// The guard evaluates each checkout attempt and returns a fresh refusal.
+				assertCheckoutRefusalRequestId(response);
 				const rows = await db
 					.prepare(
 						`SELECT (SELECT COUNT(*) FROM billing_accounts) AS accounts,
@@ -372,7 +399,7 @@ export function checkoutGuard(options) {
 			);
 			const expectedTimes = [now, now, now + 52_000].map(String);
 			const expectedBody = JSON.stringify({
-				plan: state.json.preferred_plan,
+				plan: fixturePlan,
 				auto_renew_consent: true,
 				terms_revision: state.json.terms.revision,
 				start_now: true,
@@ -435,6 +462,26 @@ export function checkoutGuard(options) {
 				const [original, retry, allowed] = attempts;
 				assert.deepEqual(retry, original, 'retry after disabling the viewer');
 				assert.deepEqual(allowed, original, 'checkout after removing the viewer');
+			});
+			await t.test('checkout reserves the published fixture plan and amount', async () => {
+				const { results } = await db
+					.prepare(
+						`SELECT workspace_id, plan, json_extract(plan_snapshot, '$.cents') AS cents
+						 FROM billing_accounts`
+					)
+					.all();
+				assert.deepEqual(results, [
+					{ workspace_id: 'ws_person', plan: fixturePlan, cents: fixtureCents }
+				]);
+			});
+			await t.test('the Stripe request uses the fixture price for the personal workspace', () => {
+				assert.equal(checkoutForms.length, 1, 'one checkout session request');
+				const form = new URLSearchParams(checkoutForms[0]);
+				assert.deepEqual(form.getAll('client_reference_id'), ['ws_person']);
+				assert.deepEqual([...form].filter(([key]) => key.startsWith('line_items[')).sort(), [
+					['line_items[0][price]', fixturePrice],
+					['line_items[0][quantity]', '1']
+				]);
 			});
 		});
 	});
