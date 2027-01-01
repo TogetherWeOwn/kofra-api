@@ -308,7 +308,7 @@ async fn reconcile(
             existing_failed,
             now(),
         );
-        apply_status(lease, &sub, &row, status, failed_at).await?;
+        apply_status(lease, &sub, &row, status, failed_at, false).await?;
         if let Some(at) = payment_failure_notice_at(status, failed_at, existing_failed) {
             lease
                 .queue_payment_failure_notice(&subscription_id, at)
@@ -331,7 +331,7 @@ async fn reconcile(
     }
     let checked = match verify_items(&sub, &row, &plan) {
         Ok(items) => items,
-        Err(_) => return apply_status(lease, &sub, &row, "suspended", None).await,
+        Err(_) => return apply_status(lease, &sub, &row, "suspended", None, false).await,
     };
     let base_price = row.text("base_price_id")?;
     let paid_until = licensed_payment(&sub, &row, &plan, &base_price)?;
@@ -357,7 +357,7 @@ async fn reconcile_active(
     let subscription_id = sub.id.as_str();
     let base_price = row.text("base_price_id")?;
     let Some((item, storage_meter)) = verify_items(sub, row, plan)? else {
-        return apply_status(lease, sub, row, "checkout_pending", None).await;
+        return apply_status(lease, sub, row, "checkout_pending", None, false).await;
     };
     let paid = row.i64("payment_verified")? == 1
         || sub
@@ -378,21 +378,16 @@ async fn reconcile_active(
             sub.pause_collection.is_null() && sub.has_default_card(stripe).await?
         };
     if !eligible {
-        // Persist collected-payment evidence independently of current capacity eligibility.
-        if paid && row.i64("payment_verified")? == 0 {
-            lease
-                .update("payment_verified = ?4", vec![1_i64.into()])
-                .await?;
-        }
-        // Losing a payment source pauses writes, but an existing metered
-        // contract must still allow cancellation and timely withdrawal.
+        // Losing a payment source or pausing collection pauses writes, while an
+        // existing metered contract keeps cancellation rights and verified payment
+        // evidence is persisted atomically with the status change.
         let status = if plan.capacity_tb.is_none() && row.opt_u64("contract_started_at")?.is_some()
         {
             "suspended"
         } else {
             "checkout_pending"
         };
-        return apply_status(lease, sub, row, status, None).await;
+        return apply_status(lease, sub, row, status, None, paid).await;
     }
     lease
         .update(
@@ -441,7 +436,7 @@ async fn reconcile_active(
                 .await?;
         }
     }
-    apply_status(lease, sub, row, "active", None).await
+    apply_status(lease, sub, row, "active", None, false).await
 }
 
 fn licensed_payment(
@@ -598,6 +593,7 @@ async fn apply_status(
     row: &Row,
     status: &str,
     failed_at: Option<i64>,
+    persist_paid: bool,
 ) -> BillingResult<()> {
     let clock = now();
     let actually_paid = sub
@@ -633,9 +629,10 @@ async fn apply_status(
         "status = ?4, ever_billed = ?5, payment_failed_at = ?6, billing_ended_at = ?7, next_lifecycle_at = ?8,
          contract_started_at = coalesce(contract_started_at, ?9),
          cancellation_scheduled_at = ?10,
+         payment_verified = CASE WHEN ?11 = 1 THEN 1 ELSE payment_verified END,
          founding_state = CASE WHEN founding_state = 1 AND ?4 = 'active' AND ?5 = 1 THEN 2 WHEN founding_state = 1 AND ?4 IN ('canceled', 'incomplete_expired') THEN 0 ELSE founding_state END,
          founder_group = CASE WHEN founding_state = 1 AND ?4 IN ('canceled', 'incomplete_expired') THEN NULL ELSE founder_group END",
-        vec![status.into(), i64::from(billed).into(), failed, ended_at, next, start, cancel_scheduled],
+        vec![status.into(), i64::from(billed).into(), failed, ended_at, next, start, cancel_scheduled, i64::from(persist_paid).into()],
     ).await
 }
 
@@ -1858,9 +1855,133 @@ mod tests {
             ("payment_failed_at".into(), 1_795_000_000_i64.into()),
             ("billing_ended_at".into(), kofra_store::Value::Null),
         ]);
-        pollster::block_on(apply_status(&lease, &sub, &row, "past_due", new_failed)).unwrap();
+        pollster::block_on(apply_status(
+            &lease, &sub, &row, "past_due", new_failed, false,
+        ))
+        .unwrap();
         // Param 5 (SQL ?6) is payment_failed_at; it stays at the original 1_795_000_000.
         assert_eq!(db.0.borrow()[5], kofra_store::Value::Int(1_795_000_000));
+    }
+
+    #[test]
+    fn paused_collection_persists_payment_verification_atomically_with_suspension() {
+        use std::cell::RefCell;
+        struct RecordDb(RefCell<Vec<(String, Vec<kofra_store::Value>)>>);
+        impl Db for RecordDb {
+            async fn run(
+                &self,
+                stmt: &kofra_store::Stmt,
+            ) -> Result<kofra_store::Done, kofra_store::DbError> {
+                self.0
+                    .borrow_mut()
+                    .push((stmt.sql.clone(), stmt.params.clone()));
+                Ok(kofra_store::Done {
+                    rows: Vec::new(),
+                    changes: 1,
+                })
+            }
+            async fn batch(
+                &self,
+                _: &[kofra_store::Stmt],
+            ) -> Result<Vec<kofra_store::Done>, kofra_store::DbError> {
+                Err(kofra_store::DbError::Other)
+            }
+        }
+        struct FailDb(RefCell<usize>);
+        impl Db for FailDb {
+            async fn run(
+                &self,
+                _: &kofra_store::Stmt,
+            ) -> Result<kofra_store::Done, kofra_store::DbError> {
+                *self.0.borrow_mut() += 1;
+                Err(kofra_store::DbError::Other)
+            }
+            async fn batch(
+                &self,
+                _: &[kofra_store::Stmt],
+            ) -> Result<Vec<kofra_store::Done>, kofra_store::DbError> {
+                Err(kofra_store::DbError::Other)
+            }
+        }
+        let policy = super::super::tests::test_policy();
+        let plan = Plan::find(&policy, "storage-1m").unwrap();
+        let start = now() - 60;
+        let invoice_json = serde_json::json!({
+            "id": "in_paid",
+            "status": "paid",
+            "amount_paid": 1000,
+            "collection_method": "charge_automatically",
+            "total_taxes": [{"amount": 0}],
+            "payments": {
+                "has_more": false,
+                "data": [{"status": "paid", "amount_paid": 1000, "payment": {"type": "payment_intent"}}]
+            }
+        });
+        let mut sub_json = serde_json::json!({
+            "id": "sub_fixture",
+            "customer": "cus_fixture",
+            "livemode": false,
+            "status": "active",
+            "collection_method": "charge_automatically",
+            "default_payment_method": {"type": "card", "customer": "cus_fixture"},
+            "pause_collection": {"behavior": "void"},
+            "ended_at": null,
+            "start_date": start,
+            "cancel_at": null,
+            "cancel_at_period_end": false,
+            "latest_invoice": invoice_json,
+            "items": {
+                "has_more": false,
+                "data": [
+                    item("price_base", Some("mtr_storage"), None, 100 + 30 * 86_400),
+                    item("price_over", Some("mtr_download"), None, 100 + 30 * 86_400)
+                ]
+            }
+        });
+        let sub: Subscription = serde_json::from_value(sub_json.take()).unwrap();
+        let row = Row(vec![
+            ("status".into(), "active".into()),
+            ("base_price_id".into(), "price_base".into()),
+            ("overage_price_id".into(), "price_over".into()),
+            ("storage_meter_id".into(), "mtr_storage".into()),
+            ("download_meter_id".into(), "mtr_download".into()),
+            ("ever_billed".into(), 0_i64.into()),
+            ("payment_verified".into(), 0_i64.into()),
+            ("payment_failed_at".into(), kofra_store::Value::Null),
+            ("billing_ended_at".into(), kofra_store::Value::Null),
+            ("contract_started_at".into(), start.into()),
+        ]);
+
+        let db = RecordDb(RefCell::new(Vec::new()));
+        pollster::block_on(reconcile_active(
+            &db::Lease::held(&db, "ws_1"),
+            &stripe::Stripe::offline(false),
+            &sub,
+            &row,
+            &plan,
+            0,
+            &policy,
+        ))
+        .unwrap();
+        let writes = db.0.borrow();
+        assert_eq!(writes.len(), 1, "expected a single atomic fenced update");
+        assert!(writes[0].0.contains("payment_verified = CASE WHEN ?11 = 1"));
+        assert_eq!(writes[0].1[3], kofra_store::Value::Text("suspended".into()));
+        assert_eq!(writes[0].1[4], kofra_store::Value::Int(1));
+        assert_eq!(writes[0].1[10], kofra_store::Value::Int(1));
+
+        let fail = FailDb(RefCell::new(0));
+        let err = pollster::block_on(reconcile_active(
+            &db::Lease::held(&fail, "ws_1"),
+            &stripe::Stripe::offline(false),
+            &sub,
+            &row,
+            &plan,
+            0,
+            &policy,
+        ));
+        assert!(err.is_err());
+        assert_eq!(*fail.0.borrow(), 1);
     }
 
     #[derive(Clone)]
