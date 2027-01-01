@@ -4,15 +4,20 @@
 //! unless an `Option` field says how it is read, and a parsed `Value` keeps
 //! only the last of two equal fields.
 //!
-//! This is a source check. It follows local names within a file. It cannot
-//! resolve re-exports across files, expand macros or verify custom readers.
+//! This source check follows same-crate imports and type aliases in conventional
+//! module files. Macro definitions and statement arguments can expose item syntax
+//! to the check. Items visible only after expansion, paths from `#[path]`, and
+//! type-dependent lookup such as associated types and inferred method receivers
+//! need information from the compiler. The index approximates module visibility
+//! and leaves external re-exports and arbitrary custom reader behavior to review.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
 
+use syn::ext::IdentExt;
 use syn::{
     ExprCall, Field, Item,
     visit::{self, Visit},
@@ -41,6 +46,9 @@ const SAY_WHICH: &str = "say how a field is read: `#[serde(deserialize_with = \"
 const FROM_BYTES: &str = "reads a parsed `Value`, which has already dropped a repeated field: read the type from the bytes, as `validate::json_body` does";
 
 const UNVERIFIED: &str = "cannot check whether this deserializer wraps a parsed Value. Read from bytes as validate::json_body does";
+
+const UNRESOLVED_READER: &str =
+    "cannot resolve imported reader. Read from bytes as validate::json_body does";
 
 const PLANE_ANSWER: &str =
     "reads a field the management plane left out as `None`: use `answer::read`";
@@ -98,12 +106,12 @@ const BARE: &[&str] = &[
 
 pub fn needs_present_reader(field: &Field) -> Result<bool, String> {
     if !matches!(
-        Names::default().reading(field, fields::DefaultValue::Absent),
+        Names::default().reading(&Names::field_types(), field, fields::DefaultValue::Absent),
         Reading::Bare
     ) {
         return Ok(false);
     }
-    if matches!(&field.ty, syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "Option"))
+    if matches!(&field.ty, syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident.unraw() == "Option"))
     {
         return Ok(true);
     }
@@ -126,13 +134,19 @@ struct Scan<'a, 'ast> {
     file: &'a str,
     found: &'a mut Found,
     names: Names<'ast>,
+    types: Names<'ast>,
+    shadowed_macros: HashSet<String>,
+    locals: HashSet<String>,
     streams: HashMap<String, Input>,
 }
 
 impl<'ast> Scan<'_, 'ast> {
     fn input(&self, expr: &syn::Expr) -> Option<Input> {
         match expr {
-            syn::Expr::Path(p) => self.streams.get(&p.path.get_ident()?.to_string()).copied(),
+            syn::Expr::Path(p) => self
+                .streams
+                .get(&p.path.get_ident()?.unraw().to_string())
+                .copied(),
             syn::Expr::Reference(r) => self.input(&r.expr),
             syn::Expr::Call(c) => {
                 let syn::Expr::Path(p) = &*c.func else {
@@ -152,12 +166,43 @@ impl<'ast> Scan<'_, 'ast> {
 
     fn function(&mut self, sig: &'ast syn::Signature, block: &'ast syn::Block) {
         let outer = std::mem::take(&mut self.streams);
+        let locals = std::mem::take(&mut self.locals);
         self.visit_signature(sig);
+        for arg in &sig.inputs {
+            if let syn::FnArg::Typed(arg) = arg {
+                self.bind_local(&arg.pat);
+            }
+        }
         for (_, name) in names::deserializer_inputs(sig) {
             self.streams.insert(name, Input::Parameter);
         }
         self.visit_block(block);
         self.streams = outer;
+        self.locals = locals;
+    }
+
+    fn bind_local(&mut self, pat: &syn::Pat) {
+        struct Bindings<'a>(&'a mut HashSet<String>);
+        impl<'ast> Visit<'ast> for Bindings<'_> {
+            fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
+                self.0.insert(pat.ident.unraw().to_string());
+                visit::visit_pat_ident(self, pat);
+            }
+        }
+        Bindings(&mut self.locals).visit_pat(pat);
+    }
+
+    fn scoped(&mut self, visit: impl FnOnce(&mut Self)) {
+        let locals = self.locals.clone();
+        let streams = self.streams.clone();
+        visit(self);
+        self.locals = locals;
+        self.streams = streams;
+    }
+
+    fn is_local(&self, path: &syn::Path) -> bool {
+        path.get_ident()
+            .is_some_and(|id| self.locals.contains(&id.unraw().to_string()))
     }
 
     fn fields(&mut self, owner: &str, fields: &syn::Fields, default: fields::DefaultValue) {
@@ -165,9 +210,9 @@ impl<'ast> Scan<'_, 'ast> {
             let name = field
                 .ident
                 .as_ref()
-                .map_or_else(|| index.to_string(), ToString::to_string);
+                .map_or_else(|| index.to_string(), |id| id.unraw().to_string());
             let key = format!("{} {owner}.{name}", self.file);
-            match self.names.reading(field, default) {
+            match self.names.reading(&self.types, field, default) {
                 Reading::Other | Reading::Explicit => {}
                 Reading::Bare => self.found.bare.push(key),
                 Reading::DefaultNullable => self.found.errors.push(format!(
@@ -178,6 +223,68 @@ impl<'ast> Scan<'_, 'ast> {
                 )),
             }
         }
+    }
+
+    fn reads(&mut self, attrs: &[syn::Attribute]) -> bool {
+        match fields::reads(attrs, &self.types) {
+            Ok(reads) => reads,
+            Err(name) => {
+                self.found.errors.push(format!(
+                    "{}: cannot resolve imported `Deserialize` derive `{name}`",
+                    self.file
+                ));
+                false
+            }
+        }
+    }
+
+    fn macro_fields(&mut self, name: &str) {
+        self.found.errors.push(format!(
+            "{}: cannot check fields generated by `{name}!`. Define deserialized types directly",
+            self.file
+        ));
+    }
+
+    fn reader_path(&self, path: &syn::Path) -> String {
+        let name = self.names.path(path);
+        if path.segments.len() < 2 {
+            return name;
+        }
+        let mut ty = path.clone();
+        let Some(last) = ty.segments.pop() else {
+            return name;
+        };
+        let method = last.into_value().ident.unraw();
+        ty.segments.pop_punct();
+        let mut owner = self.types.path(&ty);
+        for _ in 0..=self.types.type_alias_count() {
+            let candidate = format!("{owner}::{method}");
+            if self.names.reader_inputs(&candidate).is_some() {
+                return candidate;
+            }
+            let Some(alias) = self.types.type_alias(&owner) else {
+                break;
+            };
+            let syn::Type::Path(target) = &*alias.ty else {
+                break;
+            };
+            let scope = owner
+                .strip_suffix(&alias.ident.unraw().to_string())
+                .unwrap_or_default();
+            owner = self
+                .types
+                .definition(&owner, alias)
+                .path_in(scope, &target.path);
+        }
+        name
+    }
+
+    fn unresolved_reader(&self, name: &str, path: &syn::Path) -> bool {
+        self.names.unresolved(name)
+            && (name.ends_with("::from_value")
+                || path.segments.last().is_some_and(|s| {
+                    s.ident.unraw() == "from_value" || s.ident.unraw() == "deserialize"
+                }))
     }
 }
 
@@ -199,10 +306,17 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
 
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
         if let Some((_, items)) = &item.content {
-            let outer = self.names.clone();
+            let nested = self.names.nested(&item.ident);
+            let outer = std::mem::replace(&mut self.names, nested);
+            let nested_types = self.types.nested(&item.ident);
+            let outer_types = std::mem::replace(&mut self.types, nested_types);
+            self.types.collect(items.iter());
             self.names.collect(items.iter());
+            let shadowed = self.shadowed_macros.clone();
             visit::visit_item_mod(self, item);
+            self.shadowed_macros = shadowed;
             self.names = outer;
+            self.types = outer_types;
         }
     }
 
@@ -226,13 +340,14 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
-        self.streams.remove(&pat.ident.to_string());
+        self.streams.remove(&pat.ident.unraw().to_string());
         visit::visit_pat_ident(self, pat);
     }
 
     fn visit_local(&mut self, local: &'ast syn::Local) {
         let stream = local.init.as_ref().and_then(|i| self.input(&i.expr));
         visit::visit_local(self, local);
+        self.bind_local(&local.pat);
         let binding = match &local.pat {
             syn::Pat::Type(typed) => &*typed.pat,
             pat => pat,
@@ -240,31 +355,98 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
         if let Some(source) = stream
             && let syn::Pat::Ident(pat) = binding
         {
-            self.streams.insert(pat.ident.to_string(), source);
+            self.streams.insert(pat.ident.unraw().to_string(), source);
         }
+    }
+
+    fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
+        self.scoped(|scan| {
+            for pat in &closure.inputs {
+                scan.bind_local(pat);
+            }
+            visit::visit_expr_closure(scan, closure);
+        });
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        self.scoped(|scan| {
+            scan.bind_local(&arm.pat);
+            visit::visit_arm(scan, arm);
+        });
+    }
+
+    fn visit_expr_let(&mut self, expr: &'ast syn::ExprLet) {
+        self.visit_expr(&expr.expr);
+        self.visit_pat(&expr.pat);
+        self.bind_local(&expr.pat);
+    }
+
+    fn visit_expr_if(&mut self, expr: &'ast syn::ExprIf) {
+        self.scoped(|scan| {
+            scan.visit_expr(&expr.cond);
+            scan.visit_block(&expr.then_branch);
+        });
+        if let Some((_, otherwise)) = &expr.else_branch {
+            self.visit_expr(otherwise);
+        }
+    }
+
+    fn visit_expr_while(&mut self, expr: &'ast syn::ExprWhile) {
+        self.scoped(|scan| visit::visit_expr_while(scan, expr));
+    }
+
+    fn visit_expr_for_loop(&mut self, expr: &'ast syn::ExprForLoop) {
+        self.visit_expr(&expr.expr);
+        self.scoped(|scan| {
+            scan.visit_pat(&expr.pat);
+            scan.bind_local(&expr.pat);
+            scan.visit_block(&expr.body);
+        });
     }
 
     fn visit_block(&mut self, block: &'ast syn::Block) {
         let streams = self.streams.clone();
+        let locals = self.locals.clone();
         let items = block.stmts.iter().filter_map(|s| match s {
             syn::Stmt::Item(
-                i @ (Item::Use(_) | Item::Type(_) | Item::Fn(_) | Item::Mod(_) | Item::Impl(_)),
+                i @ (Item::Use(_)
+                | Item::Static(_)
+                | Item::Const(_)
+                | Item::Type(_)
+                | Item::Fn(_)
+                | Item::Mod(_)
+                | Item::Impl(_)
+                | Item::Trait(_)
+                | Item::Struct(_)
+                | Item::Enum(_)
+                | Item::Union(_)),
             ) => Some(i),
             _ => None,
         });
-        let outer = items.clone().next().map(|_| self.names.clone());
-        self.names.collect(items);
-        visit::visit_block(self, block);
-        if let Some(names) = outer {
-            self.names = names;
+        let outer = items
+            .clone()
+            .next()
+            .map(|_| (self.names.clone(), self.types.clone()));
+        if outer.is_some() {
+            self.types.enter_block();
+            self.types.collect_block(items.clone(), None);
+            self.names.collect_block(items, Some(&mut self.locals));
         }
+        let shadowed = self.shadowed_macros.clone();
+        visit::visit_block(self, block);
+        self.shadowed_macros = shadowed;
+        if let Some((names, types)) = outer {
+            self.names = names;
+            self.types = types;
+        }
+        self.locals = locals;
         self.streams = streams;
     }
 
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
-        if fields::reads(&item.attrs, &self.names) {
+        if self.reads(&item.attrs) {
             self.fields(
-                &item.ident.to_string(),
+                &item.ident.unraw().to_string(),
                 &item.fields,
                 self.names.defaults(&item.attrs),
             );
@@ -272,10 +454,10 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
-        if fields::reads(&item.attrs, &self.names) {
+        if self.reads(&item.attrs) {
             for variant in &item.variants {
                 self.fields(
-                    &format!("{}::{}", item.ident, variant.ident),
+                    &format!("{}::{}", item.ident.unraw(), variant.ident.unraw()),
                     &variant.fields,
                     fields::DefaultValue::Absent,
                 );
@@ -287,12 +469,13 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
         let name = self.names.path(&item.mac.path);
         if let Some(ident) = &item.ident {
+            self.shadowed_macros.insert(ident.unraw().to_string());
             let tokens = item.mac.tokens.to_string();
             if !tokens.contains("struct") && !tokens.contains("enum") {
                 return;
             }
             if self.file == "kofra-api-types/src/bounded.rs"
-                && ident == "distinct_list"
+                && ident.unraw() == "distinct_list"
                 && !tokens.contains("Option")
             {
                 return;
@@ -302,10 +485,39 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
         {
             return;
         }
-        self.found.errors.push(format!(
-            "{}: cannot check fields generated by `{name}!`. Define deserialized types directly",
-            self.file
-        ));
+        self.macro_fields(&name);
+    }
+
+    fn visit_stmt_macro(&mut self, item: &'ast syn::StmtMacro) {
+        let builtin = !item
+            .mac
+            .path
+            .get_ident()
+            .is_some_and(|id| self.shadowed_macros.contains(&id.unraw().to_string()))
+            && self.types.builtin_stringify(&item.mac.path);
+        if !test_only(&item.attrs)
+            && !builtin
+            && syn::parse2::<syn::File>(item.mac.tokens.clone()).is_ok_and(|file| {
+                file.items.iter().any(|item| {
+                    let attrs = match item {
+                        Item::Struct(item) => &item.attrs,
+                        Item::Enum(item) => &item.attrs,
+                        _ => return false,
+                    };
+                    !test_only(attrs) && !matches!(fields::reads(attrs, &self.types), Ok(false))
+                })
+            })
+        {
+            let spelling = item
+                .mac
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.unraw().to_string())
+                .collect::<Vec<_>>()
+                .join("::");
+            self.macro_fields(&spelling);
+        }
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
@@ -320,9 +532,12 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_expr_call(&mut self, call: &'ast ExprCall) {
-        if let syn::Expr::Path(p) = &*call.func {
-            let name = self.names.path(&p.path);
-            if let Some(inputs) = self.names.reader_inputs(&name)
+        if let syn::Expr::Path(p) = &*call.func
+            && !self.is_local(&p.path)
+        {
+            let name = self.reader_path(&p.path);
+            if !self.unresolved_reader(&name, &p.path)
+                && let Some(inputs) = self.names.reader_inputs(&name)
                 && inputs.iter().all(|&index| {
                     match call.args.get(index).and_then(|arg| self.input(arg)) {
                         Some(Input::Bytes) => true,
@@ -343,10 +558,14 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
-        let name = self.names.path(&expr.path);
+        if self.is_local(&expr.path) {
+            return;
+        }
+        let name = self.reader_path(&expr.path);
         let last = name.rsplit("::").next().unwrap_or_default();
         let why = match last {
-            "from_value" => Some(FROM_BYTES),
+            _ if self.unresolved_reader(&name, &expr.path) => Some(UNRESOLVED_READER),
+            "from_value" if !self.names.known_value(&name) => Some(FROM_BYTES),
             _ if self.names.reader_inputs(&name).is_some() => Some(UNVERIFIED),
             "from_slice" | "from_str" | "from_reader"
                 if self.file.starts_with("kofra-storage-mgmt/")
@@ -355,7 +574,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
                         .path
                         .segments
                         .first()
-                        .is_some_and(|s| s.ident == "serde_json")
+                        .is_some_and(|s| s.ident.unraw() == "serde_json")
                         || name.split("::").any(|segment| segment == "serde_json")
                         || name == last
                         || name.starts_with("Deserializer::")) =>
@@ -373,18 +592,29 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 }
 
-fn scan(file: &str, source: &str, found: &mut Found) -> Result<(), String> {
-    let parsed = syn::parse_file(source).map_err(|e| format!("{file}: {e}"))?;
-    let mut names = Names::default();
+fn scan_parsed<'ast>(
+    file: &str,
+    parsed: &'ast syn::File,
+    mut names: Names<'ast>,
+    mut types: Names<'ast>,
+    found: &mut Found,
+) {
     names.collect(parsed.items.iter());
+    types.collect(parsed.items.iter());
+    let inherited = names.inherited_stringify();
     Scan {
         file,
         found,
         names,
+        types,
+        shadowed_macros: inherited
+            .then(|| "stringify".to_owned())
+            .into_iter()
+            .collect(),
+        locals: HashSet::new(),
         streams: HashMap::new(),
     }
-    .visit_file(&parsed);
-    Ok(())
+    .visit_file(parsed);
 }
 
 fn judge(found: Found, listed: &[&str]) -> Vec<String> {
@@ -423,18 +653,96 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-pub fn problems(root: &Path) -> Result<Vec<String>, String> {
+fn scan_crate(root: &Path, dir: &Path, found: &mut Found) -> Result<(), String> {
     let mut files = Vec::new();
-    for dir in SCANNED {
-        sources(&root.join(dir), &mut files)?;
-    }
+    sources(dir, &mut files)?;
     files.sort();
-    let mut found = Found::default();
+    let mut parsed = Vec::new();
     for path in files {
         let source = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = syn::parse_file(&source).map_err(|e| format!("{}: {e}", path.display()))?;
+        let relative = path.strip_prefix(dir).map_err(|e| e.to_string())?;
+        let parent = relative.parent().unwrap_or(Path::new(""));
+        let mut module = String::from("crate::");
+        for component in parent.components() {
+            module.push_str(&component.as_os_str().to_string_lossy());
+            module.push_str("::");
+        }
+        let stem = relative.file_stem().unwrap_or_default().to_string_lossy();
+        if stem != "mod"
+            && !(parent.as_os_str().is_empty() && matches!(stem.as_ref(), "lib" | "main"))
+        {
+            module.push_str(&stem);
+            module.push_str("::");
+        }
         let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
         let name = relative.strip_prefix("crates").unwrap_or(relative);
-        scan(&name.to_string_lossy(), &source, &mut found)?;
+        parsed.push((module, name.to_string_lossy().into_owned(), file));
+    }
+    // An inline production module can share a name with an external test
+    // file. Its children are live even though that file must not supply names.
+    #[derive(Default)]
+    struct Module {
+        production: bool,
+        external: bool,
+    }
+    fn declarations(module: &str, items: &[Item], children: &mut HashMap<String, Module>) {
+        for item in items {
+            if let Item::Mod(child) = item {
+                let key = format!("{module}{}::", child.ident.unraw());
+                let state = children.entry(key.clone()).or_default();
+                if test_only(&child.attrs) {
+                    continue;
+                }
+                state.production = true;
+                if let Some((_, items)) = &child.content {
+                    declarations(&key, items, children);
+                } else {
+                    state.external = true;
+                }
+            }
+        }
+    }
+    // Visit parents before either child.rs or child/mod.rs. Keep undeclared
+    // files in scope because module declarations can be generated by macros.
+    parsed.sort_by_key(|(module, _, _)| module.len());
+    let mut children = HashMap::<String, Module>::new();
+    parsed.retain(|(module, _, file)| {
+        if children.iter().any(|(prefix, state)| {
+            if prefix == module {
+                !state.external
+            } else {
+                !state.production && module.starts_with(prefix)
+            }
+        }) {
+            return false;
+        }
+        declarations(module, &file.items, &mut children);
+        true
+    });
+    let mut index = Names::default();
+    let mut types = Names::field_types();
+    let modules = parsed
+        .iter()
+        .map(|(module, _, file)| (module.as_str(), file.items.iter()));
+    index.collect_modules(modules.clone());
+    types.collect_modules(modules);
+    for (module, name, file) in &parsed {
+        scan_parsed(
+            name,
+            file,
+            Names::with_index(&index, module),
+            Names::with_index(&types, module),
+            found,
+        );
+    }
+    Ok(())
+}
+
+pub fn problems(root: &Path) -> Result<Vec<String>, String> {
+    let mut found = Found::default();
+    for dir in SCANNED {
+        scan_crate(root, &root.join(dir), &mut found)?;
     }
     Ok(judge(found, BARE))
 }
@@ -442,6 +750,16 @@ pub fn problems(root: &Path) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod regressions {
+        include!("absent/regressions.rs");
+    }
+
+    pub(super) fn scan(file: &str, source: &str, found: &mut Found) -> Result<(), String> {
+        let parsed = syn::parse_file(source).map_err(|e| format!("{file}: {e}"))?;
+        scan_parsed(file, &parsed, Names::default(), Names::field_types(), found);
+        Ok(())
+    }
 
     fn judged(file: &str, source: &str, listed: &[&str]) -> Vec<String> {
         let mut found = Found::default();
@@ -488,6 +806,3 @@ mod tests {
         assert!(judged("kofra-api-core/src/problem.rs", source, &[]).is_empty());
     }
 }
-
-#[cfg(test)]
-mod regressions;
