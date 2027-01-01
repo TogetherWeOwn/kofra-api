@@ -12,7 +12,7 @@ test("Python checks read one snapshot and refuse new baseline entries", (t) => {
     return spawnSync(command, args, { cwd, encoding: "utf8", env: { ...process.env, PYTHON_LINT_CACHE: join(cwd, "unused") } });
   }
   function git(...args) {
-    const result = run("git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", ...args);
+    const result = run("git", "-c", "user.name=test", "-c", "user.email=test", ...args);
     assert.equal(result.status, 0, result.stderr);
   }
   for (const file of ["scripts/check-python", "scripts/shared-check", ".python-check.toml", ".python-check.json", ".github/scripts/json_boundary.py"]) {
@@ -46,4 +46,5 @@ test("Python checks read one snapshot and refuse new baseline entries", (t) => {
   writeFileSync(join(cwd, ".github/scripts/json_boundary.py"), "# changed");
   assert.match(check().stderr, /Unexpected change/);
   assert.equal(run("scripts/shared-check", "unknown").status, 2);
+  assert.equal(check("--staged", "--tree", "HEAD").status, 2);
 });

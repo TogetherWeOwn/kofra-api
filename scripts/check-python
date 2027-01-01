@@ -27,7 +27,7 @@ def snapshot(root, args):
         if not any(p.endswith((".py", ".toml", "uv.lock", "pyrightconfig.json", ".python-check.json"))
                    or p in ("scripts/check-python", "scripts/shared-check", "scripts/python-tools") for p in changed):
             return False
-    elif args.tree:
+    elif args.tree is not None:
         tree = git("rev-parse", "--verify", "--end-of-options", args.tree + "^{tree}")
     else:
         for name in git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0"):
@@ -130,8 +130,7 @@ def check(root):
 
     cache = root / ".basedpyright"
     cache.mkdir(exist_ok=True)
-    group = config["group"][0]
-    sdk = root / group["uv"]
+    sdk = root / config["sdk"]
     stdlib = root.parent / "stdlib"
     subprocess.run(["python3", "-m", "venv", "--without-pip", stdlib], check=True)
     subprocess.run([uv, "sync", "--locked", "--no-install-project", "--project", sdk], check=True,
@@ -152,14 +151,16 @@ def check(root):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--staged", action="store_true")
-    mode.add_argument("--tree")
+    parser.add_argument("--staged", action="store_true")
+    parser.add_argument("--tree")
+    args = parser.parse_args()
+    if args.staged and args.tree is not None:
+        parser.error("--staged and --tree cannot be used together")
     with tempfile.TemporaryDirectory() as work:
         root = Path(work) / "source"
         root.mkdir()
         try:
-            if snapshot(root, parser.parse_args()):
+            if snapshot(root, args):
                 check(root)
         except (SyntaxError, ValueError) as error:
             sys.exit(str(error))

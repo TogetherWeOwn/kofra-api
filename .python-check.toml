@@ -1,9 +1,4 @@
 # Inputs for scripts/check-python.
 boundary = ".github/scripts/json_boundary.py"
 generated = ["sdk/python/src/kofra/_generated/", "sdk/python/src/kofra/_operations.py"]
-imports = [".github/scripts", "sdk/python/src"]
-
-[[group]]
-paths = ["sdk/python/"]
-imports = ["sdk/python/src"]
-uv = "sdk/python"
+sdk = "sdk/python"
