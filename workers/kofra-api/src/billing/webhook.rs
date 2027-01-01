@@ -25,11 +25,14 @@ struct Event {
 #[derive(Deserialize)]
 struct EventData {
     object: Value,
+    #[serde(default)]
+    previous_attributes: Value,
 }
 
 enum Signal<'a> {
     Checkout(&'a str),
     Subscription(&'a str),
+    Customer,
 }
 
 impl Event {
@@ -55,21 +58,26 @@ impl Event {
 
     fn signal(&self) -> BillingResult<Option<(&str, Signal<'_>)>> {
         let object = &self.data.object;
-        let signal = match self.kind.as_str() {
-            "checkout.session.completed" | "checkout.session.expired" => Signal::Checkout(
-                object["id"]
-                    .as_str()
-                    .filter(|id| stripe::checkout_id(id, self.livemode))
-                    .ok_or(Fault::Invalid)?,
+        let customer = object["customer"].as_str();
+        let (customer, signal) = match self.kind.as_str() {
+            "checkout.session.completed" | "checkout.session.expired" => (
+                customer,
+                Signal::Checkout(
+                    object["id"]
+                        .as_str()
+                        .filter(|id| stripe::checkout_id(id, self.livemode))
+                        .ok_or(Fault::Invalid)?,
+                ),
             ),
-            "customer.subscription.updated" | "customer.subscription.deleted" => {
+            "customer.subscription.updated" | "customer.subscription.deleted" => (
+                customer,
                 Signal::Subscription(
                     object["id"]
                         .as_str()
                         .filter(|id| stripe::object_id(id, "sub_"))
                         .ok_or(Fault::Invalid)?,
-                )
-            }
+                ),
+            ),
             "invoice.paid" | "invoice.payment_failed" => {
                 let parent = &object["parent"]["subscription_details"]["subscription"];
                 let Some(id) = parent.as_str().or_else(|| object["subscription"].as_str()) else {
@@ -78,12 +86,20 @@ impl Event {
                 if !stripe::object_id(id, "sub_") {
                     return Err(Fault::Invalid);
                 }
-                Signal::Subscription(id)
+                (customer, Signal::Subscription(id))
+            }
+            "customer.updated" => (object["id"].as_str(), Signal::Customer),
+            "customer.source.deleted" | "payment_method.detached" => {
+                // Detachment can clear the customer on the event object.
+                let previous = self.data.previous_attributes["customer"].as_str();
+                let Some(customer) = previous.or(customer) else {
+                    return Ok(None);
+                };
+                (Some(customer), Signal::Customer)
             }
             _ => return Ok(None),
         };
-        let customer = object["customer"]
-            .as_str()
+        let customer = customer
             .filter(|id| stripe::object_id(id, "cus_"))
             .ok_or(Fault::Invalid)?;
         Ok(Some((customer, signal)))
@@ -203,6 +219,15 @@ async fn reconcile(
     let linked_checkout = row.opt_text("checkout_id")?;
     let attempt = row.opt_text("attempt_id")?;
     let subscription_id = match signal {
+        Signal::Customer => {
+            let Some(id) = linked_sub else {
+                return Ok(());
+            };
+            if row.opt_text("customer_id")?.as_deref() != Some(customer) {
+                return Ok(());
+            }
+            id
+        }
         Signal::Subscription(id) if linked_sub.as_deref() == Some(id) => id.to_owned(),
         Signal::Subscription(_) if awaits_link(&row)? => {
             let superseded = expired.zip(linked_checkout).is_some_and(|(made_by, open)| {

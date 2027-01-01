@@ -92,20 +92,20 @@ export function legacyPaymentSource(options) {
 				])
 			]);
 
+			const state = async (workspace, at) => {
+				const response = await mf.dispatchFetch('http://console.invalid/billing/v1/state', {
+					headers: {
+						[FIXTURE_TIME]: String(at * 1000),
+						Authorization: `Bearer ${assertion(workspace, 'usr_owner', at * 1000)}`
+					}
+				});
+				assert.equal(response.status, 200);
+				const { status, capacity_status } = await response.json();
+				return [status, capacity_status];
+			};
 			for (const { name, workspace, expected } of cases) {
 				await t.test(name, async () => {
-					const state = async () => {
-						const response = await mf.dispatchFetch('http://console.invalid/billing/v1/state', {
-							headers: {
-								[FIXTURE_TIME]: String(NOW * 1000),
-								Authorization: `Bearer ${assertion(workspace, 'usr_owner', NOW * 1000)}`
-							}
-						});
-						assert.equal(response.status, 200);
-						const { status, capacity_status } = await response.json();
-						return [status, capacity_status];
-					};
-					assert.deepEqual(await state(), ['checkout_pending', 'paused']);
+					assert.deepEqual(await state(workspace, NOW), ['checkout_pending', 'paused']);
 					const response = await mf.dispatchFetch(
 						WEBHOOK_URL,
 						webhook(NOW, {
@@ -116,10 +116,59 @@ export function legacyPaymentSource(options) {
 						})
 					);
 					assert.equal(response.status, 204, await response.text());
-					assert.deepEqual(await state(), [
+					assert.deepEqual(await state(workspace, NOW), [
 						expected === 'paused' ? 'checkout_pending' : 'active',
 						expected
 					]);
+				});
+			}
+
+			const changes = [
+				{
+					name: 'customer_card',
+					path: '/v1/customers/cus_customer_card',
+					defaultSource: {
+						id: 'src_replacement',
+						object: 'source',
+						type: 'sepa_debit',
+						status: 'chargeable',
+						usage: 'reusable',
+						customer: 'cus_customer_card'
+					},
+					type: 'customer.updated',
+					data: {
+						object: { id: 'cus_customer_card', default_source: 'src_replacement' },
+						previous_attributes: { default_source: 'card_fixture' }
+					}
+				},
+				{
+					name: 'reusable_source',
+					path: '/v1/customers/cus_reusable_source',
+					type: 'customer.source.deleted',
+					data: { object: { id: 'src_fixture', object: 'source', customer: 'cus_reusable_source' } }
+				},
+				{
+					name: 'subscription_card',
+					path: '/v1/subscriptions/sub_subscription_card',
+					type: 'payment_method.detached',
+					data: {
+						object: { id: 'pm_fixture', customer: null },
+						previous_attributes: { customer: 'cus_subscription_card' }
+					}
+				}
+			];
+			for (const { name, path, defaultSource = null, type, data } of changes) {
+				await t.test(`${type} pauses capacity after the legacy default changes`, async () => {
+					const { workspace } = cases.find((one) => one.name === name);
+					const at = NOW + 1;
+					assert.deepEqual(await state(workspace, at), ['active', 'paid']);
+					replies.get(path).default_source = defaultSource;
+					const response = await mf.dispatchFetch(
+						WEBHOOK_URL,
+						webhook(at, { id: `evt_change_${name}`, created: at, type, data })
+					);
+					assert.equal(response.status, 204, await response.text());
+					assert.deepEqual(await state(workspace, at), ['checkout_pending', 'paused']);
 				});
 			}
 		});
