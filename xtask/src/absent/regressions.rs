@@ -1930,3 +1930,75 @@ fn lowercase_external_modules_can_still_qualify_types() {
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].contains("Packet.x: a bare"));
 }
+
+#[test]
+fn external_non_values_cannot_replace_a_reader() {
+    for other in [
+        "std::stringify",
+        "std::println",
+        "serde_json::json",
+        "std::option",
+    ] {
+        let other = format!("use {other} as from_value;");
+        for reader in ["serde_json::from_value", "crate::provider::load"] {
+            let value = format!("use {reader} as from_value;");
+            for imports in [format!("{other}{value}"), format!("{value}{other}")] {
+                let input =
+                    format!("{imports} fn run(v:serde_json::Value){{let _=from_value::<u8>(v);}}");
+                let errors = renamed_import("macro-module-reader", READER_PAIR, &input);
+                assert_eq!(errors.len(), 1, "{imports} {errors:?}");
+                assert!(errors[0].contains("validate::json_body"), "{errors:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn module_aliases_win_over_values_in_qualified_types() {
+    for name in ["group", "Option"] {
+        for module in ["std::option", "crate::provider::options"] {
+            let ty = format!("use {module} as {name};");
+            let value = format!("use std::mem::drop as {name};");
+            for imports in [format!("{ty}{value}"), format!("{value}{ty}"), ty.clone()] {
+                let input = format!(
+                    "{imports} #[derive(serde::Deserialize)] struct Packet{{x:{name}::Option<u16>}}"
+                );
+                let errors = renamed_import(
+                    "module-qualified",
+                    "pub use std::option as options;",
+                    &input,
+                );
+                assert_eq!(errors.len(), 1, "{imports} {errors:?}");
+                assert!(errors[0].contains("Packet.x: a bare"), "{errors:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn local_trait_is_not_an_imported_reader() {
+    let ty = "use crate::provider::Tag as from_value;";
+    let value = "use crate::provider::load as from_value;";
+    for imports in [format!("{ty}{value}"), format!("{value}{ty}")] {
+        let input = format!("{imports} fn run(v:serde_json::Value){{let _=from_value::<u8>(v);}}");
+        let errors = renamed_import(
+            "trait-value",
+            "pub trait Tag {} pub fn load<T>(_:serde_json::Value)->Vec<T>{Vec::new()}",
+            &input,
+        );
+        assert!(errors.is_empty(), "{imports} {errors:?}");
+    }
+}
+
+#[test]
+fn stringify_alias_is_independent_of_an_enum() {
+    let ty = "use crate::provider::Thing as render;";
+    let text = "use std::stringify as render;";
+    for imports in [format!("{ty}{text}"), format!("{text}{ty}")] {
+        let input = format!(
+            "{imports} fn run(){{render!{{#[derive(serde::Deserialize)] struct Packet{{x:Option<u8>}}}}}}"
+        );
+        let errors = renamed_import("text-enum", "pub enum Thing{}", &input);
+        assert!(errors.is_empty(), "{imports} {errors:?}");
+    }
+}

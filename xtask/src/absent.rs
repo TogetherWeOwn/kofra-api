@@ -413,6 +413,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
                 | Item::Fn(_)
                 | Item::Mod(_)
                 | Item::Impl(_)
+                | Item::Trait(_)
                 | Item::Struct(_)
                 | Item::Enum(_)
                 | Item::Union(_)),
@@ -485,11 +486,8 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_stmt_macro(&mut self, item: &'ast syn::StmtMacro) {
-        let name = self.types.path(&item.mac.path);
-        let builtin = matches!(name.as_str(), "std::stringify" | "core::stringify")
-            || (item.mac.path.is_ident("stringify")
-                && !self.stringify_shadowed
-                && !self.types.imports_stringify());
+        let builtin = !(item.mac.path.is_ident("stringify") && self.stringify_shadowed)
+            && self.types.builtin_stringify(&item.mac.path);
         if !test_only(&item.attrs)
             && !builtin
             && syn::parse2::<syn::File>(item.mac.tokens.clone()).is_ok_and(|file| {

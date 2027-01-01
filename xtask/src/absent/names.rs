@@ -10,6 +10,7 @@ pub(super) struct Names<'a> {
     type_only_items: HashSet<String>,
     deserialize_derives: HashSet<String>,
     stringify_modules: HashSet<String>,
+    stringify_aliases: HashSet<String>,
     macros: HashSet<String>,
     imported_macros: HashSet<String>,
     alternatives: Vec<(String, String)>,
@@ -77,8 +78,23 @@ impl<'a> Names<'a> {
         })
     }
 
-    pub(super) fn imports_stringify(&self) -> bool {
-        self.imported_macros.contains("stringify")
+    pub(super) fn builtin_stringify(&self, path: &Path) -> bool {
+        if let Some(id) = path.get_ident() {
+            let name = id.to_string();
+            if self.stringify_aliases.contains(&name) {
+                return true;
+            }
+            if self.imported_macros.contains(&name) {
+                return false;
+            }
+            if name == "stringify" {
+                return true;
+            }
+        }
+        matches!(
+            self.path(path).as_str(),
+            "std::stringify" | "core::stringify"
+        )
     }
 
     pub(super) fn derive(&self, path: &Path) -> bool {
@@ -171,6 +187,8 @@ impl<'a> Names<'a> {
             let alternatives = std::mem::take(&mut self.alternatives);
             let index = self.index.unwrap_or(self);
             let mut selected = HashMap::new();
+            let mut definite_values = HashMap::new();
+            let mut stringify_aliases = HashSet::new();
             let mut values = Vec::new();
             let mut derives = Vec::new();
             let mut type_bindings = HashSet::new();
@@ -188,6 +206,11 @@ impl<'a> Names<'a> {
                 let ty = index.types.contains_key(&resolved)
                     || index.type_only_items.contains(&resolved)
                     || external_type(&resolved);
+                if matches!(resolved.as_str(), "std::stringify" | "core::stringify")
+                    || index.stringify_aliases.contains(&resolved)
+                {
+                    stringify_aliases.insert(binding.clone());
+                }
                 let is_macro =
                     index.macros.contains(&resolved) || index.imported_macros.contains(&resolved);
                 if is_macro {
@@ -240,10 +263,22 @@ impl<'a> Names<'a> {
                     }
                     continue;
                 }
-                selected.insert(binding.clone(), target.clone());
+                // A proven function or constant takes precedence over a name
+                // inferred from an external path, which could also be a macro.
+                if !self.types_only
+                    && (index.known_value(&resolved) || resolved == "serde_json::from_value")
+                {
+                    definite_values.insert(binding.clone(), target.clone());
+                } else {
+                    selected.insert(binding.clone(), target.clone());
+                }
             }
             self.type_only_items
                 .extend(type_bindings.difference(&value_bindings).cloned());
+            selected.extend(definite_values);
+            self.stringify_aliases
+                .retain(|name| !macro_bindings.contains(name));
+            self.stringify_aliases.extend(stringify_aliases);
             self.imported_macros.extend(macro_bindings);
             self.value_only
                 .extend(values.into_iter().filter(|key| !selected.contains_key(key)));
@@ -418,6 +453,7 @@ impl<'a> Names<'a> {
                     uses.push((prefix.to_owned(), u));
                     continue;
                 }
+                Item::Trait(t) if !super::test_only(&t.attrs) => (&t.ident, &t.vis),
                 Item::Struct(s) if !super::test_only(&s.attrs) => (&s.ident, &s.vis),
                 Item::Enum(e) if !super::test_only(&e.attrs) => (&e.ident, &e.vis),
                 Item::Union(u) if !super::test_only(&u.attrs) => (&u.ident, &u.vis),
@@ -427,6 +463,7 @@ impl<'a> Names<'a> {
             if matches!(
                 item,
                 Item::Enum(_)
+                    | Item::Trait(_)
                     | Item::Mod(_)
                     | Item::Union(_)
                     | Item::Struct(syn::ItemStruct {
@@ -694,7 +731,24 @@ impl<'a> Names<'a> {
 // Serde items use their naming conventions to distinguish functions and
 // constants from types. Leave unknown crates and module paths unresolved.
 fn external_type(path: &str) -> bool {
-    if path.starts_with("std::primitive::") || path.starts_with("core::primitive::") {
+    // Module aliases may qualify a guarded field even when a value has
+    // the same name. Preserve the modules used by option and wrapper paths.
+    if matches!(
+        path,
+        "std::option"
+            | "core::option"
+            | "std::boxed"
+            | "alloc::boxed"
+            | "std::sync"
+            | "alloc::sync"
+            | "std::prelude"
+            | "core::prelude"
+            | "serde::de"
+    ) || path.starts_with("std::prelude::")
+        || path.starts_with("core::prelude::")
+        || path.starts_with("std::primitive::")
+        || path.starts_with("core::primitive::")
+    {
         return true;
     }
     let leaf = path.rsplit("::").next().unwrap_or_default();
