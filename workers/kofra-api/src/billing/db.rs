@@ -504,16 +504,54 @@ mod tests {
 
     #[test]
     fn failure_counts_advance_only_when_fenced_cas_succeeds() {
+        struct RecordingDb {
+            changes: RefCell<Vec<u64>>,
+            seen: RefCell<Vec<(String, Vec<Value>)>>,
+        }
+        impl Db for RecordingDb {
+            async fn run(&self, stmt: &Stmt) -> Result<Done, DbError> {
+                self.seen
+                    .borrow_mut()
+                    .push((stmt.sql.clone(), stmt.params.clone()));
+                Ok(Done {
+                    rows: Vec::new(),
+                    changes: self.changes.borrow_mut().remove(0),
+                })
+            }
+            async fn batch(&self, _: &[Stmt]) -> Result<Vec<Done>, DbError> {
+                Err(DbError::Other)
+            }
+        }
+
         let proof = super::super::stripe::PermanentFailure::for_test();
-        let ok = Changes(RefCell::new(vec![1, 1]));
+        let db = RecordingDb {
+            changes: RefCell::new(vec![1, 1]),
+            seen: RefCell::default(),
+        };
         assert_eq!(
-            block_on(lease(&ok).record_customer_failure(CustomerFailures(0), &proof)).unwrap(),
+            block_on(Lease::held(&db, "ws_1").record_customer_failure(CustomerFailures(0), &proof))
+                .unwrap(),
             CustomerFailures(1)
         );
         assert_eq!(
-            block_on(lease(&ok).record_overage_failure(OverageFailures(2), &proof)).unwrap(),
+            block_on(Lease::held(&db, "ws_1").record_overage_failure(OverageFailures(2), &proof))
+                .unwrap(),
             OverageFailures(3)
         );
+        let seen = db.seen.borrow();
+        assert!(seen[0].0.contains("lease_token = ?2 AND lease_until > ?3"));
+        assert!(
+            seen[0]
+                .0
+                .contains("customer_id IS NULL AND customer_failures = ?5")
+        );
+        assert_eq!(seen[0].1[3], Value::Int(1));
+        assert_eq!(seen[0].1[4], Value::Int(0));
+        assert!(seen[1].0.contains("lease_token = ?2 AND lease_until > ?3"));
+        assert!(seen[1].0.contains("overage_failures = ?5"));
+        assert_eq!(seen[1].1[3], Value::Int(3));
+        assert_eq!(seen[1].1[4], Value::Int(2));
+
         let lost = Changes(RefCell::new(vec![0, 0]));
         assert!(matches!(
             block_on(lease(&lost).record_customer_failure(CustomerFailures(0), &proof)),

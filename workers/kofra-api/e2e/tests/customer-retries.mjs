@@ -388,7 +388,11 @@ export function customerRetries(options) {
 			async (person) => {
 				person.remote.faults.push('failed');
 				assert.equal(await person.checkout(), 503);
-				assert.equal(new Set(person.remote.tries).size, 2);
+				assert.deepEqual(
+					person.remote.tries,
+					['customer-ws_buyer', 'customer-ws_buyer', 'customer-ws_buyer-1'],
+					'must replay key 0 before advancing to key 1'
+				);
 				await person.bought();
 			}
 		);

@@ -473,6 +473,7 @@ mod tests {
 
     #[test]
     fn update_refuses_stripe_create_collection_paths() {
+        let offline = Stripe::offline(false);
         for path in [
             "/customers",
             "/customers/",
@@ -482,6 +483,13 @@ mod tests {
             "/billing/meter_events",
         ] {
             assert!(is_create_path(path), "{path}");
+            assert!(
+                matches!(
+                    pollster::block_on(offline.update::<serde_json::Value>(path, &[])),
+                    Err(Fault::Unavailable)
+                ),
+                "Stripe::update must refuse {path} before sending a request"
+            );
         }
         for path in [
             "/customers/cus_123",

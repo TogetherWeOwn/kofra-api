@@ -15,6 +15,7 @@ use syn::{
     visit::{self, Visit},
 };
 
+const WORKER_DIR: &str = "workers/kofra-api/src";
 const BILLING_DIR: &str = "workers/kofra-api/src/billing";
 const STRIPE_FILE: &str = "workers/kofra-api/src/billing/stripe.rs";
 
@@ -35,6 +36,7 @@ fn is_test_attr(attrs: &[syn::Attribute]) -> bool {
 
 struct Scan<'a> {
     file: &'a str,
+    in_billing: bool,
     errors: &'a mut Vec<String>,
 }
 
@@ -62,7 +64,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
     fn visit_expr_lit(&mut self, lit: &'ast ExprLit) {
         if let Lit::Str(s) = &lit.lit {
             let value = s.value();
-            if value.eq_ignore_ascii_case("idempotency-key") {
+            if value.eq_ignore_ascii_case("idempotency-key") && self.in_billing {
                 self.errors.push(format!(
                     "{}: sets `Idempotency-Key` outside `{STRIPE_FILE}`; use `stripe::CreateKey`",
                     self.file
@@ -80,7 +82,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         let method = call.method.to_string();
-        if matches!(method.as_str(), "post" | "post_keyed") {
+        if self.in_billing && matches!(method.as_str(), "post" | "post_keyed") {
             self.errors.push(format!(
                 "{}: calls `{method}` on Stripe client; use `stripe.create`, `stripe.create_once`, or `stripe.update`",
                 self.file
@@ -90,7 +92,9 @@ impl<'ast> Visit<'ast> for Scan<'_> {
     }
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        if let Expr::Path(path) = &*call.func {
+        if self.in_billing
+            && let Expr::Path(path) = &*call.func
+        {
             let joined = path
                 .path
                 .segments
@@ -111,7 +115,13 @@ impl<'ast> Visit<'ast> for Scan<'_> {
 
 fn scan_source(file: &str, source: &str, errors: &mut Vec<String>) -> Result<(), String> {
     let parsed = syn::parse_file(source).map_err(|e| format!("{file}: {e}"))?;
-    Scan { file, errors }.visit_file(&parsed);
+    let in_billing = file.starts_with(BILLING_DIR);
+    Scan {
+        file,
+        in_billing,
+        errors,
+    }
+    .visit_file(&parsed);
     Ok(())
 }
 
@@ -130,7 +140,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 pub fn problems(root: &Path) -> Result<Vec<String>, String> {
     let mut files = Vec::new();
-    rust_files(&root.join(BILLING_DIR), &mut files)?;
+    rust_files(&root.join(WORKER_DIR), &mut files)?;
     files.sort();
     let mut errors = Vec::new();
     for path in files {
