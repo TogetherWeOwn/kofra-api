@@ -315,7 +315,8 @@ impl<'a> Names<'a> {
 
         // Imports, including re-exports, must be available before naming an impl owner.
         loop {
-            let before = self.imports.len() + self.derive_reads.len();
+            let before =
+                self.imports.len() + self.derive_reads.len() + self.stringify_aliases.len();
             for (module, target, exported) in &globs {
                 let index = self.index.unwrap_or(self);
                 let scope = if module.is_empty() {
@@ -328,6 +329,7 @@ impl<'a> Names<'a> {
                     .declared
                     .iter()
                     .chain(index.imports.keys())
+                    .chain(index.stringify_aliases.iter())
                     .filter_map(|name| {
                         let local = name.strip_prefix(&prefix)?;
                         if local.contains("::")
@@ -336,47 +338,100 @@ impl<'a> Names<'a> {
                             return None;
                         }
                         let resolved = index.indexed_path("", name);
-                        if !self.types_only
-                            && (external_macro(&resolved)
-                                || external_type(&resolved)
-                                || index.types.contains_key(&resolved)
-                                || index.type_only_items.contains(&resolved))
-                            && !index.functions.contains_key(&resolved)
+                        let stringify_alias =
+                            matches!(resolved.as_str(), "std::stringify" | "core::stringify")
+                                || index.stringify_aliases.contains(name);
+                        let macro_only = stringify_alias
+                            && !index.imports.contains_key(name)
+                            && !index.declared.contains(name);
+                        if macro_only
+                            || (!self.types_only
+                                && (external_macro(&resolved)
+                                    || external_type(&resolved)
+                                    || index.types.contains_key(&resolved)
+                                    || index.type_only_items.contains(&resolved))
+                                && !index.functions.contains_key(&resolved))
                         {
-                            return None;
+                            return stringify_alias.then(|| {
+                                (
+                                    format!("{module}{local}"),
+                                    name.clone(),
+                                    None,
+                                    false,
+                                    true,
+                                    false,
+                                    false,
+                                )
+                            });
                         }
                         let derive =
-                            index.derive_reads.get(name).copied().or_else(|| {
-                                match resolved.as_str() {
-                                    "serde::de::Deserialize" | "serde::ser::Serialize" => None,
-                                    _ => match resolved.rsplit("::").next()? {
-                                        "Deserialize" => Some(true),
-                                        "Serialize" => Some(false),
-                                        _ => None,
-                                    },
-                                }
-                            });
+                            index
+                                .derive_reads
+                                .get(name)
+                                .copied()
+                                .or(match resolved.as_str() {
+                                    "serde::Deserialize" | "serde_derive::Deserialize" => {
+                                        Some(true)
+                                    }
+                                    "serde::Serialize" | "serde_derive::Serialize" => Some(false),
+                                    _ => None,
+                                });
                         let known_type = self.types_only
                             && (external_type(&resolved)
                                 || index.declared(&resolved)
                                 || super::fields::option(&resolved)
                                 || super::fields::transparent_wrapper(&resolved));
-                        Some((format!("{module}{local}"), name.clone(), derive, known_type))
+                        let uncertain_value = !self.types_only
+                            && !index.known_value(&resolved)
+                            && resolved != "serde_json::from_value"
+                            && external_value(&resolved);
+                        Some((
+                            format!("{module}{local}"),
+                            name.clone(),
+                            derive,
+                            known_type,
+                            stringify_alias,
+                            uncertain_value,
+                            true,
+                        ))
                     })
                     .collect();
-                for (binding, target, derive, known_type) in bindings {
+                for (
+                    binding,
+                    target,
+                    derive,
+                    known_type,
+                    stringify_alias,
+                    uncertain_value,
+                    import_binding,
+                ) in bindings
+                {
+                    if stringify_alias
+                        && !explicit.contains(&binding)
+                        && !self.macros.contains(&binding)
+                    {
+                        self.stringify_aliases.insert(binding.clone());
+                    }
+                    if !import_binding {
+                        continue;
+                    }
                     if let Some(reads) = derive
                         && !explicit.contains(&binding)
                     {
                         self.derive_reads.insert(binding.clone(), reads);
                     }
+                    let known = if self.types_only {
+                        known_type
+                    } else {
+                        !uncertain_value
+                    };
                     if binding != target
                         && (!self.declared.contains(&binding)
                             || (!self.types_only && self.type_only_items.contains(&binding)))
                         && (!self.imports.contains_key(&binding)
-                            || (known_type && uncertain.remove(&binding)))
+                            || (known && uncertain.remove(&binding)))
                     {
-                        if self.types_only && !known_type {
+                        if (self.types_only && !known_type) || uncertain_value {
                             uncertain.insert(binding.clone());
                         }
                         if *exported && self.exported.contains(&target) {
@@ -389,7 +444,8 @@ impl<'a> Names<'a> {
                     }
                 }
             }
-            if self.imports.len() + self.derive_reads.len() == before {
+            if self.imports.len() + self.derive_reads.len() + self.stringify_aliases.len() == before
+            {
                 break;
             }
         }
@@ -804,7 +860,19 @@ fn external_type(path: &str) -> bool {
 fn external_macro(path: &str) -> bool {
     matches!(
         path,
-        "std::stringify" | "core::stringify" | "std::println" | "serde_json::json"
+        "std::stringify"
+            | "core::stringify"
+            | "std::println"
+            | "core::println"
+            | "std::dbg"
+            | "core::dbg"
+            | "std::format"
+            | "core::format"
+            | "std::concat"
+            | "core::concat"
+            | "std::assert"
+            | "core::assert"
+            | "serde_json::json"
     )
 }
 

@@ -2253,3 +2253,60 @@ fn local_macro_shadows_stringify_alias_only_in_scope() {
     );
     assert_eq!(errors.len(), 1, "{errors:?}");
 }
+
+#[test]
+fn macro_globs_for_dbg_format_concat_assert_leave_reader_visible() {
+    for macro_path in ["std::dbg", "std::format", "core::concat", "core::assert"] {
+        for imports in [
+            "use crate::q::*; use crate::p::*;",
+            "use crate::p::*; use crate::q::*;",
+        ] {
+            let input =
+                format!("{imports} fn f(v:serde_json::Value){{let _=from_value::<u16>(v);}}");
+            let q = format!("pub use {macro_path} as from_value;");
+            let errors = scan_files(
+                "macro-glob-extra",
+                &[
+                    (
+                        "crates/kofra-api-types/src/p.rs",
+                        "pub use serde_json::from_value;",
+                    ),
+                    ("crates/kofra-api-types/src/q.rs", &q),
+                    ("crates/kofra-api-types/src/c.rs", &input),
+                ],
+            );
+            assert!(
+                errors.iter().any(|e| e.contains("validate::json_body")),
+                "{macro_path} {imports} {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unrelated_declarations_do_not_replace_serde_derive_macros() {
+    let errors = renamed_import(
+        "unrelated-fn-derive",
+        "pub fn Serialize() {} pub use Serialize as Deserialize;",
+        "use serde::Deserialize; fn f(){use crate::provider::*; #[derive(Deserialize)] struct Wire{slot:Option<u16>}}",
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("Wire.slot: a bare `Option`"), "{errors:?}");
+
+    let errors = renamed_import(
+        "unrelated-trait-derive",
+        "pub trait Deserialize {}",
+        "use serde::Serialize as Deserialize; fn f(){use crate::provider::*; #[derive(Deserialize)] struct Wire{slot:Option<u16>}}",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn glob_imported_stringify_alias_is_ignored() {
+    let errors = renamed_import(
+        "glob-stringify",
+        "pub use std::stringify as quote;",
+        "use crate::provider::*; fn f(){quote!{#[derive(serde::Deserialize)] struct Wire{slot:Option<u16>}}; }",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
