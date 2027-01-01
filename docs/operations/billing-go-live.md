@@ -65,6 +65,12 @@ signing secret in Stripe Workbench. Set `STRIPE_WEBHOOK_ID` and
 `STRIPE_WEBHOOK_SECRET` in the process and rerun with a fresh receipt path. The
 provisioner writes the receipt with owner-only permissions.
 
+For an existing six-event endpoint, use the protected release gate to add
+`customer.updated`, `customer.source.deleted`, `payment_method.detached`,
+`source.canceled`, `source.chargeable` and `source.failed` in the matching Stripe mode. Keep the
+endpoint ID, signing secret and existing events. Rerun verification with the
+original receipt. Verify delivery in test mode before changing live settings.
+
 If an existing product predates the descriptor, review its ID and current descriptor in the
 matching Stripe mode. Through the protected release gate, update only `statement_descriptor`
 on the existing product to the value shown by `--plan`. Rerun verification with the original
