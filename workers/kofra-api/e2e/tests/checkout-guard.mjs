@@ -286,8 +286,9 @@ export function assertion(workspace, user, now = Date.now()) {
 
 export function checkoutGuard(options) {
 	test('a release smoke fixture never reaches Stripe through checkout', options, async (t) => {
-		await withBillingWorker({}, async ({ mf, db, calls }) => {
-			const now = Date.now();
+		await withBillingWorker({ fixtureClock: true }, async ({ mf, db, calls }) => {
+			const now = Date.UTC(2026, 8, 1);
+			let clock = now;
 			const user = (id, email) =>
 				db
 					.prepare(
@@ -335,7 +336,10 @@ export function checkoutGuard(options) {
 			const call = async (method, route, id, userId, body) => {
 				const response = await mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
 					method,
-					headers: { Authorization: `Bearer ${assertion(id, userId, now)}` },
+					headers: {
+						[FIXTURE_TIME]: String(clock),
+						Authorization: `Bearer ${assertion(id, userId, clock)}`
+					},
 					body: body && JSON.stringify(body)
 				});
 				return { status: response.status, json: await response.json() };
@@ -366,8 +370,19 @@ export function checkoutGuard(options) {
 			await t.test('refused when the fixture owns the workspace', () =>
 				refused('ws_smoke', 'usr_smoke')
 			);
-			// Observe the actual dispatches. A different checkout can get the same refusal.
-			const dispatch = t.mock.method(mf, 'dispatchFetch');
+			// Check the body at dispatch time. The mock records retain mutable request options.
+			const expectedBody = JSON.stringify({
+				plan: state.json.preferred_plan,
+				auto_renew_consent: true,
+				terms_revision: state.json.terms.revision,
+				start_now: true,
+				tax_region: 'other'
+			});
+			const dispatchFetch = mf.dispatchFetch.bind(mf);
+			const dispatch = t.mock.method(mf, 'dispatchFetch', (url, init) => {
+				assert.equal(init.body, expectedBody, 'personal checkout body');
+				return dispatchFetch(url, init);
+			});
 			const personalCheckoutBody = (call) => {
 				const [url, { method, headers, body }] = call.arguments;
 				assert.equal(url, 'http://console.invalid/billing/v1/checkout');
@@ -404,7 +419,10 @@ export function checkoutGuard(options) {
 					)
 					.run();
 				assert.deepEqual(await memberships(), owners);
+				// Simulate setup outlasting the original 50-second assertion.
+				clock += 52_000;
 				const { status, json } = await checkout('ws_person', 'usr_person');
+				assert.equal(dispatch.mock.callCount(), 3);
 				assert.deepEqual([status, json], [200, { url: checkoutUrl }], calls.join('\n'));
 				assert.equal(calls.at(-1), 'POST https://api.stripe.com/v1/checkout/sessions');
 				assert.deepEqual(await memberships(), owners);
