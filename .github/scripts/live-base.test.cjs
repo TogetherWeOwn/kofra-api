@@ -47,6 +47,10 @@ function production(t) {
         const sql = live.schema ?? "CREATE TABLE things(id TEXT, rank TEXT)";
         return [{ success: true, results: [{ type: "table", name: "things", tbl_name: "things", sql }] }];
       }
+      if (body.sql.startsWith("SELECT 1 AS duplicate")) {
+        live.probe = body.sql;
+        return [{ success: true, results: live.duplicates ? [{ duplicate: 1 }] : [] }];
+      }
       assert.deepEqual(body, { sql: LEDGER });
       if (!live.applied) throw new Error("Cloudflare answered 400");
       return [{ success: true, results: live.applied.map((name) => ({ name })) }];
@@ -102,11 +106,12 @@ test("a pending drop waits until no serving code reads the column", async (t) =>
   assert.equal(await deploy(), true);
 });
 
-test("a changed secret does not hide the serving commit", async (t) => {
+test("a secret rotation requires a verified version when the tag was lost", async (t) => {
   const { live, merge, deploy } = production(t);
   merge({ ...stopsReading, ...drop });
   Object.assign(live, { by: "secret", tag: false });
-  assert.match(await deploy(), unsafe);
+  assert.match(await deploy(), unmarked);
+  assert.match(await deploy("--known", live.serves + "=" + live.serves), unsafe);
 });
 
 test("a version without a certain commit stops the deploy", async (t) => {
@@ -171,7 +176,7 @@ test("a migration can change until it is applied", async (t) => {
   merge({ [second]: "ALTER TABLE things ADD COLUMN other TEXT;" });
   assert.match(await deploy(), /do not reproduce the D1 schema/);
   live.schema = "CREATE TABLE things(id TEXT, rank TEXT, other TEXT)";
-  assert.match(await deploy(), /0002_second\.sql already shipped/);
+  assert.match(await deploy(), /had .* versions/);
 });
 
 // The database has the name of a migration, and the serving code is older than that migration.
@@ -193,7 +198,7 @@ test("a deploy that stopped after its migrations does not hide what they were", 
   assert.match(await deploy("--applied", `${second}=${first}`), /0002_second\.sql already shipped/);
   assert.equal(await deploy("--applied", `${second}=${blob(second)}`), true, "somebody looked, and it was the new text");
   assert.match(await deploy("--applied", `${second}=${"c".repeat(40)}`), unclear, "a text that main never had");
-  assert.match(await deploy("--applied", `${things}=${first}`), unclear, "stated for another migration");
+  assert.match(await deploy("--applied", `${things}=${first}`), /Unrecognized applied revision for migrations\/0001_things/, "stated for another migration");
   merge(adds("extra"));
   live.schema = "CREATE TABLE things(id TEXT, rank TEXT, extra TEXT)";
   assert.match(await deploy(), unclear, "changed back, but the other text can be the applied one");
@@ -291,4 +296,70 @@ test("the ledger must stay stable while the schema answer is delayed", async (t)
     live.applied.push("0002_second.sql");
   };
   assert.match(await deploy(), /D1 changed during the check/);
+});
+
+test("nested migration sets follow deploy order and include already applied files", async (t) => {
+  const { merge, live, deploy } = production(t);
+  merge({
+    "migrations/pending/cost-telemetry/0007_cost.sql": "UPDATE things SET rank='ok';",
+    "migrations/pending/signup-legal/0008_legal.sql": "CREATE TABLE legal(id TEXT);",
+    "migrations/pending/audit-retention/0009_audit.sql": "INSERT INTO legal VALUES ('a');",
+  });
+  live.applied.push("0007_cost.sql");
+  assert.equal(await deploy(), true);
+  merge({ "migrations/pending/audit-retention/0009_audit.sql": drop[second] });
+  assert.match(await deploy(), /0009_audit.sql.*not rollback-safe/);
+});
+
+test("foreign key violations stop pending migrations", async (t) => {
+  const { merge, deploy } = production(t);
+  merge({ [second]: "CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE child(id REFERENCES parent(id)); INSERT INTO child VALUES(1);" });
+  assert.match(await deploy(), /FOREIGN KEY constraint failed/);
+});
+
+test("a schema-only change during preflight invalidates the result", async (t) => {
+  const { live, deploy } = production(t);
+  let calls = 0;
+  live.onSchema = () => {
+    if (++calls === 2) live.schema = "CREATE TABLE things(id TEXT)";
+  };
+  assert.match(await deploy(), /D1 changed/);
+});
+
+test("a rollback during preflight invalidates the result", async (t) => {
+  const { live, deploy, merge } = production(t);
+  const old = live.serves;
+  live.serves = merge(stopsReading);
+  live.onSchema = () => { live.serves = old; };
+  assert.match(await deploy(), /traffic changed/);
+});
+
+test("confirmed applied text takes precedence over a stale serving copy", async (t) => {
+  const { live, deploy, merge, blob } = production(t);
+  live.serves = merge({ [second]: "UPDATE things SET rank='old';" });
+  const old = blob(second);
+  merge({ [second]: "UPDATE things SET rank='new';" });
+  live.applied.push("0002_second.sql");
+  assert.match(await deploy(), /had 2 versions/);
+  assert.equal(await deploy("--applied", second + "=" + blob(second)), true);
+  assert.match(await deploy("--applied", second + "=" + old), /already shipped/);
+});
+
+test("a unique index checks existing non-null keys with the index collation", async (t) => {
+  const { merge, live, deploy } = production(t);
+  merge({ [second]: "CREATE UNIQUE INDEX unique_rank ON things(rank COLLATE NOCASE, id);" });
+  live.duplicates = true;
+  assert.match(await deploy(), /Existing rows conflict with unique index unique_rank/);
+  assert.match(live.probe, /"rank" IS NOT NULL AND "id" IS NOT NULL/);
+  assert.match(live.probe, /GROUP BY "rank" COLLATE "NOCASE", "id" COLLATE "BINARY" HAVING COUNT/);
+  live.duplicates = false;
+  assert.equal(await deploy(), true);
+});
+
+test("an existing WITHOUT ROWID primary key needs no duplicate scan", async (t) => {
+  const { merge, live, deploy } = production(t);
+  live.schema = "CREATE TABLE things(id TEXT PRIMARY KEY, rank TEXT) WITHOUT ROWID";
+  live.serves = merge({ [things]: live.schema + ";" });
+  assert.equal(await deploy(), true);
+  assert.equal(live.probe, undefined);
 });

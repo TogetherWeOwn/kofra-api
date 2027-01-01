@@ -39,10 +39,12 @@ test("Python checks read one snapshot and refuse new baseline entries", (t) => {
     assert.match(check().stderr, /unchecked read/);
   }
   const file = join(cwd, ".python-check.json");
-  const debt = JSON.parse(readFileSync(file, "utf8"));
+  const original = readFileSync(file, "utf8");
+  const debt = JSON.parse(original);
   debt["reader.py"] = { rules: { TID251: 1 } };
   writeFileSync(file, JSON.stringify(debt));
   assert.match(check().stderr, /debt increased/);
+  writeFileSync(file, original);
   writeFileSync(join(cwd, ".github/scripts/json_boundary.py"), "# changed");
   assert.match(check().stderr, /Unexpected change/);
   assert.equal(run("scripts/shared-check", "unknown").status, 2);
