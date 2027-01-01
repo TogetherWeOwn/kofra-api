@@ -335,7 +335,7 @@ export function checkoutGuard(options) {
 			const call = async (method, route, id, userId, body) => {
 				const response = await mf.dispatchFetch(`http://console.invalid/billing/v1/${route}`, {
 					method,
-					headers: { Authorization: `Bearer ${assertion(id, userId)}` },
+					headers: { Authorization: `Bearer ${assertion(id, userId, now)}` },
 					body: body && JSON.stringify(body)
 				});
 				return { status: response.status, json: await response.json() };
@@ -366,10 +366,21 @@ export function checkoutGuard(options) {
 			await t.test('refused when the fixture owns the workspace', () =>
 				refused('ws_smoke', 'usr_smoke')
 			);
+			// Observe the actual dispatches. A different checkout can get the same refusal.
+			const dispatch = t.mock.method(mf, 'dispatchFetch');
+			const personalCheckoutBody = (call) => {
+				const [url, { method, headers, body }] = call.arguments;
+				assert.equal(url, 'http://console.invalid/billing/v1/checkout');
+				assert.equal(method, 'POST');
+				const owner = `Bearer ${assertion('ws_person', 'usr_person', now)}`;
+				assert.ok(headers.Authorization === owner, 'personal workspace and owner');
+				return body;
+			};
 			await t.test('refused when the fixture is one member of a real workspace', async () => {
 				await member('ws_person', 'usr_smoke', 'viewer');
 				assert.deepEqual(await memberships(), withViewer('active'));
 				await refused('ws_person', 'usr_person');
+				assert.deepEqual(await memberships(), withViewer('active'));
 			});
 			await t.test('still refused on retry after disabling the fixture viewer', async () => {
 				const { meta } = await db
@@ -382,6 +393,9 @@ export function checkoutGuard(options) {
 				assert.deepEqual(await memberships(), withViewer('disabled'));
 				await refused('ws_person', 'usr_person');
 				assert.deepEqual(await memberships(), withViewer('disabled'));
+				assert.equal(dispatch.mock.callCount(), 2);
+				const [original, retry] = dispatch.mock.calls.map(personalCheckoutBody);
+				assert.equal(retry, original, 'retry sends the original checkout body');
 			});
 			await t.test('allowed for the same workspace and request without the fixture', async () => {
 				await db
