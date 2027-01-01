@@ -103,6 +103,10 @@ impl<'a> Names<'a> {
         items: impl Iterator<Item = &'a Item>,
         locals: Option<&mut HashSet<String>>,
     ) {
+        // Collect the current block in isolation. An enclosing function or
+        // constant must not make a declaration here occupy the value namespace.
+        let functions = std::mem::take(&mut self.functions);
+        let values = std::mem::take(&mut self.value_only);
         let imports = std::mem::take(&mut self.imports);
         let outer_types = std::mem::take(&mut self.type_only_items);
         let declared = std::mem::take(&mut self.declared);
@@ -126,6 +130,10 @@ impl<'a> Names<'a> {
                 self.imports.entry(binding).or_insert(target);
             }
         }
+        for (name, function) in functions {
+            self.functions.entry(name).or_insert(function);
+        }
+        self.value_only.extend(values);
         self.type_only_items.extend(outer_types);
         self.declared.extend(declared);
     }
@@ -176,7 +184,7 @@ impl<'a> Names<'a> {
                 let owner = binding
                     .rsplit_once("::")
                     .map_or(self.module.as_str(), |(scope, _)| scope);
-                let resolved = index.indexed_path(owner, target);
+                let resolved = index.resolve(owner, target, true);
                 let ty = index.types.contains_key(&resolved)
                     || index.type_only_items.contains(&resolved)
                     || external_type(&resolved);
@@ -554,7 +562,13 @@ impl<'a> Names<'a> {
     }
 
     fn indexed_path(&self, module: &str, path: &str) -> String {
-        let qualify = |module: &str, path: &str| {
+        self.resolve(module, path, false)
+    }
+
+    // Only imports can refer to all namespaces. A macro with the same spelling
+    // must not qualify an ordinary field type or function reference.
+    fn resolve(&self, module: &str, path: &str, importing: bool) -> String {
+        let qualify = |module: &str, path: &str, include_macros: bool| {
             if path.starts_with("crate::") {
                 return path.to_owned();
             }
@@ -580,6 +594,8 @@ impl<'a> Names<'a> {
                 || prefixes(&scoped).any(|p| {
                     p.len() > scope.len()
                         && (self.declared.contains(p)
+                            || (include_macros
+                                && (self.macros.contains(p) || self.imported_macros.contains(p)))
                             || self.imports.contains_key(p)
                             || self.readers.contains_key(p))
                 })
@@ -589,7 +605,7 @@ impl<'a> Names<'a> {
                 path.to_owned()
             }
         };
-        let mut name = qualify(module, path);
+        let mut name = qualify(module, path, importing);
         for _ in 0..=self.imports.len() {
             let Some((binding, target)) =
                 prefixes(&name).find_map(|prefix| self.imports.get_key_value(prefix))
@@ -601,7 +617,7 @@ impl<'a> Names<'a> {
             if let Some(absolute) = target.strip_prefix("::") {
                 return format!("{absolute}{suffix}");
             }
-            let qualified = qualify(scope, target);
+            let qualified = qualify(scope, target, true);
             if qualified == *binding {
                 if self.macros.contains(binding) {
                     break;

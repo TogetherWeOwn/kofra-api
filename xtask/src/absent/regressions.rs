@@ -1781,3 +1781,96 @@ fn glob_supplies_a_reader_only_without_a_local_value() {
         assert!(errors.iter().all(|e| e.contains("validate::json_body")));
     }
 }
+
+#[test]
+fn nested_type_only_scope_preserves_the_nearest_value() {
+    for outer in [
+        "const from_value:fn(u8)=|_|{};",
+        "static from_value:fn(u8)=|_|{};",
+        "fn from_value(_:u8){}",
+    ] {
+        for ty in [
+            "struct from_value {x:u8}",
+            "enum from_value {}",
+            "mod from_value {}",
+        ] {
+            for import in ["use serde_json::from_value;", "use crate::provider::*;"] {
+                let input = format!(
+                    "{outer} fn f(v:serde_json::Value){{
+                    {import} {{ {ty} let _=from_value::<u8>(v); }}
+                }} fn restored(){{ from_value(1); }}"
+                );
+                let errors =
+                    renamed_import("nested-value", "pub use serde_json::from_value;", &input);
+                assert_eq!(errors.len(), 1, "{input}: {errors:?}");
+                assert!(errors[0].contains("validate::json_body"));
+            }
+        }
+    }
+}
+
+const RENAMED_MACRO: &str = "
+    macro_rules! other { ($item:item) => { $item } }
+    pub(crate) use other as emit;
+    pub(crate) use other as Option;
+    pub(crate) use other as Box;
+    pub use serde_json::from_value as read;
+    pub fn noop<T>(_:serde_json::Value)->Vec<T>{Vec::new()}";
+
+#[test]
+fn renamed_macro_reexports_leave_prelude_types_visible() {
+    for import in [
+        "use crate::provider::{Box,Option};",
+        "use crate::provider::*;",
+    ] {
+        let input = format!(
+            "fn f(){{ {import} #[derive(serde::Deserialize)] struct Packet {{ x:Box<Option<u8>> }} }}"
+        );
+        let errors = renamed_import("macro-prelude", RENAMED_MACRO, &input);
+        assert_eq!(errors.len(), 1, "{import}: {errors:?}");
+        assert!(errors[0].contains("Packet.x: a bare"), "{errors:?}");
+    }
+}
+
+#[test]
+fn renamed_macro_and_reader_are_independent() {
+    let other = "use crate::provider::emit as from_value;";
+    for (reader, count) in [
+        ("serde_json::from_value", 1),
+        ("crate::provider::read", 1),
+        ("crate::provider::noop", 0),
+    ] {
+        let value = format!("use {reader} as from_value;");
+        for imports in [format!("{other}{value}"), format!("{value}{other}")] {
+            let input =
+                format!("{imports} fn run(v:serde_json::Value){{let _=from_value::<u8>(v);}}");
+            let errors = renamed_import("renamed-macro-reader", RENAMED_MACRO, &input);
+            assert_eq!(errors.len(), count, "{imports} {errors:?}");
+            assert!(
+                errors.iter().all(|e| e.contains("validate::json_body")),
+                "{errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn renamed_macro_can_emit_items_under_a_builtin_name() {
+    let errors = renamed_import(
+        "renamed-emit",
+        RENAMED_MACRO,
+        "use crate::provider::emit as stringify; fn run(){stringify!{#[derive(serde::Deserialize)] struct Packet{x:Option<u8>}}}",
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+#[test]
+fn macro_import_does_not_replace_an_outer_derive() {
+    let errors = renamed_import(
+        "macro-derive",
+        "macro_rules! out {()=>{}} pub(crate) use out as Deserialize;",
+        "use serde::Deserialize; fn run(){use crate::provider::Deserialize; #[derive(Deserialize)] struct Packet{x:Option<u8>}}",
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("Packet.x: a bare"), "{errors:?}");
+}
