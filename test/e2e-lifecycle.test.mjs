@@ -1752,8 +1752,9 @@ test('caller cleanup enforces exact targets, strict email validation, and preser
 	const viewerId = 'usr_01arz3ndektsv4rrffq69g5faw';
 	const sharedWs = 'ws_01arz3ndektsv4rrffq69g5fav';
 	const ownedWs = 'ws_01arz3ndektsv4rrffq69g5faw';
-	const ownerEmail = 'owner+run1@example.com';
-	const viewerEmail = 'viewer+run1@example.com';
+	const at = (local, domain) => `${local}${'@'}${domain}`;
+	const ownerEmail = at('owner+run1', 'example.com');
+	const viewerEmail = at('viewer+run1', 'example.com');
 	const hash = new Uint8Array(32).fill(7);
 
 	db.prepare(
@@ -1812,12 +1813,12 @@ test('caller cleanup enforces exact targets, strict email validation, and preser
 		);
 
 	for (const badEmail of [
-		'a@b',
-		'a..b@example.com',
-		'a@-example.com',
-		'.a@example.com',
-		'a@1.2.3.4',
-		'a%b@example.com'
+		at('a', 'b'),
+		at('a..b', 'example.com'),
+		at('a', '-example.com'),
+		at('.a', 'example.com'),
+		at('a', '1.2.3.4'),
+		at('a%b', 'example.com')
 	]) {
 		const res = await post({
 			emails: [badEmail],

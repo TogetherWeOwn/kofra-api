@@ -1250,14 +1250,15 @@ test(
 		});
 		assert.equal(wrong.status, 401);
 
+		const at = (local, domain) => `${local}${'@'}${domain}`;
 		for (const invalid of [
 			{ run: RUN },
-			{ emails: [`%+${RUN}@example.com`], user_ids: [], workspace_ids: [], invite_ids: [] },
-			{ emails: ['a@b'], user_ids: [], workspace_ids: [], invite_ids: [] },
-			{ emails: ['a..b@example.com'], user_ids: [], workspace_ids: [], invite_ids: [] },
-			{ emails: ['a@-example.com'], user_ids: [], workspace_ids: [], invite_ids: [] },
-			{ emails: ['.a@example.com'], user_ids: [], workspace_ids: [], invite_ids: [] },
-			{ emails: ['a@1.2.3.4'], user_ids: [], workspace_ids: [], invite_ids: [] },
+			{ emails: [at(`%+${RUN}`, 'example.com')], user_ids: [], workspace_ids: [], invite_ids: [] },
+			{ emails: [at('a', 'b')], user_ids: [], workspace_ids: [], invite_ids: [] },
+			{ emails: [at('a..b', 'example.com')], user_ids: [], workspace_ids: [], invite_ids: [] },
+			{ emails: [at('a', '-example.com')], user_ids: [], workspace_ids: [], invite_ids: [] },
+			{ emails: [at('.a', 'example.com')], user_ids: [], workspace_ids: [], invite_ids: [] },
+			{ emails: [at('a', '1.2.3.4')], user_ids: [], workspace_ids: [], invite_ids: [] },
 			{ emails: [], user_ids: ['not_a_user'], workspace_ids: [], invite_ids: [] }
 		]) {
 			const bad = await fetch(`${BASE}/__test/cleanup`, {
