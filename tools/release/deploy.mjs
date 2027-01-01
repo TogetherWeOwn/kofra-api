@@ -100,7 +100,7 @@ async function main() {
 	const token = setting('CLOUDFLARE_API_TOKEN', /^[\x21-\x7e]+$/);
 	const dbName = setting('D1_DATABASE_NAME', workerName);
 	const dbId = setting('D1_DATABASE_ID', uuid);
-	// The next deploy asks Cloudflare for this mark (checks/live-base in mausbot-tools). A changed secret keeps only the variable.
+	// The next deploy asks Cloudflare for this mark (.github/scripts/live-base.cjs). A changed secret keeps only the variable.
 	const releaseSha = setting('GITHUB_SHA', /^[0-9a-f]{40}$/);
 	const consoleOrigin = originSetting('CONSOLE_ORIGIN');
 	const endpoint = originSetting('S3_ENDPOINT');
