@@ -119,10 +119,13 @@ fn option(name: &str) -> bool {
     matches!(
         name,
         "Option" | "std::option::Option" | "core::option::Option"
-    ) || name
-        .strip_prefix("std::prelude::")
+    ) || prelude_item(name, "::Option")
+}
+
+fn prelude_item(name: &str, suffix: &str) -> bool {
+    name.strip_prefix("std::prelude::")
         .or_else(|| name.strip_prefix("core::prelude::"))
-        .and_then(|path| path.strip_suffix("::Option"))
+        .and_then(|path| path.strip_suffix(suffix))
         .is_some_and(|edition| {
             matches!(
                 edition,
@@ -140,7 +143,7 @@ fn transparent_wrapper(name: &str) -> bool {
             | "Arc"
             | "std::sync::Arc"
             | "alloc::sync::Arc"
-    )
+    ) || prelude_item(name, "::Box")
 }
 
 impl Names<'_> {
@@ -275,10 +278,10 @@ impl Names<'_> {
             if module {
                 path.segments.push(syn::parse_quote!(deserialize));
             }
-            let reader = self.path(&path);
+            let reader = types.path(&path);
             if let Some(owner) = reader.strip_suffix("::deserialize")
-                && (self.type_alias(owner).is_some()
-                    || (!self.declared(owner)
+                && (types.type_alias(owner).is_some()
+                    || (!types.declared(owner)
                         && (option(owner)
                             || transparent_wrapper(owner)
                             || matches!(

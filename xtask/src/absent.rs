@@ -134,6 +134,7 @@ struct Scan<'a, 'ast> {
     found: &'a mut Found,
     names: Names<'ast>,
     types: Names<'ast>,
+    stringify_shadowed: bool,
     streams: HashMap<String, Input>,
 }
 
@@ -189,7 +190,7 @@ impl<'ast> Scan<'_, 'ast> {
     }
 
     fn reads(&mut self, attrs: &[syn::Attribute]) -> bool {
-        match fields::reads(attrs, &self.names) {
+        match fields::reads(attrs, &self.types) {
             Ok(reads) => reads,
             Err(name) => {
                 self.found.errors.push(format!(
@@ -211,11 +212,10 @@ impl<'ast> Scan<'_, 'ast> {
     fn unresolved_reader(&self, name: &str, path: &syn::Path) -> bool {
         self.names.unresolved(name)
             && (name.ends_with("::from_value")
-                || (path.segments.len() == 1
-                    && path
-                        .segments
-                        .first()
-                        .is_some_and(|s| s.ident == "from_value" || s.ident == "deserialize")))
+                || path
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.ident == "from_value" || s.ident == "deserialize"))
     }
 }
 
@@ -243,7 +243,9 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
             let outer_types = std::mem::replace(&mut self.types, nested_types);
             self.types.collect(items.iter());
             self.names.collect(items.iter());
+            let shadowed = self.stringify_shadowed;
             visit::visit_item_mod(self, item);
+            self.stringify_shadowed = shadowed;
             self.names = outer;
             self.types = outer_types;
         }
@@ -308,7 +310,9 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
             .map(|_| (self.names.clone(), self.types.clone()));
         self.types.collect(items.clone());
         self.names.collect(items);
+        let shadowed = self.stringify_shadowed;
         visit::visit_block(self, block);
+        self.stringify_shadowed = shadowed;
         if let Some((names, types)) = outer {
             self.names = names;
             self.types = types;
@@ -342,6 +346,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
         let name = self.names.path(&item.mac.path);
         if let Some(ident) = &item.ident {
+            self.stringify_shadowed |= ident == "stringify";
             let tokens = item.mac.tokens.to_string();
             if !tokens.contains("struct") && !tokens.contains("enum") {
                 return;
@@ -361,11 +366,11 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_stmt_macro(&mut self, item: &'ast syn::StmtMacro) {
+        let name = self.names.path(&item.mac.path);
+        let builtin = matches!(name.as_str(), "std::stringify" | "core::stringify")
+            || (name == "stringify" && !self.stringify_shadowed);
         if !test_only(&item.attrs)
-            && !matches!(
-                self.names.path(&item.mac.path).as_str(),
-                "stringify" | "std::stringify" | "core::stringify"
-            )
+            && !builtin
             && syn::parse2::<syn::File>(item.mac.tokens.clone()).is_ok_and(|file| {
                 file.items.iter().any(|item| {
                     let attrs = match item {
@@ -373,7 +378,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
                         Item::Enum(item) => &item.attrs,
                         _ => return false,
                     };
-                    !test_only(attrs) && !matches!(fields::reads(attrs, &self.names), Ok(false))
+                    !test_only(attrs) && !matches!(fields::reads(attrs, &self.types), Ok(false))
                 })
             })
         {
@@ -462,6 +467,7 @@ fn scan_parsed<'ast>(
         found,
         names,
         types,
+        stringify_shadowed: false,
         streams: HashMap::new(),
     }
     .visit_file(parsed);

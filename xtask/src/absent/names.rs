@@ -55,6 +55,7 @@ impl<'a> Names<'a> {
             self.collect_items(prefix, items, &mut uses, &mut impls);
         }
         let mut globs = Vec::new();
+        let filter_values = self.types_only && !uses.is_empty();
         for (module, item) in uses {
             let prefix = if item.leading_colon.is_some() {
                 "::"
@@ -68,6 +69,25 @@ impl<'a> Names<'a> {
                 !matches!(item.vis, Visibility::Inherited),
                 &mut globs,
             );
+        }
+        // A function-only import cannot shadow a prelude type.
+        if filter_values {
+            let index = self.index.unwrap_or(self);
+            let values: Vec<_> = self
+                .imports
+                .iter()
+                .filter_map(|(binding, target)| {
+                    let owner = binding
+                        .rsplit_once("::")
+                        .map_or(self.module.as_str(), |(scope, _)| scope);
+                    let resolved = index.indexed_path(owner, target);
+                    (index.functions.contains_key(&resolved) && !index.declared.contains(&resolved))
+                        .then(|| binding.clone())
+                })
+                .collect();
+            for binding in values {
+                self.imports.remove(&binding);
+            }
         }
         // Imports, including re-exports, must be available before naming an impl owner.
         loop {
@@ -126,10 +146,16 @@ impl<'a> Names<'a> {
             let (ident, vis) = match item {
                 Item::Type(t) if !super::test_only(&t.attrs) => {
                     self.types.insert(format!("{prefix}{}", t.ident), t);
+                    if !self.types_only {
+                        continue;
+                    }
                     (&t.ident, &t.vis)
                 }
-                Item::Fn(f) if !self.types_only && !super::test_only(&f.attrs) => {
+                Item::Fn(f) if !super::test_only(&f.attrs) => {
                     self.functions.insert(format!("{prefix}{}", f.sig.ident), f);
+                    if self.types_only {
+                        continue;
+                    }
                     self.reader(prefix, &f.sig);
                     (&f.sig.ident, &f.vis)
                 }
@@ -266,7 +292,9 @@ impl<'a> Names<'a> {
                 return absolute.to_owned();
             }
             if let Some(index) = self.index
-                && (name.starts_with("crate::") || name.starts_with("super::"))
+                && (name.starts_with("crate::")
+                    || name.starts_with("super::")
+                    || name.starts_with("self::"))
             {
                 return index.indexed_path(&indexed_module, &name);
             }
