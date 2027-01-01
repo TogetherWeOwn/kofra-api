@@ -391,13 +391,6 @@ fn scan_parsed<'ast>(
     .visit_file(parsed);
 }
 
-#[cfg(test)]
-fn scan(file: &str, source: &str, found: &mut Found) -> Result<(), String> {
-    let parsed = syn::parse_file(source).map_err(|e| format!("{file}: {e}"))?;
-    scan_parsed(file, &parsed, Names::default(), found);
-    Ok(())
-}
-
 fn judge(found: Found, listed: &[&str]) -> Vec<String> {
     let mut out = found.errors;
     let before = out.len();
@@ -489,6 +482,16 @@ pub fn problems(root: &Path) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
 
+    mod regressions {
+        include!("absent/regressions.rs");
+    }
+
+    pub(super) fn scan(file: &str, source: &str, found: &mut Found) -> Result<(), String> {
+        let parsed = syn::parse_file(source).map_err(|e| format!("{file}: {e}"))?;
+        scan_parsed(file, &parsed, Names::default(), found);
+        Ok(())
+    }
+
     fn judged(file: &str, source: &str, listed: &[&str]) -> Vec<String> {
         let mut found = Found::default();
         scan(file, source, &mut found).expect("parses");
@@ -534,6 +537,3 @@ mod tests {
         assert!(judged("kofra-api-core/src/problem.rs", source, &[]).is_empty());
     }
 }
-
-#[cfg(test)]
-mod regressions;
