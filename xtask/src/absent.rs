@@ -209,6 +209,40 @@ impl<'ast> Scan<'_, 'ast> {
         ));
     }
 
+    fn reader_path(&self, path: &syn::Path) -> String {
+        let name = self.names.path(path);
+        if path.segments.len() < 2 {
+            return name;
+        }
+        let mut ty = path.clone();
+        let Some(last) = ty.segments.pop() else {
+            return name;
+        };
+        let method = last.into_value().ident;
+        ty.segments.pop_punct();
+        let mut owner = self.types.path(&ty);
+        for _ in 0..self.types.type_alias_count() {
+            let Some(alias) = self.types.type_alias(&owner) else {
+                break;
+            };
+            let syn::Type::Path(target) = &*alias.ty else {
+                break;
+            };
+            let scope = owner
+                .strip_suffix(&alias.ident.to_string())
+                .unwrap_or_default();
+            owner = self
+                .types
+                .definition(&owner, alias)
+                .path_in(scope, &target.path);
+            let candidate = format!("{owner}::{method}");
+            if self.names.reader_inputs(&candidate).is_some() {
+                return candidate;
+            }
+        }
+        name
+    }
+
     fn unresolved_reader(&self, name: &str, path: &syn::Path) -> bool {
         self.names.unresolved(name)
             && (name.ends_with("::from_value")
@@ -294,6 +328,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
         let items = block.stmts.iter().filter_map(|s| match s {
             syn::Stmt::Item(
                 i @ (Item::Use(_)
+                | Item::Const(_)
                 | Item::Type(_)
                 | Item::Fn(_)
                 | Item::Mod(_)
@@ -308,6 +343,9 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
             .clone()
             .next()
             .map(|_| (self.names.clone(), self.types.clone()));
+        if outer.is_some() {
+            self.types.enter_block();
+        }
         self.types.collect(items.clone());
         self.names.collect(items);
         let shadowed = self.stringify_shadowed;
@@ -366,7 +404,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_stmt_macro(&mut self, item: &'ast syn::StmtMacro) {
-        let name = self.names.path(&item.mac.path);
+        let name = self.types.path(&item.mac.path);
         let builtin = matches!(name.as_str(), "std::stringify" | "core::stringify")
             || (name == "stringify" && !self.stringify_shadowed);
         if !test_only(&item.attrs)
@@ -399,7 +437,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
 
     fn visit_expr_call(&mut self, call: &'ast ExprCall) {
         if let syn::Expr::Path(p) = &*call.func {
-            let name = self.names.path(&p.path);
+            let name = self.reader_path(&p.path);
             if !self.unresolved_reader(&name, &p.path)
                 && let Some(inputs) = self.names.reader_inputs(&name)
                 && inputs.iter().all(|&index| {
@@ -422,7 +460,7 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 
     fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
-        let name = self.names.path(&expr.path);
+        let name = self.reader_path(&expr.path);
         let last = name.rsplit("::").next().unwrap_or_default();
         let why = match last {
             _ if self.unresolved_reader(&name, &expr.path) => Some(UNRESOLVED_READER),
@@ -462,12 +500,13 @@ fn scan_parsed<'ast>(
 ) {
     names.collect(parsed.items.iter());
     types.collect(parsed.items.iter());
+    let inherited = names.inherited_stringify();
     Scan {
         file,
         found,
         names,
         types,
-        stringify_shadowed: false,
+        stringify_shadowed: inherited,
         streams: HashMap::new(),
     }
     .visit_file(parsed);
@@ -535,6 +574,24 @@ fn scan_crate(root: &Path, dir: &Path, found: &mut Found) -> Result<(), String> 
         let name = relative.strip_prefix("crates").unwrap_or(relative);
         parsed.push((module, name.to_string_lossy().into_owned(), file));
     }
+    // A conventional child file may be declared by both production and test builds.
+    // Keep undeclared files in scope, since the scanner cannot expand macros.
+    let mut children = HashMap::new();
+    for (module, _, file) in &parsed {
+        for item in &file.items {
+            if let Item::Mod(child) = item
+                && child.content.is_none()
+            {
+                let key = format!("{module}{}::", child.ident);
+                *children.entry(key).or_insert(false) |= !test_only(&child.attrs);
+            }
+        }
+    }
+    parsed.retain(|(module, _, _)| {
+        !children
+            .iter()
+            .any(|(prefix, production)| !production && module.starts_with(prefix))
+    });
     let mut index = Names::default();
     let mut types = Names::field_types();
     let modules = parsed

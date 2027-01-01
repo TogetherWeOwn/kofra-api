@@ -1011,18 +1011,26 @@ fn stringify_is_text_even_with_a_derive_attribute() {
 
 #[test]
 fn nullable_defaults_and_prelude_boxes_ignore_value_names() {
-    let errors = renamed_import("nullable-values", "pub fn unrelated() {}", r#"
+    let errors = renamed_import(
+        "nullable-values",
+        "pub fn unrelated() {}",
+        r#"
         fn Option() {}
         #[derive(serde::Deserialize)] struct Probe {
             #[serde(default, deserialize_with="Option::deserialize")] x: Option<u8>,
             y: std::prelude::rust_2024::Box<Option<u8>>,
-        }"#);
+        }"#,
+    );
     assert_eq!(errors.len(), 2, "{errors:?}");
-    let errors = renamed_import("imported-value", "pub fn unrelated() {}", r#"
+    let errors = renamed_import(
+        "imported-value",
+        "pub fn unrelated() {}",
+        r#"
         use crate::provider::unrelated as Option;
         #[derive(serde::Deserialize)] struct Probe {
             #[serde(deserialize_with="Option::deserialize")] x: Option<u8>,
-        }"#);
+        }"#,
+    );
     assert!(errors.is_empty(), "{errors:?}");
 }
 
@@ -1032,22 +1040,32 @@ fn module_qualified_items_ignore_block_shadowing() {
         ("module-optional", "Option<u8>", "u8", 2),
         ("module-required", "u8", "Option<u8>", 1),
     ] {
-        let errors = renamed_import(case, &format!("pub type Field={outer}; pub use serde_json::from_value as decode;"),
-            &format!("use crate::provider::{{decode as from_value, Field}};
+        let errors = renamed_import(
+            case,
+            &format!("pub type Field={outer}; pub use serde_json::from_value as decode;"),
+            &format!(
+                "use crate::provider::{{decode as from_value, Field}};
               fn f(v: serde_json::Value) {{
                 fn from_value(_: u8) {{}}
                 type Field={inner};
                 #[derive(serde::Deserialize)] struct Probe {{ x: self::Field }}
                 let _ = self::from_value::<u8>(v);
-              }}"));
+              }}"
+            ),
+        );
         assert_eq!(errors.len(), expected, "{errors:?}");
-        assert!(errors.iter().any(|e| e.contains("validate::json_body")), "{errors:?}");
+        assert!(
+            errors.iter().any(|e| e.contains("validate::json_body")),
+            "{errors:?}"
+        );
     }
 }
 
 #[test]
 fn locally_defined_stringify_can_emit_items() {
-    let errors = check("a.rs", "fn f() {
+    let errors = check(
+        "a.rs",
+        "fn f() {
         stringify!(#[derive(serde::Deserialize)] struct Before { x: Option<u8> });
         {
         macro_rules! stringify { ($item:item) => { $item } }
@@ -1055,14 +1073,19 @@ fn locally_defined_stringify_can_emit_items() {
         std::stringify!(#[derive(serde::Deserialize)] struct Text { x: Option<u8> });
         }
         stringify!(#[derive(serde::Deserialize)] struct After { x: Option<u8> });
-    }");
+    }",
+    );
     assert_eq!(errors.len(), 1, "{errors:?}");
 }
 
 #[test]
 fn qualified_unresolved_reader_is_reported() {
-    let errors = renamed_import("qualified-unresolved", "", "use crate::provider::read as from_value;
-        fn f(v: serde_json::Value) { self::from_value::<i32>(v); }");
+    let errors = renamed_import(
+        "qualified-unresolved",
+        "",
+        "use crate::provider::read as from_value;
+        fn f(v: serde_json::Value) { self::from_value::<i32>(v); }",
+    );
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].contains("cannot resolve imported reader"));
 }
@@ -1073,16 +1096,156 @@ fn reader_and_derive_globs_ignore_unrelated_namespaces() {
         ("values-first", "use crate::values::*; use crate::types::*;"),
         ("types-first", "use crate::types::*; use crate::values::*;"),
     ] {
-        let input = format!("{imports}
+        let input = format!(
+            "{imports}
             #[derive(Decode)] struct Probe {{ x: Option<u8> }}
-            fn run(v: serde_json::Value) {{ let _ = decode::<u8>(v); }}");
-        let errors = scan_files(case, &[
-            ("crates/kofra-api-types/src/values.rs", "pub use serde_json::from_value as decode; pub fn Decode() {}"),
-            ("crates/kofra-api-types/src/types.rs", "pub type decode = u8; pub use serde::Deserialize as Decode;"),
-            ("crates/kofra-api-types/src/input.rs", &input),
-        ]);
+            fn run(v: serde_json::Value) {{ let _ = decode::<u8>(v); }}"
+        );
+        let errors = scan_files(
+            case,
+            &[
+                (
+                    "crates/kofra-api-types/src/values.rs",
+                    "pub use serde_json::from_value as decode; pub fn Decode() {}",
+                ),
+                (
+                    "crates/kofra-api-types/src/types.rs",
+                    "pub type decode = u8; pub use serde::Deserialize as Decode;",
+                ),
+                ("crates/kofra-api-types/src/input.rs", &input),
+            ],
+        );
         for reason in ["Probe.x: a bare", "validate::json_body"] {
-            assert!(errors.iter().any(|e| e.contains(reason)), "{case}: {errors:?}");
+            assert!(
+                errors.iter().any(|e| e.contains(reason)),
+                "{case}: {errors:?}"
+            );
         }
+    }
+}
+
+#[test]
+fn alias_bodies_keep_their_declaration_scope() {
+    for source in [
+        "type Column=Option<u8>;fn run(){type Option<T>=Vec<T>; FIELD }",
+        "type Column=Box<Option<u8>>;fn run(){type Box<T>=Vec<T>; FIELD }",
+        "fn run(){type Column=Option<u8>;{type Option<T>=Vec<T>; FIELD }}",
+        "type Column=Option<u8>;fn run(){type Option<T>=Vec<T>; #[derive(serde::Deserialize)] struct Probe { x:self::Column } }",
+    ] {
+        let input = source.replace(
+            "FIELD",
+            "#[derive(serde::Deserialize)] struct Probe { x: Column }",
+        );
+        let errors = renamed_import("alias-scope", "", &input);
+        assert_eq!(errors.len(), 1, "{source} {errors:?}");
+    }
+}
+
+#[test]
+fn reexported_globs_work_in_blocks_and_modules() {
+    for imports in [
+        "use crate::values::*; use crate::types::*;",
+        "use crate::types::*; use crate::values::*;",
+    ] {
+        let body = format!(
+            "{imports} #[derive(Decode)] struct Probe {{ x: Option<u8> }} fn run(v:serde_json::Value) {{ decode::<u8>(v); }}"
+        );
+        for input in [body.clone(), format!("fn outer() {{ {body} }}")] {
+            let errors = scan_files(
+                "glob-context",
+                &[
+                    (
+                        "crates/kofra-api-types/src/values.rs",
+                        "pub use std::mem::drop as Option; pub use serde_json::from_value as decode; pub type Decode=u8;",
+                    ),
+                    (
+                        "crates/kofra-api-types/src/types.rs",
+                        "pub use core::option::Option; pub use crate::aliases::Number as decode; pub use serde::Deserialize as Decode;",
+                    ),
+                    (
+                        "crates/kofra-api-types/src/aliases.rs",
+                        "pub type Number=u8;",
+                    ),
+                    ("crates/kofra-api-types/src/input.rs", &input),
+                ],
+            );
+            for reason in ["Probe.x: a bare", "validate::json_body"] {
+                assert!(
+                    errors.iter().any(|e| e.contains(reason)),
+                    "{input}: {reason}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn stringify_uses_the_macro_namespace_and_parent_scope() {
+    let source = "fn f(){ stringify!{#[derive(serde::Deserialize)] struct Probe {x:Option<u8>}} }";
+    assert!(
+        renamed_import(
+            "text",
+            "pub fn text() {}",
+            &format!("use crate::provider::text as stringify; {source}")
+        )
+        .is_empty()
+    );
+    let errors = scan_files(
+        "inherited-macro",
+        &[
+            (
+                "crates/kofra-api-types/src/lib.rs",
+                "macro_rules! stringify { ($item:item) => { $item } } mod child;",
+            ),
+            ("crates/kofra-api-types/src/child.rs", source),
+        ],
+    );
+    assert!(errors.iter().any(|e| e.contains("child.rs")));
+}
+
+#[test]
+fn constant_imports_do_not_hide_types() {
+    assert!(renamed_import("constant","pub const X:u8=1;",r#"use crate::provider::X as Option;
+    #[derive(serde::Deserialize)] struct Probe {#[serde(deserialize_with="Option::deserialize")] x:Option<u8>}"#).is_empty());
+}
+#[test]
+fn renamed_unknown_option_is_unresolved() {
+    assert_eq!(renamed_import("unknown-option","","use crate::provider::Option as Opt; #[derive(serde::Deserialize)] struct Probe {x:Opt<u8>}").len(),1);
+}
+#[test]
+fn impl_reader_via_type_alias() {
+    let errors = renamed_import(
+        "impl-alias",
+        "pub struct Message; impl Message {pub fn read<D:serde::Deserializer<'static>>(d:D) {}}",
+        "use crate::provider::Message; type Alias=Message; fn run(v:serde_json::Value){Alias::read(v);}",
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+#[test]
+fn out_of_line_test_module_is_excluded_only_when_never_production() {
+    for (case, declaration, expected) in [
+        ("test-child", "#[cfg(test)] mod child;", false),
+        (
+            "both-child",
+            "#[cfg(test)] mod child; #[cfg(not(test))] mod child;",
+            true,
+        ),
+        ("prod-child", "mod child;", true),
+    ] {
+        let errors = scan_files(
+            case,
+            &[
+                ("crates/kofra-api-types/src/lib.rs", declaration),
+                (
+                    "crates/kofra-api-types/src/child.rs",
+                    "#[derive(serde::Deserialize)] struct Probe { x:Option<u8> }",
+                ),
+            ],
+        );
+        assert_eq!(
+            errors.iter().any(|e| e.contains("child.rs Probe.x")),
+            expected
+        );
     }
 }

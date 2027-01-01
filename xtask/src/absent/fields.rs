@@ -84,6 +84,9 @@ pub(super) fn reads(attrs: &[Attribute], names: &Names) -> Result<bool, String> 
                 }
                 args(m).find_map(|derive| {
                     let path = derive.path();
+                    if names.derive(path) {
+                        return Some(Ok(true));
+                    }
                     let name = names.path(path);
                     let spelled = path
                         .segments
@@ -115,7 +118,7 @@ fn string_path(value: &Expr) -> Option<syn::Path> {
     value.parse().ok()
 }
 
-fn option(name: &str) -> bool {
+pub(super) fn option(name: &str) -> bool {
     matches!(
         name,
         "Option" | "std::option::Option" | "core::option::Option"
@@ -134,7 +137,7 @@ fn prelude_item(name: &str, suffix: &str) -> bool {
         })
 }
 
-fn transparent_wrapper(name: &str) -> bool {
+pub(super) fn transparent_wrapper(name: &str) -> bool {
     matches!(
         name,
         "Box"
@@ -222,6 +225,7 @@ impl Names<'_> {
             _ => None,
         });
         if let Some(alias) = self.type_alias(&name) {
+            let definition = self.definition(&name, alias);
             let owner = name
                 .strip_suffix(&alias.ident.to_string())
                 .unwrap_or_default();
@@ -230,11 +234,11 @@ impl Names<'_> {
                 let result = if let Some(actual) = arguments.next() {
                     self.optional(actual, module, depth + 1, params)
                 } else {
-                    self.optional(param.default.as_ref()?, owner, depth + 1, &bindings)
+                    definition.optional(param.default.as_ref()?, owner, depth + 1, &bindings)
                 };
                 bindings.insert(param.ident.to_string(), result);
             }
-            return self.optional(&alias.ty, owner, depth + 1, &bindings);
+            return definition.optional(&alias.ty, owner, depth + 1, &bindings);
         }
         if self.declared(&name) {
             return Some(false);
@@ -245,7 +249,8 @@ impl Names<'_> {
                 self.optional(arguments.next()?, module, depth, params)
             }
             _ if self.unresolved(&name)
-                && path.segments.last().is_some_and(|s| s.ident == "Option") =>
+                && (name.ends_with("::Option")
+                    || path.segments.last().is_some_and(|s| s.ident == "Option")) =>
             {
                 None
             }

@@ -5,6 +5,10 @@ use syn::{Item, ItemFn, ItemType, Path, UseTree, Visibility};
 #[derive(Default, Clone)]
 pub(super) struct Names<'a> {
     types_only: bool,
+    outer: Option<std::rc::Rc<Self>>,
+    constants: HashSet<String>,
+    derive_globs: HashSet<String>,
+    stringify_modules: HashSet<String>,
     imports: HashMap<String, String>,
     types: HashMap<String, &'a ItemType>,
     functions: HashMap<String, &'a ItemFn>,
@@ -41,6 +45,43 @@ impl<'a> Names<'a> {
         )
     }
 
+    pub(super) fn enter_block(&mut self) {
+        self.outer = Some(std::rc::Rc::new(self.clone()));
+    }
+
+    // Resolve alias bodies at their definition, and generic arguments at the use site.
+    pub(super) fn definition(&self, name: &str, alias: &ItemType) -> &Self {
+        let mut scope = self;
+        while let Some(parent) = &scope.outer {
+            if !parent
+                .type_alias(name)
+                .is_some_and(|t| std::ptr::eq(t, alias))
+            {
+                break;
+            }
+            scope = parent;
+        }
+        scope
+    }
+
+    pub(super) fn inherited_stringify(&self) -> bool {
+        self.index.is_some_and(|index| {
+            index
+                .stringify_modules
+                .iter()
+                .any(|prefix| self.module.starts_with(prefix))
+        })
+    }
+
+    pub(super) fn derive(&self, path: &Path) -> bool {
+        path.get_ident().is_some_and(|id| {
+            self.derive_globs.contains(&id.to_string())
+                || self.index.is_some_and(|index| {
+                    index.derive_globs.contains(&format!("{}{id}", self.module))
+                })
+        })
+    }
+
     pub(super) fn collect(&mut self, items: impl Iterator<Item = &'a Item>) {
         self.collect_modules([("", items)]);
     }
@@ -70,7 +111,7 @@ impl<'a> Names<'a> {
                 &mut globs,
             );
         }
-        // A function-only import cannot shadow a prelude type.
+        // A value-only import cannot shadow a prelude type.
         if filter_values {
             let index = self.index.unwrap_or(self);
             let values: Vec<_> = self
@@ -81,35 +122,69 @@ impl<'a> Names<'a> {
                         .rsplit_once("::")
                         .map_or(self.module.as_str(), |(scope, _)| scope);
                     let resolved = index.indexed_path(owner, target);
-                    (index.functions.contains_key(&resolved) && !index.declared.contains(&resolved))
-                        .then(|| binding.clone())
+                    ((index.functions.contains_key(&resolved)
+                        || index.constants.contains(&resolved))
+                        && !index.declared.contains(&resolved))
+                    .then(|| binding.clone())
                 })
                 .collect();
             for binding in values {
                 self.imports.remove(&binding);
             }
         }
+        // An external glob can also export a value under a type's name. Prefer
+        // a known type over an unclassified glob, never over an explicit import.
+        let mut uncertain = HashSet::new();
         // Imports, including re-exports, must be available before naming an impl owner.
         loop {
-            let before = self.imports.len();
+            let before = self.imports.len() + self.derive_globs.len();
             for (module, target, exported) in &globs {
-                let prefix = format!("{}::", self.indexed_path(module, target));
-                let bindings: Vec<_> = self
+                let index = self.index.unwrap_or(self);
+                let scope = if module.is_empty() {
+                    &self.module
+                } else {
+                    module
+                };
+                let prefix = format!("{}::", index.indexed_path(scope, target));
+                let bindings: Vec<_> = index
                     .declared
                     .iter()
-                    .chain(self.imports.keys())
+                    .chain(index.imports.keys())
                     .filter_map(|name| {
                         let local = name.strip_prefix(&prefix)?;
-                        (!local.contains("::")
-                            && (module.starts_with(&prefix) || self.exported.contains(name)))
-                        .then(|| (format!("{module}{local}"), name.clone()))
+                        if local.contains("::")
+                            || !(scope.starts_with(&prefix) || index.exported.contains(name))
+                        {
+                            return None;
+                        }
+                        let resolved = index.indexed_path("", name);
+                        if !self.types_only
+                            && index.types.contains_key(&resolved)
+                            && !index.functions.contains_key(&resolved)
+                        {
+                            return None;
+                        }
+                        let derive = resolved.ends_with("::Deserialize")
+                            || index.derive_globs.contains(name);
+                        let known_type = self.types_only
+                            && (index.declared(&resolved)
+                                || super::fields::option(&resolved)
+                                || super::fields::transparent_wrapper(&resolved));
+                        Some((format!("{module}{local}"), name.clone(), derive, known_type))
                     })
                     .collect();
-                for (binding, target) in bindings {
+                for (binding, target, derive, known_type) in bindings {
+                    if derive {
+                        self.derive_globs.insert(binding.clone());
+                    }
                     if binding != target
                         && !self.declared.contains(&binding)
-                        && !self.imports.contains_key(&binding)
+                        && (!self.imports.contains_key(&binding)
+                            || (known_type && uncertain.remove(&binding)))
                     {
+                        if self.types_only && !known_type {
+                            uncertain.insert(binding.clone());
+                        }
                         if *exported && self.exported.contains(&target) {
                             self.exported.insert(binding.clone());
                         }
@@ -117,7 +192,7 @@ impl<'a> Names<'a> {
                     }
                 }
             }
-            if self.imports.len() == before {
+            if self.imports.len() + self.derive_globs.len() == before {
                 break;
             }
         }
@@ -142,8 +217,20 @@ impl<'a> Names<'a> {
         uses: &mut Vec<(String, &'a syn::ItemUse)>,
         impls: &mut Vec<(String, &'a syn::ItemImpl)>,
     ) {
+        let mut stringify = false;
         for item in items {
             let (ident, vis) = match item {
+                Item::Macro(m) if !super::test_only(&m.attrs) => {
+                    stringify |= m.ident.as_ref().is_some_and(|id| id == "stringify");
+                    continue;
+                }
+                Item::Const(c) if !super::test_only(&c.attrs) => {
+                    self.constants.insert(format!("{prefix}{}", c.ident));
+                    if self.types_only {
+                        continue;
+                    }
+                    (&c.ident, &c.vis)
+                }
                 Item::Type(t) if !super::test_only(&t.attrs) => {
                     self.types.insert(format!("{prefix}{}", t.ident), t);
                     if !self.types_only {
@@ -164,6 +251,10 @@ impl<'a> Names<'a> {
                     continue;
                 }
                 Item::Mod(m) if !super::test_only(&m.attrs) => {
+                    if stringify {
+                        self.stringify_modules
+                            .insert(format!("{prefix}{}::", m.ident));
+                    }
                     if let Some((_, items)) = &m.content {
                         self.collect_items(
                             &format!("{prefix}{}::", m.ident),
