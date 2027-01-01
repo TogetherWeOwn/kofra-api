@@ -5,18 +5,26 @@ use syn::{Item, ItemFn, ItemType, Path, UseTree};
 #[derive(Default, Clone)]
 pub(super) struct Names<'a> {
     imports: HashMap<String, String>,
-    pub(super) types: HashMap<String, &'a ItemType>,
+    types: HashMap<String, &'a ItemType>,
     pub(super) functions: HashMap<String, &'a ItemFn>,
     readers: HashMap<String, Vec<usize>>,
     pub(super) self_ty: Option<String>,
+    index: Option<&'a Names<'a>>,
 }
 
 impl<'a> Names<'a> {
+    pub(super) fn with_index(index: &'a Self) -> Self {
+        Self {
+            index: Some(index),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn collect(&mut self, items: impl Iterator<Item = &'a Item>) {
         self.collect_in("", items);
     }
 
-    fn collect_in(&mut self, prefix: &str, items: impl Iterator<Item = &'a Item>) {
+    pub(super) fn collect_in(&mut self, prefix: &str, items: impl Iterator<Item = &'a Item>) {
         let mut uses = Vec::new();
         for item in items {
             match item {
@@ -126,6 +134,11 @@ impl<'a> Names<'a> {
             .join("::");
         if path.leading_colon.is_none() {
             for _ in 0..=self.imports.len() {
+                if name.starts_with("crate::")
+                    && let Some(resolved) = self.index.and_then(|index| index.indexed_path(&name))
+                {
+                    return resolved;
+                }
                 let relative = local(&name);
                 let first = relative.split("::").next().unwrap_or_default();
                 let target = if first == "Self" {
@@ -139,12 +152,44 @@ impl<'a> Names<'a> {
                 }
                 name = format!("{target}{}", &relative[first.len()..]);
             }
+            if module.starts_with("crate::")
+                && let Some(resolved) = self.index.and_then(|index| {
+                    index.indexed_path(&format!("{module}{}", name.trim_start_matches("self::")))
+                })
+            {
+                return resolved;
+            }
         }
         let scoped = format!("{module}{}", name.trim_start_matches("self::"));
         if !module.is_empty() && self.types.contains_key(&scoped) {
             return scoped;
         }
         local(&name).to_owned()
+    }
+
+    fn indexed_path(&self, path: &str) -> Option<String> {
+        let mut name = path.to_owned();
+        for _ in 0..=self.imports.len() {
+            let binding = std::iter::once(name.len())
+                .chain(name.rmatch_indices("::").map(|(i, _)| i))
+                .find_map(|end| self.imports.get_key_value(&name[..end]));
+            let Some((binding, target)) = binding else {
+                return (name != path || self.types.contains_key(&name)).then_some(name);
+            };
+            name = format!("{target}{}", &name[binding.len()..]);
+        }
+        None
+    }
+
+    pub(super) fn type_alias(&self, name: &str) -> Option<&'a ItemType> {
+        self.types
+            .get(name)
+            .or_else(|| self.index.and_then(|index| index.types.get(name)))
+            .copied()
+    }
+
+    pub(super) fn type_alias_count(&self) -> usize {
+        self.types.len() + self.index.map_or(0, |index| index.types.len())
     }
 }
 

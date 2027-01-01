@@ -140,23 +140,102 @@ fn serde_module_reader() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
-fn scans(dir: &str) {
+fn scan_files(case: &str, files: &[(&str, &str)]) -> Vec<String> {
     let root = std::env::temp_dir().join(format!(
         "xtask-{}-{}",
         std::process::id(),
-        dir.replace('/', "-")
+        case.replace('/', "-")
     ));
-    for path in SCANNED.into_iter().chain([dir]) {
+    for path in SCANNED {
         fs::create_dir_all(root.join(path)).expect("create source directory");
     }
-    fs::write(
-        root.join(dir).join("input.rs"),
-        "#[derive(Deserialize)] struct Probe { x: Option<u8> }",
-    )
-    .expect("write fixture");
-    let errors = problems(&root).expect("scan fixture");
+    for (path, source) in files {
+        fs::write(root.join(path), source).expect("write fixture");
+    }
+    let errors = problems(&root);
     fs::remove_dir_all(root).expect("remove fixture");
+    errors.expect("scan fixture")
+}
+
+fn scans(dir: &str) {
+    let errors = scan_files(
+        dir,
+        &[(
+            &format!("{dir}/input.rs"),
+            "#[derive(Deserialize)] struct Probe { x: Option<u8> }",
+        )],
+    );
     assert!(errors.iter().any(|e| e.contains("Probe.x")), "missed {dir}");
+}
+
+fn renamed_import(case: &str, provider: &str, consumer: &str) -> Vec<String> {
+    scan_files(
+        case,
+        &[
+            (
+                "crates/kofra-api-types/src/lib.rs",
+                "mod provider; mod consumer;",
+            ),
+            ("crates/kofra-api-types/src/provider.rs", provider),
+            ("crates/kofra-api-types/src/consumer.rs", consumer),
+        ],
+    )
+    .into_iter()
+    .filter(|error| error.starts_with("kofra-api-types/src/consumer.rs"))
+    .collect()
+}
+
+#[test]
+fn cross_file_renamed_option() {
+    let consumer = "use crate::provider::Maybe as Option;
+        #[derive(serde::Deserialize)] struct Probe { x: Option<u8> }";
+    let good = renamed_import(
+        "plain_option",
+        "#[derive(serde::Deserialize)] pub struct Maybe<T>(pub T);",
+        consumer,
+    );
+    assert!(good.is_empty(), "{good:?}");
+    let bad = renamed_import("aliased_option", "pub type Maybe<T> = Option<T>;", consumer);
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    assert!(bad[0].contains("Probe.x: a bare `Option`"), "{bad:?}");
+}
+
+#[test]
+fn cross_file_renamed_from_value() {
+    let consumer = "use crate::provider::read as from_value;
+        fn probe(v: serde_json::Value) { let _ = from_value::<u8>(v); }";
+    let good = renamed_import(
+        "plain_from_value",
+        "pub fn read<T>(_v: serde_json::Value) -> Option<T> { None }",
+        consumer,
+    );
+    assert!(good.is_empty(), "{good:?}");
+    let bad = renamed_import(
+        "aliased_from_value",
+        "pub use serde_json::from_value as read;",
+        consumer,
+    );
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    assert!(bad[0].contains("validate::json_body"), "{bad:?}");
+}
+
+#[test]
+fn cross_file_renamed_deserialize() {
+    let consumer = "use crate::provider::Derive as Deserialize;
+        #[derive(Deserialize)] struct Probe { x: Option<u8> }";
+    let good = renamed_import(
+        "plain_deserialize",
+        "pub use serde::Serialize as Derive;",
+        consumer,
+    );
+    assert!(good.is_empty(), "{good:?}");
+    let bad = renamed_import(
+        "aliased_deserialize",
+        "pub use serde::Deserialize as Derive;",
+        consumer,
+    );
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    assert!(bad[0].contains("Probe.x: a bare `Option`"), "{bad:?}");
 }
 
 #[test]

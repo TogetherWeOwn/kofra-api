@@ -149,7 +149,7 @@ impl Names<'_> {
         depth: usize,
         params: &HashMap<String, Option<bool>>,
     ) -> Option<bool> {
-        if depth > self.types.len() {
+        if depth > self.type_alias_count() {
             return None;
         }
         let path = match ty {
@@ -179,7 +179,7 @@ impl Names<'_> {
             "Option" => Some(true),
             "Box" => self.optional(arguments.next()?, module, depth, params),
             _ => {
-                let Some(alias) = self.types.get(&name) else {
+                let Some(alias) = self.type_alias(&name) else {
                     return Some(false);
                 };
                 let mut bindings = HashMap::new();
@@ -221,7 +221,7 @@ impl Names<'_> {
             let reader = self.path(&path);
             if let Some(owner) = reader.strip_suffix("::deserialize")
                 && (matches!(owner.rsplit("::").next(), Some("Option" | "Deserialize"))
-                    || self.types.contains_key(owner))
+                    || self.type_alias(owner).is_some())
             {
                 let mut default = self.defaults(&field.attrs);
                 if default == DefaultValue::Absent {

@@ -4,8 +4,10 @@
 //! unless an `Option` field says how it is read, and a parsed `Value` keeps
 //! only the last of two equal fields.
 //!
-//! This is a source check. It follows local names within a file. It cannot
-//! resolve re-exports across files, expand macros or verify custom readers.
+//! This source check follows local names and explicit `crate::` imports
+//! through type aliases and re-exports in conventionally named module files
+//! in the same crate. Module paths set by attributes, macro expansion and
+//! the behavior of custom readers require information outside this check.
 
 use std::{
     collections::HashMap,
@@ -373,9 +375,12 @@ impl<'ast> Visit<'ast> for Scan<'_, 'ast> {
     }
 }
 
-fn scan(file: &str, source: &str, found: &mut Found) -> Result<(), String> {
-    let parsed = syn::parse_file(source).map_err(|e| format!("{file}: {e}"))?;
-    let mut names = Names::default();
+fn scan_parsed<'ast>(
+    file: &str,
+    parsed: &'ast syn::File,
+    mut names: Names<'ast>,
+    found: &mut Found,
+) {
     names.collect(parsed.items.iter());
     Scan {
         file,
@@ -383,7 +388,13 @@ fn scan(file: &str, source: &str, found: &mut Found) -> Result<(), String> {
         names,
         streams: HashMap::new(),
     }
-    .visit_file(&parsed);
+    .visit_file(parsed);
+}
+
+#[cfg(test)]
+fn scan(file: &str, source: &str, found: &mut Found) -> Result<(), String> {
+    let parsed = syn::parse_file(source).map_err(|e| format!("{file}: {e}"))?;
+    scan_parsed(file, &parsed, Names::default(), found);
     Ok(())
 }
 
@@ -423,18 +434,53 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-pub fn problems(root: &Path) -> Result<Vec<String>, String> {
+fn scan_crate(root: &Path, dir: &Path, found: &mut Found) -> Result<(), String> {
     let mut files = Vec::new();
-    for dir in SCANNED {
-        sources(&root.join(dir), &mut files)?;
-    }
+    sources(dir, &mut files)?;
     files.sort();
-    let mut found = Found::default();
-    for path in files {
-        let source = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let parsed: Vec<_> = files
+        .iter()
+        .map(|path| {
+            let source =
+                fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            syn::parse_file(&source).map_err(|e| format!("{}: {e}", path.display()))
+        })
+        .collect::<Result<_, _>>()?;
+    let mut index = Names::default();
+    for (path, file) in files.iter().zip(&parsed) {
+        let relative = path.strip_prefix(dir).map_err(|e| e.to_string())?;
+        let mut prefix = String::from("crate::");
+        let parent = relative.parent().unwrap_or(Path::new(""));
+        for component in parent.components() {
+            prefix.push_str(&component.as_os_str().to_string_lossy());
+            prefix.push_str("::");
+        }
+        let stem = relative.file_stem().unwrap_or_default().to_string_lossy();
+        if stem != "mod"
+            && !(parent.as_os_str().is_empty() && matches!(stem.as_ref(), "lib" | "main"))
+        {
+            prefix.push_str(&stem);
+            prefix.push_str("::");
+        }
+        index.collect_in(&prefix, file.items.iter());
+    }
+    for (path, file) in files.iter().zip(&parsed) {
         let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
         let name = relative.strip_prefix("crates").unwrap_or(relative);
-        scan(&name.to_string_lossy(), &source, &mut found)?;
+        scan_parsed(
+            &name.to_string_lossy(),
+            file,
+            Names::with_index(&index),
+            found,
+        );
+    }
+    Ok(())
+}
+
+pub fn problems(root: &Path) -> Result<Vec<String>, String> {
+    let mut found = Found::default();
+    for dir in SCANNED {
+        scan_crate(root, &root.join(dir), &mut found)?;
     }
     Ok(judge(found, BARE))
 }
