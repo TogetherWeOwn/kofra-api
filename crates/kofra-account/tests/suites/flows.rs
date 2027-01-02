@@ -6,7 +6,7 @@ use kofra_account::{
         ChallengePurpose, ChallengeRecord, EventKind, FactorAdded, FactorCode, InviteRecord,
         PasskeyRecord, Purpose, SecurityEvent, SessionRecord, WorkspaceState,
     },
-    ports::{InsertPasskey, NOTICE_RETRY_MS, StepUp, Store, Throttle},
+    ports::{InsertPasskey, NOTICE_MAX_RETRY_MS, NOTICE_RETRY_MS, StepUp, Store, Throttle},
     recovery,
     service::ProvisioningRetries,
     totp,
@@ -2634,6 +2634,49 @@ fn a_refused_removal_notice_is_tried_again_at_growing_intervals() {
     assert_eq!(tries.iter().sum::<usize>(), 1, "an accepted notice is over");
     assert_eq!(mailer.sent.borrow().len(), mailed + 1);
     assert_eq!(mailer.sent.borrow()[mailed].to, addr("ada"));
+}
+
+#[test]
+fn security_notice_retry_wait_is_capped_after_a_multi_day_outage() {
+    let h = Harness::new(SignupMode::Invite);
+    let s = h.signed_up("ada");
+    h.enable_totp(&s);
+    assert!(h.finish_notices());
+    let mailer = &h.ports().mailer;
+    let mailed = mailer.sent.borrow().len();
+
+    mailer.fail.set(true);
+    // Queue both an event notice (recovery codes regenerated) and a removal notice (TOTP disabled).
+    assert_eq!(
+        h.call("POST", "recovery-codes", Some(&s), None).status,
+        200
+    );
+    assert_eq!(h.call("DELETE", "totp", Some(&s), None).status, 204);
+    assert_eq!(mailer.sent.borrow().len(), mailed);
+
+    // Simulate a 3-day mail outage with hourly cron attempts.
+    let hour_ms = 60 * MINUTE;
+    for _ in 0..72 {
+        h.advance(hour_ms);
+        let _ = h.cron();
+    }
+    assert_eq!(mailer.sent.borrow().len(), mailed);
+
+    // Once mail recovers, both notices must deliver within NOTICE_MAX_RETRY_MS (6h),
+    // not after an unbounded multi-day backoff.
+    mailer.fail.set(false);
+    let cap_hours = (NOTICE_MAX_RETRY_MS / hour_ms) as usize;
+    let mut delivered = 0;
+    for _ in 0..cap_hours {
+        h.advance(hour_ms);
+        delivered += h.cron();
+    }
+    assert_eq!(delivered, 2, "both removal and event notices deliver within the cap");
+    assert_eq!(mailer.sent.borrow().len(), mailed + 2);
+
+    // Delivered notices are never retried again.
+    h.advance(NOTICE_MAX_RETRY_MS);
+    assert_eq!(h.cron(), 0);
 }
 
 /// A18a in the `verify-usage-totals` catalog, issue 236: durable via

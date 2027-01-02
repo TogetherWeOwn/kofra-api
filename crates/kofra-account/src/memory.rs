@@ -14,8 +14,8 @@ use crate::{
     },
     ports::{
         BreachCheck, Captcha, CreateTenant, DeletePasskey, EVENT_RETENTION_MS, Env, InsertPasskey,
-        InsertUser, Mail, Mailer, NOTICE_RETRY_MS, PortError, PortResult, Ports, RemovalNotice,
-        ResetPassword, StepUp, Store, Tenancy, TenancyError, Throttle,
+        InsertUser, Mail, Mailer, NOTICE_MAX_RETRY_MS, NOTICE_RETRY_MS, PortError, PortResult,
+        Ports, RemovalNotice, ResetPassword, StepUp, Store, Tenancy, TenancyError, Throttle,
     },
 };
 
@@ -268,7 +268,9 @@ impl MemoryStore {
             let Some(event) = events.iter().find(|e| e.id == n.event_id) else {
                 continue;
             };
-            let wait = NOTICE_RETRY_MS.max(n.last_try_at.saturating_sub(event.at));
+            let wait = NOTICE_RETRY_MS
+                .max(n.last_try_at.saturating_sub(event.at))
+                .min(NOTICE_MAX_RETRY_MS);
             if claimed.len() == limit
                 || only.is_some_and(|id| id != n.event_id)
                 || n.last_try_at + wait > now_ms
