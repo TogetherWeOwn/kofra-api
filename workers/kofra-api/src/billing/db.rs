@@ -18,6 +18,54 @@ pub(super) async fn founders_active(db: &impl Db, group: &str) -> BillingResult<
         .map_err(Into::into)
 }
 
+/// Persisted count of customer-creation requests that Stripe ended with a replayed error.
+/// Constructed only from D1 or by recording a `stripe::PermanentFailure` under a held lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CustomerFailures(i64);
+
+impl CustomerFailures {
+    pub(super) fn get(self) -> i64 {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(count: i64) -> Self {
+        Self(count)
+    }
+}
+
+/// Persisted count of annual-overage attachment requests that Stripe ended with a replayed error.
+/// Constructed only from D1 or by recording a `stripe::PermanentFailure` under a held lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OverageFailures(i64);
+
+impl OverageFailures {
+    pub(super) fn get(self) -> i64 {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(count: i64) -> Self {
+        Self(count)
+    }
+}
+
+pub(super) fn customer_failures(row: &Row) -> BillingResult<CustomerFailures> {
+    let count = row.i64("customer_failures")?;
+    if count < 0 {
+        return Err(Fault::Unavailable);
+    }
+    Ok(CustomerFailures(count))
+}
+
+pub(super) fn overage_failures(row: &Row) -> BillingResult<OverageFailures> {
+    let count = row.i64("overage_failures")?;
+    if count < 0 {
+        return Err(Fault::Unavailable);
+    }
+    Ok(OverageFailures(count))
+}
+
 pub(super) async fn account(db: &impl Db, workspace: &str) -> BillingResult<Option<Row>> {
     one(
         db,
@@ -153,6 +201,52 @@ impl<'a, D: Db> Lease<'a, D> {
 
     pub async fn ensure_held(&self) -> BillingResult<()> {
         self.update("lease_until = lease_until", vec![]).await
+    }
+
+    /// Advances the persisted customer-creation failure generation only when Stripe proved the
+    /// earlier key failed permanently and this lease still holds the expected generation.
+    pub async fn record_customer_failure(
+        &self,
+        current: CustomerFailures,
+        _proof: &super::stripe::PermanentFailure,
+    ) -> BillingResult<CustomerFailures> {
+        let next = current.0.checked_add(1).ok_or(Fault::Unavailable)?;
+        let updated = self
+            .fenced(
+                "UPDATE billing_accounts SET customer_failures = ?4
+                 WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3
+                   AND customer_id IS NULL AND customer_failures = ?5",
+                vec![next.into(), current.0.into()],
+            )
+            .await?;
+        if updated {
+            Ok(CustomerFailures(next))
+        } else {
+            Err(Fault::Unavailable)
+        }
+    }
+
+    /// Advances the persisted overage-attachment failure generation only when Stripe proved the
+    /// earlier key failed permanently and this lease still holds the expected generation.
+    pub async fn record_overage_failure(
+        &self,
+        current: OverageFailures,
+        _proof: &super::stripe::PermanentFailure,
+    ) -> BillingResult<OverageFailures> {
+        let next = current.0.checked_add(1).ok_or(Fault::Unavailable)?;
+        let updated = self
+            .fenced(
+                "UPDATE billing_accounts SET overage_failures = ?4
+                 WHERE workspace_id = ?1 AND lease_token = ?2 AND lease_until > ?3
+                   AND overage_failures = ?5",
+                vec![next.into(), current.0.into()],
+            )
+            .await?;
+        if updated {
+            Ok(OverageFailures(next))
+        } else {
+            Err(Fault::Unavailable)
+        }
     }
 
     async fn fenced(&self, sql: &str, args: Vec<Value>) -> BillingResult<bool> {
@@ -406,5 +500,66 @@ mod tests {
                 assert!(matches!(queued, Err(Fault::Unavailable)), "{queued:?}");
             }
         }
+    }
+
+    #[test]
+    fn failure_counts_advance_only_when_fenced_cas_succeeds() {
+        struct RecordingDb {
+            changes: RefCell<Vec<u64>>,
+            seen: RefCell<Vec<(String, Vec<Value>)>>,
+        }
+        impl Db for RecordingDb {
+            async fn run(&self, stmt: &Stmt) -> Result<Done, DbError> {
+                self.seen
+                    .borrow_mut()
+                    .push((stmt.sql.clone(), stmt.params.clone()));
+                Ok(Done {
+                    rows: Vec::new(),
+                    changes: self.changes.borrow_mut().remove(0),
+                })
+            }
+            async fn batch(&self, _: &[Stmt]) -> Result<Vec<Done>, DbError> {
+                Err(DbError::Other)
+            }
+        }
+
+        let proof = super::super::stripe::PermanentFailure::for_test();
+        let db = RecordingDb {
+            changes: RefCell::new(vec![1, 1]),
+            seen: RefCell::default(),
+        };
+        assert_eq!(
+            block_on(Lease::held(&db, "ws_1").record_customer_failure(CustomerFailures(0), &proof))
+                .unwrap(),
+            CustomerFailures(1)
+        );
+        assert_eq!(
+            block_on(Lease::held(&db, "ws_1").record_overage_failure(OverageFailures(2), &proof))
+                .unwrap(),
+            OverageFailures(3)
+        );
+        let seen = db.seen.borrow();
+        assert!(seen[0].0.contains("lease_token = ?2 AND lease_until > ?3"));
+        assert!(
+            seen[0]
+                .0
+                .contains("customer_id IS NULL AND customer_failures = ?5")
+        );
+        assert_eq!(seen[0].1[3], Value::Int(1));
+        assert_eq!(seen[0].1[4], Value::Int(0));
+        assert!(seen[1].0.contains("lease_token = ?2 AND lease_until > ?3"));
+        assert!(seen[1].0.contains("overage_failures = ?5"));
+        assert_eq!(seen[1].1[3], Value::Int(3));
+        assert_eq!(seen[1].1[4], Value::Int(2));
+
+        let lost = Changes(RefCell::new(vec![0, 0]));
+        assert!(matches!(
+            block_on(lease(&lost).record_customer_failure(CustomerFailures(0), &proof)),
+            Err(Fault::Unavailable)
+        ));
+        assert!(matches!(
+            block_on(lease(&lost).record_overage_failure(OverageFailures(0), &proof)),
+            Err(Fault::Unavailable)
+        ));
     }
 }

@@ -1,4 +1,5 @@
 mod absent;
+mod stripe_keys;
 
 use std::{fs, path::PathBuf, process::ExitCode};
 
@@ -507,6 +508,20 @@ fn main() -> ExitCode {
                 eprintln!(
                     "missing, null and repeated fields must stay apart:\n  {}",
                     refused.join("\n  ")
+                );
+                return ExitCode::FAILURE;
+            }
+            let bad_keys = match stripe_keys::problems(&root()) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("xtask: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if !bad_keys.is_empty() {
+                eprintln!(
+                    "Stripe creation idempotency keys must come only from billing/stripe.rs:\n  {}",
+                    bad_keys.join("\n  ")
                 );
                 return ExitCode::FAILURE;
             }

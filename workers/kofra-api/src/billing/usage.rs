@@ -477,7 +477,7 @@ trait MeterClient {
         &self,
         identifier: &str,
         fields: &[(&str, &str)],
-        idempotency_key: &str,
+        idempotency_key: &stripe::CreateKey,
     ) -> BillingResult<stripe::MeterEventDelivery>;
 }
 
@@ -495,7 +495,7 @@ impl MeterClient for stripe::Stripe {
         &self,
         identifier: &str,
         fields: &[(&str, &str)],
-        idempotency_key: &str,
+        idempotency_key: &stripe::CreateKey,
     ) -> BillingResult<stripe::MeterEventDelivery> {
         let send = self.meter_event(identifier, fields, idempotency_key);
         let timer = worker::Delay::from(std::time::Duration::from_secs(SEND_DEADLINE_SECS));
@@ -855,7 +855,7 @@ async fn deliver_at(
     let timestamp = event_at.to_string();
     let quantity = row.i64("quantity")?.to_string();
     let event = row.text("event_name")?;
-    let key = format!("{identifier}-{timestamp}");
+    let key = stripe::CreateKey::meter_event(&identifier, event_at);
     let fields = [
         ("identifier", identifier.as_str()),
         ("timestamp", &timestamp),

@@ -103,9 +103,19 @@ function fakeStripe() {
 			assert.ok(key, 'a customer is never created without a key');
 			remote.tries.push(key);
 			const saved = keys.get(key);
-			if (saved && saved.at > now() - DAY)
-				return saved.customer ? Response.json(saved.customer) : failure();
+			if (saved && saved.at > now() - DAY) {
+				if (saved.inFlight)
+					return Response.json({ error: { type: 'idempotency_error' } }, { status: 409 });
+				const headers = { 'Idempotent-Replayed': 'true' };
+				return saved.customer
+					? Response.json(saved.customer, { headers })
+					: new Response(null, { status: 500, headers });
+			}
 			const fault = remote.faults.shift();
+			if (fault === 'in_flight') {
+				keys.set(key, { at: now(), inFlight: true });
+				return failure();
+			}
 			const customer =
 				fault === 'failed' ? undefined : remote.add(form.get('metadata[kofra_workspace]'));
 			keys.set(key, { at: now(), customer: fault ? undefined : customer });
@@ -231,35 +241,33 @@ export function customerRetries(options) {
 					withBuyer(t, async (person) => {
 						person.remote.faults.push(fault);
 						assert.equal(await person.checkout(), 503);
-						assert.equal(await person.checkout(), 503, 'Stripe repeats the error');
-						assert.equal(new Set(person.remote.tries).size, 1, 'an early retry keeps its key');
 						await person.wait(delay);
 						await person.bought();
 					})
 				);
 
+		await t.test('time alone never changes the key while a request may still run', (t) =>
+			withBuyer(t, async (person) => {
+				person.remote.faults.push('in_flight');
+				assert.equal(await person.checkout(), 503);
+				for (const delay of [10 * MINUTE, 2 * HOUR, 20 * HOUR]) {
+					await person.wait(delay);
+					assert.equal(await person.checkout(), 503);
+				}
+				assert.equal(new Set(person.remote.tries).size, 1, 'time alone keeps the same key');
+				const [key] = person.remote.tries;
+				person.remote.keys.set(key, { at: now(), customer: person.remote.add('ws_buyer') });
+				await person.bought();
+				assert.equal(new Set(person.remote.tries).size, 1);
+			})
+		);
+
 		await t.test('opens after two failures', (t) =>
 			withBuyer(t, async (person) => {
 				person.remote.faults.push('failed', 'failed');
 				assert.equal(await person.checkout(), 503);
-				await person.wait(10 * MINUTE);
 				assert.equal(await person.checkout(), 503);
-				await person.wait(10 * MINUTE);
 				await person.bought();
-			})
-		);
-
-		await t.test('creates no customer just before the key changes', (t) =>
-			withBuyer(t, async (person) => {
-				person.remote.faults.push('failed');
-				assert.equal(await person.checkout(), 503);
-				await person.wait(9 * MINUTE);
-				assert.equal(await person.checkout(), 503);
-				assert.equal(person.remote.tries.length, 1);
-				// The first request finishes at Stripe after all.
-				person.remote.add('ws_buyer');
-				await person.bought();
-				assert.equal(person.remote.tries.length, 1);
 			})
 		);
 
@@ -269,7 +277,6 @@ export function customerRetries(options) {
 				person.remote.faults.push('lost');
 				assert.equal(await person.checkout(), 503);
 				for (let i = 0; i < 5; i++) person.remote.add();
-				await person.wait(10 * MINUTE);
 				await person.bought();
 			})
 		);
@@ -280,7 +287,6 @@ export function customerRetries(options) {
 				person.remote.faults.push('lost');
 				assert.equal(await person.checkout(), 503);
 				for (let i = 0; i < 10; i++) person.remote.add();
-				await person.wait(10 * MINUTE);
 				assert.equal(await person.checkout(), 503);
 				assert.equal(person.customers().length, 1);
 				await person.logged(TOO_MANY);
@@ -292,9 +298,8 @@ export function customerRetries(options) {
 				person.remote.faults.push('lost');
 				assert.equal(await person.checkout(), 503);
 				person.remote.add('ws_buyer');
-				await person.wait(10 * MINUTE);
 				assert.equal(await person.checkout(), 503);
-				assert.equal(person.remote.tries.length, 1);
+				assert.equal(new Set(person.remote.tries).size, 1);
 				await person.logged(DUPLICATES);
 			})
 		);
@@ -344,7 +349,6 @@ export function customerRetries(options) {
 				person.remote.faults.push('failed');
 				assert.equal(await person.checkout(), 503);
 				for (let i = 0; i < 201; i++) person.remote.add();
-				await person.wait(17 * MINUTE + 50);
 				let pages = 0;
 				person.remote.beforePage = async () => {
 					if (++pages > 3) return;
@@ -357,28 +361,13 @@ export function customerRetries(options) {
 			})
 		);
 
-		await t.test('a scan that ends after its window makes no customer', (t) =>
-			withBuyer(t, async (person) => {
-				person.remote.faults.push('failed');
-				assert.equal(await person.checkout(), 503);
-				await person.wait(17 * MINUTE + 50);
-				person.remote.beforePage = () => person.wait(45);
-				assert.equal(await person.checkout(), 503);
-				assert.equal(person.remote.tries.length, 1);
-				person.remote.beforePage = async () => {};
-				await person.wait(2 * MINUTE);
-				await person.bought();
-			})
-		);
-
 		await t.test('a scan that outlives its reservation makes no customer', (t) =>
 			withBuyer(t, async (person) => {
 				person.remote.faults.push('failed');
 				assert.equal(await person.checkout(), 503);
-				await person.wait(10 * MINUTE);
 				person.remote.beforePage = () => person.wait(61);
 				assert.equal(await person.checkout(), 503);
-				assert.equal(person.remote.tries.length, 1);
+				assert.equal(new Set(person.remote.tries).size, 1);
 				person.remote.beforePage = async () => {};
 				await person.bought();
 			})
@@ -394,14 +383,19 @@ export function customerRetries(options) {
 				})
 			);
 
-		await afterADay('a second failure is retried ten minutes later', async (person) => {
-			person.remote.faults.push('failed');
-			assert.equal(await person.checkout(), 503);
-			assert.equal(await person.checkout(), 503, 'Stripe repeats the error');
-			assert.equal(new Set(person.remote.tries).size, 2, 'an early retry keeps its key');
-			await person.wait(10 * MINUTE);
-			await person.bought();
-		});
+		await afterADay(
+			'a second failure is retried with a new key only after replay',
+			async (person) => {
+				person.remote.faults.push('failed');
+				assert.equal(await person.checkout(), 503);
+				assert.deepEqual(
+					person.remote.tries,
+					['customer-ws_buyer', 'customer-ws_buyer', 'customer-ws_buyer-1'],
+					'must replay key 0 before advancing to key 1'
+				);
+				await person.bought();
+			}
+		);
 
 		await afterADay(
 			'an error before the new attempt does not bring the old key back',
@@ -438,7 +432,7 @@ export function customerRetries(options) {
 				assert.equal(await person.checkout(), 200);
 			};
 			assert.equal(await person.checkout(), 503);
-			assert.equal(person.remote.tries.length, 2);
+			assert.equal(new Set(person.remote.tries).size, 2);
 			await person.boughtOnce();
 		});
 
