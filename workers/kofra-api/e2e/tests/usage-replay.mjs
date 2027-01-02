@@ -179,7 +179,9 @@ async function replay(repeats) {
 					id: `in_${account.name}`,
 					status: 'open',
 					amount_paid: 0,
-					collection_method: 'charge_automatically'
+					collection_method: 'charge_automatically',
+					lines: { data: [], has_more: false },
+					total_taxes: null
 				}
 			})
 		};

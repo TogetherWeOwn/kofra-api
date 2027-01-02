@@ -676,17 +676,20 @@ struct Subscription {
     customer: String,
     livemode: bool,
     status: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     default_payment_method: Option<PaymentMethod>,
     #[serde(default)]
     default_source: DefaultSource,
     collection_method: String,
     #[serde(default)]
     pause_collection: Value,
+    #[serde(deserialize_with = "Option::deserialize")]
     ended_at: Option<i64>,
     start_date: i64,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     cancel_at: Option<i64>,
     cancel_at_period_end: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
     latest_invoice: Option<Invoice>,
     items: Items,
 }
@@ -725,6 +728,7 @@ impl Subscription {
 struct PaymentMethod {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     customer: Option<String>,
 }
 
@@ -848,6 +852,10 @@ struct Items {
 #[derive(Deserialize)]
 struct Item {
     price: ItemPrice,
+    #[serde(
+        default,
+        deserialize_with = "kofra_api_types::bounded::deserialize_present"
+    )]
     quantity: Option<u64>,
     current_period_start: i64,
     current_period_end: i64,
@@ -856,12 +864,14 @@ struct Item {
 #[derive(Deserialize)]
 struct ItemPrice {
     id: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     unit_amount: Option<u64>,
     recurring: ItemRecurrence,
 }
 
 #[derive(Deserialize)]
 struct ItemRecurrence {
+    #[serde(deserialize_with = "Option::deserialize")]
     meter: Option<String>,
 }
 
@@ -911,6 +921,7 @@ struct MeterSubscription {
     customer: String,
     livemode: bool,
     status: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     cancel_at: Option<i64>,
     items: Items,
 }
@@ -1059,7 +1070,7 @@ mod tests {
     fn meter_window_is_taken_from_the_matching_subscription_item() {
         let item = |meter, start, end| {
             serde_json::json!({
-                "price": {"id": "price_fixture", "recurring": {"meter": meter}},
+                "price": {"id": "price_fixture", "unit_amount": null, "recurring": {"meter": meter}},
                 "current_period_start": start,
                 "current_period_end": end
             })
@@ -1069,6 +1080,7 @@ mod tests {
             "customer": "cus_fixture",
             "livemode": false,
             "status": "active",
+            "cancel_at": null,
             "items": {"data": [item("mtr_storage", 50, 100), item("mtr_download", 60, 110)],
                       "has_more": false}
         });
@@ -1107,18 +1119,23 @@ mod tests {
     fn subscription(invoice: Option<Value>, items: Value) -> Subscription {
         serde_json::from_value(serde_json::json!({
             "id": "sub_fixture", "customer": "cus_fixture", "livemode": false,
-            "status": "active", "collection_method": "charge_automatically",
-            "start_date": 1, "cancel_at_period_end": false,
+            "status": "active", "default_payment_method": null,
+            "collection_method": "charge_automatically",
+            "ended_at": null, "start_date": 1, "cancel_at": null, "cancel_at_period_end": false,
             "latest_invoice": invoice, "items": {"data": items, "has_more": false}
         }))
         .unwrap()
     }
 
     fn item(price: &str, meter: Option<&str>, quantity: Option<u64>, end: i64) -> Value {
-        serde_json::json!({
+        let mut object = serde_json::json!({
             "price": {"id": price, "unit_amount": 60_000, "recurring": {"meter": meter}},
-            "quantity": quantity, "current_period_start": 100, "current_period_end": end
-        })
+            "current_period_start": 100, "current_period_end": end
+        });
+        if let Some(quantity) = quantity {
+            object["quantity"] = quantity.into();
+        }
+        object
     }
 
     fn account(funded: Option<i64>) -> Row {
@@ -1485,7 +1502,7 @@ mod tests {
             None,
             serde_json::json!([{
                 "id": "si_1",
-                "price": {"id": "price_base", "recurring": {"interval": "year", "interval_count": 1}},
+                "price": {"id": "price_base", "unit_amount": 60_000, "recurring": {"interval": "year", "interval_count": 1, "meter": null}},
                 "current_period_start": clock,
                 "current_period_end": clock + 365 * 86_400,
             }]),
@@ -1941,6 +1958,7 @@ mod tests {
             "status": "paid",
             "amount_paid": 1000,
             "collection_method": "charge_automatically",
+            "lines": {"data": [], "has_more": false},
             "total_taxes": [{"amount": 0}],
             "payments": {
                 "has_more": false,
@@ -2127,10 +2145,13 @@ mod tests {
             "customer": "cus_fixture",
             "livemode": false,
             "status": "active",
+            "default_payment_method": null,
             "collection_method": "charge_automatically",
+            "ended_at": null,
             "start_date": start,
             "cancel_at": cancel_at,
             "cancel_at_period_end": false,
+            "latest_invoice": null,
             "items": {
                 "data": [
                     {
@@ -2141,7 +2162,6 @@ mod tests {
                     },
                     {
                         "price": {"id": "price_over", "unit_amount": null, "recurring": {"meter": "mtr_download"}},
-                        "quantity": null,
                         "current_period_start": clock - day,
                         "current_period_end": clock + 27 * day
                     }
@@ -2298,5 +2318,143 @@ mod tests {
         .unwrap();
         assert_eq!(resumed["pending"], false);
         assert!(resumed["ends_at"].is_null());
+    }
+
+    #[test]
+    fn webhook_subscription_readers_enforce_field_presence_expansion_and_unique_keys() {
+        let valid_sub = serde_json::json!({
+            "id": "sub_fixture",
+            "customer": "cus_fixture",
+            "livemode": false,
+            "status": "active",
+            "default_payment_method": {"type": "card", "customer": null},
+            "collection_method": "charge_automatically",
+            "ended_at": null,
+            "start_date": 100,
+            "cancel_at": null,
+            "cancel_at_period_end": false,
+            "latest_invoice": null,
+            "items": {
+                "has_more": false,
+                "data": [{
+                    "price": {
+                        "id": "price_over",
+                        "unit_amount": null,
+                        "recurring": {"meter": null}
+                    },
+                    "current_period_start": 100,
+                    "current_period_end": 200
+                }]
+            }
+        });
+        let parsed: Subscription = serde_json::from_value(valid_sub.clone()).unwrap();
+        assert_eq!(parsed.ended_at, None);
+        assert_eq!(parsed.cancel_at, None);
+        assert_eq!(parsed.items.data[0].quantity, None);
+        assert_eq!(
+            parsed.default_payment_method.as_ref().unwrap().customer,
+            None
+        );
+
+        // Required nullable fields on Subscription cannot be omitted.
+        for field in [
+            "default_payment_method",
+            "ended_at",
+            "cancel_at",
+            "latest_invoice",
+        ] {
+            let mut omitted = valid_sub.clone();
+            omitted.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<Subscription>(omitted).is_err(),
+                "{field}"
+            );
+        }
+
+        // Unexpanded strings for expanded fields fail closed.
+        let mut unexpanded_pm = valid_sub.clone();
+        unexpanded_pm["default_payment_method"] = "pm_fixture".into();
+        assert!(serde_json::from_value::<Subscription>(unexpanded_pm).is_err());
+
+        let mut unexpanded_inv = valid_sub.clone();
+        unexpanded_inv["latest_invoice"] = "in_fixture".into();
+        assert!(serde_json::from_value::<Subscription>(unexpanded_inv).is_err());
+
+        // PaymentMethod.customer is nullable & required; expanded object or omission fails.
+        let mut omitted_pm_cus = valid_sub.clone();
+        omitted_pm_cus["default_payment_method"] = serde_json::json!({"type": "card"});
+        assert!(serde_json::from_value::<Subscription>(omitted_pm_cus).is_err());
+
+        let mut expanded_pm_cus = valid_sub.clone();
+        expanded_pm_cus["default_payment_method"] =
+            serde_json::json!({"type": "card", "customer": {"id": "cus_fixture"}});
+        assert!(serde_json::from_value::<Subscription>(expanded_pm_cus).is_err());
+
+        // Item.quantity is optional (omitted on metered items) and never null.
+        let mut null_qty = valid_sub.clone();
+        null_qty["items"]["data"][0]["quantity"] = Value::Null;
+        assert!(serde_json::from_value::<Subscription>(null_qty).is_err());
+
+        // ItemPrice.unit_amount and ItemRecurrence.meter are nullable & required.
+        let mut omitted_amount = valid_sub.clone();
+        omitted_amount["items"]["data"][0]["price"]
+            .as_object_mut()
+            .unwrap()
+            .remove("unit_amount");
+        assert!(serde_json::from_value::<Subscription>(omitted_amount).is_err());
+
+        let mut omitted_meter = valid_sub;
+        omitted_meter["items"]["data"][0]["price"]["recurring"]
+            .as_object_mut()
+            .unwrap()
+            .remove("meter");
+        assert!(serde_json::from_value::<Subscription>(omitted_meter).is_err());
+
+        // MeterSubscription.cancel_at is nullable & required.
+        let valid_meter = serde_json::json!({
+            "id": "sub_fixture",
+            "customer": "cus_fixture",
+            "livemode": false,
+            "status": "active",
+            "cancel_at": null,
+            "items": {
+                "has_more": false,
+                "data": [{
+                    "price": {
+                        "id": "price_over",
+                        "unit_amount": null,
+                        "recurring": {"meter": "mtr_download"}
+                    },
+                    "current_period_start": 100,
+                    "current_period_end": 200
+                }]
+            }
+        });
+        assert!(serde_json::from_value::<MeterSubscription>(valid_meter.clone()).is_ok());
+        let mut omitted_cancel = valid_meter;
+        omitted_cancel.as_object_mut().unwrap().remove("cancel_at");
+        assert!(serde_json::from_value::<MeterSubscription>(omitted_cancel).is_err());
+
+        // Repeated keys in raw bytes are rejected.
+        let dup_cancel = r#"{
+            "id": "sub_fixture", "customer": "cus_fixture", "livemode": false,
+            "status": "active", "cancel_at": null, "cancel_at": 150,
+            "items": {"has_more": false, "data": []}
+        }"#;
+        assert!(serde_json::from_str::<MeterSubscription>(dup_cancel).is_err());
+
+        let dup_qty = r#"{
+            "id": "sub_fixture", "customer": "cus_fixture", "livemode": false,
+            "status": "active", "default_payment_method": null,
+            "collection_method": "charge_automatically", "ended_at": null,
+            "start_date": 100, "cancel_at": null, "cancel_at_period_end": false,
+            "latest_invoice": null,
+            "items": {"has_more": false, "data": [{
+                "price": {"id": "price_base", "unit_amount": 6000, "recurring": {"meter": null}},
+                "quantity": 1, "quantity": 2,
+                "current_period_start": 100, "current_period_end": 200
+            }]}
+        }"#;
+        assert!(serde_json::from_str::<Subscription>(dup_qty).is_err());
     }
 }

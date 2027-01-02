@@ -84,9 +84,11 @@ function fakeStripe() {
 		currency: 'usd',
 		product: 'prod_fixture',
 		billing_scheme: 'per_unit',
+		unit_amount: null,
 		unit_amount_decimal,
+		transform_quantity: null,
 		tax_behavior: 'exclusive',
-		recurring: { interval_count: 1, ...recurring }
+		recurring: { interval_count: 1, meter: null, ...recurring }
 	});
 	const prices = [
 		price(PLAN_PRICE, String(YEAR_CENTS), { interval: 'year', usage_type: 'licensed' }),
@@ -199,6 +201,7 @@ function fakeStripe() {
 			default_payment_method: null,
 			collection_method: 'charge_automatically',
 			ended_at: null,
+			cancel_at: null,
 			start_date: START,
 			cancel_at_period_end: false,
 			latest_invoice: {

@@ -18,14 +18,21 @@ pub(super) struct Checkout {
     pub livemode: bool,
     pub status: String,
     pub customer: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub subscription: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub client_reference_id: Option<String>,
     pub metadata: CheckoutMetadata,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub url: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct CheckoutMetadata {
+    #[serde(
+        default,
+        deserialize_with = "kofra_api_types::bounded::deserialize_present"
+    )]
     pub kofra_attempt: Option<String>,
 }
 
@@ -64,6 +71,7 @@ struct CustomerInvoiceSettings {
 
 #[derive(Deserialize)]
 struct InvoiceSettings {
+    #[serde(deserialize_with = "Option::deserialize")]
     footer: Option<String>,
 }
 
@@ -81,8 +89,11 @@ struct Price {
     currency: String,
     product: String,
     billing_scheme: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     unit_amount_decimal: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     unit_amount: Option<i64>,
+    #[serde(deserialize_with = "Option::deserialize")]
     transform_quantity: Option<serde_json::Value>,
     tax_behavior: String,
     recurring: Recurring,
@@ -93,6 +104,7 @@ struct Recurring {
     interval: String,
     interval_count: u64,
     usage_type: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     meter: Option<String>,
 }
 
@@ -145,9 +157,16 @@ struct Coupon {
     id: String,
     valid: bool,
     duration: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     currency: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     percent_off: Option<f64>,
+    #[serde(deserialize_with = "Option::deserialize")]
     amount_off: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "kofra_api_types::bounded::deserialize_present"
+    )]
     applies_to: Option<CouponScope>,
 }
 
@@ -1109,5 +1128,143 @@ mod tests {
             started + 23 * 3600 - 1
         ));
         assert!(!needs_consent_before_recovery(started, started + 23 * 3600));
+    }
+
+    #[test]
+    fn checkout_invoice_settings_price_and_coupon_readers_enforce_field_presence() {
+        // Checkout: subscription, client_reference_id, url are nullable & required;
+        // metadata.kofra_attempt is optional & never null.
+        let valid_checkout = json!({
+            "id": "cs_test_fixture",
+            "livemode": false,
+            "status": "open",
+            "customer": "cus_fixture",
+            "subscription": null,
+            "client_reference_id": null,
+            "metadata": {},
+            "url": null
+        });
+        let parsed: Checkout = serde_json::from_value(valid_checkout.clone()).unwrap();
+        assert_eq!(parsed.subscription, None);
+        assert_eq!(parsed.client_reference_id, None);
+        assert_eq!(parsed.metadata.kofra_attempt, None);
+        assert_eq!(parsed.url, None);
+
+        for field in ["subscription", "client_reference_id", "url"] {
+            let mut omitted = valid_checkout.clone();
+            omitted.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<Checkout>(omitted).is_err(),
+                "{field}"
+            );
+        }
+        let mut null_attempt = valid_checkout.clone();
+        null_attempt["metadata"] = json!({"kofra_attempt": null});
+        assert!(serde_json::from_value::<Checkout>(null_attempt).is_err());
+        let mut expanded_sub = valid_checkout.clone();
+        expanded_sub["subscription"] = json!({"id": "sub_fixture"});
+        assert!(serde_json::from_value::<Checkout>(expanded_sub).is_err());
+        assert!(
+            serde_json::from_str::<Checkout>(
+                r#"{"id":"cs_test_1","livemode":false,"status":"open","customer":"cus_1","subscription":null,"client_reference_id":null,"metadata":{"kofra_attempt":"a","kofra_attempt":"b"},"url":null}"#
+            )
+            .is_err()
+        );
+
+        // CustomerInvoiceSettings: invoice_settings.footer is nullable & required.
+        let valid_customer = json!({
+            "id": "cus_fixture",
+            "livemode": false,
+            "invoice_settings": {"footer": null}
+        });
+        let parsed: CustomerInvoiceSettings =
+            serde_json::from_value(valid_customer.clone()).unwrap();
+        assert_eq!(parsed.invoice_settings.footer, None);
+        let mut missing_footer = valid_customer;
+        missing_footer["invoice_settings"] = json!({});
+        assert!(serde_json::from_value::<CustomerInvoiceSettings>(missing_footer).is_err());
+        assert!(
+            serde_json::from_str::<CustomerInvoiceSettings>(
+                r#"{"id":"cus_1","livemode":false,"invoice_settings":{"footer":null,"footer":"x"}}"#
+            )
+            .is_err()
+        );
+
+        // Price & Recurring: unit_amount, unit_amount_decimal, transform_quantity, recurring.meter
+        // are nullable & required.
+        let valid_price = json!({
+            "id": "price_fixture",
+            "active": true,
+            "livemode": false,
+            "currency": "usd",
+            "product": "prod_fixture",
+            "billing_scheme": "per_unit",
+            "unit_amount": null,
+            "unit_amount_decimal": null,
+            "transform_quantity": null,
+            "tax_behavior": "exclusive",
+            "recurring": {
+                "interval": "year",
+                "interval_count": 1,
+                "usage_type": "licensed",
+                "meter": null
+            }
+        });
+        assert!(serde_json::from_value::<Price>(valid_price.clone()).is_ok());
+        for field in ["unit_amount", "unit_amount_decimal", "transform_quantity"] {
+            let mut omitted = valid_price.clone();
+            omitted.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<Price>(omitted).is_err(), "{field}");
+        }
+        let mut missing_meter = valid_price;
+        missing_meter["recurring"]
+            .as_object_mut()
+            .unwrap()
+            .remove("meter");
+        assert!(serde_json::from_value::<Price>(missing_meter).is_err());
+        assert!(
+            serde_json::from_str::<Price>(
+                r#"{"id":"price_1","active":true,"livemode":false,"currency":"usd","product":"prod_1","billing_scheme":"per_unit","unit_amount":100,"unit_amount":200,"unit_amount_decimal":null,"transform_quantity":null,"tax_behavior":"exclusive","recurring":{"interval":"year","interval_count":1,"usage_type":"licensed","meter":null}}"#
+            )
+            .is_err()
+        );
+
+        // Coupon: currency, percent_off, amount_off are nullable & required;
+        // applies_to is optional (omitted when unexpanded/unrestricted) & never null.
+        let valid_coupon = json!({
+            "id": "cpn_fixture",
+            "valid": true,
+            "duration": "once",
+            "currency": null,
+            "percent_off": 25.0,
+            "amount_off": null
+        });
+        let parsed: Coupon = serde_json::from_value(valid_coupon.clone()).unwrap();
+        assert!(parsed.applies_to.is_none());
+        let mut expanded_coupon = valid_coupon.clone();
+        expanded_coupon["applies_to"] = json!({"products": ["prod_fixture"]});
+        let parsed: Coupon = serde_json::from_value(expanded_coupon).unwrap();
+        assert_eq!(parsed.applies_to.unwrap().products, ["prod_fixture"]);
+
+        for field in ["currency", "percent_off", "amount_off"] {
+            let mut omitted = valid_coupon.clone();
+            omitted.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<Coupon>(omitted).is_err(),
+                "{field}"
+            );
+        }
+        let mut null_applies = valid_coupon.clone();
+        null_applies["applies_to"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Coupon>(null_applies).is_err());
+        let mut bad_applies = valid_coupon;
+        bad_applies["applies_to"] = json!("prod_fixture");
+        assert!(serde_json::from_value::<Coupon>(bad_applies).is_err());
+        assert!(
+            serde_json::from_str::<Coupon>(
+                r#"{"id":"cpn_1","valid":true,"duration":"once","currency":null,"percent_off":25.0,"percent_off":50.0,"amount_off":null}"#
+            )
+            .is_err()
+        );
     }
 }

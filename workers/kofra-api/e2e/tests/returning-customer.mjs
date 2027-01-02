@@ -39,7 +39,9 @@ const unpaidInvoice = () => ({
 	id: 'in_fixture',
 	status: 'open',
 	amount_paid: 0,
-	collection_method: 'charge_automatically'
+	collection_method: 'charge_automatically',
+	total_taxes: null,
+	lines: { data: [], has_more: false }
 });
 const voidInvoice = () => ({ ...unpaidInvoice(), status: 'void' });
 const zeroInvoice = () => ({
@@ -59,7 +61,9 @@ const meteredPrice = {
 	currency: 'usd',
 	product: 'prod_metered',
 	billing_scheme: 'per_unit',
+	unit_amount: null,
 	unit_amount_decimal: '0.0005',
+	transform_quantity: null,
 	tax_behavior: 'exclusive',
 	recurring: {
 		interval: 'month',
@@ -169,6 +173,7 @@ function subscription(id, customer, status, invoice) {
 		default_payment_method: null,
 		collection_method: 'charge_automatically',
 		ended_at: null,
+		cancel_at: null,
 		start_date: start,
 		cancel_at_period_end: false,
 		latest_invoice: invoice(start, end),

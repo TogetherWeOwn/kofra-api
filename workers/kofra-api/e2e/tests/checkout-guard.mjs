@@ -141,9 +141,11 @@ export function stripe(variables) {
 		currency: 'usd',
 		product: 'prod_fixture',
 		billing_scheme: 'per_unit',
+		unit_amount: null,
 		unit_amount_decimal,
+		transform_quantity: null,
 		tax_behavior: 'exclusive',
-		recurring: { interval_count: 1, ...recurring }
+		recurring: { interval_count: 1, meter: null, ...recurring }
 	});
 	const plan = price(variables.STRIPE_PRICE_PLAN_12M, '6000', {
 		interval: 'year',

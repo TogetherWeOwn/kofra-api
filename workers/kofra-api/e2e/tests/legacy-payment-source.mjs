@@ -61,7 +61,6 @@ export function legacyPaymentSource(options) {
 			if (one.wrongOwner) source.customer = 'cus_other';
 			sub.default_source = one.subscriptionSource ? source : null;
 			sub.default_payment_method = one.method ? { type: one.method, customer: sub.customer } : null;
-			if (one.name === 'subscription_card') delete sub.default_payment_method;
 			if (one.paused) sub.pause_collection = { behavior: 'void' };
 			if (one.manual) sub.collection_method = 'send_invoice';
 			replies.set(`/v1/subscriptions/${sub.id}`, sub);
@@ -248,6 +247,7 @@ export function legacyPaymentSource(options) {
 						status: 'paid',
 						amount_paid: 1000,
 						collection_method: 'charge_automatically',
+						lines: { data: [], has_more: false },
 						total_taxes: [{ amount: 0 }],
 						payments: {
 							has_more: false,
@@ -276,7 +276,9 @@ export function legacyPaymentSource(options) {
 						id: 'in_draft_during_pause',
 						status: 'draft',
 						amount_paid: 0,
-						collection_method: 'charge_automatically'
+						collection_method: 'charge_automatically',
+						lines: { data: [], has_more: false },
+						total_taxes: null
 					};
 					const draftEvent = await mf.dispatchFetch(
 						WEBHOOK_URL,
