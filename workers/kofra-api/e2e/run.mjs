@@ -31,10 +31,26 @@ const EXTERNAL = process.env.KOFRA_E2E_URL;
 const BASE = EXTERNAL ?? `http://127.0.0.1:${PORT}`;
 const RUN = randomBytes(4).toString('hex');
 const PW = `e2e ${randomBytes(12).toString('base64url')} password`;
-const at = (local) => `${local}+${RUN}${'@'}example.com`;
+const recordedCleanup = {
+	emails: new Set(),
+	userIds: new Set(),
+	workspaceIds: new Set(),
+	inviteIds: new Set()
+};
+const recordEmail = (address) => {
+	recordedCleanup.emails.add(address.trim().toLowerCase());
+	return address;
+};
+const at = (local) => recordEmail(`${local}+${RUN}${'@'}example.com`);
 const wrangler = path.join(root, 'node_modules', '.bin', 'wrangler');
 
-const fixtureAt = (local) => `${local}-${RUN}${'@'}fixtures.kofra.invalid`;
+const fixtureAt = (local) => recordEmail(`${local}-${RUN}${'@'}fixtures.kofra.invalid`);
+const CLEANUP_TOKEN = EXTERNAL
+	? process.env.KOFRA_E2E_CLEANUP_TOKEN
+	: randomBytes(32).toString('base64url');
+if (CLEANUP_TOKEN !== undefined && !/^[A-Za-z0-9._~+/=-]{1,512}$/.test(CLEANUP_TOKEN)) {
+	throw new Error('KOFRA_E2E_CLEANUP_TOKEN is malformed');
+}
 const OPERATOR_TOKEN = EXTERNAL
 	? process.env.KOFRA_E2E_OPERATOR_TOKEN
 	: randomBytes(32).toString('base64url');
@@ -63,6 +79,13 @@ const localWorker = createLocalWorkerLifecycle({
 	runId: RUN,
 	root,
 	wrangler,
+	cleanupToken: CLEANUP_TOKEN,
+	cleanupTargets: () => ({
+		emails: [...recordedCleanup.emails],
+		user_ids: [...recordedCleanup.userIds],
+		workspace_ids: [...recordedCleanup.workspaceIds],
+		invite_ids: [...recordedCleanup.inviteIds]
+	}),
 	envVars: { ...keys, ...storageBindingVariables }
 });
 
@@ -408,6 +431,20 @@ async function call(method, p, { session, body, token, key, base = BASE } = {}) 
 		json = JSON.parse(text);
 	} catch {
 		// empty or not JSON
+	}
+	if (json && typeof json === 'object') {
+		if (typeof json.id === 'string') {
+			if (json.id.startsWith('usr_')) recordedCleanup.userIds.add(json.id);
+			else if (json.id.startsWith('ws_')) recordedCleanup.workspaceIds.add(json.id);
+			else if (json.id.startsWith('inv_')) recordedCleanup.inviteIds.add(json.id);
+		}
+		if (typeof json.user?.id === 'string' && json.user.id.startsWith('usr_'))
+			recordedCleanup.userIds.add(json.user.id);
+		if (Array.isArray(json.workspaces)) {
+			for (const ws of json.workspaces)
+				if (typeof ws?.id === 'string' && ws.id.startsWith('ws_'))
+					recordedCleanup.workspaceIds.add(ws.id);
+		}
 	}
 	return { status: r.status, json, headers: r.headers };
 }
@@ -901,9 +938,10 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 	let stepAtConfirm;
 
 	await t.test('sign-up with an invite confirms the address', async () => {
-		const { token: invite } = await (
+		const { id: inviteId, token: invite } = await (
 			await fetch(`${BASE}/__test/invite`, { method: 'POST', body: JSON.stringify({ email }) })
 		).json();
+		if (typeof inviteId === 'string') recordedCleanup.inviteIds.add(inviteId);
 		const bad = await call('POST', '/account/v1/signup', {
 			body: { invite: 'x'.repeat(43), email, name: 'Owner', password: PW }
 		});
@@ -1191,10 +1229,97 @@ test('invite, sign-up, workspace, API, two-step and recovery', async (t) => {
 	});
 });
 
+test(
+	'test cleanup requires bearer authentication and exact targets',
+	{ skip: !!EXTERNAL },
+	async () => {
+		const unauth = await fetch(`${BASE}/__test/cleanup`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ emails: [], user_ids: [], workspace_ids: [], invite_ids: [] })
+		});
+		assert.equal(unauth.status, 401);
+
+		const wrong = await fetch(`${BASE}/__test/cleanup`, {
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/json',
+				Authorization: 'Bearer wrong-cleanup-token'
+			},
+			body: JSON.stringify({ emails: [], user_ids: [], workspace_ids: [], invite_ids: [] })
+		});
+		assert.equal(wrong.status, 401);
+
+		const at = (local, domain) => `${local}${'@'}${domain}`;
+		for (const invalid of [
+			{ run: RUN },
+			{ emails: [at(`%+${RUN}`, 'example.com')], user_ids: [], workspace_ids: [], invite_ids: [] },
+			{ emails: [at('a', 'b')], user_ids: [], workspace_ids: [], invite_ids: [] },
+			{ emails: [at('a..b', 'example.com')], user_ids: [], workspace_ids: [], invite_ids: [] },
+			{ emails: [at('a', '-example.com')], user_ids: [], workspace_ids: [], invite_ids: [] },
+			{ emails: [at('.a', 'example.com')], user_ids: [], workspace_ids: [], invite_ids: [] },
+			{ emails: [at('a', '1.2.3.4')], user_ids: [], workspace_ids: [], invite_ids: [] },
+			{ emails: [], user_ids: ['not_a_user'], workspace_ids: [], invite_ids: [] }
+		]) {
+			const bad = await fetch(`${BASE}/__test/cleanup`, {
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json',
+					Authorization: `Bearer ${CLEANUP_TOKEN}`
+				},
+				body: JSON.stringify(invalid)
+			});
+			assert.equal(bad.status, 400, JSON.stringify(invalid));
+		}
+
+		const keptEmail = `kept+${RUN}${'@'}example.com`;
+		const targetEmail = `target+${RUN}${'@'}example.com`;
+		const kept = await (
+			await fetch(`${BASE}/__test/invite`, {
+				method: 'POST',
+				body: JSON.stringify({ email: keptEmail })
+			})
+		).json();
+		const target = await (
+			await fetch(`${BASE}/__test/invite`, {
+				method: 'POST',
+				body: JSON.stringify({ email: targetEmail })
+			})
+		).json();
+		recordedCleanup.emails.add(keptEmail);
+		recordedCleanup.inviteIds.add(kept.id);
+
+		const del = await fetch(`${BASE}/__test/cleanup`, {
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/json',
+				Authorization: `Bearer ${CLEANUP_TOKEN}`
+			},
+			body: JSON.stringify({
+				emails: [targetEmail],
+				user_ids: [],
+				workspace_ids: [],
+				invite_ids: [target.id]
+			})
+		});
+		assert.equal(del.status, 204);
+
+		const targetSignup = await call('POST', '/account/v1/signup', {
+			body: { invite: target.token, email: targetEmail, name: 'Target', password: PW }
+		});
+		assert.equal(targetSignup.status, 403, 'exact target invite was deleted');
+		const keptSignup = await call('POST', '/account/v1/signup', {
+			body: { invite: kept.token, email: keptEmail, name: 'Kept', password: PW }
+		});
+		assert.equal(keptSignup.status, 202, 'unlisted neighbor sharing the same run suffix survives');
+	}
+);
+
 externalMode({
 	skip: !!EXTERNAL,
 	worker: BASE,
 	api: STAGING_API,
 	assertionKey: keys.ASSERTION_KEY,
-	operatorToken: OPERATOR_TOKEN
+	operatorToken: OPERATOR_TOKEN,
+	cleanupToken: CLEANUP_TOKEN
 });

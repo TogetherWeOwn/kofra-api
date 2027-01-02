@@ -32,6 +32,7 @@ import {
 	copyWorkspace,
 	snapshotDir
 } from '../.agents/skills/verify-e2e-fixture-lifecycle/self-test.mjs';
+import caller from '../workers/kofra-api/e2e/caller.mjs';
 
 function readyJson(readyToken) {
 	return Response.json({ ready_token: readyToken, public_status: 404 });
@@ -488,12 +489,22 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 				}
 			};
 			const readyToken = 'tok-unresponsive-19993';
+			const cleanupToken = 'tok-cleanup-19993';
+			const cleanupTargets = () => ({
+				emails: ['owner+cafebabe@example.com'],
+				user_ids: ['usr_0123456789abcdefghjkmnpqrs'],
+				workspace_ids: ['ws_0123456789abcdefghjkmnpqrs'],
+				invite_ids: ['inv_conf_1']
+			});
+			const cleanupRequests = [];
 			await withLocalWorker(
 				{
 					base: 'http://127.0.0.1:19993',
 					port: 19993,
 					runId: 'cafebabe',
 					readyToken,
+					cleanupToken,
+					cleanupTargets,
 					root,
 					wrangler: '/bin/wrangler',
 					envVars: { ACCOUNT_SECRET_KEY: 'abc' },
@@ -506,9 +517,13 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 							spawnOptions.push(options);
 							return child;
 						},
-						fetch: async (url) => {
+						fetch: async (url, init) => {
 							fetched.push(url);
 							if (url.endsWith('/__test/ready')) return readyJson(readyToken);
+							cleanupRequests.push({
+								headers: init?.headers,
+								body: JSON.parse(String(init?.body ?? 'null'))
+							});
 							return new Response(null, { status: 204 });
 						},
 						sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 5))),
@@ -524,8 +539,18 @@ test('createLocalWorkerLifecycle isolates config and .dev.vars inside temp dir a
 						'utf8'
 					);
 					assert.match(callerToml, new RegExp(`KOFRA_E2E_READY_TOKEN = "${readyToken}"`));
+					assert.match(callerToml, new RegExp(`KOFRA_E2E_CLEANUP_TOKEN = "${cleanupToken}"`));
 				}
 			);
+			assert.deepEqual(cleanupRequests, [
+				{
+					headers: {
+						'Content-Type': 'application/json',
+						Authorization: `Bearer ${cleanupToken}`
+					},
+					body: cleanupTargets()
+				}
+			]);
 			assert.equal(spawnOptions.length, 1);
 			assert.equal(
 				spawnOptions[0].detached,
@@ -1686,4 +1711,172 @@ test('self-test snapshotDir ignores unchanged pre-existing dirs and detects new 
 			'unchanged pre-existing populated dir stays equal'
 		);
 	});
+});
+
+test('caller cleanup enforces exact targets, strict email validation, and preserves unlisted shared workspaces', async () => {
+	const db = new DatabaseSync(':memory:');
+	db.exec('PRAGMA foreign_keys = ON;');
+	const migrations = readdirSync('migrations')
+		.filter((name) => name.endsWith('.sql'))
+		.sort();
+	for (const file of migrations) db.exec(readFileSync(path.join('migrations', file), 'utf8'));
+
+	const env = {
+		KOFRA_E2E_CLEANUP_TOKEN: 'secret-cleanup-token',
+		DB: {
+			prepare(sql) {
+				let bound = [];
+				return {
+					bind(...args) {
+						bound = args;
+						return this;
+					},
+					async all() {
+						return { results: db.prepare(sql).all(...bound) };
+					},
+					async run() {
+						return db.prepare(sql).run(...bound);
+					}
+				};
+			},
+			async batch(statements) {
+				const out = [];
+				for (const stmt of statements) out.push(await stmt.run());
+				return out;
+			}
+		}
+	};
+
+	const now = Date.now();
+	const ownerId = 'usr_01arz3ndektsv4rrffq69g5fav';
+	const viewerId = 'usr_01arz3ndektsv4rrffq69g5faw';
+	const sharedWs = 'ws_01arz3ndektsv4rrffq69g5fav';
+	const ownedWs = 'ws_01arz3ndektsv4rrffq69g5faw';
+	const at = (local, domain) => `${local}${'@'}${domain}`;
+	const ownerEmail = at('owner+run1', 'example.com');
+	const viewerEmail = at('viewer+run1', 'example.com');
+	const hash = new Uint8Array(32).fill(7);
+
+	db.prepare(
+		'INSERT INTO account_users (id, email, email_key, name, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+	).run(ownerId, ownerEmail, ownerEmail, 'Owner', 'h', now, now);
+	db.prepare(
+		'INSERT INTO account_users (id, email, email_key, name, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+	).run(viewerId, viewerEmail, viewerEmail, 'Viewer', 'h', now, now);
+	db.prepare(
+		'INSERT INTO api_workspaces (id, name, tenant_id, state, created_at) VALUES (?, ?, ?, ?, ?)'
+	).run(sharedWs, 'Shared', 't_0000000000000001', 'active', now);
+	db.prepare(
+		'INSERT INTO api_workspaces (id, name, tenant_id, state, created_at) VALUES (?, ?, ?, ?, ?)'
+	).run(ownedWs, 'Viewer Own', 't_0000000000000002', 'active', now);
+	db.prepare(
+		'INSERT INTO api_members (workspace_id, user_id, role, status, created_at) VALUES (?, ?, ?, ?, ?)'
+	).run(sharedWs, ownerId, 'owner', 'active', now);
+	db.prepare(
+		'INSERT INTO api_members (workspace_id, user_id, role, status, created_at) VALUES (?, ?, ?, ?, ?)'
+	).run(sharedWs, viewerId, 'viewer', 'active', now);
+	db.prepare(
+		'INSERT INTO api_members (workspace_id, user_id, role, status, created_at) VALUES (?, ?, ?, ?, ?)'
+	).run(ownedWs, viewerId, 'owner', 'active', now);
+	db.prepare(
+		`INSERT INTO api_tokens (id, workspace_id, user_id, name, secret_hash, scopes, agent, created_at, expires_at)
+		 VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`
+	).run('tok_owner', sharedWs, ownerId, 'owner-tok', hash, '["buckets:read"]', now, now + 60_000);
+	db.prepare(
+		`INSERT INTO api_tokens (id, workspace_id, user_id, name, secret_hash, scopes, agent, created_at, expires_at)
+		 VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`
+	).run(
+		'tok_viewer',
+		sharedWs,
+		viewerId,
+		'viewer-tok',
+		hash,
+		'["buckets:read"]',
+		now,
+		now + 60_000
+	);
+	db.prepare(
+		'INSERT INTO account_invites (id, token_hash, email_key, created_at, expires_at) VALUES (?, ?, ?, ?, ?)'
+	).run('inv_viewer', hash, viewerEmail, now, now + 60_000);
+	db.prepare(
+		'INSERT INTO account_mail_outbox (to_addr, subject, text_body, created_at) VALUES (?, ?, ?, ?)'
+	).run(viewerEmail, 'Hello', 'Body', now);
+
+	const post = (body, headers = { Authorization: 'Bearer secret-cleanup-token' }) =>
+		caller.fetch(
+			new Request('http://127.0.0.1/__test/cleanup', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json', ...headers },
+				body: JSON.stringify(body)
+			}),
+			env
+		);
+
+	for (const badEmail of [
+		at('a', 'b'),
+		at('a..b', 'example.com'),
+		at('a', '-example.com'),
+		at('.a', 'example.com'),
+		at('a', '1.2.3.4'),
+		at('a%b', 'example.com')
+	]) {
+		const res = await post({
+			emails: [badEmail],
+			user_ids: [],
+			workspace_ids: [],
+			invite_ids: []
+		});
+		assert.equal(res.status, 400, `malformed email rejected: ${badEmail}`);
+	}
+
+	const ok = await post({
+		emails: [viewerEmail],
+		user_ids: [viewerId],
+		workspace_ids: [ownedWs],
+		invite_ids: ['inv_viewer']
+	});
+	assert.equal(ok.status, 204);
+
+	assert.equal(
+		db.prepare('SELECT id FROM api_workspaces WHERE id = ?').get(sharedWs)?.id,
+		sharedWs,
+		'unlisted shared workspace survives'
+	);
+	assert.equal(
+		db.prepare('SELECT id FROM api_workspaces WHERE id = ?').get(ownedWs),
+		undefined,
+		'listed workspace deleted'
+	);
+	assert.equal(
+		db.prepare('SELECT id FROM account_users WHERE id = ?').get(ownerId)?.id,
+		ownerId,
+		'unlisted owner survives'
+	);
+	assert.equal(
+		db.prepare('SELECT id FROM account_users WHERE id = ?').get(viewerId),
+		undefined,
+		'targeted user deleted'
+	);
+	assert.equal(
+		db.prepare('SELECT id FROM api_tokens WHERE id = ?').get('tok_owner')?.id,
+		'tok_owner',
+		'owner token on shared workspace survives'
+	);
+	assert.equal(
+		db.prepare('SELECT id FROM api_tokens WHERE id = ?').get('tok_viewer'),
+		undefined,
+		'targeted user token deleted'
+	);
+	assert.equal(
+		db.prepare('SELECT id FROM account_invites WHERE id = ?').get('inv_viewer'),
+		undefined,
+		'targeted invite deleted'
+	);
+	assert.equal(
+		db.prepare('SELECT count(*) AS n FROM account_mail_outbox WHERE to_addr = ?').get(viewerEmail)
+			.n,
+		0,
+		'targeted outbox mail deleted'
+	);
+	db.close();
 });
